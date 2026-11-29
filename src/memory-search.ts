@@ -3,7 +3,7 @@ import type { CorpusMemorySearchResult, CorpusSearchOptions } from "./contracts.
 import type { QueryConversation, QueryPair } from "./query-contract.js";
 import { selectJudgeConversation } from "./judge-context.js";
 import { DEFAULT_BRIGHTNESS_CONFIG, memorySubjectId, type BrightnessRecipe } from "./memory-brightness.js";
-import { MEMORY_PASSAGE_CHARS, duplicateMemoryPassage } from "./memory-passage.js";
+import { MEMORY_PASSAGE_CHARS } from "./memory-passage.js";
 import { judgeMemoryPassage, memoryUsefulnessRequest } from "./decision-ranking.js";
 import { startTiming, retrievalParts, unaccounted, type RetrievalTimings } from "./retrieval-timing.js";
 import { parseDailyFilenameDateMs, type RecallHitDisposition, type RecallHitLocator } from "./recall-ledger.js";
@@ -28,6 +28,24 @@ export function memoryPassageId(text: string): string {
 }
 
 const normalizePassage = (text: string) => text.replace(/\s+/gu, " ").trim();
+
+/**
+ * The one candidate dedup: a repeated normalized excerpt, or lines overlapping an accepted passage from the same
+ * source. Accepts (and remembers) the passage when it is new.
+ */
+function passageDeduper(): (hit: Pick<CorpusMemorySearchResult, "path" | "startLine" | "endLine">, normalized: string) => boolean {
+  const seenText = new Set<string>();
+  const rangesByPath = new Map<string, Pick<CorpusMemorySearchResult, "startLine" | "endLine">[]>();
+  return ({ path, startLine, endLine }, normalized) => {
+    if (seenText.has(normalized)) return true;
+    const ranges = rangesByPath.get(path);
+    if (ranges?.some(range => range.startLine <= endLine && startLine <= range.endLine)) return true;
+    seenText.add(normalized);
+    if (ranges) ranges.push({ startLine, endLine });
+    else rangesByPath.set(path, [{ startLine, endLine }]);
+    return false;
+  };
+}
 const hashPassage = (text: string) => createHash("sha256").update(text).digest("hex");
 
 export type MemorySearchObservation = RetrievalTimings & {
@@ -232,6 +250,19 @@ function reserveTopicFinalists<T extends Pick<SearchEntry, "topicRanks">>(
  * A single query pair (or one-element list) searches exactly as before; 2+ topic pairs search together (one
  * manager job when supported) and fuse with passage-level RRF, reserving a judge slot and a finalist slot per topic.
  */
+
+/** Default judgments in flight per search: an unlimited candidate pool must not open thousands of requests at once. */
+export const DEFAULT_MAX_CONCURRENT_JUDGMENTS = 8;
+
+/** Order-preserving `map` with at most `concurrency` calls in flight (`0` = unlimited). */
+async function mapConcurrent<T, R>(items: readonly T[], concurrency: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  if (!Number.isSafeInteger(concurrency) || concurrency < 0) throw new RangeError("maxConcurrentJudgments must be a non-negative integer");
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => { while (next < items.length) { const index = next++; results[index] = await fn(items[index]!, index); } };
+  await Promise.all(Array.from({ length: concurrency === 0 ? items.length : Math.min(concurrency, items.length) }, worker));
+  return results;
+}
 export async function searchMemory(manager: MemoryCandidateManager, queries: QueryPair | readonly QueryPair[], options: CorpusSearchOptions & {
   apiKey?: string; endpoint?: string; model?: string; timeoutMs: number;
   conversation: QueryConversation | ReturnType<typeof selectJudgeConversation>; asOf?: string;
@@ -239,6 +270,8 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
   allowRetrievalFallback?: boolean;
   /** Cap top retrieval-ranked candidates sent to the decision endpoint (after dedup and cooldown filtering). */
   maxJudgeCandidates?: number;
+  /** Judgments in flight at once (default 8; `0` = unlimited). Every judged candidate is still judged. */
+  maxConcurrentJudgments?: number;
   minUsefulness?: number; excludedPassages?: ReadonlyMap<string, number>;
   /** Adjust finalist order only, after usefulness gating. Returned scores remain unadjusted. */
   brightness?: SearchBrightness;
@@ -282,11 +315,7 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
     ...(topicsFailed !== undefined ? { topicsFailed } : {}) };
   const trackTrace = Boolean(options.onTrace);
   const candidates: SearchEntry[] = [];
-  // Up to two hits need at most one comparison; only larger lists need a dedup index.
-  const dedup = hits.length > 2 ? {
-    seenText: new Set<string>(),
-    rangesByPath: new Map<string, Pick<CorpusMemorySearchResult, "startLine" | "endLine">[]>(),
-  } : undefined;
+  const isDuplicate = passageDeduper();
   const traces: RecallCandidateTrace[] = [];
   const traceByCandidate = new Map<CorpusMemorySearchResult, RecallCandidateTrace>();
   const endCandidatePrep = startTiming("candidatePrepMs", timings, signal);
@@ -313,18 +342,7 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
         }
         continue;
       }
-      if (dedup) {
-        if (dedup.seenText.has(normalized)) continue;
-        const { path, startLine, endLine } = hit;
-        const ranges = dedup.rangesByPath.get(path);
-        if (ranges?.some(range => range.startLine <= endLine && startLine <= range.endLine)) continue;
-        dedup.seenText.add(normalized);
-        if (ranges) ranges.push({ startLine, endLine });
-        else dedup.rangesByPath.set(path, [{ startLine, endLine }]);
-      } else if (candidates.length) {
-        const previous = candidates[0]!.hit;
-        if (duplicateMemoryPassage({ ...hit, text: excerpt }, [{ ...previous, text: previous.snippet }])) continue;
-      }
+      if (isDuplicate(hit, normalized)) continue;
       const candidate: CorpusMemorySearchResult = { ...hit, snippet: excerpt };
       candidates.push({ hit: candidate, topicRanks });
       if (trackTrace) {
@@ -394,7 +412,7 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
   const endJudge = startTiming("judgeMs", timings, signal);
   let judged: { result: CorpusMemorySearchResult; trace?: RecallCandidateTrace; topicRanks?: SearchEntry["topicRanks"] }[];
   try {
-    judged = (await Promise.all(judgePool.map(async ({ hit, topicRanks }, candidateIndex) => {
+    judged = (await mapConcurrent(judgePool, options.maxConcurrentJudgments ?? DEFAULT_MAX_CONCURRENT_JUDGMENTS, async ({ hit, topicRanks }, candidateIndex) => {
       const requestStarted = performance.now();
       const trace = trackTrace ? traceByCandidate.get(hit) : undefined;
       try {
@@ -429,7 +447,7 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
         options.onJudgment?.({ candidateIndex, elapsedMs: performance.now() - requestStarted, error });
         return [];
       }
-    }))).flat();
+    })).flat();
   } finally { endJudge(); }
   signal?.throwIfAborted();
   observation.judgeMs = timings.judgeMs ?? 0;

@@ -2,9 +2,6 @@ import { DEFAULTS } from "./defaults.js";
 import { normalizeAgentIdStrict } from "openclaw/plugin-sdk/routing";
 import { isRecord } from "./guards.js";
 const DEFAULT_SAFETY_MIN_PROBABILITY = DEFAULTS.safetyWhisperer.defaultMinProbability;
-const MAX_SCENARIOS = 20;
-const MAX_TEXT_CHARS = 2000;
-const MAX_ENTRIES = 500;
 const SCENARIO_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 function checkedConfig(value, label, allowed) {
     if (!isRecord(value))
@@ -14,20 +11,22 @@ function checkedConfig(value, label, allowed) {
         throw new Error(`${label} has unknown property: ${unknown}`);
     return value;
 }
-function text(value, label, maximum = 256) {
-    if (typeof value !== "string" || !value.trim() || value.trim().length > maximum) {
-        throw new Error(`${label} must be a non-empty string of at most ${maximum} characters`);
-    }
-    return value.trim();
+function text(value, label, maximum) {
+    if (typeof value !== "string" || !value.trim())
+        throw new Error(`${label} must be a non-empty string`);
+    const trimmed = value.trim();
+    if (maximum !== undefined && trimmed.length > maximum)
+        throw new Error(`${label} must be at most ${maximum} characters`);
+    return trimmed;
 }
 function list(value, label) {
     const raw = value ?? [];
-    if (!Array.isArray(raw) || raw.length > MAX_ENTRIES)
-        throw new Error(`${label} must be an array of at most ${MAX_ENTRIES} entries`);
+    if (!Array.isArray(raw))
+        throw new Error(`${label} must be an array`);
     return raw;
 }
 function optionalName(value, label) {
-    return value.name === undefined ? {} : { name: text(value.name, `${label}.name`) };
+    return value.name === undefined ? {} : { name: text(value.name, `${label}.name`, 256) };
 }
 // Trusted identifiers; names are labels only and never participate in matching. The host
 // lowercases provider and account IDs, and session keys fold channel IDs, so those compare
@@ -36,17 +35,17 @@ function channels(value, label) {
     return list(value, label).map((entry, index) => {
         const at = `${label}[${index}]`;
         const channel = checkedConfig(entry, at, ["name", "provider", "accountId", "channelId"]);
-        return { ...optionalName(channel, at), provider: text(channel.provider, `${at}.provider`).toLowerCase(),
-            accountId: text(channel.accountId, `${at}.accountId`).toLowerCase(),
-            channelId: text(channel.channelId, `${at}.channelId`).toLowerCase() };
+        return { ...optionalName(channel, at), provider: text(channel.provider, `${at}.provider`, 256).toLowerCase(),
+            accountId: text(channel.accountId, `${at}.accountId`, 256).toLowerCase(),
+            channelId: text(channel.channelId, `${at}.channelId`, 256).toLowerCase() };
     });
 }
 function requestors(value, label) {
     return list(value, label).map((entry, index) => {
         const at = `${label}[${index}]`;
         const requestor = checkedConfig(entry, at, ["name", "provider", "accountId", "senderId"]);
-        return { ...optionalName(requestor, at), provider: text(requestor.provider, `${at}.provider`).toLowerCase(),
-            accountId: text(requestor.accountId, `${at}.accountId`).toLowerCase(), senderId: text(requestor.senderId, `${at}.senderId`) };
+        return { ...optionalName(requestor, at), provider: text(requestor.provider, `${at}.provider`, 256).toLowerCase(),
+            accountId: text(requestor.accountId, `${at}.accountId`, 256).toLowerCase(), senderId: text(requestor.senderId, `${at}.senderId`, 256) };
     });
 }
 function scenario(value, index) {
@@ -70,7 +69,7 @@ function scenario(value, index) {
             throw new Error(`${at}.agentIds must be omitted or non-empty`);
         // The host normalizes agent IDs (lowercase), so match its form rather than the configured spelling.
         agentIds = [...new Set(raw.map((agentId, i) => {
-                const normalized = normalizeAgentIdStrict(text(agentId, `${at}.agentIds[${i}]`));
+                const normalized = normalizeAgentIdStrict(text(agentId, `${at}.agentIds[${i}]`, 256));
                 if (!normalized.ok)
                     throw new Error(`${at}.agentIds[${i}] is not a valid agent ID`);
                 return normalized.value;
@@ -78,8 +77,8 @@ function scenario(value, index) {
     }
     return {
         id, enabled, minProbability,
-        instructions: text(entry.instructions, `${at}.instructions`, MAX_TEXT_CHARS),
-        flaggedPrompt: text(entry.flaggedPrompt, `${at}.flaggedPrompt`, MAX_TEXT_CHARS),
+        instructions: text(entry.instructions, `${at}.instructions`),
+        flaggedPrompt: text(entry.flaggedPrompt, `${at}.flaggedPrompt`),
         approvedRequestors: requestors(entry.approvedRequestors, `${at}.approvedRequestors`),
         excludedChannels: channels(entry.excludedChannels, `${at}.excludedChannels`),
         ...(agentIds ? { agentIds } : {}),
@@ -101,8 +100,8 @@ export function resolveSafetyWhisperer(value) {
         return n;
     };
     const raw = config.scenarios ?? [];
-    if (!Array.isArray(raw) || raw.length > MAX_SCENARIOS)
-        throw new Error(`safetyWhisperer.scenarios must be an array of at most ${MAX_SCENARIOS}`);
+    if (!Array.isArray(raw))
+        throw new Error("safetyWhisperer.scenarios must be an array");
     const scenarios = raw.map(scenario);
     const ids = new Set();
     for (const { id } of scenarios) {
@@ -112,6 +111,7 @@ export function resolveSafetyWhisperer(value) {
     }
     if (enabled && !scenarios.length)
         throw new Error("enabled safetyWhisperer requires at least one scenario");
-    return { enabled, scenarios, historyMessages: integer("historyMessages", 0, 20), timeoutMs: integer("timeoutMs", 1, 10_000),
+    return { enabled, scenarios, historyMessages: integer("historyMessages", 0, Number.MAX_SAFE_INTEGER),
+        timeoutMs: integer("timeoutMs", 0, 2_147_483_647),
         excludedChannels: channels(config.excludedChannels, "safetyWhisperer.excludedChannels") };
 }

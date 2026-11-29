@@ -5,14 +5,6 @@ import { sessionContextSpans, type SessionMessageSpan } from "./session-projecto
 
 export const MEMORY_PASSAGE_CHARS = DEFAULTS.memoryWhisperer.judgmentExcerptChars;
 type Passage = Pick<VectorSearchResult, "body" | "bestChunk" | "chunkPos" | "chunkLen">;
-type LocatedPassage = { path: string; text: string; startLine: number; endLine: number };
-
-/** Deduplicate matching excerpts and overlapping lines from the same source. */
-export function duplicateMemoryPassage(passage: LocatedPassage, previous: readonly LocatedPassage[]) {
-  const normalized = (text: string) => text.replace(/\s+/gu, " ").trim();
-  return previous.some(other => normalized(other.text) === normalized(passage.text) ||
-    (other.path === passage.path && other.startLine <= passage.endLine && passage.startLine <= other.endLine));
-}
 
 /** Preserve a complete match and, when it fits, its whole turn/message context. */
 export async function expandSessionSearchHit(

@@ -263,6 +263,31 @@ test("lists short cluster references and fetches representative and noise member
   }
 });
 
+test("pages clusters past the 50-row list cap with offset and nextOffset", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unblock-memory-page-clusters-"));
+  const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
+  try {
+    const db = store.internal.db;
+    ensureMemoryAnalysisSchema(db);
+    insertRun(db);
+    for (let id = 1; id <= 55; id++) {
+      insertChunk(db, `chunk-${id}`, `chunk ${id}`);
+      db.prepare("INSERT INTO memory_analysis_clusters VALUES ('run', ?, 1, 0.8)").run(id);
+      db.prepare("INSERT INTO memory_analysis_memberships VALUES ('run', ?, 0, ?, 0.9, 0.1, 1.0, 2.0, NULL)").run(`chunk-${id}`, id);
+    }
+    const first = readClusters(db, 50);
+    assert.equal(first.clusters.length, 50);
+    assert.deepEqual(first.page, { offset: 0, returned: 50, total: 55, hasMore: true, nextOffset: 50 });
+    const rest = readClusters(db, 50, first.page!.nextOffset);
+    assert.equal(rest.clusters.length, 5);
+    assert.deepEqual(rest.page, { offset: 50, returned: 5, total: 55, hasMore: false });
+    const seen = new Set([...first.clusters, ...rest.clusters].map(cluster => cluster.clusterId));
+    assert.equal(seen.size, 55, "pages neither repeat nor skip a cluster");
+  } finally {
+    await store.close();
+  }
+});
+
 test("sorts by resolved event time while labeling modified-time fallbacks", async () => {
   const root = await mkdtemp(join(tmpdir(), "unblock-memory-event-time-"));
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });

@@ -506,12 +506,11 @@ function readPitfallEvidence(db, agentId, since, skill, turns, routeRun, maxItem
                     ...(turn ? { request: turn.prompt, ...(turn.queries.length ? { turnQueries: turn.queries } : {}) } : {}) }), maxChars) });
         }
     }
-    if (tableExists(db, "shortfall_postmortems")) {
-        const outcomeIds = [...hurtIds];
+    if (hurtIds.size && tableExists(db, "shortfall_postmortems")) {
+        // Only postmortems of outcomes that are STILL `hurt`: a re-scored (helped/ignored) or pruned outcome grounds nothing.
         for (const row of db.prepare(`SELECT id,outcome_id,root_cause,diagnosis,recommended_fix,confidence FROM shortfall_postmortems
-      WHERE agent_id=? AND analyzed_at_ms>=? AND ((subject_kind='skill' AND subject_id IN (?,?))
-        OR outcome_id IN (SELECT value FROM json_each(?)))
-      ORDER BY analyzed_at_ms DESC, id`).all(agentId, since, skill.path, skill.name, JSON.stringify(outcomeIds))) {
+      WHERE agent_id=? AND analyzed_at_ms>=? AND outcome_id IN (SELECT value FROM json_each(?))
+      ORDER BY analyzed_at_ms DESC, id`).all(agentId, since, JSON.stringify([...hurtIds]))) {
             evidence.push({ id: `postmortem:${row.id}`, kind: "postmortem", text: clip(JSON.stringify(redactJson({ outcomeId: row.outcome_id,
                     rootCause: row.root_cause, diagnosis: row.diagnosis, recommendedFix: row.recommended_fix, confidence: row.confidence })), maxChars) });
         }

@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { promisify } from "node:util";
 import { CurationStore } from "../src/curation.js";
-import { hasMemoryTable, MEMORY_DATABASE, openMemoryDatabase } from "../src/memory-database.js";
+import { hasMemoryTable, HOT_PATH_BUSY_TIMEOUT_MS, MEMORY_DATABASE, openMemoryDatabase, withBusyTimeout } from "../src/memory-database.js";
 import { PeopleStore } from "../src/people-store.js";
 import { ResponseAuditStore } from "../src/response-store.js";
 import { ResponsePeople } from "../src/response-identity.js";
@@ -233,4 +233,21 @@ test("rejects database symlinks instead of overwriting their targets", async () 
   const legacyLink = await temp();
   await symlink(join(legacyLink, "absent"), join(legacyLink, "people.sqlite"));
   assert.throws(() => openMemoryDatabase(join(legacyLink, MEMORY_DATABASE)), /regular file/);
+});
+
+test("connections use WAL with durable synchronous=FULL (power-loss safe) and hot-path busy timeouts restore the connection default", async () => {
+  const path = join(await mkdtemp(join(tmpdir(), "unblock-memory-pragmas-")), MEMORY_DATABASE);
+  const db = openMemoryDatabase(path);
+  try {
+    assert.equal(db.prepare("PRAGMA journal_mode").get()?.journal_mode, "wal");
+    assert.equal(db.prepare("PRAGMA synchronous").get()?.synchronous, 2, "FULL: privacy purges and receipts survive power loss");
+    assert.equal(HOT_PATH_BUSY_TIMEOUT_MS, 250);
+    const timeout = () => db.prepare("PRAGMA busy_timeout").get()?.timeout;
+    assert.equal(timeout(), 5000);
+    assert.equal(withBusyTimeout(db, HOT_PATH_BUSY_TIMEOUT_MS, timeout), 250);
+    assert.throws(() => withBusyTimeout(db, 10, () => { throw new Error("boom"); }), /boom/);
+    assert.equal(timeout(), 5000);
+  } finally {
+    db.close();
+  }
 });

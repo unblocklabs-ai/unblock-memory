@@ -63,6 +63,7 @@ const WATERMARK = Type.Object({
     /** When each still-open expectation was last sent to a sweep; its next sweep reads evidence from here. */
     sweptAtMs: Type.Optional(Type.Record(Type.String(), Type.Integer({ minimum: 0 }))),
 });
+/** Our own automation; matched only against the session key or a host-authored cron/synthetic turn, never human prose. */
 const AUTOMATION = /captain[’']?s[\s_-]+log|unblock-memory:people-learning|deep-thought-smoke|steward[\s_-]+expectations/iu;
 const INJECTED_CONTEXT = /^(?:<relevant-memories>|<expectations>)/u;
 const ROUTINE_PING = /^(?:\/?(?:status|health)(?:\s+(?:check|ping|update))?|ping|pong|ok|no reply|nothing new|no action needed|(?:nothing|no changes|no issues|no updates)(?: to report| found)?|all (?:good|systems (?:operational|healthy))|(?:everything|systems?) (?:is |are )?(?:ok|healthy|operational))[.!?\s]*$/iu;
@@ -113,7 +114,6 @@ function readExcerpts(options, databasePath, from, to, cursor, maxSessions, sign
             const snapshot = reader.read(sessionId, { maxEvents: Infinity, maxBytes: Infinity });
             if (snapshot.kind !== "ready")
                 continue;
-            const firstRoles = new Set();
             const candidates = [];
             const unattendedTurn = unattendedTurnTracker();
             let automated = false;
@@ -123,14 +123,12 @@ function readExcerpts(options, databasePath, from, to, cursor, maxSessions, sign
                 if (!classified)
                     continue;
                 const { role, input } = classified;
-                if (unattendedTurn(role, input) || isSyntheticEvidence(input))
-                    continue;
-                if (!firstRoles.has(role)) {
-                    if (AUTOMATION.test(input.text)) {
+                if (unattendedTurn(role, input) || isSyntheticEvidence(input)) {
+                    if (role === "user" && AUTOMATION.test(input.text)) {
                         automated = true;
                         break;
                     }
-                    firstRoles.add(role);
+                    continue;
                 }
                 if (eligible && !ROUTINE_PING.test(input.text)) {
                     candidates.push({ role, text: input.text, atMs: row.createdAt, seq: row.seq });
@@ -216,7 +214,11 @@ function resolvedStatus(kind, verdict) {
         return verdict === "kept" || verdict === "right" ? "right" : "wrong";
     return verdict === "kept" || verdict === "right" ? "kept" : "broken";
 }
-function captureSweep(data, items, excerpts, nowMs) {
+/**
+ * Grounded verdicts only: a cited session counts for an item only if it holds a message at or after that item's own
+ * cutoff (`since`), and `expired` needs a deadline that has actually passed, whatever the evidence says.
+ */
+function captureSweep(data, items, excerpts, nowMs, since) {
     const byRef = new Map(items.map((item, i) => [`e${i + 1}`, item]));
     const out = new Map();
     for (const judgment of data.judgments) {
@@ -226,10 +228,14 @@ function captureSweep(data, items, excerpts, nowMs) {
         const status = resolvedStatus(item.kind, judgment.verdict);
         if (!status)
             continue;
-        const grounded = groundedSessions(judgment.sessionRefs, excerpts);
+        const due = item.dueAtMs !== null && item.dueAtMs <= nowMs;
+        if (status === "expired" && !due)
+            continue; // A future or undated item never expires, however many sessions are cited.
+        const cutoff = since(item);
+        const grounded = groundedSessions(judgment.sessionRefs, excerpts)
+            .filter(session => session.messages.some(message => message.atMs >= cutoff));
         // Only expiry of an actually passed deadline may rest on the clock alone; everything else needs grounded evidence.
-        const clockExpired = status === "expired" && item.dueAtMs !== null && item.dueAtMs <= nowMs;
-        if (!grounded.length && !clockExpired)
+        if (!grounded.length && status !== "expired")
             continue;
         const surprise = Math.min(1, Math.max(0, judgment.surpriseScore));
         out.set(item.id, { id: item.id, item, status, surpriseScore: surprise, note: oneLine(judgment.resolutionNote),
@@ -402,7 +408,7 @@ export async function runExpectationsPass(options) {
                 const data = await complete(EXPECTATION_SWEEP_SCHEMA, SWEEP_PROMPT, JSON.stringify({
                     nowIso, timezone,
                     expectations: items.map((item, i) => ({ ref: `e${i + 1}`, kind: item.kind, summary: item.summary, expectedState: item.expectedState,
-                        ...(item.dueAtMs !== null ? { dueAt: new Date(item.dueAtMs).toISOString(), overdue: item.dueAtMs < startedAt } : {}),
+                        ...(item.dueAtMs !== null ? { dueAt: new Date(item.dueAtMs).toISOString(), overdue: item.dueAtMs <= startedAt } : {}),
                         ...(item.channel ? { channel: item.channel } : {}), ...(item.subjectLabel ? { subject: item.subjectLabel } : {}),
                         openedAt: new Date(item.createdAtMs).toISOString() })),
                     sessions: promptSessions(bucket),
@@ -411,7 +417,7 @@ export async function runExpectationsPass(options) {
                     return release("aborted");
                 if ("failed" in data)
                     return release("failed", data.failed);
-                resolutions.push(...captureSweep(data, items, bucket, startedAt));
+                resolutions.push(...captureSweep(data, items, bucket, startedAt, since));
                 for (const item of items)
                     swept[item.id] = startedAt;
             }

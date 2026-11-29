@@ -197,6 +197,28 @@ test("strikes: graceful stops add none, expired no-progress leases quarantine it
     "deterministic failures on a run singleton strike but never quarantine");
 });
 
+test("maxStrikes 0 disables automatic quarantine for expired leases and deterministic failures", async t => {
+  const store = new WorkStore(await storePath());
+  t.after(() => store.close());
+  store.enqueue({ kind: KIND, scope: "lease", mode: "item", now: 0 });
+  let now = 0;
+  for (let i = 0; i < 5; i++) {
+    assert.ok(store.claim({ kind: KIND, scope: "lease", owner: `crashy-${i}`, leaseMs: 10, now, maxStrikes: 0 }), `crash ${i} still claims`);
+    now += 50;
+  }
+  let row = store.get(KIND, "lease")!;
+  assert.equal(row.status, "running"); assert.equal(row.strikes, 4, "strikes still count; only quarantine is disabled");
+
+  store.enqueue({ kind: KIND, scope: "bad", mode: "item", now: 0 });
+  for (let i = 0; i < 5; i++) {
+    const claim = store.claim({ kind: KIND, scope: "bad", owner: "w", leaseMs: 1000, now: 1000 + i, maxStrikes: 0 })!;
+    assert.equal(store.fail(claim, { error: "schema invalid", addStrike: true, maxStrikes: 0, now: 1000 + i }), "pending");
+  }
+  row = store.get(KIND, "bad")!;
+  assert.equal(row.status, "pending"); assert.equal(row.strikes, 5);
+  assert.throws(() => store.claim({ kind: KIND, owner: "w", leaseMs: 10, maxStrikes: -1 }), /non-negative integer/);
+});
+
 test("stage progress resets strikes and the next attempt resumes from the saved artifact", async t => {
   const store = new WorkStore(await storePath());
   t.after(() => store.close());
@@ -481,4 +503,34 @@ test("commitWithDomain/fail preserveDueAt keep the row's due time as read inside
   claim = store.claim({ kind: "inside_out_grade", owner: "cli", leaseMs: 1000, now: 2, ignoreDueAt: true })!;
   store.fail(claim, { error: "x", preserveDueAt: true, now: 3 });
   assert.equal(store.get("inside_out_grade", "agent")?.dueAt, 777);
+});
+
+test("scoped claims address one row by key and interruptOwner uses the partial running-owner index", async () => {
+  const path = join(await mkdtemp(join(tmpdir(), "unblock-memory-work-index-")), "work.sqlite");
+  const legacy = openMemoryDatabase(path);
+  // A v1 database from before the index self-heals on open.
+  new WorkStore(legacy);
+  legacy.exec("DROP INDEX work_items_running_owner");
+  legacy.close();
+  const store = new WorkStore(path);
+  try {
+    const plan = (sql: string, ...args: (string | number)[]) =>
+      store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map(row => String(row.detail)).join("\n");
+    assert.match(plan("UPDATE work_items SET owner=NULL WHERE owner=? AND status='running'", "w"), /work_items_running_owner/);
+    assert.doesNotMatch(plan("UPDATE work_items SET owner=NULL WHERE owner=? AND status='running'", "w"), /SCAN work_items/);
+    for (const scope of ["a", "b"]) store.enqueue({ kind: "k", scope, mode: "item", now: 1 });
+    const claim = store.claim({ kind: "k", scope: "b", owner: "w", leaseMs: 10, now: 2 });
+    assert.equal(claim?.scope, "b");
+    assert.equal(store.claim({ kind: "k", scope: "b", owner: "x", leaseMs: 10, now: 3 }), undefined, "live lease is never stolen");
+    // An expired scoped lease is reclaimed (with its strike) by key; the other scope is untouched.
+    const again = store.claim({ kind: "k", scope: "b", owner: "x", leaseMs: 10, now: 20 });
+    assert.equal(again?.attempt, 2);
+    assert.equal(store.get("k", "b")?.strikes, 1);
+    assert.equal(store.get("k", "a")?.status, "pending");
+    assert.equal(store.claim({ kind: "k", owner: "y", leaseMs: 10, now: 21 })?.scope, "a");
+    assert.equal(store.interruptOwner("x", 22), 1);
+    assert.equal(store.get("k", "b")?.status, "pending");
+  } finally {
+    store.close();
+  }
 });

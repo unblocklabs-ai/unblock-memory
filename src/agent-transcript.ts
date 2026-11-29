@@ -113,6 +113,10 @@ export class AgentTranscriptReader {
     if (this.#indexed) {
       const state = this.db.prepare("SELECT indexed_seq,needs_rebuild FROM session_transcript_index_state WHERE session_id=?").get(sessionId);
       const latest = this.db.prepare("SELECT COALESCE(MAX(seq),0) seq FROM transcript_events WHERE session_id=?").get(sessionId)!;
+      // A window that never received an event has no index-state row yet: that is ready-empty, not unreadable.
+      const empty = !state && latest.seq === 0 &&
+        !this.db.prepare("SELECT 1 FROM session_transcript_active_events WHERE session_id=? LIMIT 1").get(sessionId);
+      if (empty) return { kind: "ready", rows: [] };
       if (!state || state.needs_rebuild !== 0 || state.indexed_seq !== latest.seq) return { kind: "unreadable" };
     }
     if (this.#classified && this.db.prepare("SELECT 1 FROM session_transcript_active_events WHERE session_id=? AND context_eligible IS NULL LIMIT 1").get(sessionId)) {

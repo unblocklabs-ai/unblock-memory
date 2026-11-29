@@ -58,7 +58,7 @@ const DOSSIER: PersonDossier = {
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
-async function fixture(options: { sessionIds?: string[]; withoutAssertions?: boolean; secondPerson?: boolean } = {}) {
+async function fixture(options: { sessionIds?: string[]; withoutAssertions?: boolean; secondPerson?: boolean; longExcerpt?: string } = {}) {
   const root = mkdtempSync(join(tmpdir(), "people-shadow-"));
   const state = join(root, "agents", "main", "unblock-memory");
   mkdirSync(state, { recursive: true });
@@ -90,7 +90,7 @@ async function fixture(options: { sessionIds?: string[]; withoutAssertions?: boo
     { seq: 3, role: "user", personId: "someone-else", accountScope: "acct-a", timestamp: now - 48 * 60_000, text: "SECRET-OTHER-PERSON" },
     { seq: 4, role: "assistant", timestamp: now - 47 * 60_000, text: "SECRET-OTHER-REPLY" },
     { seq: 5, role: "boundary", timestamp: now - 46 * 60_000 },
-    { seq: 6, role: "user", personId: mira.id, accountScope: "acct-a", timestamp: now - 45 * 60_000, text: "Actually I now prefer live syncs over async updates." },
+    { seq: 6, role: "user", personId: mira.id, accountScope: "acct-a", timestamp: now - 45 * 60_000, text: `Actually I now prefer live syncs over async updates.${options.longExcerpt ?? ""}` },
   ]);
   // Same person id but a different account: must never reach the model.
   const s2 = exported("s2", "acct-b", [
@@ -773,7 +773,7 @@ test("publish mode never overwrites newer edits, skips low confidence and paused
   assert.equal(receipt.get(recFirst!.id)?.disposition, "revalidated");
   assert.notEqual(people.getDossierRevision(f.mira.id), humanRevision, "only the revalidation stamp was written on top");
 
-  // Paused people are review-only: nothing is published for them.
+  // Paused people are review-only: nothing is dispatched to the model or published for them.
   const g = await fixture();
   t.after(g.cleanup);
   const paused = readPeople(g.dbPath);
@@ -786,7 +786,9 @@ test("publish mode never overwrites newer edits, skips low confidence and paused
   const skipped = await runPeopleShadowPass({ ...PUBLISH_DEFAULTS, dbPath: g.dbPath, agentId: "main", workStore: pausedStore,
     runner: all.runner, owner: "o" });
   assert.equal(skipped.published.applied, 0);
-  assert.equal(skipped.published.skipped, 5);
+  assert.equal(skipped.skipped, 5, "each paused assertion is released before dispatch");
+  assert.ok(skipped.items.every(item => item.detail === "paused"));
+  assert.equal(all.prompts.length, 0, "a paused person's dossier and excerpts never reach the model");
   assert.equal(dossierChanges(g.dbPath, g.mira.id).length, before);
 });
 
@@ -868,6 +870,16 @@ test("configurable limits: 0 = unlimited for handles, excerpt chars and items; t
   await runPeopleShadowPass({ dbPath: g.dbPath, agentId: "main", workStore: store2, runner, owner: "o", maxHandles: 1, maxExcerptChars: 5 });
   assert.equal([...prompts[0]!.matchAll(/\[ev_\d+\]/gu)].length, 1, "maxHandles bounds the packet when set");
   assert.match(prompts[0]!, /user: Actu…/u, "maxExcerptChars clips when set");
+
+  // Omitted limits match the config default (0 = unlimited): no hidden 800-char / 16-handle fallback.
+  const long = "z".repeat(2_000);
+  const h = await fixture({ longExcerpt: long });
+  t.after(h.cleanup);
+  const store3 = new WorkStore(h.dbPath);
+  t.after(() => store3.close());
+  prompts.length = 0;
+  await runPeopleShadowPass({ dbPath: h.dbPath, agentId: "main", workStore: store3, runner, owner: "o" });
+  assert.ok(prompts[0]!.includes(long), "an omitted maxExcerptChars never clips");
 });
 
 test("publish mode completes a full-validation weekly receipt and verifies the dossier at the published revision", async t => {
@@ -1318,6 +1330,11 @@ test("interaction learning: an interaction-only person's verified assertions are
   assert.deepEqual(run.manifest.assertions, [], "no_new_claims adds no assertions");
   assert.equal(run.manifestRevision, f.revision, "the manifest is not reopened");
   assert.equal(quiet.prompts.length, 0, "no verified assertion is re-adjudicated");
+  assert.equal(run.status, "complete");
+  const people = readPeople(f.dbPath);
+  t.after(() => people.close());
+  assert.equal(people.isDossierVerified(f.mira.id), false,
+    "an interaction-only review never certifies a dossier revision whose assertions it did not adjudicate");
 
   // A published claim adds exactly that claim, on this and every later checkpoint.
   const g = await fixture({ sessionIds: ["s1"], withoutAssertions: true });
@@ -1380,4 +1397,22 @@ test("interaction learning: a person paused mid-pass is rechecked live and never
   await runPeopleShadowPass({ ...PUBLISH_DEFAULTS, dbPath: f.dbPath, agentId: "main", workStore: store, runner, owner: "o" });
   assert.equal(learnPrompts.length, 2);
   assert.match(learnPrompts[1]!, /SECRET-BO/u);
+});
+
+test("assertion review: a person paused mid-pass is rechecked live before each dispatch", async t => {
+  const f = await fixture();
+  t.after(f.cleanup);
+  const people = readPeople(f.dbPath);
+  t.after(() => people.close());
+  const { runner, prompts } = scriptedRunner(() => {
+    people.setInjection(f.mira.id, false); // An operator pauses Mira during the first adjudication.
+    return { disposition: "unresolved", reason: "n/a", citedHandles: [], confidence: "low" };
+  });
+  const store = new WorkStore(f.dbPath);
+  t.after(() => store.close());
+  const result = await runPeopleShadowPass({ ...PUBLISH_DEFAULTS, dbPath: f.dbPath, agentId: "main", workStore: store, runner, owner: "o" });
+  assert.equal(prompts.length, 1, "only the in-flight assertion reached the model");
+  const paused = result.items.filter(i => i.detail === "paused" && !i.scope.endsWith(":interactions"));
+  assert.equal(paused.length, 4);
+  for (const item of paused) assert.equal(store.get(PEOPLE_SHADOW_KIND, item.scope)!.strikes, 0, "released without a strike");
 });

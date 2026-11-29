@@ -6,6 +6,7 @@ import { DEFAULT_EMOTIONAL_SALIENCE_OPTIONS } from "./emotional-salience.js";
 import { isRecord } from "./guards.js";
 import { CRYSTALS_DEFAULTS } from "./steward-crystals.js";
 import { SKILLS_DEFAULTS } from "./steward-skills.js";
+import { DEFAULTS } from "./defaults.js";
 
 const efforts = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
 const searchRankings = ["retrieval", "decision"] as const;
@@ -244,6 +245,9 @@ type StewardSkillsConfig = { enabled: boolean } & {
 export type StewardConfig = {
   enabled: boolean; model: string; reasoning: typeof efforts[number]; endpoint: string;
   apiKey?: string; apiKeyFile?: string; maxActiveBackground: number;
+  shutdownGraceMs: number;
+  work: { maxStrikes: number };
+  provider: { maxTransientRetries: number; retryBaseMs: number; maxSchemaRetries: number; maxResponseBytes: number };
   deepThought: StewardDeepThoughtConfig; peopleShadow: StewardPeopleShadowConfig;
   captainsLog: StewardCaptainsLogConfig; outcomeLedger: StewardOutcomeLedgerConfig;
   expectations: StewardExpectationsConfig; crystals: StewardCrystalsConfig; overnight: StewardOvernightConfig;
@@ -253,6 +257,9 @@ export type StewardConfig = {
 const DEFAULT_STEWARD_CONFIG: StewardConfig = {
   enabled: true, model: "gpt-6.2-sol", reasoning: "medium", endpoint: "https://codex.unblocklabs.ai/v1/responses",
   maxActiveBackground: 1,
+  shutdownGraceMs: DEFAULTS.steward.shutdownGraceMs,
+  work: DEFAULTS.steward.work,
+  provider: DEFAULTS.steward.provider,
   deepThought: {
     enabled: true,
     maxTurns: 0,
@@ -363,9 +370,10 @@ function section(value: unknown = {}, defaults: object, label: string, optional:
   return { ...defaults, ...value };
 }
 
-function integer(value: unknown, min: number, key: string) {
-  if (typeof value !== "number" || !Number.isInteger(value) || value < min) {
-    throw new Error(`steward.${key} must be an integer >= ${min}`);
+function integer(value: unknown, min: number, key: string, max = Number.MAX_SAFE_INTEGER) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`steward.${key} must be an integer >= ${min}` +
+      (max < Number.MAX_SAFE_INTEGER ? ` and <= ${max}` : ""));
   }
   return value;
 }
@@ -441,6 +449,8 @@ function endpoint(value: unknown) {
 export function resolveStewardConfig(value: unknown): StewardConfig {
   const defaults = DEFAULT_STEWARD_CONFIG;
   const c = section(value, defaults, "steward", ["apiKey", "apiKeyFile"]);
+  const w = section(c.work, defaults.work, "steward.work");
+  const provider = section(c.provider, defaults.provider, "steward.provider");
   const d = section(c.deepThought, defaults.deepThought, "steward.deepThought", ["reasoning"]);
   const p = section(c.peopleShadow, defaults.peopleShadow, "steward.peopleShadow", ["includeInteractionLearning"]);
   const cl = section(c.captainsLog, defaults.captainsLog, "steward.captainsLog");
@@ -469,6 +479,14 @@ export function resolveStewardConfig(value: unknown): StewardConfig {
   return { enabled: enabled(c.enabled, "steward"), model: text(c.model, "model"), reasoning, endpoint: endpoint(c.endpoint),
     ...(apiKey ? { apiKey } : {}), ...(c.apiKeyFile === undefined ? {} : { apiKeyFile: absolutePath(c.apiKeyFile) }),
     maxActiveBackground: integer(c.maxActiveBackground, 1, "maxActiveBackground"),
+    shutdownGraceMs: integer(c.shutdownGraceMs, 0, "shutdownGraceMs", 2_147_483_647),
+    work: { maxStrikes: integer(w.maxStrikes, 0, "work.maxStrikes") },
+    provider: {
+      maxTransientRetries: integer(provider.maxTransientRetries, 0, "provider.maxTransientRetries"),
+      retryBaseMs: integer(provider.retryBaseMs, 0, "provider.retryBaseMs", 2_147_483_647),
+      maxSchemaRetries: integer(provider.maxSchemaRetries, 0, "provider.maxSchemaRetries"),
+      maxResponseBytes: integer(provider.maxResponseBytes, 0, "provider.maxResponseBytes"),
+    },
     deepThought: {
       enabled: enabled(d.enabled, "steward.deepThought"),
       maxTurns: integer(d.maxTurns, 0, "deepThought.maxTurns"),

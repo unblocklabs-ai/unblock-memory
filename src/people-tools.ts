@@ -134,6 +134,9 @@ const updateParameters = Type.Union([
       personId: nonEmpty,
       dossier: PERSON_DOSSIER_WRITE_SCHEMA,
       reason: Type.String({ pattern: "\\S", maxLength: 500 }),
+      expectedRevision: Type.Optional(Type.Union([nonEmpty, Type.Null()], {
+        description: "Revision returned by memory_people_inspect; null means no prior dossier change.",
+      })),
       agentName: Type.Optional(Type.String({ pattern: "\\S", maxLength: 100 })),
       manualVerification: Type.Optional(Type.String({ pattern: "\\S", maxLength: 400,
         description: "Source-specific attestation that you checked every saved claim, its scope and any newer corrections. Distinguish explicit preferences from provisional agent lessons. Skips automated review; recorded as manual. Never use as a blind retry switch." })),
@@ -185,7 +188,9 @@ const updateParameters = Type.Union([
 const syncParameters = Type.Object(
   {
     accountId: Type.String({ pattern: "\\S", maxLength: 200 }),
-    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })),
+    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })),
+    cursor: Type.Optional(Type.String({ minLength: 1, maxLength: DEFAULTS.people.slackCursorMaxChars,
+      description: "Pass nextCursor from the preceding sync of the same Slack account." })),
   },
   { additionalProperties: false },
 );
@@ -211,6 +216,8 @@ function personView(
           selector.identity.externalId,
         );
   if (!person) return { status: "not_found" as const };
+  // Read the revision first: a concurrent write can make it stale, never pair an older dossier with a newer revision.
+  const revision = store.getDossierRevision(person.id);
   const dossier = store.getDossier(person.id);
   const contribution =
     person.status === "active" && person.injectionEnabled && dossier
@@ -222,6 +229,7 @@ function personView(
     company: person.companyId ? store.getCompany(person.companyId) : undefined,
     identities: store.listIdentities(person.id),
     dossier,
+    revision,
     injectionEligible: contribution !== undefined,
     contribution,
   };
@@ -245,8 +253,11 @@ async function handleReplaceDossier(params: {
   const { store, config, runtime, active, input, signal } = params;
   const person = store.getPerson(input.personId);
   if (!person || person.status !== "active") return jsonResult({ status: "not_found" });
-  const proposed = store.validateDossier(input.dossier);
   const revision = store.getDossierRevision(input.personId);
+  if (input.expectedRevision !== undefined && input.expectedRevision !== revision) {
+    return jsonResult({ status: "conflict", saved: false, reason: new DossierConflictError().message });
+  }
+  const proposed = store.validateDossier(input.dossier);
   if (signal?.aborted) {
     return jsonResult({
       status: "review_unavailable",
@@ -426,6 +437,7 @@ function createUpdateTool(stores: PeopleStores, config: UnblockMemoryConfig, run
 function createSyncTool(
   stores: PeopleStores,
   reader: SlackDirectoryReader,
+  maxEntriesPerRun: number,
   ctx: OpenClawPluginToolContext,
 ) {
   const active = getContext(ctx);
@@ -434,17 +446,20 @@ function createSyncTool(
     name: "memory_people_sync",
     label: "Sync Slack People",
     description:
-      "Manually enrich this agent's people store from one OpenClaw-authenticated Slack directory account (users:read). At most 200 entries from the directory start, without a continuation cursor. Skips unavailable people; deactivation disables the linked person and injection.",
+      "Enrich this agent's people store from one OpenClaw-authenticated Slack directory account (users:read). Use nextCursor to resume. Skips unavailable people; deactivation disables the linked person and injection.",
     parameters: syncParameters,
-    async execute(_toolCallId: string, raw: unknown) {
+    async execute(_toolCallId: string, raw: unknown, signal?: AbortSignal) {
       const input = Value.Parse(syncParameters, raw);
+      const limit = Math.min(input.limit ?? Infinity, maxEntriesPerRun || Infinity);
       try {
         return jsonResult(
           await syncSlackDirectory({
             store: stores.get(active.agentId),
             reader,
             accountId: input.accountId.trim(),
-            limit: input.limit ?? 200,
+            limit: limit === Infinity ? 0 : limit,
+            cursor: input.cursor,
+            signal,
           }),
         );
       } catch (error) {
@@ -478,6 +493,7 @@ export function registerPeopleTools(
           createOpenClawSlackDirectory({
             getConfig: () => runtimeConfig(ctx),
           }),
+        config.people.slackDirectory?.maxEntriesPerRun ?? DEFAULTS.people.slackMaxEntriesPerRun,
         ctx,
       ),
     {

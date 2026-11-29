@@ -80,6 +80,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
   readonly #stateRoot: string;
   readonly #onError?: (error: unknown) => void;
   readonly #recallLedgerEnabled: boolean;
+  readonly #candidatesPerLane?: number;
   readonly #managers = new Map<string, ManagerEntry>();
   readonly #closingManagers = new Map<string, Promise<void>>();
   readonly #activeSessionSyncs = new Map<string, Promise<void>>();
@@ -247,6 +248,8 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
       fleetCommons?: FleetCommonsConfig;
       syntheticInput?: ManagerSessionConfig["syntheticInput"];
       recallLedgerEnabled?: boolean;
+      /** `retrieval.candidatesPerLane`: passages per lane before fusion (`0` = backend maximum). */
+      candidatesPerLane?: number;
       onError?: (error: unknown) => void;
     } = {},
   ) {
@@ -258,6 +261,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     this.#keepEmbeddingModelWarm = options.keepEmbeddingModelWarm ?? true;
     this.#stateRoot = options.stateRoot ?? resolveStateDir();
     this.#recallLedgerEnabled = options.recallLedgerEnabled ?? false;
+    this.#candidatesPerLane = options.candidatesPerLane;
     this.#onError = options.onError;
   }
 
@@ -679,6 +683,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
       analysisExecutable: this.#analysisExecutable,
       sessions,
       trackRecallLocators: this.#recallLedgerEnabled,
+      ...(this.#candidatesPerLane !== undefined ? { candidatesPerLane: this.#candidatesPerLane } : {}),
     });
   }
 

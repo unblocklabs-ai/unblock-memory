@@ -19,23 +19,32 @@ import { computeBrightnessMap } from "./memory-brightness.js";
 import { findMatchingCrystalsReadOnly, recordCrystalHitsAtPath } from "./memory-crystals.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { FLEET_COMMONS_PREFIX, filterActiveFleetCitations } from "./fleet-commons.js";
-const MAX_JUDGE_CANDIDATES = DEFAULTS.memoryWhisperer.maxJudgeCandidates;
 const MAX_GENERATION_TIMEOUT_MS = DEFAULTS.memoryWhisperer.maxQueryGenMs;
-const MAX_PAYLOAD_CHARS = DEFAULTS.memoryWhisperer.maxInjectedChars;
 const MAX_SESSIONS = DEFAULTS.memoryWhisperer.maxTrackedSessions;
 const MAX_SEEN_RUNS = DEFAULTS.memoryWhisperer.maxRunsPerSession;
-function packHints(items, hint, maxChars) {
+/** Rendered `[a,b,...]` length of already-encoded hints. */
+const arrayLength = (encoded) => 2 + encoded.reduce((sum, json) => sum + json.length, 0) + Math.max(0, encoded.length - 1);
+/**
+ * Pack whole entries (never sliced) under this kind's own `maxChars` and, when given, the one `shared` budget that
+ * every kind folded into the same `<memory>` block draws from (`used` = entries already packed). `0` = unlimited.
+ */
+function packHints(items, hint, maxChars, shared = { maxChars: 0, used: [] }) {
     const emitted = [];
     const encoded = [];
     let length = 2; // JSON brackets; each subsequent item also needs a comma.
+    let total = arrayLength(shared.used);
+    let count = shared.used.length;
     for (const item of items) {
         const json = JSON.stringify(hint(item)).replace(/</gu, "\\u003c").replace(/>/gu, "\\u003e");
         const nextLength = length + json.length + (encoded.length ? 1 : 0);
-        if (maxChars > 0 && nextLength > maxChars)
+        const nextTotal = total + json.length + (count ? 1 : 0);
+        if ((maxChars > 0 && nextLength > maxChars) || (shared.maxChars > 0 && nextTotal > shared.maxChars))
             continue;
         emitted.push(item);
         encoded.push(json);
         length = nextLength;
+        total = nextTotal;
+        count += 1;
     }
     return { emitted, encoded };
 }
@@ -182,9 +191,13 @@ async function generateQueriesWithFallback(params) {
         endGeneration();
     }
 }
+/** Drop unset limits so `planRecall` falls back to its own `DEFAULTS` for hand-built configs. */
+function definedLimits(limits) {
+    return Object.fromEntries(Object.entries(limits).filter(([, value]) => value !== undefined));
+}
 /** v2: d1.2 recall gate + corpus router, then grounded topic extraction. Never calls a query-model API. */
 async function planQueriesV2(params) {
-    const { conversation, corpora, asOf, apiKey, decisionModel, turnTimeoutMs, signal, turn, agentId, diagnostics, log } = params;
+    const { conversation, corpora, asOf, apiKey, decisionModel, turnTimeoutMs, limits, signal, turn, agentId, diagnostics, log } = params;
     turn.stage = "gate";
     const started = performance.now();
     const endPlanning = startTiming("generationMs", turn.measurement, signal);
@@ -193,6 +206,7 @@ async function planQueriesV2(params) {
         plan = await planRecall({
             apiKey, endpoint: decisionModel.endpoint, model: decisionModel.model, timeoutMs: decisionModel.timeoutMs,
             conversation, asOf, corpora, signal, turnTimeoutMs, onStage: stage => { turn.stage = stage; },
+            ...definedLimits(limits),
         });
     }
     finally {
@@ -286,6 +300,14 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
     });
     const mode = config.mode ?? DEFAULTS.memoryWhisperer.mode;
     const legacy = mode === "legacy";
+    const maxPayloadChars = config.maxInjectedChars ?? DEFAULTS.memoryWhisperer.maxInjectedChars;
+    // `0` = unlimited: searchMemory judges every candidate when the cap is undefined and keeps all finalists at Infinity.
+    const maxJudgeCandidates = (config.maxJudgeCandidates ?? DEFAULTS.memoryWhisperer.maxJudgeCandidates) || undefined;
+    const maxFinalists = (config.maxFinalists ?? DEFAULTS.memoryWhisperer.maxFinalists) || Number.POSITIVE_INFINITY;
+    const planningLimits = {
+        maxTopics: config.maxTopics, gateTimeoutMs: config.gateTimeoutMs, extractTimeoutMs: config.extractTimeoutMs,
+        planningTurnShare: config.planningTurnShare, planningTimeoutMs: config.planningTimeoutMs,
+    };
     const replayChecks = new WeakMap();
     /**
      * A result with a live recheck (raw Fleet hits, derived citations) exposes it as `finalize`, so the combined prompt
@@ -440,7 +462,7 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
          */
         const liveMemoryHints = () => {
             const active = activeRaw(rawEmitted);
-            return active.length === rawEmitted.length ? memoryHints : packHints(active, memoryHint, MAX_PAYLOAD_CHARS).encoded;
+            return active.length === rawEmitted.length ? memoryHints : packHints(active, memoryHint, maxPayloadChars).encoded;
         };
         const rawFleetEmitted = () => rawEmitted.some(({ hit }) => hit.path.startsWith(FLEET_COMMONS_PREFIX));
         /** The raw-only result rechecked at delivery: `normal` itself when nothing changed. */
@@ -481,7 +503,7 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
             else {
                 const plan = await planQueriesV2({
                     conversation: judgeConversation.conversation, corpora, asOf, apiKey, decisionModel, turnTimeoutMs: config.timeoutMs,
-                    signal, turn, agentId, diagnostics, log,
+                    limits: planningLimits, signal, turn, agentId, diagnostics, log,
                 });
                 if (signal.aborted)
                     return;
@@ -510,8 +532,8 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
             }
             const search = await searchMemory(manager, queries, {
                 corpora: searchedCorpora, signal, apiKey, endpoint: decisionModel.endpoint, model: decisionModel.model, timeoutMs: decisionModel.timeoutMs, conversation: judgeConversation,
-                asOf, timings: turn.measurement, minUsefulness: config.minUsefulness, maxResults: DEFAULTS.memoryWhisperer.maxFinalists,
-                maxJudgeCandidates: MAX_JUDGE_CANDIDATES, excludedPassages: passages,
+                asOf, timings: turn.measurement, minUsefulness: config.minUsefulness, maxResults: maxFinalists,
+                ...(maxJudgeCandidates !== undefined ? { maxJudgeCandidates } : {}), excludedPassages: passages,
                 ...(brightness ? { brightness: {
                         recipe: brightness.recipe, weight: brightness.weight, maxBoost: brightness.maxBoost,
                         lookup: (subjects) => computeBrightnessMap(brightness.dbPathForAgent(agentId), {
@@ -594,7 +616,7 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
                 };
             }
             const deliverable = activeRaw(selected);
-            const { emitted, encoded } = packHints(deliverable, memoryHint, MAX_PAYLOAD_CHARS);
+            const { emitted, encoded } = packHints(deliverable, memoryHint, maxPayloadChars);
             let selection;
             if (recallLedger) {
                 selection = new Map();
@@ -645,12 +667,13 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
                 : [];
             const matches = activeDerived(derivedLookup.matches);
             const maxHints = derivedObservations?.maxHints ?? DEFAULT_DERIVED_MAX_HINTS;
-            const budget = derivedObservations?.maxPayloadChars ?? MAX_PAYLOAD_CHARS;
-            const derived = packHints(maxHints > 0 ? matches.slice(0, maxHints) : matches, derivedHint, budget);
-            const crystal = packHints(crystalLookup.matches, crystalHint, crystals?.maxPayloadChars ?? MAX_PAYLOAD_CHARS);
+            const budget = derivedObservations?.maxPayloadChars ?? maxPayloadChars;
+            // Raw hints, derived observations and crystals share ONE remaining `maxInjectedChars` budget (not one each).
+            const rawHints = liveMemoryHints();
+            const derived = packHints(maxHints > 0 ? matches.slice(0, maxHints) : matches, derivedHint, budget, { maxChars: maxPayloadChars, used: rawHints });
+            const crystal = packHints(crystalLookup.matches, crystalHint, crystals?.maxPayloadChars ?? maxPayloadChars, { maxChars: maxPayloadChars, used: [...rawHints, ...derived.encoded] });
             if (!derived.emitted.length && !crystal.emitted.length)
                 return liveNormal(normal);
-            const rawHints = liveMemoryHints();
             for (const match of derived.emitted)
                 syntheses.set(match.observation.id, state.turn);
             for (const match of crystal.emitted)
@@ -684,7 +707,7 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
                     const raw = liveMemoryHints();
                     if (active.length === derived.emitted.length && raw === rawHints)
                         return result;
-                    const fresh = packHints(active, derivedHint, budget);
+                    const fresh = packHints(active, derivedHint, budget, { maxChars: maxPayloadChars, used: [...raw, ...crystal.encoded] });
                     if (!fresh.emitted.length && !crystal.emitted.length)
                         return liveNormal(normal);
                     return { appendContext: renderHints([...fresh.encoded, ...crystal.encoded, ...raw]) };

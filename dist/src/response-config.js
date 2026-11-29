@@ -2,7 +2,8 @@ import { DEFAULTS } from "./defaults.js";
 export function resolveResponseAudit(value, corpora) {
     const defaults = { enabled: false, sentimentEnabled: true, senderIds: [], chatTypes: ["direct"],
         historyMessages: DEFAULTS.responseAudit.defaultHistoryMessages, lookbackDays: DEFAULTS.responseAudit.defaultLookbackDays,
-        maxEpisodes: DEFAULTS.responseAudit.defaultMaxEpisodes, intervalMinutes: DEFAULTS.responseAudit.defaultIntervalMinutes, memoryCorpora: [] };
+        maxEpisodes: DEFAULTS.responseAudit.defaultMaxEpisodes, maxSessionsPerPass: DEFAULTS.responseAudit.maxSessionsPerPass,
+        intervalMinutes: DEFAULTS.responseAudit.defaultIntervalMinutes, memoryCorpora: [] };
     if (value === undefined)
         return defaults;
     if (!value || typeof value !== "object" || Array.isArray(value))
@@ -19,8 +20,8 @@ export function resolveResponseAudit(value, corpora) {
         throw new Error("responseAudit.sentimentEnabled must be boolean");
     const strings = (key) => {
         const raw = v[key] ?? defaults[key];
-        if (!Array.isArray(raw) || raw.length > 50 || !raw.every((x) => typeof x === "string" && !!x.trim())) {
-            throw new Error(`responseAudit.${key} must be a bounded string array`);
+        if (!Array.isArray(raw) || !raw.every((x) => typeof x === "string" && !!x.trim())) {
+            throw new Error(`responseAudit.${key} must be a non-blank string array`);
         }
         return [...new Set(raw.map(x => x.trim()))];
     };
@@ -34,13 +35,16 @@ export function resolveResponseAudit(value, corpora) {
     if (memoryCorpora.some(name => !corpora.some(c => c.name === name && c.kind === "files"))) {
         throw new Error("responseAudit.memoryCorpora must name configured file corpora");
     }
-    const integer = (key, min, max) => {
+    const integer = (key) => {
         const n = v[key] ?? defaults[key];
-        if (typeof n !== "number" || !Number.isInteger(n) || n < min || n > max)
+        if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0)
             throw new Error(`invalid responseAudit.${key}`);
         return n;
     };
-    return { enabled, sentimentEnabled, senderIds, chatTypes, memoryCorpora, historyMessages: integer("historyMessages", 0, 20),
-        lookbackDays: integer("lookbackDays", 1, 90), maxEpisodes: integer("maxEpisodes", 1, 100),
-        intervalMinutes: integer("intervalMinutes", 0, 1440) };
+    return { enabled, sentimentEnabled, senderIds, chatTypes, memoryCorpora, historyMessages: integer("historyMessages"),
+        lookbackDays: integer("lookbackDays"), maxEpisodes: integer("maxEpisodes"), maxSessionsPerPass: integer("maxSessionsPerPass"),
+        intervalMinutes: integer("intervalMinutes") };
+}
+export function responseLookbackStart(lookbackDays, now) {
+    return lookbackDays === 0 ? Number.MIN_SAFE_INTEGER : now - lookbackDays * 86_400_000;
 }

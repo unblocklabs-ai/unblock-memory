@@ -12,7 +12,7 @@ import type { QmdMemoryRuntime } from "../src/runtime.js";
 import { QmdMemoryManager } from "../src/manager.js";
 import { resolveSource, resolveSessionSource } from "../src/sources.js";
 import { computeBrightnessMap } from "../src/memory-brightness.js";
-import { memoryPassageId, searchMemory, type RecallCandidateTrace } from "../src/memory-search.js";
+import { DEFAULT_MAX_CONCURRENT_JUDGMENTS, memoryPassageId, searchMemory, type RecallCandidateTrace } from "../src/memory-search.js";
 import { MEMORY_DATABASE } from "../src/memory-database.js";
 import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
 import type { SessionManifest } from "../src/session-sync-state.js";
@@ -84,6 +84,31 @@ test("searchMemory respects maxJudgeCandidates after dedup/cooldown while leavin
     maxJudgeCandidates: Number.NaN, maxResults: 20,
   });
   assert.equal(nanCap.requestsSucceeded, 16, "non-finite maxJudgeCandidates is ignored rather than coerced to zero");
+});
+
+test("an unlimited judge pool judges every candidate with bounded (configurable) requests in flight", async t => {
+  const hits = Array.from({ length: 40 }, (_, i) => ({
+    path: `qmd://memory/doc-${i}.md`, startLine: 1, endLine: 2,
+    score: (40 - i) / 100, snippet: `bounded passage ${i}`, source: "memory" as const, corpus: "memory",
+  }));
+  const manager = { searchCandidates: async () => hits };
+  let inFlight = 0, peak = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    peak = Math.max(peak, ++inFlight);
+    await setImmediate();
+    inFlight--;
+    return Response.json({ model: "liquid/d1.2-ultra-20261116", answers: { memory_0: { type: "noul", noul: 0.9 } } });
+  });
+  const search = (maxConcurrentJudgments?: number) => searchMemory(manager, { lex: "k", vec: "v" }, {
+    apiKey: "test", timeoutMs: 100, conversation: { history: [], currentRequest: "v" }, maxResults: 40,
+    ...(maxConcurrentJudgments === undefined ? {} : { maxConcurrentJudgments }) });
+  for (const [limit, expected] of [[undefined, DEFAULT_MAX_CONCURRENT_JUDGMENTS], [3, 3], [0, 40]] as const) {
+    peak = 0;
+    const result = await search(limit);
+    assert.equal(result.requestsSucceeded, 40, "every candidate is still judged");
+    assert.equal(peak, expected, `peak in-flight for maxConcurrentJudgments=${limit}`);
+  }
+  await assert.rejects(search(-1), RangeError);
 });
 
 test("explicit two-query search retrieves, scopes, deduplicates and judges real indexed evidence without generation or recall gating", async t => {

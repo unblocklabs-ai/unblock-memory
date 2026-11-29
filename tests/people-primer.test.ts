@@ -49,7 +49,7 @@ function mockJudge(t: test.TestContext, values: Record<string, number> = {}) {
 test("primer defaults, strict config and manifest schema agree", async () => {
   assert.equal(resolveConfig({}).peoplePrimer.enabled, false);
   assert.equal(config.peoplePrimer.hitsPerQuestion, 30);
-  for (const bad of [null, true, [], { unexpected: true }, { hitsPerQuestion: 41 }, { hitsPerQuestion: "30" },
+  for (const bad of [null, true, [], { unexpected: true }, { hitsPerQuestion: 0 }, { hitsPerQuestion: "30" },
     { minScore: NaN }, { minUsefulness: 0.2 }, { timeoutMs: 60001 }, { corpora: ["unknown"] }]) {
     assert.throws(() => resolveConfig({ peoplePrimer: bad }), /peoplePrimer/);
   }
@@ -254,7 +254,7 @@ test("tool gates disabled and missing credentials before accessing stores or ret
 
 test("draft mode reviews indexed evidence with primer approval, skips search and sanitizes failures", async t => {
   const f = await fixture(t);
-  const cfg = resolveConfig({ people: { enabled: true }, peoplePrimer: { enabled: true, corpora: ["memory"] },
+  const cfg = resolveConfig({ people: { enabled: true, whisperer: { maxChars: 1600 } }, peoplePrimer: { enabled: true, corpora: ["memory"] },
     decisionModel: { apiKey: "fake-secret" } });
   let calls = 0, fail = false;
   let tool: { execute(id: string, args: unknown): Promise<{ content: { text: string }[] }> } | undefined;
@@ -275,9 +275,12 @@ test("draft mode reviews indexed evidence with primer approval, skips search and
   const args = { personId: f.personId, agentName: "Bill", draft: { blurb: "Mira is CEO.", citations: [{ path: hit().path, from: 2, lines: 3 }] } };
   assert.equal(cfg.evidenceReview.enabled, false);
   assert.equal(JSON.parse((await tool!.execute("id", args)).content[0].text).status, "ok");
+  const longBlurb = "Mira " + "long-description-".repeat(85);
+  assert.equal(JSON.parse((await tool!.execute("id", { ...args, draft: { ...args.draft, blurb: longBlurb } })).content[0].text).status, "ok");
+  await assert.rejects(tool!.execute("id", { ...args, draft: { ...args.draft, blurb: longBlurb + "a".repeat(200) } }));
   const tooLong = await tool!.execute("id", { ...args, draft: { ...args.draft, blurb: "word ".repeat(71) } });
   assert.equal(JSON.parse(tooLong.content[0].text).status, "invalid");
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
   fail = true;
   const unavailable = JSON.parse((await tool!.execute("id", args)).content[0].text);
   assert.equal(unavailable.status, "unavailable");

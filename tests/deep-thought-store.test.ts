@@ -399,6 +399,33 @@ test("deepThoughtAudienceKey splits non-shared sessions per sender and shared gr
   assert.equal(key(" agent:main:main ", " U-alice "), key("agent:main:main", "U-alice"), "host values are trimmed on both surfaces");
 });
 
+test("schema: fresh-observation lookups use the additive (agent_id, audience_key, created_at, id) index, added to older stores too", t => {
+  const path = tempDb(t);
+  new DeepThoughtStore(path).close();
+  const legacy = new DatabaseSync(path);
+  legacy.exec("DROP INDEX derived_observations_audience_recent");
+  legacy.close();
+  const store = new DeepThoughtStore(path);
+  const cols = store.db.prepare("SELECT name FROM pragma_index_info('derived_observations_audience_recent') ORDER BY seqno").all()
+    .map(row => row.name);
+  assert.deepEqual(cols, ["agent_id", "audience_key", "created_at", "id"], "reopening an older store adds the index");
+  const plan = store.db.prepare(`EXPLAIN QUERY PLAN SELECT * FROM derived_observations WHERE agent_id=? AND audience_key=?
+    AND status='fresh' ORDER BY created_at DESC, id`).all("main", "aud-a").map(row => String(row.detail)).join("\n");
+  assert.match(plan, /derived_observations_audience_recent/u);
+  store.close();
+});
+
+test("deepThoughtAudienceKey shares via the plugin-wide chat-type parser: ambiguous keys stay private, account-scoped groups share", () => {
+  const key = (sessionKey: string, senderId?: string) =>
+    deepThoughtAudienceKey({ agentId: "main", sessionKey, provider: "slack", accountId: "a", ...(senderId ? { senderId } : {}) });
+  // Account named `group` on a DM: one parser position says group, the other direct -> fail closed to private.
+  const ambiguous = "agent:main:slack:group:direct:u1";
+  assert.equal(key(ambiguous), undefined, "a private session without a verified sender never caches");
+  assert.notEqual(key(ambiguous, "U-alice"), key(ambiguous, "U-bob"), "split per sender like any DM");
+  const scoped = "agent:main:slack:acct-a:channel:c1";
+  assert.equal(key(scoped, "U-alice"), key(scoped, "U-bob"), "account-scoped channel sessions are shared");
+});
+
 test("deepThoughtAudienceKey fails closed on a multiplexed session without a verified sender", () => {
   const key = (sessionKey: string | undefined, senderId?: string) =>
     deepThoughtAudienceKey({ agentId: "main", ...(sessionKey ? { sessionKey } : {}), provider: "slack", accountId: "a",

@@ -98,13 +98,13 @@ test("disabled by default and validates scenarios", () => {
     [{ scenarios: [{ ...salary, id: " salary" }] }, /id must be/],
     [{ scenarios: [{ ...salary, minProbability: 2 }] }, /minProbability/],
     [{ scenarios: [{ ...salary, flaggedPrompt: " " }] }, /flaggedPrompt/],
-    [{ scenarios: [{ ...salary, instructions: "x".repeat(2001) }] }, /instructions/],
+    [{ scenarios: [{ ...salary, instructions: " " }] }, /instructions/],
     [{ scenarios: [{ ...salary, approvedRequestors: [{ provider: "slack", accountId: "work" }] }] }, /senderId/],
     [{ scenarios: [{ ...salary, approvedRequestors: [{ provider: "slack", accountId: "work", senderId: "U", email: "a@b" }] }] }, /unknown property: email/],
     [{ scenarios: [{ ...salary, agentIds: [] }] }, /agentIds/],
     [{ excludedChannels: [{ provider: "slack", channelId: "C1" }] }, /accountId/],
-    [{ historyMessages: 21 }, /historyMessages/],
-    [{ timeoutMs: 10_001 }, /timeoutMs/],
+    [{ historyMessages: -1 }, /historyMessages/],
+    [{ timeoutMs: -1 }, /timeoutMs/],
     [{ cooldownTurns: 1 }, /unknown property: cooldownTurns/],
   ];
   for (const [value, message] of invalid) assert.throws(() => resolveSafetyWhisperer(value), message);

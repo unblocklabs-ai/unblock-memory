@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import type { Static } from "typebox";
-import { CAPTAINS_LOG_KIND, CAPTAINS_LOG_SCHEMA, listCaptainsLogEntries, listOpenBlockers, resolveCaptainsLogBlocker, runCaptainsLogPass,
+import { CAPTAINS_LOG_KIND, CAPTAINS_LOG_SCHEMA, appendDailyLogFile, listCaptainsLogEntries, listOpenBlockers, resolveCaptainsLogBlocker, runCaptainsLogPass,
   type CaptainsLogPassOptions, type CaptainsLogWatermark } from "../src/steward-captains-log.js";
+import { purgeEmotionProfile } from "../src/emotion-baselines.js";
 import { resolveStewardConfig } from "../src/steward-config.js";
 import { createStewardRunner } from "../src/steward-runner.js";
 import { WorkStore } from "../src/work-store.js";
@@ -105,10 +107,13 @@ test("filters DMs and automation before the provider, including automation outsi
   f.seed("heartbeat", "Check HEARTBEAT.md and follow it", "channel", START - 200 * MINUTE);
   addEvent(f.database(), "heartbeat", 2, START - MINUTE, "assistant", "HEARTBEAT_AUTOMATION_MARKER");
   f.seed("cron", "[cron:daily] CRON_AUTOMATION_MARKER");
-  f.seed("recursion", "Log request");
-  addEvent(f.database(), "recursion", 2, START - MINUTE, "assistant", "Captain’s Log RECURSION_MARKER");
-  f.seed("people", "unblock-memory:people-learning PEOPLE_AUTOMATION_MARKER");
-  f.seed("smoke", "deep-thought-smoke SMOKE_AUTOMATION_MARKER");
+  // Our own automation is recognized by trusted provenance only: a cron turn's task text or the host session key.
+  f.seed("recursion", "[cron:nightly] Write the Captain’s Log");
+  addEvent(f.database(), "recursion", 2, START - MINUTE, "user", "RECURSION_MARKER");
+  f.seed("people", "PEOPLE_AUTOMATION_MARKER");
+  f.database().exec("UPDATE session_windows SET session_key='agent:main:unblock-memory:people-learning:main:nightly' WHERE session_id='people'");
+  f.seed("smoke", "[cron:smoke] deep-thought-smoke SMOKE_AUTOMATION_MARKER");
+  addEvent(f.database(), "smoke", 2, START - MINUTE, "user", "SMOKE_FOLLOWUP_MARKER");
   f.seed("ping", "Status check?");
   addEvent(f.database(), "ping", 2, START - MINUTE, "assistant", "All systems operational.");
   f.seed("health", "/health");
@@ -128,6 +133,33 @@ test("filters DMs and automation before the provider, including automation outsi
   assert.equal((await f.run({ dryRun: true, excludeChatTypes: [] })).sessions, 4);
   assert.match(JSON.stringify(f.prompts.at(-1)), /PRIVATE_DM_MARKER/u);
   assert.doesNotMatch(JSON.stringify(f.prompts.at(-1)), /UNCLASSIFIED_DM_MARKER/u);
+});
+
+test("a human who mentions the Captain's Log keeps the whole session eligible", async t => {
+  const f = fixture(t);
+  f.seed("mention", "Can you check the Captain's Log for yesterday's deploy?");
+  addEvent(f.database(), "mention", 2, START - MINUTE, "assistant", "The Captain’s Log shows the rollback finished at 21:10.");
+  addEvent(f.database(), "mention", 3, START - MINUTE, "user", "Great, then we ship the Friday release.");
+  const result = await f.run({ dryRun: true });
+  assert.equal(result.sessions, 1);
+  assert.deepEqual(f.prompts[0]?.sessions[0]?.messages.map(message => message.text), [
+    "Can you check the Captain's Log for yesterday's deploy?",
+    "The Captain’s Log shows the rollback finished at 21:10.",
+    "Great, then we ship the Friday release.",
+  ]);
+});
+
+test("the fsynced daily-log append runs outside the watermark transaction", async t => {
+  const f = fixture(t);
+  f.seed("work", "Approved the Friday release.");
+  const db = f.store.db;
+  const seen: boolean[] = [];
+  const original = fs.fsyncSync;
+  const spy = t.mock.method(fs, "fsyncSync", (fd: number) => { seen.push(db.isTransaction); original(fd); });
+  syncBuiltinESMExports();
+  try { assert.equal((await f.run()).status, "appended"); }
+  finally { spy.mock.restore(); syncBuiltinESMExports(); }
+  assert.deepEqual(seen, [false]);
 });
 
 test("human heartbeat discussion remains eligible after a synthetic wake", async t => {
@@ -315,6 +347,34 @@ test("a superseded attempt cannot append even if the model returns a successful 
   assert.doesNotMatch(readFileSync(f.file, "utf8"), /Stale/u);
   assert.deepEqual(f.artifact()?.sessionMaxSeq, { work: 1 });
   assert.deepEqual(listCaptainsLogEntries(f.store.db, { agentId: "main" }).map(entry => entry.topic), ["Release"]);
+});
+
+test("a staged append checks both the attempt fence and the on-disk section marker", async t => {
+  for (const superseded of [false, true]) await t.test(superseded ? "superseded" : "already appended", async t => {
+    const f = fixture(t);
+    f.seed("work", "Approved the Friday release.");
+    const stage = f.store.stageArtifact.bind(f.store);
+    t.mock.method(f.store, "stageArtifact", (...args: Parameters<WorkStore["stageArtifact"]>) => {
+      const staged = stage(...args);
+      if (staged.stage === "pending_append") {
+        if (superseded) {
+          assert.equal(f.store.interruptOwner("test-owner", START), 1);
+          assert.ok(f.store.claim({ kind: CAPTAINS_LOG_KIND, scope: "main", owner: "successor", leaseMs: 60_000, now: START }));
+        }
+        const bullet = superseded ? "**Successor:** Published the replacement section." : "**Release:** Approved the Friday release.";
+        appendDailyLogFile(f.memoryDir, "2026-11-26", `\n\n## Captain's Log (23:30 EST)\n\n- ${bullet}\n`);
+      }
+      return staged;
+    });
+    const result = await f.run();
+    assert.equal(result.status, superseded ? "failed" : "appended");
+    if (result.status === "failed") assert.equal(result.reason, "fence_lost");
+    const log = readFileSync(f.file, "utf8");
+    if (superseded) {
+      assert.match(log, /Published the replacement section/u);
+      assert.doesNotMatch(log, /Approved the Friday release/u);
+    } else assert.equal(log.match(/Approved the Friday release/g)?.length, 1);
+  });
 });
 
 test("recovers an appended section after the watermark transaction rolled back, even across local midnight", async t => {
@@ -714,6 +774,41 @@ test("pending receipts carry grounded salience so crash recovery persists it", a
   assert.equal(row?.topic, "Sakara contract");
   assert.equal(row?.emotionalIntensity, 2.4);
   assert.ok(Math.abs(row!.salienceScore! - 0.8) < 1e-9);
+});
+
+test("purging a receipt's grade before publication or recovery keeps the log text but erases its salience", async t => {
+  for (const crash of [false, true]) await t.test(crash ? "recovery" : "normal publish", async t => {
+    const f = fixture(t);
+    const db = f.store.db;
+    seedMessage(f, "win", "msg-win", "We won the contract!");
+    insideOutGrades(db)("win", "msg-win", { joy: 0.9 }, 2.4, 0.8);
+    db.exec("UPDATE inside_out SET person_id='person-win'");
+    const purge = () => assert.equal(purgeEmotionProfile(db, "person-win", { grades: true }).grades, 1);
+    if (crash) failFinalWatermark(db);
+    else {
+      const stage = f.store.stageArtifact.bind(f.store);
+      t.mock.method(f.store, "stageArtifact", (...args: Parameters<WorkStore["stageArtifact"]>) => {
+        const staged = stage(...args);
+        if (staged.stage === "pending_append") purge();
+        return staged;
+      });
+    }
+    const runner = provider(() => ({ shouldAppend: true, entries: [{ topic: "Contract", summary: "Won the contract.", messageRefs: ["m1"] }] })).runner;
+    const first = await f.run({ runner });
+    assert.equal(first.status, crash ? "failed" : "appended");
+    if (crash) {
+      purge();
+      db.exec("DROP TRIGGER fail_final_watermark");
+      f.advance(INTERVAL);
+      assert.equal((await f.run({ runner })).status, "empty");
+    } else if (first.status === "appended") {
+      assert.equal(first.entries[0]?.salienceScore, undefined, "the CLI must not return erased scores either");
+    }
+    const [row] = listCaptainsLogEntries(db, { agentId: "main" });
+    assert.equal(row?.summary, "Won the contract.");
+    assert.deepEqual(db.prepare(`SELECT salience_score, emotional_intensity, relative_salience, salience_signals_json
+      FROM captains_log_entries`).all().map(Object.values), [[null, null, null, null]]);
+  });
 });
 
 /** Like `provider`, but also records the system prompt (the Responses API `instructions`). */

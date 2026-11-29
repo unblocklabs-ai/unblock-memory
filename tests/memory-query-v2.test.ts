@@ -232,6 +232,9 @@ test("planning runs gate and extraction in parallel within half of the turn dead
   assert.equal(planningBudgetMs(3000, 2000), 1500, "a 3 s turn keeps 1.5 s for search and judging");
   assert.equal(planningBudgetMs(1), 1);
   assert.equal(planningBudgetMs(undefined, 2000), 2000);
+  assert.equal(planningBudgetMs(3000, 2000, 0), 2000);
+  assert.equal(planningBudgetMs(3000, 0, 0.75), 2250);
+  assert.equal(planningBudgetMs(3000, 0, 0), 0);
   await t.test("both calls are in flight at once and the slower one bounds planning", async t => {
     const started: string[] = [];
     let release!: () => void;
@@ -281,4 +284,6 @@ test("bounded topic pairs are deduplicated before the maxTopics cap", () => {
   const prefix = "p".repeat(fallbackMaxLexChars);
   const topics = topicQueries([`${prefix} one`, `${prefix} two`, "Sarah", "Pearl"], "Now", 3);
   assert.deepEqual(topics.map(topic => topic.lex), [prefix, "Sarah", "Pearl"]);
+  assert.deepEqual(topicQueries(["Sarah", "Pearl", "Olympus", "Rust"], "Now", 0).map(topic => topic.lex),
+    ["Sarah", "Pearl", "Olympus", "Rust"]);
 });

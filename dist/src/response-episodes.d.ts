@@ -1,4 +1,4 @@
-import type { ResponseAuditConfig } from "./response-config.js";
+import { type ResponseAuditConfig } from "./response-config.js";
 export declare const RESPONSE_EXTRACTOR_VERSION = 7;
 type Row = {
     seq: number;
@@ -52,7 +52,7 @@ export declare function responseEpisodes(session: ResponseSession, rows: readonl
 export declare class ResponseTranscriptReader {
     #private;
     constructor(path: string, agentId: string);
-    sessions(config: ResponseAuditConfig, now: number, after?: string): ResponseSession[];
+    sessions(config: ResponseAuditConfig, now: number, after?: string, signal?: AbortSignal): Promise<ResponseSession[]>;
     /** null = confirmed absent/ineligible; undefined = unavailable/over budget, never evidence of deletion. */
     read(input: ResponseSession | string, config: ResponseAuditConfig): (ReturnType<typeof responseEpisodes> & {
         revision: string;

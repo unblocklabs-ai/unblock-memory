@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { join, relative, isAbsolute } from "node:path";
+import { basename, dirname, join, relative, isAbsolute, resolve, sep } from "node:path";
 import { existsSync, readFileSync, statSync, realpathSync } from "node:fs";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
@@ -16,6 +16,7 @@ import { reconcilePeopleLearning, learningSession, LEARNING_TOOLS } from "./peop
 import { MEMORY_DATABASE, hasMemoryTable } from "./memory-database.js";
 import { resolveSources } from "./sources.js";
 import { auditResponses, responseCohort } from "./response-audit.js";
+import { responseLookbackStart } from "./response-config.js";
 import { ResponseAuditStore } from "./response-store.js";
 import { getContext } from "./tool-context.js";
 import { record } from "./guards.js";
@@ -65,17 +66,37 @@ function isAnalysisApproved(config) {
 function auditCohort(config) {
     return responseCohort(config.responseAudit, config.decisionModel.model, config.decisionModel.endpoint);
 }
+/** Real path of `path`, resolving a not-yet-created tail against its nearest existing ancestor. */
+function canonicalPath(path) {
+    const tail = [];
+    for (let current = resolve(path);; current = dirname(current)) {
+        try {
+            return join(realpathSync(current), ...tail);
+        }
+        catch {
+            if (dirname(current) === current)
+                return resolve(path);
+            tail.unshift(basename(current));
+        }
+    }
+}
+function within(parent, child) {
+    const path = relative(parent, child);
+    return path === "" || (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path));
+}
 function reviewPaths(cfg, config, agentId, stateRoot) {
     if (!listAgentIds(cfg).includes(agentId))
         throw new Error("Unknown people-learning agent");
     const state = agentStateDir(agentId, stateRoot), root = join(state, "people-learning");
     const workspace = resolveAgentWorkspaceDir(cfg, agentId);
     const sources = resolveSources(workspace, config.corpora.filter(c => c.kind !== "sessions"));
-    // Even unusual absolute corpora must not accidentally ingest private review exports.
+    // Even unusual absolute (or symlinked) corpora must not ingest private review exports, in either nesting direction.
+    const privateRoot = canonicalPath(root);
     for (const source of sources) {
-        const path = relative(source.root, root);
-        if (path === "" || (!path.startsWith("..") && !isAbsolute(path)))
+        const corpusRoot = canonicalPath(source.root);
+        if (within(corpusRoot, privateRoot) || within(privateRoot, corpusRoot)) {
             throw new Error("People review state overlaps a configured corpus root");
+        }
     }
     return {
         state, root, storePath: join(state, MEMORY_DATABASE),
@@ -271,7 +292,7 @@ async function handleSignalsAction(options) {
     }
     else
         unresolved++;
-    const analysisStatus = !unresolved && since >= Date.now() - analysisConfig.responseAudit.lookbackDays * 86400_000 &&
+    const analysisStatus = !unresolved && since >= responseLookbackStart(analysisConfig.responseAudit.lookbackDays, Date.now()) &&
         audit.status === "ok" && pending && !pending.failed && !pending.deferredByLimit &&
         !pending.sessionsOverBudget && !pending.reconciliationDeferred && !pending.sessionLimitReached && !pending.oversized && !pending.stale
         ? "complete" : "unresolved";
@@ -597,9 +618,17 @@ export function registerPeopleLearning(api, initial, stores, options = {}) {
                     return jsonResult({ status: "unavailable" });
                 if (!isLearningAuthorized(cfg, config, job))
                     return jsonResult({ status: "disabled" });
-                if (params.action === "inventory")
+                // The job authorizes the session; the review kind it touches must be enabled too (a nightly job can't drive
+                // a disabled weekly review by requesting it, or by naming a stored weekly run id).
+                if (params.action === "inventory") {
+                    if (!isLearningEnabled(config, active.agentId, params.kind))
+                        return jsonResult({ status: "disabled" });
                     return jsonResult(beginReview(cfg, config, stores, active.agentId, params.kind, stateRoot));
+                }
                 const paths = reviewPaths(cfg, config, active.agentId, stateRoot);
+                const runKind = withLearningStore(paths.storePath, active.agentId, ledger => ledger.get(params.runId)?.manifest.kind);
+                if (runKind && !isLearningEnabled(config, active.agentId, runKind))
+                    return jsonResult({ status: "disabled" });
                 if (params.action === "signals") {
                     const analysisGeneration = generation;
                     return handleSignalsAction({

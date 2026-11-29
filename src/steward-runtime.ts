@@ -51,6 +51,7 @@ import {
   runStewardSkillsPass, SKILLS_WORK_KIND, type SkillReplayDecision, type StewardSkillsPassOptions, type StewardSkillsPassResult,
 } from "./steward-skills.js";
 import { WorkStore } from "./work-store.js";
+import { afterStartupJitter } from "./startup-jitter.js";
 
 /* ═════════════════════════ Background semaphore ═════════════════════════ */
 
@@ -84,7 +85,7 @@ export function activeBackgroundStewards(): number {
 
 /** Structural subset of `QmdMemoryManager` the Crystals and Overnight passes use. */
 type StewardMemoryManager = {
-  listClusters(limit?: number): Promise<MemoryClusterList>;
+  listClusters(limit?: number, offset?: number): Promise<MemoryClusterList>;
   fetchCluster(params: { clusterId: string; topK?: number; offset?: number; sort?: MemoryClusterSort }): Promise<MemoryClusterDetail>;
   recluster(options?: undefined, signal?: AbortSignal): Promise<MemoryAnalysisSummary>;
   getCollectionGenerations(corpora?: readonly string[]): Promise<Record<string, number>>;
@@ -125,6 +126,8 @@ type StewardRuntimeOptions = {
   workspaceDirForAgent?(cfg: OpenClawConfig, agentId: string): string;
   listAgents?(cfg: OpenClawConfig): string[];
   shutdownGraceMs?: number;
+  /** Window for the staggered first tick after `gateway_start` (default `startup.jitterMaxMs`; `0` starts at once). */
+  startupJitterMaxMs?: number;
   /** Test seam for the post-Captain's-Log d1.2 expectation check (defaults to `@unblocklabs/decisions`). */
   captainsLogDecide?: CaptainsLogDecide;
   /** Memory runtime bridge (lazy: the plugin builds its runtime after registering the Steward). Absent = Crystals skip. */
@@ -225,7 +228,7 @@ function captainsLogPassOptions(
 /** Analysis adapter over one agent's memory manager. `recluster` is offered only with a configured analysis worker. */
 function crystalsAnalysis(manager: StewardMemoryManager, analysisExecutable: boolean): CrystalsAnalysis {
   return {
-    listClusters: limit => manager.listClusters(limit),
+    listClusters: (limit, offset) => manager.listClusters(limit, offset),
     fetchCluster: ({ clusterId, memberLimit, sort, offset }) => manager.fetchCluster({
       clusterId, ...(memberLimit !== undefined ? { topK: memberLimit } : {}), ...(sort ? { sort } : {}),
       ...(offset !== undefined ? { offset } : {}),
@@ -418,6 +421,7 @@ export function registerStewardRuntime(api: OpenClawPluginApi, options: StewardR
   const openStores = new Set<WorkStore>();
   let lifetime = new AbortController();
   let timer: NodeJS.Timeout | undefined;
+  let cancelStart = () => {};
   let running: Promise<void> | undefined;
   const lastResults = new Map<string, PeopleShadowPassResult>();
   const lastCaptainsLogResults = new Map<string, CaptainsLogPassResult>();
@@ -518,6 +522,7 @@ export function registerStewardRuntime(api: OpenClawPluginApi, options: StewardR
               includeResponseAudit: options.config.peopleShadow.includeResponseAudit,
               dbPath, agentId, workStore: store, runner, owner, signal,
               maxItems: options.config.peopleShadow.maxItemsPerRun, timeoutMs: options.config.peopleShadow.timeoutMs,
+              maxStrikes: options.config.work.maxStrikes,
             }));
           }
           if (options.config.captainsLog.enabled && runner && !signal.aborted) {
@@ -603,6 +608,7 @@ export function registerStewardRuntime(api: OpenClawPluginApi, options: StewardR
   };
 
   const stop = async () => {
+    cancelStart();
     if (timer) { clearInterval(timer); timer = undefined; }
     // Abort in-flight work and release leases in one synchronous step, so a graceful stop adds 0 strikes even if
     // the process exits mid-await. interruptOwner waits at most 200ms on a held lock (the lease then expires).
@@ -623,6 +629,7 @@ export function registerStewardRuntime(api: OpenClawPluginApi, options: StewardR
       crystals.enabled || overnight.enabled || skills.enabled);
   if (enabled) {
     api.on("gateway_start", () => {
+      cancelStart();
       if (timer) clearInterval(timer);
       if (lifetime.signal.aborted) lifetime = new AbortController();
       const intervals: number[] = [];
@@ -634,9 +641,12 @@ export function registerStewardRuntime(api: OpenClawPluginApi, options: StewardR
       if (overnight.enabled) intervals.push(overnight.intervalMinutes);
       if (skills.enabled) intervals.push(skills.intervalMinutes);
       const intervalMs = Math.min(MAX_WAKE_INTERVAL_MS, Math.max(1, Math.min(...intervals)) * 60_000);
-      timer = setInterval(() => { void tick(); }, intervalMs);
-      timer.unref();
-      void tick();
+      // Staggered against the other schedulers so a gateway boot doesn't stampede SQLite.
+      cancelStart = afterStartupJitter("steward", () => {
+        timer = setInterval(() => { void tick(); }, intervalMs);
+        timer.unref();
+        void tick();
+      }, options.startupJitterMaxMs);
     });
     api.on("gateway_stop", stop);
   }

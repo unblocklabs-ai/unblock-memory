@@ -100,6 +100,32 @@ test("plain Node loads the ledger without OpenClaw, registers v1 and supports bo
   } finally { db.close(); }
 });
 
+test("People receipts are index-seeked by window yet keep first-injection (min) semantics", async t => {
+  const { dbPath, db, run } = fixture(t);
+  const people = new PeopleStore(dbPath, { maxOpenTodos: 10, maxBlurbChars: 1000 });
+  const personId = people.upsertIdentity({ provider: "slack", accountScope: "workspace", externalId: "sender" }).person.id;
+  const receipts: [string, string, number][] = [
+    // `straddle` was first injected before the sweep window: its exposure belongs to that earlier time, not this sweep.
+    ["straddle", "t1", base - 10 * day], ["straddle", "t2", base + 10],
+    ["inside", "t3", base + 20], ["inside", "t4", base + 30],
+  ];
+  for (const [runId, thread] of receipts) people.recordWhisperReceipt({ runId, personId, threadKey: thread, contribution: "c" });
+  people.close();
+  const setTime = db.prepare("UPDATE person_whisper_receipts SET injected_at=? WHERE thread_key=?");
+  for (const [, thread, at] of receipts) setTime.run(new Date(at).toISOString(), thread);
+
+  assert.equal((await run(base + 1_000)).status, "ok");
+  assert.deepEqual(db.prepare("SELECT evidence_turn_id e, measured_at FROM memory_outcomes WHERE subject_kind='person_whisper'")
+    .all().map(row => row.e), ["receipt:inside"]);
+  const indexes = db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='person_whisper_receipts' AND name LIKE 'person_whisper_receipts_%'")
+    .all().map(row => row.name).sort();
+  assert.deepEqual(indexes, ["person_whisper_receipts_injected", "person_whisper_receipts_run"]);
+  const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT min(p.injected_at) FROM person_whisper_receipts p
+    WHERE p.run_id IN (SELECT w.run_id FROM person_whisper_receipts w WHERE w.injected_at BETWEEN ? AND ?)
+    GROUP BY p.person_id,p.run_id`).all("2026-01-01", "2026-12-31").map(row => String(row.detail));
+  assert.ok(plan.every(detail => !/^SCAN [pw]\b/u.test(detail)), plan.join("; "));
+});
+
 test("joins delivered memory, opened skills and People receipts; deduplicates turns and rolls up recipes", async t => {
   const { dbPath, db, store, run } = fixture(t);
   const memory = "qmd://memory/guide.md", hidden = "qmd://memory/not-delivered.md", unopened = "/skills/unopened/SKILL.md";

@@ -94,6 +94,7 @@ type SnapshotOptions = {
     /** Operator-assigned infrastructure aliases, not customer, person, or channel identifiers. */
     nodeId: string;
     agentId: string;
+    maxAliasLength?: number;
     /** Local selection key when it differs from the reporting alias. Never exported. */
     sourceAgentId?: string;
     nowMs?: number;

@@ -196,6 +196,11 @@ export type CaptainsLogPassResult = {
     nextDueAt?: number;
     usage?: StewardUsage;
 } & PassOutcome;
+/**
+ * Checked append to `<dir>/<day>.md` (e.g. Overnight shift notes): the directory and log are never followed through a
+ * symlink (no-follow open + inode recheck), and the write is fsynced. Returns the log path.
+ */
+export declare function appendDailyLogFile(dir: string, day: string, markdown: string): string;
 /** Scheduled pass (or read-only preview). Only a live WorkStore attempt may append or move the watermark. */
 export declare function runCaptainsLogPass(options: CaptainsLogPassOptions): Promise<CaptainsLogPassResult>;
 export {};

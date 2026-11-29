@@ -227,6 +227,23 @@ export declare function listCoreMemories(db: DatabaseSync, filter: ListCoreMemor
 export declare function getCrystal(db: DatabaseSync, id: string, agentId: string): MemoryCrystal | undefined;
 /** Brightest first, then most recently verified. Missing table → `[]`. Safe on read-only connections. */
 export declare function listCrystals(db: DatabaseSync, filter: ListCrystalsFilter): MemoryCrystal[];
+export type ReverifyCrystalInput = {
+    id: string;
+    agentId: string;
+    audienceKey: string;
+    /** Only a crystal still built from exactly this input is renewed. */
+    inputDigest: string;
+    /** `stm` expiry (epoch ms, `null` = never); always `NULL` for `ltm`. */
+    staleAfterMs: number | null;
+    /** Omitted keeps the current brightness. */
+    brightness?: number;
+    nowMs: number;
+};
+/**
+ * Pure re-verification: renew `verified_ms` and the `stm` decay clock of an ACTIVE crystal whose audience and input
+ * digest still match. The single write path both `upsertCrystal` and the Crystal Steward use; false when nothing matched.
+ */
+export declare function reverifyCrystal(db: DatabaseSync, input: ReverifyCrystalInput): boolean;
 /**
  * Create, re-verify, refresh or revise a crystal (see `UpsertCrystalResult.action`). Atomic; joins a caller's open
  * transaction. The audience of an existing crystal is never changed. Creates the schema on first use.

@@ -6,6 +6,7 @@ import { abortable, abortedByTimeout } from "./abortable.js";
 import { isRecord, record } from "./guards.js";
 import { o200kTokenCount } from "./o200k.js";
 import type { StewardConfig } from "./steward-config.js";
+import { redactSecrets, redactStructured } from "./expectations-store.js";
 
 type JsonObject = Record<string, unknown>;
 /** Plain JSON Schema or a TypeBox schema (TypeBox interfaces lack an index signature). */
@@ -51,9 +52,6 @@ type Deps = { config: StewardConfig; resolveApiKey: () => Promise<string | undef
    * the direct `/v1/responses` path.
    */
   hostLlmComplete?: OpenClawPluginApi["runtime"]["llm"]["complete"]; useHostLlm?: boolean; fetch?: typeof fetch };
-/** Bounded transient retries per request (408/429/5xx, interrupted streams, connection resets). */
-const TRANSIENT_RETRIES = 2;
-
 class Fault extends Error {
   constructor(readonly code: StewardErrorCode, message: string, readonly retryAfterMs = 0) { super(message); }
 }
@@ -187,7 +185,7 @@ async function credential(deps: Deps, a: Attempt) {
   return token;
 }
 
-async function envelope(response: Response, signal: AbortSignal) {
+async function envelope(response: Response, signal: AbortSignal, maxBytes: number) {
   const reader = response.body?.getReader();
   if (!reader) return undefined;
   const chunks: Uint8Array[] = [];
@@ -197,7 +195,7 @@ async function envelope(response: Response, signal: AbortSignal) {
       const { done, value } = await abortable(reader.read(), signal);
       if (done) break;
       bytes += value.byteLength;
-      if (bytes > 16 * 1024 * 1024) throw invalid("Provider response exceeds byte limit");
+      if (maxBytes > 0 && bytes > maxBytes) throw invalid("Provider response exceeds byte limit");
       chunks.push(value);
     }
   } finally {
@@ -229,7 +227,8 @@ function providerFault(response: Response, body?: JsonObject) {
   if (body?.status !== undefined && body.status !== "completed") return invalid("Provider response did not complete");
 }
 
-async function post(deps: Deps, a: Attempt, token: string, body: string, retries: number, beforeSend?: () => void) {
+async function post(deps: Deps, a: Attempt, token: string, body: string, beforeSend?: () => void) {
+  const { maxTransientRetries, retryBaseMs, maxResponseBytes } = deps.config.provider;
   for (let retry = 0; ; retry++) {
     a.check();
     beforeSend?.();
@@ -238,7 +237,7 @@ async function post(deps: Deps, a: Attempt, token: string, body: string, retries
     try {
       response = await abortable((deps.fetch ?? fetch)(deps.config.endpoint, { method: "POST", redirect: "error", signal: a.signal,
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body }), a.signal);
-      const json = await envelope(response, a.signal);
+      const json = await envelope(response, a.signal, maxResponseBytes);
       const u = record(json?.usage);
       a.account({ inputTokens: u?.input_tokens, outputTokens: u?.output_tokens, cachedInputTokens: record(u?.input_tokens_details)?.cached_tokens,
         reasoningTokens: record(u?.output_tokens_details)?.reasoning_tokens, costUsd: u?.cost_usd });
@@ -256,10 +255,11 @@ async function post(deps: Deps, a: Attempt, token: string, body: string, retries
       a.check();
       const fault = error instanceof Fault ? error : (response && providerFault(response)) ??
         new Fault("transient_provider", "Provider connection failed");
-      if (fault.code !== "transient_provider" || retry >= retries) throw fault;
-      const wait = Math.max(fault.retryAfterMs, (1 + Math.random()) * 100 * 2 ** retry);
-      if (wait >= a.deadline - performance.now()) throw fault;
-      await delay(wait, undefined, { signal: a.signal });
+      if (fault.code !== "transient_provider" || retry >= maxTransientRetries) throw fault;
+      const backoff = retryBaseMs ? (1 + Math.random()) * retryBaseMs * 2 ** retry : 0;
+      const wait = Math.max(fault.retryAfterMs, backoff);
+      if (wait >= a.deadline - performance.now() || wait > 2_147_483_647) throw fault;
+      if (wait > 0) await delay(wait, undefined, { signal: a.signal });
     }
   }
 }
@@ -268,12 +268,18 @@ function baseRequest(req: Prompt, config: StewardConfig) {
   return { model: req.model ?? config.model, instructions: req.systemPrompt, stream: false, store: false,
     ...(effort === "off" ? {} : { reasoning: { effort } }) };
 }
-function redactSecrets(text: string, token?: string) {
-  return (token ? text.replaceAll(token, "[redacted]") : text)
-    .replace(/https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9/_-]+/giu, "[redacted]").replace(/\bBearer\s+[^\s"',;\]}]+|\b(?:sk-|xox[baprs]-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]+|\b(?:AKIA|ASIA)[A-Z0-9]{16}/gi, "[redacted]");
+/**
+ * Redacts a prompt or tool result. Serialized JSON is parsed and redacted leaf-by-leaf (the greedy plain-text redactor could
+ * swallow its delimiters); anything else is plain text. The active runner token is always blanked literally.
+ */
+function redactRunnerText(text: string, token?: string) {
+  if (/^\s*[[{]/u.test(text)) {
+    try { return JSON.stringify(redactStructured(JSON.parse(text), token)); } catch { /* not JSON: plain text */ }
+  }
+  return redactSecrets(token ? text.replaceAll(token, "[redacted]") : text);
 }
 function toolText(value: unknown, token: string, max: number) {
-  const text = redactSecrets(typeof value === "string" ? value : JSON.stringify(value) ?? "null", token);
+  const text = typeof value === "string" ? redactRunnerText(value, token) : JSON.stringify(redactStructured(value, token)) ?? "null";
   return max <= 0 || text.length <= max ? text : text.slice(0, max).replace(/[\uD800-\uDBFF]$/u, "");
 }
 
@@ -286,16 +292,21 @@ export function createStewardRunner(deps: Deps): StewardRunner {
         const host = deps.useHostLlm ? deps.hostLlmComplete : undefined;
         const token = host ? undefined : await credential(deps, a);
         const wireSchema = toStrictJsonSchema(req.schema);
-        let prompt = redactSecrets(req.userPrompt, token);
+        const prompt = redactRunnerText(req.userPrompt, token);
+        const maxSchemaRetries = req.maxRetries ?? deps.config.provider.maxSchemaRetries;
+        if (!Number.isSafeInteger(maxSchemaRetries) || maxSchemaRetries < 0) throw budget("maxSchemaRetries");
         for (let pass = 0; ; pass++) {
           a.check();
+          const userPrompt = pass > 0
+            ? prompt + "\nYour previous output did not match the schema. Return only a JSON value matching the requested schema."
+            : prompt;
           let model, text;
           if (host) {
             a.usage.requests++;
             let reply;
             try {
               reply = await abortable(host({ model: req.model ?? deps.config.model, systemPrompt: req.systemPrompt,
-                messages: [{ role: "user", content: prompt }], responseFormat: json(req.schema), reasoning: req.reasoning ?? deps.config.reasoning,
+                messages: [{ role: "user", content: userPrompt }], responseFormat: json(req.schema), reasoning: req.reasoning ?? deps.config.reasoning,
                 purpose: req.purpose, signal: a.signal }), a.signal);
             } catch (error) {
               const code = record(error)?.code;
@@ -313,8 +324,8 @@ export function createStewardRunner(deps: Deps): StewardRunner {
             model = reply.responseModel ?? reply.model;
           } else {
             const reply = await post(deps, a, token!, JSON.stringify({ ...baseRequest(req, deps.config),
-              input: [{ role: "user", content: prompt }], text: { format: { type: "json_schema", name: "steward_output",
-                schema: wireSchema, strict: true } } }), TRANSIENT_RETRIES);
+              input: [{ role: "user", content: userPrompt }], text: { format: { type: "json_schema", name: "steward_output",
+                schema: wireSchema, strict: true } } }));
             text = reply.output.filter(i => i.type === "message" && Array.isArray(i.content))
               .flatMap(i => i.content).map(record).filter(i => i?.type === "output_text" && typeof i.text === "string").map(i => i!.text).join("");
             model = reply.model;
@@ -324,8 +335,7 @@ export function createStewardRunner(deps: Deps): StewardRunner {
             a.check();
             return { ok: true, data, usage: a.receipt(), model, backend: host ? "host_llm" : "responses_api" };
           }
-          if (pass || (req.maxRetries ?? 1) <= 0) throw invalid("Completion does not match schema");
-          prompt += "\nYour previous output did not match the schema. Return only a JSON value matching the requested schema.";
+          if (pass >= maxSchemaRetries) throw invalid("Completion does not match schema");
         }
       } catch (error) { return a.failure(error); }
       finally { a.close(); }
@@ -371,7 +381,7 @@ async function run<T>(deps: Deps, req: StewardRunRequest<T>): Promise<StewardRun
     const tools = [...req.tools.map(({ name, description, parameters }) =>
       ({ type: "function", name, description, parameters: toStrictJsonSchema(parameters), strict: true })), submitTool];
     const token = await credential(deps, a);
-    const input: JsonObject[] = [{ role: "user", content: redactSecrets(req.userPrompt, token) }];
+    const input: JsonObject[] = [{ role: "user", content: redactRunnerText(req.userPrompt, token) }];
     const seen = new Set<string>();
     let model: string | undefined;
 
@@ -382,7 +392,7 @@ async function run<T>(deps: Deps, req: StewardRunRequest<T>): Promise<StewardRun
         include: ["reasoning.encrypted_content"], ...(options.forced ? { tool_choice: { type: "function", name: SUBMIT } } : {}) });
       if (maxInput > 0 && o200kTokenCount(body) > maxInput) throw budget("maxInputTokens");
       let dispatched = false;
-      const reply = await post(deps, a, token, body, TRANSIENT_RETRIES, () => { if (!dispatched) { dispatched = true; turns++; } });
+      const reply = await post(deps, a, token, body, () => { if (!dispatched) { dispatched = true; turns++; } });
       model = reply.model ?? model;
       // Replay whole output first, including encrypted reasoning; then append one output per call.
       for (const item of reply.output) input.push(item);
@@ -395,7 +405,7 @@ async function run<T>(deps: Deps, req: StewardRunRequest<T>): Promise<StewardRun
       });
     };
     const report = (name: string, ok: boolean, elapsedMs: number) =>
-      req.onToolCall?.({ name: redactSecrets(name, token).slice(0, 128), ok, elapsedMs });
+      req.onToolCall?.({ name: redactRunnerText(name, token).slice(0, 128), ok, elapsedMs });
     /** Decode a strict-mode submission (optional keys arrive as null) and validate it against the caller's schema. */
     const accept = (args: unknown) => {
       const decoded = stripOptionalNulls(args, submit);

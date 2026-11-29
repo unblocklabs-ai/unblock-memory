@@ -146,10 +146,15 @@ test("snapshot creation rejects aliases shaped like phone numbers, tokens or Sla
   try {
     const snapshot = buildNodeTelemetrySnapshot(db, { ...IDS, nodeId: "node-2026", agentId: "build.main:2" });
     assert.equal(snapshot.nodeId, "node-2026");
+    const nodeId = "build-" + "worker".repeat(12);
+    assert.throws(() => buildNodeTelemetrySnapshot(db, { ...IDS, nodeId }), /fleet node and agent aliases/u);
+    assert.equal(buildNodeTelemetrySnapshot(db, { ...IDS, nodeId, maxAliasLength: 0 }).nodeId, nodeId);
+    assert.throws(() => buildNodeTelemetrySnapshot(db, { ...IDS, maxAliasLength: 3 }), /fleet node and agent aliases/u);
     for (const alias of ["2025550123", "202-555-0123", "1.202.555.0123", "sk-fakekey",
       "xoxb-fake-token", "ghp_fakekey", "c0ak9plcpqf", "u0aav2lb402", "d0aav2lb402"]) {
       assert.throws(() => buildNodeTelemetrySnapshot(db, { ...IDS, nodeId: alias }), /fleet node and agent aliases/u, alias);
       assert.throws(() => buildNodeTelemetrySnapshot(db, { ...IDS, agentId: alias }), /fleet node and agent aliases/u, alias);
+      assert.throws(() => buildNodeTelemetrySnapshot(db, { ...IDS, maxAliasLength: 0, nodeId: alias }), /fleet node and agent aliases/u, alias);
     }
   } finally { db.close(); }
 });

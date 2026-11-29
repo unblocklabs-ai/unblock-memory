@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { abortable } from "./abortable.js";
+import { record } from "./guards.js";
 import { hostSessionCatalog } from "./agent-transcript.js";
 import type { ChatType } from "./config.js";
 import type { ExtractionSession } from "./extraction-store.js";
@@ -22,7 +23,9 @@ export function extractionSessions(databasePath: string, agentId: string, chatTy
       r.generation,(SELECT MAX(seq) FROM transcript_events WHERE session_id=w.session_id) AS tail
       ${hostSessionCatalog.from}
       LEFT JOIN transcript_rewrite_watermarks r ON r.session_id=w.session_id
-      WHERE w.chat_type IN (${chatTypes.map(() => "?").join(",")}) ORDER BY w.created_at,w.session_id`)
+      WHERE w.chat_type IN (${chatTypes.map(() => "?").join(",")})
+        -- Fail closed (as Steward transcripts do): a conversation whose kind disagrees with its window is never read.
+        AND (c.kind IS NULL OR c.kind=w.chat_type) ORDER BY w.created_at,w.session_id`)
       .all(...chatTypes).map(r => ({ sessionId: String(r.session_id), sessionKey: String(r.session_key),
         chatType: r.chat_type as ChatType, provider: r.provider === null ? undefined : String(r.provider),
         accountId: r.account_id === null ? undefined : String(r.account_id),
@@ -80,14 +83,19 @@ export async function readExtractionPage(agentId: string, agentName: string, ses
       continue;
     }
     const messages = result.entries.flatMap(entry => {
-      const createdAt = Date.parse(entry.createdAt ?? "");
-      if (!Number.isFinite(createdAt)) throw new Error("Extraction message has no source date");
+      // Non-conversation SDK events (tool, system, compaction) carry nothing to extract and may lack a date.
+      const role = record(entry.message)?.role;
+      if (role !== "user" && role !== "assistant") return [];
+      const parsed = Date.parse(entry.createdAt ?? ""), dated = Number.isFinite(parsed), createdAt = dated ? parsed : 0;
       // Injected readers retain the JSON boundary; SDK entries are already decoded from the transcript.
       const projected = read
         ? projectMessage({ eventJson: JSON.stringify({ type: "message", timestamp: entry.createdAt, message: entry.message }), createdAt },
           { ...session, agentName, timezone: "UTC", events: [], syntheticInput })
         : projectDecodedMessage(entry.message, { createdAt }, { ...session, agentName, syntheticInput });
-      return projected?.text ? [{ id: entry.entryId, speaker: projected.speaker, role: projected.role, text: projected.text, timestamp: projected.timestamp }] : [];
+      if (!projected?.text) return [];
+      // Only visible, extractable text needs a date for evidence; an undated one still fails closed.
+      if (!dated) throw new Error("Extraction message has no source date");
+      return [{ id: entry.entryId, speaker: projected.speaker, role: projected.role, text: projected.text, timestamp: projected.timestamp }];
     });
     return { kind: "page", cursor: result.cursor, hasMore: result.hasMore, messages, entryCount: result.entries.length };
   }

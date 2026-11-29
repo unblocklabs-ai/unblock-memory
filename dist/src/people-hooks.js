@@ -1,5 +1,6 @@
 import { parseAgentSessionKey } from "openclaw/plugin-sdk/routing";
 import { nonBlank } from "./guards.js";
+import { HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
 import { renderPeopleDossier } from "./people-background.js";
 const MAX_CORRELATION_ENTRIES = 1000;
 const MAX_PENDING_PER_IDENTITY = 16;
@@ -121,7 +122,10 @@ function peopleContext(contribution) {
     const text = contribution.replace(/&/gu, "&amp;").replace(/</gu, "&lt;").replace(/>/gu, "&gt;");
     return { appendContext: `<people>${text}</people>` };
 }
-export function registerPeopleHooks(api, stores, config) {
+export function registerPeopleHooks(api, stores, config, 
+/** Hot-path tuning: lock wait per inbound message/turn and the unchanged-sighting coalescing window (0 = always write). */
+options = {}) {
+    const busyTimeoutMs = options.busyTimeoutMs ?? HOT_PATH_BUSY_TIMEOUT_MS;
     const threadByRun = new Map();
     const pendingThreadByIdentity = new Map();
     api.on("message_received", (event, context) => {
@@ -151,27 +155,29 @@ export function registerPeopleHooks(api, stores, config) {
             }
         }
         try {
-            const store = stores.get(parsed.agentId);
-            if (!accountScope || !externalId) {
-                store.upsertTodo({
-                    deduplicationKey: `incomplete-slack-identity:${accountScope ?? "missing"}:${externalId ?? "missing"}:` +
-                        `${conversationId ?? "unknown"}`,
-                    kind: "incomplete_slack_identity",
-                    context: {
-                        accountId: accountScope ?? null,
-                        senderId: externalId ?? null,
-                        conversationId: conversationId ?? null,
-                    },
-                });
-                return;
-            }
-            store.upsertIdentity({
-                provider: "slack",
-                accountScope,
-                externalId,
-                displayName: nonBlank(event.metadata?.senderName),
-                handle: nonBlank(event.metadata?.senderUsername),
-                seenAt: observedAt(event.timestamp),
+            const store = stores.get(parsed.agentId, { busyTimeoutMs });
+            store.withBusyTimeout(busyTimeoutMs, () => {
+                if (!accountScope || !externalId) {
+                    store.upsertTodo({
+                        deduplicationKey: `incomplete-slack-identity:${accountScope ?? "missing"}:${externalId ?? "missing"}:` +
+                            `${conversationId ?? "unknown"}`,
+                        kind: "incomplete_slack_identity",
+                        context: {
+                            accountId: accountScope ?? null,
+                            senderId: externalId ?? null,
+                            conversationId: conversationId ?? null,
+                        },
+                    });
+                    return;
+                }
+                store.observeIdentity({
+                    provider: "slack",
+                    accountScope,
+                    externalId,
+                    displayName: nonBlank(event.metadata?.senderName),
+                    handle: nonBlank(event.metadata?.senderUsername),
+                    seenAt: observedAt(event.timestamp),
+                }, options.observationCoalesceMs === undefined ? {} : { coalesceMs: options.observationCoalesceMs });
             });
         }
         catch (error) {
@@ -213,30 +219,32 @@ export function registerPeopleHooks(api, stores, config) {
         if (!threadKey)
             return;
         try {
-            const store = stores.get(parsed.agentId);
-            const person = store.findPersonByIdentity("slack", accountScope, externalId);
-            if (!person || person.status !== "active" || !person.injectionEnabled)
-                return;
-            // Refresh on every user turn, including reused/compacted Slack threads.
-            // A retry of this exact run replays the same snapshot.
-            const receiptKey = JSON.stringify([threadKey, runId]);
-            const previous = store.getWhisperReceipt(receiptKey, person.id);
-            if (previous) {
-                return previous.runId === runId ? peopleContext(previous.contribution) : undefined;
-            }
-            const verified = store.getVerifiedDossier(person.id);
-            if (!verified)
-                return;
-            const contribution = renderPeopleWhisper(renderPeopleDossier(verified.dossier), config.whisperer.maxChars);
-            if (!contribution)
-                return;
-            const receipt = store.recordWhisperReceipt({
-                threadKey: receiptKey,
-                personId: person.id,
-                runId,
-                contribution,
+            const store = stores.get(parsed.agentId, { busyTimeoutMs });
+            return store.withBusyTimeout(busyTimeoutMs, () => {
+                const person = store.findPersonByIdentity("slack", accountScope, externalId);
+                if (!person || person.status !== "active" || !person.injectionEnabled)
+                    return;
+                // Refresh on every user turn, including reused/compacted Slack threads.
+                // A retry of this exact run replays the same snapshot.
+                const receiptKey = JSON.stringify([threadKey, runId]);
+                const previous = store.getWhisperReceipt(receiptKey, person.id);
+                if (previous) {
+                    return previous.runId === runId ? peopleContext(previous.contribution) : undefined;
+                }
+                const verified = store.getVerifiedDossier(person.id);
+                if (!verified)
+                    return;
+                const contribution = renderPeopleWhisper(renderPeopleDossier(verified.dossier), config.whisperer.maxChars);
+                if (!contribution)
+                    return;
+                const receipt = store.recordWhisperReceipt({
+                    threadKey: receiptKey,
+                    personId: person.id,
+                    runId,
+                    contribution,
+                });
+                return receipt.runId === runId ? peopleContext(receipt.contribution) : undefined;
             });
-            return receipt.runId === runId ? peopleContext(receipt.contribution) : undefined;
         }
         catch (error) {
             api.logger.warn(`unblock-memory people whisperer lookup failed: ${String(error)}`);

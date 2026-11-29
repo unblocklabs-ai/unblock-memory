@@ -1174,3 +1174,90 @@ test("Inside Out grades exactly the human text Captain's Log sees: runtime frami
   await runInsideOut({ agentId: "main", databasePath, storePath: join(root, "unblock-memory.sqlite"), config: cfg() });
   assert.deepEqual([...new Set(targets)], ["Thanks, the deploy worked!", "Also, the dashboard looks right.", "Human follow-up"]);
 });
+
+test("purged replies stay tombstoned across endpoint/rubric changes: never re-sent as targets or history", async t => {
+  const root = await mkdtemp(join(tmpdir(), "inside-out-purge-rubric-")), sessionsDir = join(root, "sessions");
+  await mkdir(sessionsDir);
+  const storePath = join(root, "unblock-memory.sqlite");
+  const people = new PeopleStore(storePath, { maxOpenTodos: 100, maxBlurbChars: 1000 });
+  t.after(() => people.close());
+  const person = people.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U111", displayName: "Bek" }).person.id;
+  const reply = (text: string) => ({ ...user(text, "U111"),
+    __openclaw: { senderId: "U111", senderIdentity: { senderKind: "human", id: "U111", pluginId: "slack", accountId: "default" } } });
+  await writeFile(join(sessionsDir, "s.jsonl"), [{ type: "session", id: "s" },
+    event("a1", assistant("Answer 1")), event("r1", reply("PURGED_SECRET reply")),
+  ].map(e => JSON.stringify(e)).join("\n"));
+  const bodies: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    bodies.push(String(init.body));
+    return Response.json({ answers: Object.fromEntries(emotions.map(e => [e, { type: "noul", noul: 0.4 }])) });
+  });
+  const options = { agentId: "main", databasePath: join(root, "absent.sqlite"), sessionsDir, storePath, config: cfg() };
+  await runInsideOut(options);
+  assert.equal(bodies.length, 1);
+  assert.equal(purgeInsideOutPerson(storePath, person, { grades: true }).grades, 1);
+  // A later reply whose history would include the purged message, then a switch to a new endpoint (new rubric).
+  await writeFile(join(sessionsDir, "s.jsonl"), [{ type: "session", id: "s" },
+    event("a1", assistant("Answer 1")), event("r1", reply("PURGED_SECRET reply")),
+    event("a2", assistant("Answer 2")), event("r2", reply("Fresh reply")),
+  ].map(e => JSON.stringify(e)).join("\n"));
+  bodies.length = 0;
+  const alt = resolveConfig({ decisionModel: { endpoint: "https://alt.example/v1/decisions", apiKey: "alt", timeoutMs: 1000 },
+    insideOut: { enabled: true, intervalMinutes: 0 } });
+  await runInsideOut({ ...options, config: alt, manual: true });
+  assert.equal(bodies.length, 1, "only the fresh reply is graded under the new rubric");
+  assert.ok(bodies[0]!.includes("Fresh reply"));
+  assert.ok(!bodies.some(body => body.includes("PURGED_SECRET")), "the purged reply never reaches the model, even as context");
+});
+
+test("an in-flight purge blocks a new rubric write and removes the retained reply from later requests", async t => {
+  const root = await mkdtemp(join(tmpdir(), "inside-out-purge-in-flight-"));
+  const storePath = join(root, "unblock-memory.sqlite"), transcript = join(root, "s.jsonl");
+  const people = new PeopleStore(storePath, { maxOpenTodos: 100, maxBlurbChars: 1000 });
+  t.after(() => people.close());
+  const person = people.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U111", displayName: "Operator" }).person.id;
+  const erased = { ...user("Erased reply", "U111"), __openclaw: {
+    senderId: "U111", senderIdentity: { senderKind: "human", id: "U111", pluginId: "slack", accountId: "default" },
+  } };
+  const initial = [{ type: "session", id: "s" }, event("a1", assistant("First answer")), event("r1", erased)];
+  const write = (...events: unknown[]) => writeFile(transcript, events.map(row => JSON.stringify(row)).join("\n"));
+  await write(...initial);
+  const options = { agentId: "main", databasePath: join(root, "absent.sqlite"), sessionsDir: root, storePath, config: cfg() };
+  const answers = Object.fromEntries(emotions.map(e => [e, { type: "noul", noul: 0.4 }]));
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ answers }));
+  const seeded = await runInsideOut(options);
+  assert.equal("reviewed" in seeded && seeded.reviewed, 1);
+  fetch.mock.restore();
+  await write(...initial, event("a2", assistant("Second answer")), event("r2", user("Unrelated follow-up")));
+  const requests: { target: { text: string }; history: { text: string }[] }[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    requests.push(JSON.parse(String(init.body)).state[0]);
+    if (requests.length === 1) assert.equal(purgeInsideOutPerson(storePath, person, { grades: true }).grades, 1);
+    return Response.json({ answers });
+  });
+  const alternate = resolveConfig({ decisionModel: { endpoint: "https://alt.example/v1/decisions", apiKey: "fake", timeoutMs: 1000 },
+    insideOut: { enabled: true, intervalMinutes: 0 } });
+  await runInsideOut({ ...options, config: alternate, manual: true });
+  assert.deepEqual(requests.map(request => request.target.text), ["Erased reply", "Unrelated follow-up"]);
+  using db = new DatabaseSync(storePath, { readOnly: true });
+  assert.deepEqual({
+    erasedGrades: db.prepare("SELECT joy FROM inside_out WHERE message_id='r1'").all().map(row => row.joy),
+    erasedHistory: requests[1]!.history.some(message => message.text === "Erased reply"),
+  }, { erasedGrades: [null], erasedHistory: false });
+});
+
+test("insideOut limits are configurable: maxInteractions 0 is unlimited and context has no hardcoded ceiling", async t => {
+  const resolved = cfg({ maxInteractions: 0, maxContextTokens: 200_000 }).insideOut;
+  assert.equal(resolved.maxInteractions, 0);
+  assert.equal(resolved.maxContextTokens, 200_000);
+  assert.equal(cfg({ maxInteractions: 50_000 }).insideOut.maxInteractions, 50_000);
+  const root = await mkdtemp(join(tmpdir(), "inside-out-unlimited-")), sessionsDir = join(root, "sessions");
+  await mkdir(sessionsDir);
+  await writeFile(join(sessionsDir, "s.jsonl"), [{ type: "session", id: "s" },
+    ...[1, 2, 3].flatMap(i => [event(`a${i}`, assistant(`Answer ${i}`)), event(`r${i}`, user(`Reply ${i}`))]),
+  ].map(e => JSON.stringify(e)).join("\n"));
+  t.mock.method(globalThis, "fetch", async () => Response.json({ answers: Object.fromEntries(emotions.map(e => [e, { type: "noul", noul: 0.4 }])) }));
+  const result = await runInsideOut({ agentId: "main", databasePath: join(root, "absent.sqlite"), sessionsDir,
+    storePath: join(root, "unblock-memory.sqlite"), config: cfg({ maxInteractions: 0 }) });
+  assert.equal("reviewed" in result && result.reviewed, 3, "0 never reads as an exhausted budget");
+});

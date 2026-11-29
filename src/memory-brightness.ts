@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { readPathSalience } from "./emotional-salience.js";
-import { readTableColumns } from "./memory-database.js";
+import { HOT_PATH_BUSY_TIMEOUT_MS, readTableColumns } from "./memory-database.js";
 
 export const BRIGHTNESS_RECIPES = ["off", "actr_v1", "outcome_v1", "emotion_v1"] as const;
 export type BrightnessRecipe = typeof BRIGHTNESS_RECIPES[number];
@@ -52,6 +52,8 @@ export function computeBrightnessMap(dbOrPath: DatabaseSync | string, options: P
   nowMs?: number;
   /** Prior intensity grades a person needs before relative intensity counts (`insideOut.baselineMinInteractions`). */
   baselineMinInteractions?: number;
+  /** Lock wait when opening by path (hot path: fail fast to neutral). */
+  busyTimeoutMs?: number;
 }): Map<string, BrightnessScore> {
   const { agentId, recipe, subjects, nowMs = Date.now(), decayRate = DEFAULT_BRIGHTNESS_CONFIG.decayRate,
     lookbackDays = DEFAULT_BRIGHTNESS_CONFIG.lookbackDays, emotionDecayStretch = DEFAULT_BRIGHTNESS_CONFIG.emotionDecayStretch,
@@ -74,7 +76,9 @@ export function computeBrightnessMap(dbOrPath: DatabaseSync | string, options: P
   try {
     const db = typeof dbOrPath === "string" ? new DatabaseSync(dbOrPath, { readOnly: true }) : dbOrPath;
     try {
-      if (typeof dbOrPath === "string") db.exec("PRAGMA busy_timeout = 50");
+      if (typeof dbOrPath === "string") {
+        db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.trunc(options.busyTimeoutMs ?? HOT_PATH_BUSY_TIMEOUT_MS))}`);
+      }
       const hasColumns = (table: string, ...required: string[]) => {
         const columns = readTableColumns(db, table);
         return required.every(column => columns.has(column));

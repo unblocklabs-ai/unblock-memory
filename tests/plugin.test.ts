@@ -188,7 +188,7 @@ test("registers exactly the clean memory tool contract and validates every tool 
     ["memory_audit_quality", { corpora: ["private"] }],
     ["memory_audit_quality", { after: { documentId: -1, seq: 0 } }],
     ["memory_search", { query: "memory" }],
-    ["memory_search", { bm25Query: "memory", vectorQuery: "memory", maxResults: 21 }],
+    ["memory_search", { bm25Query: "memory", vectorQuery: "memory", maxResults: 0 }],
     ["memory_search", { bm25Query: "   ", vectorQuery: "memory" }],
     ["memory_search", { bm25Query: "memory", vectorQuery: "   " }],
     ["memory_search", { bm25Query: "memory", vectorQuery: "memory", minScore: 0.3 }],
@@ -391,6 +391,33 @@ test("memory search compacts judged results without changing evidence or request
   assert.deepEqual(searchContext, expected);
   assert.deepEqual(readParams?.requestContext, expected);
   assert.deepEqual(readParams?.cursor, cursor);
+});
+
+test("explicit memory search honors configured defaults and ceilings without an arbitrary twenty-result cap", async () => {
+  const hits = Array.from({ length: 25 }, (_, i) => ({
+    path: `qmd://memory/note-${i}.md`, startLine: 1, endLine: 1, snippet: `Distinct result ${i}`,
+    score: 1 - i / 100, corpus: "memory", source: "memory",
+  }));
+  for (const [cap, expected] of [[0, 25], [17, 17]]) {
+    let tool: Tool | null = null;
+    registerUnblockMemory({
+      pluginConfig: { retrieval: { defaultResults: 7, maxResults: cap }, decisionModel: { apiKeyFile: "/nonexistent/key.env" } },
+      on() {}, registerCli() {}, registerService() {}, registerGatewayMethod() {},
+      registerMemoryCapability({ runtime }: { runtime: QmdMemoryRuntime }) {
+        Object.defineProperty(runtime, "getMemorySearchManager", { value: async () => ({
+          manager: { searchCandidates: async () => hits },
+        }) });
+      },
+      registerTool(factory: (ctx: OpenClawPluginToolContext) => Tool | null, options: { names: string[] }) {
+        if (options.names.includes("memory_search")) tool = factory({ agentId: "bill", config: {} } as OpenClawPluginToolContext);
+      },
+    } as unknown as OpenClawPluginApi);
+    const search = async (maxResults?: number) => parseJsonResult(await tool!.execute("search", {
+      bm25Query: "project", vectorQuery: "project details", ...(maxResults ? { maxResults } : {}),
+    })).results as unknown[];
+    assert.equal((await search()).length, 7);
+    assert.equal((await search(25)).length, expected);
+  }
 });
 
 test("session sync tools accept and report status without awaiting cold initialization", async () => {

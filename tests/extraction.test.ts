@@ -11,7 +11,7 @@ import { ErrorCodes } from "openclaw/plugin-sdk/gateway-runtime";
 import { resolveConfig } from "../src/config.js";
 import { DEFAULTS } from "../src/defaults.js";
 import { EXTRACTION_INPUT_TARGET, EXTRACTION_VERSION, extractWithDecisionModel, validateExtractedMemories, type ExtractionMessage, type MemoryProposal } from "../src/extraction-model.js";
-import { buildCompleteRevision, ExtractionLeaseLostError, extractionPolicyFingerprint, ExtractionStore, type ExtractionSession } from "../src/extraction-store.js";
+import { buildCompleteRevision, ExtractionLeaseLostError, extractionPolicyFingerprint, ExtractionStore, readExtractedKeys, readExtractedRecords, type ExtractionSession } from "../src/extraction-store.js";
 import { runExtraction } from "../src/extraction-worker.js";
 import { readExtractionPage, type ExtractionPage } from "../src/extraction-source.js";
 import { registerExtraction } from "../src/extraction-runtime.js";
@@ -55,7 +55,10 @@ test("extraction defaults off; approval must be a configured session subset", ()
   assert.equal(config().extraction.publish, false);
   assert.throws(() => config({ extraction: { enabled: true } }), /explicit/);
   assert.throws(() => config({ extraction: { enabled: true, chatTypes: ["direct"] } }), /subset/);
-  assert.throws(() => config({ extraction: { maxBatches: 100 } }), /maxBatches/);
+  // The old 50-batch ceiling is gone: large values and `0` (unlimited within the run deadline) are accepted.
+  assert.equal(config({ extraction: { maxBatches: 100 } }).extraction.maxBatches, 100);
+  assert.equal(config({ extraction: { maxBatches: 0 } }).extraction.maxBatches, 0);
+  for (const value of [-1, 1.5, "3"]) assert.throws(() => config({ extraction: { maxBatches: value } }), /maxBatches/);
   assert.equal(thresholds.minSupport, 0.9);
   for (const key of ["minSupport", "minRetention", "minReplacement"]) {
     for (const value of [-0.1, 1.1, NaN, "0.9"]) assert.throws(() => config({ extraction: { [key]: value } }), new RegExp(key));
@@ -196,6 +199,28 @@ test("citations preserve source formatting; separated spans must be separate quo
     { messageId: "m1", quote: "Search via POST is still a read." },
   ] } })).accepted, true);
   assert.equal(calls, 1);
+});
+
+test("search-path extracted lookups are read-only: no file creation, no DDL, narrow allowlist keys", async () => {
+  const f = await fixture();
+  assert.deepEqual(readExtractedRecords(f.storePath), []);
+  assert.deepEqual(readExtractedKeys(f.storePath), []);
+  assert.equal(existsSync(f.storePath), false, "a missing store is never created by search");
+  const store = new ExtractionStore(f.storePath);
+  try {
+    const owner = store.claim(false, 0)!;
+    store.checkpoint(session, owner);
+    store.commit({ session, expected: null, cursor: "c1", context: messages, accepted: [{ proposal, observedAt: 1000, judgment: {} }], owner, version: "test" });
+    const [record] = store.records();
+    assert.ok(record);
+    const schema = () => store.db.prepare("SELECT group_concat(sql, ';') sql FROM sqlite_schema").get()!.sql;
+    const before = schema();
+    assert.deepEqual(readExtractedRecords(f.storePath), store.records());
+    assert.deepEqual(readExtractedRecords(f.storePath, { paths: [`${record.id}/${record.revision}`] }), [record]);
+    assert.deepEqual(readExtractedRecords(f.storePath, { paths: ["not-a-key"] }), []);
+    assert.deepEqual(readExtractedKeys(f.storePath), [{ id: record.id, revision: record.revision, metadata: record.metadata }]);
+    assert.equal(schema(), before);
+  } finally { store.close(); }
 });
 
 test("commit deduplicates retries and is fenced by checkpoint and lease", async () => {
@@ -1015,4 +1040,59 @@ test("a repeated no-span quote never rebinds to an unrelated speaker", async t =
   assert.deepEqual(proposals.map(p => [p.text, p.evidence[0]!.messageId]), [[`Bek: ${text}`, "bek"], [`Bek: ${text}`, "bek-again"]]);
   const single = await extractWithDecisionModel({ messages: [bek, rico], newIds: ["bek", "rico"], apiKey: "test", signal: signal() });
   assert.deepEqual(single.map(p => p.evidence[0]!.messageId), ["bek"], "the repeat is dropped, not given to Rico");
+});
+
+test("scheduled extraction failures log a sanitized agent/error summary instead of discarding the cause", async () => {
+  const hooks = new Map<string, () => void | Promise<void>>();
+  const warnings: string[] = [];
+  const api = {
+    config: { agents: { entries: { main: { workspace: tmpdir() } } } },
+    logger: { warn(message: string) { warnings.push(message); } },
+    registerCli() {}, registerGatewayMethod() {},
+    on(name: string, fn: () => void | Promise<void>) { hooks.set(name, fn); },
+  } as unknown as OpenClawPluginApi;
+  let failed!: () => void;
+  const done = new Promise<void>(resolve => { failed = resolve; });
+  registerExtraction(api, config({ extraction: { enabled: true, chatTypes: ["channel"], intervalMinutes: 60 } }), undefined, {
+    runExtraction: async () => {
+      setImmediate(failed);
+      throw Object.assign(new TypeError("database is locked\nPRIVATE transcript text"), { code: "SQLITE_BUSY",
+        detail: "sk-live-abcdefghijklmnop" });
+    },
+  });
+  await hooks.get("gateway_start")!();
+  await done; await new Promise(resolve => setImmediate(resolve));
+  await hooks.get("gateway_stop")!();
+  assert.equal(warnings.length, 1);
+  const logged = JSON.parse(warnings[0]!.slice(warnings[0]!.indexOf("{")));
+  assert.deepEqual(logged, { agentId: "main", error: "TypeError", code: "SQLITE_BUSY", message: "database is locked" });
+  assert.ok(!warnings[0]!.includes("PRIVATE"), "only the first message line is logged, never transcript content");
+});
+
+test("extraction sessions fail closed when the conversation kind disagrees with the window chat type", async t => {
+  const root = await mkdtempDisposable(join(tmpdir(), "extraction-chat-kind-"));
+  t.after(() => root.remove());
+  const path = join(root.path, "agent.sqlite"), db = createAgentDatabase(path);
+  t.after(() => db.close());
+  insertSession(db, { sessionId: "agree", chatType: "channel" });
+  insertSession(db, { sessionId: "disagree", chatType: "channel" });
+  db.exec("ALTER TABLE session_windows ADD COLUMN updated_at INTEGER; ALTER TABLE session_windows ADD COLUMN transcript_updated_at INTEGER");
+  db.prepare("UPDATE conversations SET kind='direct' WHERE conversation_id='conversation-disagree'").run();
+  assert.deepEqual(extractionSessions(path, "main", ["channel"]).map(s => s.sessionId), ["agree"]);
+  assert.deepEqual(extractionSessions(path, "main", ["channel", "direct"]).map(s => s.sessionId), ["agree"],
+    "a window/conversation disagreement is skipped even when both types are allowed");
+});
+
+test("undatable non-conversation SDK events are filtered instead of wedging the session; undated visible text still fails", async () => {
+  const page = (entries: unknown[]) => readExtractionPage("main", "Bill", session, null, async () =>
+    ({ kind: "page", cursor: "c", hasMore: false, entries }));
+  const result = await page([
+    { entryId: "tool", message: { role: "toolResult", content: "irrelevant" } },
+    { entryId: "compaction", message: null },
+    { entryId: "human", message: { role: "user", content: "Deploys now go through staging first." }, createdAt: "2026-11-27T00:01:00Z" },
+  ]);
+  assert.equal(result.kind, "page");
+  assert.deepEqual(result.kind === "page" && result.messages.map(m => m.id), ["human"]);
+  await assert.rejects(page([{ entryId: "undated", message: { role: "user", content: "Visible but undated" } }]),
+    /no source date/);
 });

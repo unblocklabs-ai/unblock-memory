@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { jsonResult } from "openclaw/plugin-sdk/agent-runtime";
+import { abortable } from "./abortable.js";
 import { resolveDecisionCredential } from "./decision-client.js";
 import { nonBlank } from "./guards.js";
 import { canonicalCorpora, deepThoughtAudienceKey, DEFAULT_DEEP_THOUGHT_JOB_RETENTION_MS } from "./deep-thought-store.js";
@@ -221,23 +222,22 @@ function citationKey(source) {
     const hash = trimmed.indexOf("#");
     return hash > 0 ? trimmed.slice(0, hash) : trimmed;
 }
-/** Case-, punctuation- and whitespace-insensitive form used to ground quotes in returned evidence. */
+/**
+ * Case-, punctuation- and whitespace-insensitive form used to ground quotes in returned evidence. Smart quotes,
+ * apostrophes and dashes are punctuation, so they fold away like their ASCII forms; words keep their order.
+ */
 function normalizeEvidence(text) {
     return text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 }
-/** Minimum share of a quote's words that must appear in the cited source's returned text when it is not verbatim. */
-const QUOTE_TOKEN_OVERLAP = 0.8;
-/** A quote is grounded when its normalized text occurs in, or overwhelmingly overlaps, what the source returned. */
+/**
+ * A quote is grounded only when its normalized words occur contiguously, on word boundaries, inside ONE returned
+ * excerpt. Word overlap is not enough: "did approve" must never verify against "did not approve".
+ */
 function quoteGrounded(quote, evidence) {
     const needle = normalizeEvidence(quote);
     if (!needle)
         return false;
-    const haystacks = evidence.map(normalizeEvidence);
-    if (haystacks.some(text => text.includes(needle)))
-        return true;
-    const tokens = needle.split(" ");
-    const vocabulary = new Set(haystacks.flatMap(text => text.split(" ")));
-    return tokens.filter(token => vocabulary.has(token)).length / tokens.length >= QUOTE_TOKEN_OVERLAP;
+    return evidence.some(text => ` ${normalizeEvidence(text)} `.includes(` ${needle} `));
 }
 /** Keep citations whose source a tool actually returned AND whose quote is grounded in that source's returned text. */
 function verifyCitations(citations, visited, maxQuoteChars) {
@@ -598,13 +598,31 @@ async function runDeepThought(active, params, deps, signal) {
     const narrowed = approvedCorpora.length < deps.runtime.searchableCorpora().length;
     const question = params.question.trim();
     const focus = nonBlank(params.focus);
+    // The wall-clock deadline starts at admission: generation capture, manager setup and credentials all count against it.
+    const admittedAt = Date.now();
+    const jobController = new AbortController();
+    const timeoutMs = deps.config.timeoutMs;
+    const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+    const runSignal = timeoutSignal ? AbortSignal.any([jobController.signal, timeoutSignal]) : jobController.signal;
     // Verified-answer cache: generations are captured BEFORE the run, so anything indexed mid-run makes the saved row stale.
     // A cold index can make capturing them slow; that wait counts against syncWaitMs. When it does not settle in time,
     // the cache lookup is skipped and the job (which still awaits the snapshot before its run) is handed off.
     const waitStarted = performance.now();
     const audienceKey = store ? resolveAudienceKey(active, deps) : undefined;
     const generationsReady = audienceKey ? captureGenerations(deps, approvedCorpora) : Promise.resolve(undefined);
-    const timely = await settleWithin(generationsReady, syncWaitMs);
+    // A stalled lookup can never hold admission past the caller's cancellation or the job deadline.
+    const admission = AbortSignal.any([...(signal ? [signal] : []), ...(timeoutSignal ? [timeoutSignal] : [])]);
+    let timely;
+    try {
+        timely = await settleWithin(abortable(generationsReady, admission), syncWaitMs);
+    }
+    catch (error) {
+        if (!admission.aborted)
+            throw error;
+        return timeoutSignal?.aborted
+            ? { ...base(), status: "timed_out", error: `deep_thought timed out after ${timeoutMs}ms before starting` }
+            : { ...base(), status: "cancelled", error: "cancelled by caller" };
+    }
     const keyFor = (generations) => audienceKey && generations
         ? { agentId: active.agentId, question, ...(focus ? { focus } : {}), audienceKey, corpora: canonicalCorpora(approvedCorpora) }
         : undefined;
@@ -639,10 +657,6 @@ async function runDeepThought(active, params, deps, signal) {
     }
     counter.active += 1;
     const jobId = `dt_${randomUUID().slice(0, 12)}`;
-    const jobController = new AbortController();
-    const timeoutMs = deps.config.timeoutMs;
-    const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
-    const runSignal = timeoutSignal ? AbortSignal.any([jobController.signal, timeoutSignal]) : jobController.signal;
     /** Set once `lookup_person` runs: People dossiers can be corrected or revoked without a collection generation change. */
     let usedPeopleLookup = false;
     const executeJob = async (job) => {
@@ -668,18 +682,17 @@ async function runDeepThought(active, params, deps, signal) {
         const maxQuoteChars = deps.config.maxQuoteChars ?? 0;
         const maxPeopleMatches = deps.config.maxPeopleMatches ?? 0;
         try {
-            runSignal.throwIfAborted();
-            await generationsReady;
-            runSignal.throwIfAborted();
-            const { manager, error } = await deps.runtime.getMemorySearchManager(active);
+            await abortable(generationsReady, runSignal);
+            const { manager, error } = await abortable(Promise.resolve(deps.runtime.getMemorySearchManager(active)), runSignal);
             if (!manager)
                 return { ...base(), status: "unavailable", error: error ?? "memory unavailable" };
             let apiKey;
             if (searchRanking === "decision") {
                 try {
-                    apiKey = await (deps.resolveCredential ?? (() => resolveDecisionCredential(deps.decisionModel)))();
+                    apiKey = await abortable(Promise.resolve((deps.resolveCredential ?? (() => resolveDecisionCredential(deps.decisionModel)))()), runSignal);
                 }
                 catch { /* Judging is optional; retrieval fallback still returns local evidence. */ }
+                runSignal.throwIfAborted();
             }
             const bound = { active, manager, approvedCorpora, remember, recordToolCall, surfacedPaths };
             const tools = [
@@ -709,7 +722,8 @@ async function runDeepThought(active, params, deps, signal) {
                 submitSchema: DEEP_THOUGHT_RESULT_SCHEMA,
                 maxTurns,
                 maxToolCalls: deps.config.maxToolCalls,
-                wallTimeoutMs: timeoutMs,
+                // Only what is left of the admission deadline, so the runner's wrap-up reserve fires before runSignal does.
+                wallTimeoutMs: timeoutMs > 0 ? Math.max(1, timeoutMs - (Date.now() - admittedAt)) : timeoutMs,
                 ...(deps.config.wrapUpReserveMs !== undefined ? { wrapUpReserveMs: deps.config.wrapUpReserveMs } : {}),
                 signal: runSignal,
                 ...(deps.config.maxInputTokens !== undefined ? { maxInputTokens: deps.config.maxInputTokens } : {}),
@@ -773,7 +787,8 @@ async function runDeepThought(active, params, deps, signal) {
         // Compound: a complete answer with at least one grounded citation, none dropped, and no People lookup becomes the
         // cached answer for this exact key.
         const citationsVerified = finalOutcome.citations.length > 0 && !finalOutcome.unverifiedCitationsDropped;
-        const snapshot = generations ?? await generationsReady;
+        // Bounded like setup: a cancelled or timed-out job never hangs on a capture that won't settle.
+        const snapshot = generations ?? await abortable(generationsReady, runSignal).catch(() => undefined);
         const saveKey = keyFor(snapshot);
         if (deps.reportGenerations && snapshot && Object.keys(snapshot).length) {
             finalOutcome = { ...finalOutcome, collectionGenerations: { ...snapshot } };

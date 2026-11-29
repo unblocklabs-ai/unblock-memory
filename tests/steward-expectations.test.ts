@@ -382,6 +382,49 @@ test("a clock-only expired verdict needs an actually passed deadline; undated or
   assert.equal(byId.get(undated.id), "open");
 });
 
+test("cited sessions never expire future or undated items", async t => {
+  const f = fixture(t, { sweep: prompt => ({ judgments: prompt.expectations.map(e =>
+    ({ ref: e.ref, verdict: "expired" as const, surpriseScore: 0.2, resolutionNote: "Moot.", sessionRefs: ["s1"] })) }) });
+  const future = f.expect({ dedupKey: "future", summary: "Future deadline", dueAtMs: START + 30 * MINUTE });
+  const undated = f.expect({ dedupKey: "undated", summary: "Undated aging item" });
+  f.seed("public", "We talked about the Acme launch plan again.");
+  const result = await f.run();
+  assert.equal(result.swept, 2);
+  assert.equal(result.resolved, 0);
+  const byId = new Map(f.rows().map(row => [row.id, row.status]));
+  assert.equal(byId.get(future.id), "open");
+  assert.equal(byId.get(undated.id), "open");
+});
+
+test("a cited session only grounds items it has evidence for after each item's own cutoff", async t => {
+  const f = fixture(t, { sweep: prompt => {
+    const ref = `s${prompt.sessions.findIndex(session => JSON.stringify(session).includes("Shipped the Acme")) + 1}`;
+    return { judgments: prompt.expectations.map(e =>
+      ({ ref: e.ref, verdict: "kept" as const, surpriseScore: 0, resolutionNote: "Shipped.", sessionRefs: [ref] })) };
+  } });
+  const old = f.expect({ dedupKey: "old", summary: "Old commitment" });
+  const young = f.expect({ dedupKey: "young", summary: "Young commitment", dueAtMs: START + 30 * MINUTE, nowMs: START - 10 * MINUTE });
+  f.seed("shipped", "Shipped the Acme invoice fix.", "channel", START - 30 * MINUTE);
+  f.seed("later", "Lunch is at noon.", "channel", START - 5 * MINUTE);
+  const result = await f.run();
+  assert.equal(result.swept, 2, "both items share one sweep call over the group's earliest window");
+  const byId = new Map(f.rows().map(row => [row.id, row.status]));
+  assert.equal(byId.get(old.id), "kept");
+  assert.equal(byId.get(young.id), "open", "evidence from before the item opened cannot resolve it");
+});
+
+test("a human mentioning the Captain's Log stays eligible; a cron turn naming it excludes its session", async t => {
+  const f = fixture(t);
+  f.seed("human", "Per the Captain's Log, I'll ship the Acme fix by Friday.");
+  f.seed("cron", "[cron:nightly] Run the Steward Expectations sweep");
+  f.seed("cron", "CRON_FOLLOWUP_MARKER", "channel", START - MINUTE, 2);
+  await f.run();
+  const extract = f.prompts.find(p => p.kind === "extract");
+  assert.equal(extract?.kind === "extract" && extract.prompt.sessions.length, 1);
+  assert.match(f.promptText(), /Per the Captain's Log/u);
+  assert.doesNotMatch(f.promptText(), /CRON_FOLLOWUP_MARKER/u);
+});
+
 test("extraction messages carry ISO timestamps so relative deadlines anchor to when they were said", async t => {
   const said = START - 26 * INTERVAL; // Yesterday, caught up from the watermark after downtime.
   const f = fixture(t);

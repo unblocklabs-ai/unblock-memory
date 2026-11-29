@@ -128,6 +128,11 @@ export type ExpectationsSummary = {
     resolvedWithSurprise: number;
 };
 export declare function redactSecrets(text: string): string;
+/**
+ * Redacts a JSON-shaped value without corrupting its structure: every string leaf goes through `redactSecrets` (after
+ * literally blanking `extraSecret`), and every scalar/nested value under a credential-named key is blanked outright.
+ */
+export declare function redactStructured(value: unknown, extraSecret?: string): unknown;
 /** Normalize a caller- or model-provided trigger spec, keeping only well-formed fields. */
 export declare function normalizeTriggerSpec(value: unknown): ExpectationTriggerSpec;
 /** Create the table and register `memory_schema('expectations', 1)`. Idempotent; refuses unknown future versions. */

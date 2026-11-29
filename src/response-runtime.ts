@@ -8,10 +8,12 @@ import { normalizeAgentIdStrict } from "openclaw/plugin-sdk/routing";
 import type { UnblockMemoryConfig } from "./config.js";
 import { resolveSources } from "./sources.js";
 import { auditResponses, responseCohort } from "./response-audit.js";
+import { responseLookbackStart } from "./response-config.js";
 import { ResponseAuditStore } from "./response-store.js";
 import type { ResponseReviewStatus } from "./response-reviews.js";
 import { dateOption } from "./date-option.js";
 import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
+import { afterStartupJitter } from "./startup-jitter.js";
 
 export function registerResponseAudit(api: OpenClawPluginApi, config: UnblockMemoryConfig) {
   const options = (cfg: OpenClawConfig, id: string) => {
@@ -45,7 +47,8 @@ export function registerResponseAudit(api: OpenClawPluginApi, config: UnblockMem
         const { storePath } = options(cfg, opts.agent);
         if (!hasMemoryTable(storePath, "response_results")) { console.log(JSON.stringify({ status: "not_run" })); return; }
         const store = new ResponseAuditStore(storePath);
-        try { console.log(JSON.stringify(store.report(cohort(), dateOption(opts.since, Date.now() - config.responseAudit.lookbackDays * 86400_000), opts.episode,
+        try { console.log(JSON.stringify(store.report(cohort(), dateOption(opts.since,
+          responseLookbackStart(config.responseAudit.lookbackDays, Date.now())), opts.episode,
           { until: dateOption(opts.until, Number.MAX_SAFE_INTEGER), bucket: opts.bucket, senderId: opts.sender,
             accountScope: opts.account, personId: opts.person, taskType: opts.taskType, agentModel: opts.model }), null, 2)); }
         finally { store.close(); }
@@ -83,6 +86,7 @@ export function registerResponseAudit(api: OpenClawPluginApi, config: UnblockMem
   }, { descriptors: [{ name: "memory-responses", description: "Audit human-agent exchanges and report quality signals", hasSubcommands: true }] });
   if (api.registrationMode === "cli-metadata" || !config.responseAudit.enabled || !config.decisionModel.enabled || !config.responseAudit.intervalMinutes) return;
   let timer: NodeJS.Timeout | undefined, running: Promise<void> | undefined, lifetime = new AbortController();
+  let cancelStart = () => {};
   const tick = () => {
     if (running || lifetime.signal.aborted) return;
     running = (async () => {
@@ -102,14 +106,19 @@ export function registerResponseAudit(api: OpenClawPluginApi, config: UnblockMem
     })().catch(() => { api.logger.warn("unblock-memory response audit unavailable"); }).finally(() => { running = undefined; });
   };
   api.on("gateway_start", () => {
+    cancelStart();
     if (timer) clearInterval(timer);
     lifetime = new AbortController();
-    // A minute poll honors durable due times without relying on process uptime.
-    timer = setInterval(tick, DEFAULTS.responseAudit.pollIntervalMs);
-    timer.unref();
-    tick(); // New schedules wait one interval; overdue schedules get one bounded attempt.
+    // Staggered against the other schedulers so a gateway boot doesn't stampede SQLite.
+    cancelStart = afterStartupJitter("responseAudit", () => {
+      // A minute poll honors durable due times without relying on process uptime.
+      timer = setInterval(tick, DEFAULTS.responseAudit.pollIntervalMs);
+      timer.unref();
+      tick(); // New schedules wait one interval; overdue schedules get one bounded attempt.
+    });
   });
   api.on("gateway_stop", async () => {
+    cancelStart();
     if (timer) clearInterval(timer);
     timer = undefined;
     lifetime.abort();

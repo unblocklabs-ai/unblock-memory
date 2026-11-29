@@ -7,7 +7,8 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { zstdCompressSync } from "node:zlib";
 import { PROJECTOR_VERSION, syncSessionProjections, unchangedSessionSync } from "../src/session-sync.js";
-import { MEMORY_DATABASE } from "../src/memory-database.js";
+import { MEMORY_DATABASE, openMemoryDatabase } from "../src/memory-database.js";
+import { SessionSyncState } from "../src/session-sync-state.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
 import { fakeSessionIndex, listFiles, sqliteSessionState } from "./helpers/session-index.js";
 
@@ -594,4 +595,54 @@ test("a fenced-out sync never mutates QMD and the reconcile replace receives the
   await assert.rejects(syncSessionProjections({ ...params, signal: midway.signal,
     beforeWrite: () => { if (h.fake.writes.length) midway.abort(new Error("fence lost mid-batch")); } }), /mid-batch/u);
   assert.equal(h.fake.writes.length, 1, "exactly one write before the fence loss, none after");
+});
+
+test("an indexed host's never-written window is ready-empty, not an endless failure; real index gaps still fail", async (t) => {
+  const h = await harness("unblock-memory-empty-indexed-");
+  t.after(h.close);
+  const databasePath = join(h.root, "agent.sqlite");
+  const db = createAgentDatabase(databasePath);
+  db.exec("CREATE TABLE session_transcript_index_state (session_id TEXT PRIMARY KEY, indexed_seq INTEGER, needs_rebuild INTEGER)");
+  insertSession(db, { sessionId: "live", chatType: "channel",
+    message: { type: "message", message: { role: "user", content: "Indexed history" } } });
+  db.exec("INSERT INTO session_transcript_index_state VALUES ('live',1,0)");
+  // Zero raw events, zero active events, no index-state row yet (fred's four stuck windows).
+  for (const id of ["empty-a", "empty-b"]) insertSession(db, { sessionId: id, chatType: "channel" });
+  // Events exist but the index never caught up: genuinely unreadable.
+  insertSession(db, { sessionId: "gap", chatType: "channel",
+    message: { type: "message", message: { role: "user", content: "Not indexed yet" } } });
+  const params = { databasePath, state: h.store, index: h.fake.index,
+    agentId: "main", agentName: "Fred", timezone: "UTC", chatTypes: ["channel"] as const };
+
+  const first = await syncSessionProjections(params);
+  assert.deepEqual({ updated: first.result.updated, skipped: first.result.skipped, failed: first.result.failed },
+    { updated: 1, skipped: 2, failed: 1 });
+  assert.deepEqual(Object.keys(first.manifest.failedSessions ?? {}), ["gap"]);
+  assert.equal(first.manifest.ignoredSessions?.["empty-a"] !== undefined, true);
+
+  db.exec("DELETE FROM transcript_events WHERE session_id='gap'; DELETE FROM session_transcript_active_events WHERE session_id='gap';" +
+    "DELETE FROM transcript_rewrite_watermarks WHERE session_id='gap'");
+  const second = await syncSessionProjections(params);
+  assert.equal(second.result.failed, 0);
+  const third = await syncSessionProjections(params);
+  assert.deepEqual({ unchanged: third.result.unchanged, failed: third.result.failed }, { unchanged: 4, failed: 0 },
+    "ready-empty windows settle as unchanged instead of retrying forever");
+  assert.deepEqual(second.manifest.failedSessions ?? {}, {});
+  db.close();
+});
+
+test("manifest revision is a scalar lookup: receipt-only rows read 0, each manifest write bumps it", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unblock-memory-revision-"));
+  const db = openMemoryDatabase(join(root, MEMORY_DATABASE));
+  try {
+    const state = new SessionSyncState(db, "main");
+    assert.equal(state.revision(), 0);
+    state.writeReceipt({ status: "running", phase: "queued", startedAt: "2026-11-29T00:00:00.000Z", attempt: 1 });
+    assert.equal(state.revision(), 0, "a receipt without a manifest is not a manifest revision");
+    const manifest = state.readManifest();
+    state.writeManifest(manifest);
+    state.writeManifest(manifest);
+    assert.equal(state.revision(), 2);
+    assert.equal(new SessionSyncState(db, "other").revision(), 0);
+  } finally { db.close(); }
 });

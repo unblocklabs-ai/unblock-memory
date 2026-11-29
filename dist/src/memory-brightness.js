@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { readPathSalience } from "./emotional-salience.js";
-import { readTableColumns } from "./memory-database.js";
+import { HOT_PATH_BUSY_TIMEOUT_MS, readTableColumns } from "./memory-database.js";
 export const BRIGHTNESS_RECIPES = ["off", "actr_v1", "outcome_v1", "emotion_v1"];
 export const EMOTION_BRIGHTNESS_LIMITS = { emotionDecayStretch: 3, emotionMaxBonus: 0.35 };
 export const DEFAULT_BRIGHTNESS_CONFIG = {
@@ -42,8 +42,9 @@ export function computeBrightnessMap(dbOrPath, options) {
     try {
         const db = typeof dbOrPath === "string" ? new DatabaseSync(dbOrPath, { readOnly: true }) : dbOrPath;
         try {
-            if (typeof dbOrPath === "string")
-                db.exec("PRAGMA busy_timeout = 50");
+            if (typeof dbOrPath === "string") {
+                db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.trunc(options.busyTimeoutMs ?? HOT_PATH_BUSY_TIMEOUT_MS))}`);
+            }
             const hasColumns = (table, ...required) => {
                 const columns = readTableColumns(db, table);
                 return required.every(column => columns.has(column));

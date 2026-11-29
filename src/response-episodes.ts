@@ -1,7 +1,8 @@
 import { DEFAULTS } from "./defaults.js";
 import { DatabaseSync } from "node:sqlite";
+import { setImmediate } from "node:timers/promises";
 import { AgentTranscriptReader } from "./agent-transcript.js";
-import type { ResponseAuditConfig } from "./response-config.js";
+import { responseLookbackStart, type ResponseAuditConfig } from "./response-config.js";
 import { messageText } from "./whisperer-context.js";
 import { responseUserText } from "./response-text.js";
 import { jsonHash } from "./json-hash.js";
@@ -9,6 +10,7 @@ import { record } from "./guards.js";
 
 export const RESPONSE_EXTRACTOR_VERSION = 7;
 const { maxSessionEvents: MAX_EVENTS, maxSessionBytes: MAX_SESSION_BYTES, maxEpisodeChars: MAX_EPISODE_CHARS } = DEFAULTS.responseAudit;
+const DISCOVERY_PAGE_SIZE = 101;
 type Row = { seq: number; eventJson: string; createdAt: number };
 export type ResponseSession = { sessionId: string; accountId: string; chatType: string; conversationId: string };
 type Text = { seq: number; role: "user" | "assistant"; text: string };
@@ -209,7 +211,7 @@ export class ResponseTranscriptReader {
       this.#transcripts = new AgentTranscriptReader(this.#db, agentId, "Unsupported response-audit transcript schema or agent");
     } catch (error) { this.#db.close(); throw error; }
   }
-  sessions(config: ResponseAuditConfig, now: number, after = "") {
+  async sessions(config: ResponseAuditConfig, now: number, after = "", signal?: AbortSignal) {
     // Page metadata candidates, then apply the approved-sender filter to decoded
     // events before the audit cap. Unrelated Slack traffic must not hide previews.
     const candidates = this.#db.prepare(`SELECT w.session_id sessionId, COALESCE(w.account_id,c.account_id,'') accountId,
@@ -219,12 +221,14 @@ export class ResponseTranscriptReader {
       AND w.session_id>?
       AND EXISTS (SELECT 1 FROM transcript_events e JOIN session_transcript_active_events a
         ON a.session_id=e.session_id AND a.event_seq=e.seq WHERE e.session_id=w.session_id AND e.created_at >= ?)
-      ORDER BY w.session_id LIMIT 101`);
-    const since = now - config.lookbackDays * 86400_000;
+      ORDER BY w.session_id LIMIT ${DISCOVERY_PAGE_SIZE}`);
+    const since = responseLookbackStart(config.lookbackDays, now);
+    const sessionLimit = config.maxSessionsPerPass || Infinity;
     const sessions: ResponseSession[] = [];
     this.#db.exec("BEGIN");
     try {
-      while (sessions.length < 101) {
+      for (;;) {
+        signal?.throwIfAborted();
         const page = candidates.all(...config.chatTypes, after, since) as ResponseSession[];
         for (const session of page) {
           const snapshot = this.#transcripts.read(session.sessionId, { maxEvents: MAX_EVENTS, maxBytes: MAX_SESSION_BYTES });
@@ -239,10 +243,11 @@ export class ResponseTranscriptReader {
               typeof sender === "string" && isApprovedSender(config.senderIds, sender);
           });
           if (approved) sessions.push(session);
-          if (sessions.length === 101) break;
+          if (sessions.length > sessionLimit) return sessions;
         }
-        if (page.length < 101) break;
+        if (page.length < DISCOVERY_PAGE_SIZE) break;
         after = page.at(-1)!.sessionId;
+        await setImmediate();
       }
       return sessions;
     } finally { this.#db.exec("COMMIT"); }

@@ -30,4 +30,6 @@ export declare function computeBrightnessMap(dbOrPath: DatabaseSync | string, op
     nowMs?: number;
     /** Prior intensity grades a person needs before relative intensity counts (`insideOut.baselineMinInteractions`). */
     baselineMinInteractions?: number;
+    /** Lock wait when opening by path (hot path: fail fast to neutral). */
+    busyTimeoutMs?: number;
 }): Map<string, BrightnessScore>;

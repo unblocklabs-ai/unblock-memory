@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OpenClawConfig, OpenClawPluginApi, OpenClawPluginService, OpenClawPluginToolFactory } from "openclaw/plugin-sdk/plugin-entry";
@@ -12,7 +12,7 @@ import { learningSession, reconcilePeopleLearning, STEWARD_MANAGED_MARKER, type 
 import { inventoryPeople, privateJson, type ReviewManifest } from "../src/people-learning-inventory.js";
 import { manifestRevision, PeopleLearningStore, verifyLearningCoverage, type LearningReceipt } from "../src/people-learning-store.js";
 import { PeopleStores } from "../src/people-store.js";
-import { registerPeopleLearning } from "../src/people-learning-runtime.js";
+import { ensurePeopleLearningManifests, registerPeopleLearning } from "../src/people-learning-runtime.js";
 import { createAgentDatabase, insertSession, compressAgentTranscripts } from "./helpers/session-database.js";
 import { record } from "../src/guards.js";
 import { DatabaseSync } from "node:sqlite";
@@ -574,6 +574,15 @@ test("registered service reconciles after startup/reload and only exposes privat
   assert.equal(result.manifest.assertions.length, 1, "legacy bootstrap includes full dossiers even without available activity");
   const nextKind = await tool.execute("weekly", { action: "inventory", kind: "weekly" });
   assert.equal(JSON.parse(String(record(nextKind.content[0])!.text)).manifest.kind, "weekly", "unchanged legacy imports cannot block the next review kind");
+  // An enabled nightly job can't drive a disabled weekly review, by kind or by a stored weekly run id.
+  const weeklyRunId = JSON.parse(String(record(nextKind.content[0])!.text)).manifest.id as string;
+  const parse = (response: { content: unknown[] }) => JSON.parse(String(record(response.content[0])!.text));
+  await hooks.get("cron_reconciled")!({ reason: "reload" }, { config: { ...hostConfig, plugins: { entries: { "unblock-memory": {
+    config: { people: { enabled: true, whisperer: { enabled: true }, learning: { weekly: false } } } } } } } });
+  assert.equal(parse(await tool.execute("weekly-off", { action: "inventory", kind: "weekly" })).status, "disabled");
+  assert.equal(parse(await tool.execute("weekly-run", { action: "inspect", runId: weeklyRunId })).status, "disabled");
+  assert.notEqual(parse(await tool.execute("nightly-run", { action: "inspect", runId: result.manifest.id })).status, "disabled");
+  await hooks.get("cron_reconciled")!({ reason: "reload" }, { config: hostConfig });
   const runManifest = result.manifest as ReviewManifest;
   const proposed = receiptFor(runManifest);
   const checkedAt = new Date().toISOString();
@@ -671,10 +680,10 @@ test("weekly checkpoints discover every statement in a newly saved participant d
   t.mock.method(globalThis, "fetch", () => { assert.fail("Scheduled review must not start manual-only provider calls"); });
   const signals = await call({ action: "signals", runId: manifest.id });
   assert.equal(signals.status, "not_approved");
-  const automatic = { ...manualConfig, responseAudit: { enabled: true, senderIds: ["NOONE"], intervalMinutes: 45, lookbackDays: 30 } };
+  const automatic = { ...manualConfig, responseAudit: { enabled: true, senderIds: ["NOONE"], intervalMinutes: 45, lookbackDays: 0 } };
   await hooks.get("cron_reconciled")!({}, { config: { ...hostConfig, plugins: { entries: { "unblock-memory": { config: automatic } } } } });
   const oldSignals = await call({ action: "signals", runId: manifest.id });
-  assert.equal(oldSignals.status, "complete");
+  assert.equal(oldSignals.status, "complete", "the historical review window is covered by a zero-day (all-history) audit");
   await hooks.get("cron_reconciled")!({}, { config: { ...hostConfig, plugins: { entries: { "unblock-memory": {
     config: { ...automatic, responseAudit: { ...automatic.responseAudit, senderIds: ["U1"] } },
   } } } } });
@@ -1675,4 +1684,26 @@ test("finalization commits staged-revision check, all dossier verifications, and
     assert.equal(f.people.isDossierVerified(secondPersonId), true);
     assert.equal(checkLedger.get(inv.manifest.id)!.status, "complete");
   }
+});
+
+test("private review state and configured corpora never overlap in either direction, through symlinks", t => {
+  const base = mkdtempSync(join(tmpdir(), "people-overlap-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const workspace = join(base, "workspace"); mkdirSync(workspace);
+  const real = join(base, "real"); mkdirSync(real);
+  const link = join(base, "link"); symlinkSync(real, link);
+  const hostCfg: OpenClawConfig = { agents: { defaults: { workspace }, entries: { alpha: { workspace } } } };
+  const stores = new PeopleStores({ stateRoot: link, maxOpenTodos: 10, maxBlurbChars: 1200 }); t.after(() => stores.closeAll());
+  const ensure = (paths: string[], stateRoot: string) => ensurePeopleLearningManifests({ cfg: hostCfg, stores, stateRoot, agentId: "alpha",
+    kinds: ["nightly"], config: resolveConfig({ people: { enabled: true, whisperer: { enabled: true } },
+      corpora: [{ name: "memory", kind: "files", paths }] }) })[0]!;
+  // Corpus inside the (not yet created) private exports directory.
+  const inside = ensure([join(real, "agents/alpha/unblock-memory/people-learning/exports/notes")], real);
+  assert.match(String(inside.error), /overlaps a configured corpus root/u);
+  // Private state reached through a symlink still sits inside a corpus rooted at the real directory.
+  const viaLink = ensure([real], link);
+  assert.match(String(viaLink.error), /overlaps a configured corpus root/u);
+  // A disjoint corpus is fine.
+  mkdirSync(join(workspace, "notes"));
+  assert.equal(ensure([join(workspace, "notes")], link).error, undefined);
 });

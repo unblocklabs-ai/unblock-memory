@@ -1,19 +1,17 @@
-import { hasMemoryTable } from "./memory-database.js";
-import { ExtractionStore } from "./extraction-store.js";
+import { readExtractedKeys, readExtractedRecords } from "./extraction-store.js";
 export const EXTRACTED_COLLECTION = "unblock-extracted";
 export const EXTRACTED_PREFIX = `qmd://${EXTRACTED_COLLECTION}/`;
 export function extractedPath(record) { return `${record.id}/${record.revision}`; }
 export function extractedUri(record) { return `${EXTRACTED_PREFIX}${extractedPath(record)}`; }
+/** Read-only (search hot path): never opens the production database writable. */
 export function extractedRecords(storePath, paths) {
-    if (paths?.length === 0 || !hasMemoryTable(storePath, "extracted_memories"))
+    if (paths?.length === 0)
         return [];
-    const store = new ExtractionStore(storePath);
-    try {
-        return store.records(undefined, paths);
-    }
-    finally {
-        store.close();
-    }
+    return readExtractedRecords(storePath, paths ? { paths } : {});
+}
+/** Narrow allowlist lookup (`id`, `revision`, session metadata) for search scoping. */
+export function extractedKeys(storePath) {
+    return readExtractedKeys(storePath);
 }
 export function extractedHit(record, score) {
     return { path: extractedUri(record), startLine: 1, endLine: 1, score,

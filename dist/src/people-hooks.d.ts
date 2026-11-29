@@ -3,4 +3,9 @@ import type { UnblockMemoryConfig } from "./config.js";
 import type { PeopleStores } from "./people-store.js";
 import type { WhispererPrompt } from "./whisperer-prompt.js";
 export declare function renderPeopleWhisper(blurb: string, maxChars: number): string | undefined;
-export declare function registerPeopleHooks(api: OpenClawPluginApi, stores: PeopleStores, config: UnblockMemoryConfig["people"]): WhispererPrompt | undefined;
+export declare function registerPeopleHooks(api: OpenClawPluginApi, stores: PeopleStores, config: UnblockMemoryConfig["people"], 
+/** Hot-path tuning: lock wait per inbound message/turn and the unchanged-sighting coalescing window (0 = always write). */
+options?: {
+    busyTimeoutMs?: number;
+    observationCoalesceMs?: number;
+}): WhispererPrompt | undefined;

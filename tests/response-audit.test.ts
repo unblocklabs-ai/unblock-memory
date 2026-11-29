@@ -68,7 +68,7 @@ test("response audit config is separately opted in and explicitly scopes humans 
   assert.equal(resolveConfig(undefined).responseAudit.enabled, false);
   assert.equal(resolveConfig({}).responseAudit.sentimentEnabled, true);
   for (const responseAudit of [true, { enabled: true }, { senderIds: [" "] }, { chatTypes: [] }, { chatTypes: ["all"] },
-    { historyMessages: 21 }, { maxEpisodes: 101 }, { intervalMinutes: -1 }, { sentimentEnabled: "true" },
+    { historyMessages: -1 }, { maxEpisodes: 1.5 }, { intervalMinutes: -1 }, { sentimentEnabled: "true" },
     { sentimentEnabled: null }, { memoryCorpora: ["sessions"] }, { invented: true }]) {
     assert.throws(() => resolveConfig({ responseAudit }), /responseAudit/);
   }
@@ -460,6 +460,29 @@ test("dry-run discovery applies the session cap only to approved senders, includ
   assert.equal(existsSync(options.storePath), false);
 });
 
+test("zero session, episode and lookback limits process eligible old history past the first page", async t => {
+  const { db, options } = await fixture();
+  t.after(() => db.close());
+  for (let i = 0; i < 101; i++) {
+    insertSession(db, { sessionId: `a-${String(i).padStart(3, "0")}`, chatType: "direct",
+      message: { type: "message", message: user("Approved request without a reply") } });
+  }
+  db.prepare("UPDATE transcript_events SET created_at=?").run(Date.now() - 400 * 86_400_000);
+  const cfg = { ...config, responseAudit: { ...config.responseAudit, lookbackDays: 0, maxEpisodes: 0, maxSessionsPerPass: 0 } };
+  const preview = await auditResponses({ ...options, dryRun: true, config: { ...cfg, responseAudit: {
+    ...cfg.responseAudit, maxSessionsPerPass: 2,
+  } } });
+  assert.equal(preview.coverage?.sessions, 2);
+  assert.equal(preview.coverage?.sessionLimitReached, true);
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) =>
+    Response.json(payload(JSON.parse(String(init.body)))));
+  const result = await auditResponses({ ...options, config: cfg });
+  assert.equal(result.status, "ok");
+  assert.equal(result.coverage?.sessions, 102);
+  assert.equal(result.coverage?.sessionLimitReached, false);
+  assert.equal(result.coverage?.evaluated, 1);
+});
+
 test("reader budgets decoded UTF-8 bytes regardless of database encoding", async t => {
   const root = await mkdtemp(join(tmpdir(), "response-encoding-"));
   for (const encoding of ["UTF-8", "UTF-16le"] as const) {
@@ -483,7 +506,7 @@ test("reader discovers compressed human events, defers cold history and enforces
   compressAgentTranscripts(db);
   const reader = new ResponseTranscriptReader(options.databasePath, "main"); t.after(() => reader.close());
   assert.deepEqual(reader.read(session, config.responseAudit), before);
-  assert.ok(reader.sessions(config.responseAudit, 0).some(s => s.sessionId === session.sessionId));
+  assert.ok((await reader.sessions(config.responseAudit, 0)).some(s => s.sessionId === session.sessionId));
   db.prepare("INSERT INTO session_transcript_cold_archives VALUES (?)").run(session.sessionId);
   db.exec("DELETE FROM session_transcript_active_events");
   assert.equal(reader.read(session, config.responseAudit), undefined);

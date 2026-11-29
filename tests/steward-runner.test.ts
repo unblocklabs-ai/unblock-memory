@@ -43,6 +43,8 @@ test("config defaults, nested overrides and strict boundaries", () => {
   assert.deepEqual(config, {
     enabled: true, model: "gpt-6.2-sol", reasoning: "medium", endpoint: "https://codex.unblocklabs.ai/v1/responses",
     maxActiveBackground: 1,
+    shutdownGraceMs: 5000, work: { maxStrikes: 3 },
+    provider: { maxTransientRetries: 2, retryBaseMs: 100, maxSchemaRetries: 1, maxResponseBytes: 16 * 1024 * 1024 },
     deepThought: {
       enabled: true, maxTurns: 0, maxToolCalls: 0, maxConcurrent: 0, timeoutMs: 0, syncWaitMs: 65_000, jobRetentionMs: 1_800_000,
       wrapUpReserveMs: 20_000, maxToolResultChars: 0, maxInputTokens: 0, searchRanking: "retrieval", searchMinUsefulness: 0,
@@ -162,7 +164,7 @@ test("host lifecycle, stopReason error, and persistent schema errors never escap
   const cases: Array<[Host, string, boolean, number]> = [
     [async () => { throw Object.assign(new Error("retired"), { code: "LLM_RUNTIME_LIFECYCLE" }); }, "lifecycle_reload", true, 1],
     [async () => ({ ...hostReply('{"answer":"looks valid"}'), stopReason: "error", usage: { outputTokens: 2 } }), "provider_error", false, 1],
-    [async () => hostReply("null"), "invalid_output", false, 2],
+    [async () => hostReply("null"), "invalid_output", false, 10],
   ];
   for (const [hostLlmComplete, code, retryable, requests] of cases) {
     const result = await createStewardRunner({ ...deps, useHostLlm: true, hostLlmComplete }).complete({ ...complete, maxRetries: 9 });
@@ -191,6 +193,28 @@ test("direct complete uses strict Responses JSON and corrects invalid structured
   assert.equal(sent[0]?.reasoning, undefined);
   assert.equal(sent[0]?.stream, false);
   assert.equal(sent[0]?.store, false);
+});
+
+test("structured completions honor schema retry counts above one and an explicit zero override", async () => {
+  const recover = (body: string) => collected(message(body));
+  const responses = [recover("not JSON"), recover('{"answer":42}'), recover('{"answer":"yes"}')];
+  const { runner, sent } = scripted(...responses);
+  const result = await runner.complete({ ...complete, maxRetries: 2 });
+  assert.ok(result.ok);
+  assert.deepEqual(result.data, { answer: "yes" });
+  assert.equal(result.usage.requests, 3);
+  assert.equal(sent[1]?.input[0]?.content, sent[2]?.input[0]?.content);
+
+  const provider = resolveStewardConfig({ provider: { maxSchemaRetries: 3, maxTransientRetries: 0, retryBaseMs: 0 } });
+  for (const maxRetries of [0, undefined]) {
+    let requests = 0;
+    const configured = createStewardRunner({ ...deps, config: provider,
+      fetch: async () => recover(++requests === 4 ? '{"answer":"yes"}' : "{}"),
+    });
+    const outcome = await configured.complete({ ...complete, maxRetries });
+    assert.equal(outcome.ok, maxRetries === undefined);
+    assert.equal(outcome.usage.requests, maxRetries === undefined ? 4 : 1);
+  }
 });
 
 test("three-turn HTTP run replays ordered reasoning, pairs exact call IDs and sanitizes tool results", async t => {
@@ -422,11 +446,20 @@ test("a chunked oversized response is cancelled, not parsed or retried", async (
   let cancelled = false;
   const body = new ReadableStream<Uint8Array>({ pull(controller) { controller.enqueue(new Uint8Array(64 * 1024)); },
     cancel() { cancelled = true; } });
-  const { runner, sent } = scripted(new Response(body));
+  const reply = new Response(body);
+  let requests = 0;
+  const runner = createStewardRunner({ ...deps, config: resolveStewardConfig({ provider: { maxResponseBytes: 1024 } }),
+    fetch: async () => { requests++; return reply; },
+  });
   const result = await runner.run(req);
   assert.ok(!result.ok && result.code === "invalid_output");
   assert.equal(cancelled, true);
-  assert.equal(sent.length, 1);
+  assert.equal(requests, 1);
+  const noRetry = createStewardRunner({ ...deps, config: resolveStewardConfig({ provider: { maxTransientRetries: 0 } }),
+    fetch: async () => new Response(null, { status: 503 }),
+  });
+  const failed = await noRetry.run(req);
+  assert.ok(!failed.ok && failed.code === "transient_provider" && failed.usage.requests === 1);
 });
 
 test("strict wire schemas: closed objects, every key required, optional keys nullable, validation keywords stripped", () => {
@@ -535,15 +568,38 @@ test("complete() retries transient 408/429/5xx and connection resets, never 400/
 });
 
 test("outbound user prompts are redacted for complete() and run()", async () => {
-  const secretPrompt = { ...prompt, userPrompt: `Use ${token} or Bearer abc.def and sk-live-123 xoxb-1-2 please` };
+  const secretPrompt = { ...prompt, userPrompt: `Use ${token} or Bearer abc.def and sk-live-123 xoxb-1-2 please
+password="literal password" postgresql://db-user:db-pass@localhost
+-----BEGIN PRIVATE KEY-----
+synthetic-key-material
+-----END PRIVATE KEY-----` };
   const { runner, sent } = scripted(collected(message('{"answer":"ok"}')), collected(submit));
   await runner.complete({ ...secretPrompt, schema });
   await runner.run({ ...req, ...secretPrompt });
   for (const wire of sent) {
     const text = JSON.stringify(wire.input[0]);
-    assert.doesNotMatch(text, /private-test-credential|abc\.def|sk-live|xoxb-/u);
+    assert.doesNotMatch(text, /private-test-credential|abc\.def|sk-live|xoxb-|literal password|db-pass|synthetic-key-material/u);
     assert.match(text, /\[redacted\]/u);
   }
+});
+
+test("structured prompts and tool results are redacted before serialization and stay valid JSON", async () => {
+  const structured = JSON.stringify({ password: "fixture", note: "the password:", next: "val", text: "password=]fixtureValue", t: token });
+  const plain = "password=]fixtureValue and password=Xk9]mQ2}vLp\"7z";
+  const tools = [{ name: "read", description: "Read", parameters: schema,
+    execute: async (args: Record<string, unknown>) => args.answer === "obj" ? { password: "fixture", text: `use ${token}` } : plain }];
+  const { runner, sent } = scripted(collected(message('{"answer":"ok"}')),
+    collected(call("read", "c1", { answer: "obj" }), call("read", "c2", { answer: "txt" })), collected(submit));
+  await runner.complete({ ...prompt, userPrompt: structured, schema });
+  await runner.run({ ...req, userPrompt: structured, tools });
+  for (const wire of sent) {
+    assert.deepEqual(JSON.parse(String(wire.input[0]!.content)),
+      { password: "[redacted]", note: "the password:", next: "val", text: "password=[redacted]", t: "[redacted]" });
+  }
+  const outputs = sent[2]!.input.filter(item => item.type === "function_call_output").map(item => String(item.output));
+  assert.deepEqual(JSON.parse(outputs[0]!), { password: "[redacted]", text: "use [redacted]" });
+  assert.equal(outputs[1], "password=[redacted] and password=[redacted]");
+  assert.doesNotMatch(JSON.stringify(sent), /fixture|Xk9|vLp|private-test-credential/u);
 });
 
 test("parallel tool fan-out runs concurrently in one turn and preserves call order", async () => {

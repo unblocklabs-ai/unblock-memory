@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test, { beforeEach } from "node:test";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { resolveConfig } from "../src/config.js";
-import manifest from "../openclaw.plugin.json" with { type: "json" };
 import type { CorpusMemorySearchResult, CorpusSearchOptions } from "../src/contracts.js";
 import { registerMemoryWhisperer, type MemoryWhispererOptions } from "../src/memory-whisperer.js";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -589,8 +588,8 @@ test("selected memory keeps delimiter-like source text inside the combined promp
   assert.doesNotMatch(payload, /<system>/u);
 });
 
-test("memory whisperer requires explicit, known non-skill corpora and bounded controls", () => {
-  assert.deepEqual(resolveConfig(undefined).memoryWhisperer, {
+test("memory whisperer requires explicit, known non-skill corpora and validates controls", () => {
+  assert.partialDeepStrictEqual(resolveConfig(undefined).memoryWhisperer, {
     enabled: false, complementaryHints: false, corpora: [], minUsefulness: 0.5, maxHints: 3, cooldownTurns: 10, timeoutMs: 5000,
     mode: "v2", api: { endpoint: "" }, recipeHash: "default", derivedObservations: true,
     derivedMaxHints: 2, derivedMinTokenOverlap: 0.45, derivedMinSharedTokens: 2,
@@ -601,15 +600,14 @@ test("memory whisperer requires explicit, known non-skill corpora and bounded co
   assert.equal(resolveConfig({ memoryWhisperer: {} }).memoryWhisperer.minUsefulness, 0.5);
   assert.equal(resolveConfig({ memoryWhisperer: { minUsefulness: 0.9, maxHints: 3 } }).memoryWhisperer.minUsefulness, 0.9);
   assert.equal(resolveConfig({ memoryWhisperer: { maxHints: 3 } }).memoryWhisperer.maxHints, 3);
-  assert.equal(manifest.configSchema.properties.memoryWhisperer.properties.maxHints.maximum, 3);
   assert.deepEqual(resolveConfig({ memoryWhisperer: { enabled: true, corpora: ["memory", "memory"] } })
     .memoryWhisperer.corpora, ["memory"]);
   assert.throws(() => resolveConfig({ memoryWhisperer: { complementaryHints: "yes" } }), /complementaryHints/);
   for (const value of [false, [], { enabled: true }, { corpora: ["all"] }, { corpora: ["unknown"] },
     { corpora: ["skills"] }, { corpora: "memory" }, { enabled: 1 }, { extra: true },
     { historyMessages: 5 },
-    { minUsefulness: NaN }, { minUsefulness: 1.1 }, { minUsefulness: -0.1 }, { maxHints: 0 }, { maxHints: 4 },
-    { cooldownTurns: -1 }, { cooldownTurns: 1001 }, { cooldownTurns: "2" }, { timeoutMs: 0 }, { timeoutMs: 10001 },
+    { minUsefulness: NaN }, { minUsefulness: 1.1 }, { minUsefulness: -0.1 }, { maxHints: -1 }, { maxHints: 1.5 },
+    { cooldownTurns: -1 }, { cooldownTurns: "2" }, { timeoutMs: -1 }, { timeoutMs: 2 ** 31 },
     { mode: "v3" }, { mode: "" }, { mode: 2 }]) {
     assert.throws(() => resolveConfig({ memoryWhisperer: value }), /memoryWhisperer/);
   }
@@ -1467,4 +1465,28 @@ test("derived: a multiplexed session (agent:main:main) without a verified sender
   assert.equal(await h.before(prompt, { ...context, sessionKey: "agent:main:main", runId: "mux-1" }), undefined);
   assert.equal(await h.before(prompt, { ...context, sessionKey: "agent:main:main", runId: "mux-2", senderId: "  " } as Context), undefined);
   assert.equal(opened, 0, "no audience → the derived store is never opened");
+});
+
+test("raw hints, derived observations and crystals share ONE maxInjectedChars budget instead of one each", async t => {
+  t.mock.method(globalThis, "fetch", async () => response(0.95));
+  const fx = derivedFixture(t);
+  const long = (label: string) => `${label} launch note: ${"QA evidence detail ".repeat(60)}`.slice(0, 1150);
+  const raw = ["alpha", "beta", "gamma"].map(label => hit(long(label), { path: `qmd://memory/${label}.md` }));
+  const prompt = { prompt: "When did the launch move?", messages: [] };
+  const answer = `The launch moved to Friday because QA slipped. ${"Supporting rationale. ".repeat(70)}`.trim();
+  fx.store.saveDerivedObservation({ ...LAUNCH_OBS, answer });
+
+  // Alone, the derived entry fits its own budget.
+  const alone = harness([], { whisperer: { derivedObservations: fx.derivedObservations } });
+  t.after(() => alone.stop());
+  assert.deepEqual(derivedEntries(await alone.before(prompt, turnCtx(1))).map(entry => entry.answer), [answer]);
+
+  const both = harness(raw, { whisperer: { derivedObservations: fx.derivedObservations } });
+  t.after(() => both.stop());
+  const result = await both.before(prompt, turnCtx(2));
+  const entries = derivedEntries(result);
+  assert.equal(entries.filter(entry => "body" in entry).length, 3, "raw hints keep their slots");
+  assert.equal(entries.some(entry => entry.answer === answer), false, "derived cannot claim a second full budget");
+  const payload = result!.appendContext.match(/^<memory>\n([^]*)\n<\/memory>$/u)![1]!;
+  assert.ok(payload.length <= DEFAULTS.memoryWhisperer.maxInjectedChars, `payload ${payload.length} chars`);
 });

@@ -93,7 +93,9 @@ Operational defaults are bundled in `defaults.json`. To override them, set
 `UNBLOCK_MEMORY_DEFAULTS_FILE` to an absolute path to a JSON file before starting
 the Gateway (or running a standalone command). Supply only the keys you want
 to change; unknown keys and invalid values fail startup. Explicit plugin config
-takes precedence for settings exposed there.
+takes precedence for settings exposed there. Hot-path SQLite readers (per-turn
+hooks) wait `sqlite.hotPathBusyTimeoutMs` (default `250`) for a lock before failing
+open.
 
 Decision pack limits use `*StateBytes` or `*PayloadBytes`. The five previous
 `*Chars` keys still work in override files. If both names are supplied, their
@@ -369,8 +371,10 @@ expectation counts, derived-observation hits, pending skill proposals by kind,
 flagged sentiment-drift count, quarantined work items). It carries no text, names,
 paths or ids beyond the operator-assigned `--node` alias (default `local`) and
 `--agent-alias` (default `default`); the local `--agent` id only selects the store and
-is never exported, so a client-named agent never becomes a Prometheus label. Aliases
-are at most 64 characters. `openclaw memory-steward fleet-brief --agent main [--node <alias>] [--agent-alias <alias>] [--due-soon-hours <n>] [--limit <n>] [--format json|markdown] [--push <url> ...]`
+is never exported, so a client-named agent never becomes a Prometheus label.
+Set `fleetOrganism.maxAliasLength` in the operational defaults override to change
+the producer's 64-character limit (`0` = unlimited). Match the hub's ingest limit.
+`openclaw memory-steward fleet-brief --agent main [--node <alias>] [--agent-alias <alias>] [--due-soon-hours <n>] [--limit <n>] [--format json|markdown] [--push <url> ...]`
 prints the **operator-only** Morning Brief: open blockers, overdue and due-soon
 expectations, sentiment drift, pending skill proposals (highest replay recall gain
 first) and quarantined work. It does contain private text, so never route it to a
@@ -425,8 +429,10 @@ contract; these tables explain their effects.
 | `corpora[].kind` | Required for explicit entries | `files`, `sessions`, or `skills` |
 | `corpora[].paths` | Required for files/skills | Nonempty exact-file/directory/glob list; workspace-relative, absolute or `~/`; directory means recursive Markdown; does not grant host write trust |
 | `corpora[sessions].chatTypes` | `['channel','group']` | Nonempty subset of channel/group/direct; DMs require `direct` |
-| `corpora[sessions].maxExpandedTokens` | `500` | 1–10,000; internal host vector retrieval expands a full turn/message when it fits. Public search and Whisperer share the 1,200-character complete-passage renderer. |
-| `corpora[sessions].syncIntervalMinutes` | `5` | 0–1,440; zero manual-only; first scheduled sync after one interval; requires running Gateway |
+| `corpora[sessions].maxExpandedTokens` | `500` | Token budget for full turn/message expansion in host vector retrieval; `0` = unlimited. Public search and Whisperer still use complete-passage rendering. |
+| `corpora[sessions].syncIntervalMinutes` | `5` | `0` = manual-only. First sync is after one interval; maximum 35,791 minutes (Node timer range). |
+| `retrieval.defaultResults` / `retrieval.maxResults` | `5` / `0` | Default and operator ceiling for `memory_search` results; `0` ceiling means no cap. |
+| `retrieval.candidatesPerLane` | `10` | Per-lane candidate budget (`0` = unlimited). |
 | `keepEmbeddingModelWarm` | `true` | Retain embedding model/context after first use; false allows five-minute idle disposal |
 | `analysis.executable` | Unset | Optional absolute local worker path; enables ability to recluster, not automatic scheduling |
 
@@ -439,22 +445,27 @@ contract; these tables explain their effects.
 | `decisionModel.model` | `liquid/d1.2-ultra` | Requested model alias; dated `liquid/d1.2-ultra-*` snapshots are rejected on the default route |
 | `decisionModel.apiKey` | Unset | Explicit inline key; mutually exclusive with key file; prefer file |
 | `decisionModel.apiKeyFile` | Unset | Absolute plaintext-key or dotenv file; reread at credential resolution. If missing, no fallback |
-| `decisionModel.timeoutMs` | `4000` | 1–10,000 per request for Memory Whisperer, quality/claim/cluster review and response audit; Skill Whisperer uses its own 3-second budget, primer and dossier save use `peoplePrimer.timeoutMs`, and Safety Whisperer uses `safetyWhisperer.timeoutMs` |
+| `decisionModel.timeoutMs` | `4000` | 1–60,000 ms per request (Decisions SDK limit); features with a shorter deadline stop earlier. |
 | `skillWhisperer.enabled` | `true` with a `skills` corpus, else `false` | Needs appropriate host hook access; fixed 3-second total deadline; `false` opts out. An explicit `true` without a skills corpus logs a warning and stays inactive |
 | `skillWhisperer.historyMessages` | `5` | Nonnegative integer; prior visible messages used for routing |
 | `skillWhisperer.minScore` | `0.5` | 0–1, **local vector fallback only**, ignored for decision model shortlist admission |
 | `skillWhisperer.cooldownTurns` | `10` | Legacy nonnegative integer, accepted for compatibility; no longer used |
 | `skillWhisperer.recipeHash` | `"default"` | Non-empty label (trimmed) stamped on every skill routing exposure for A/B experiments; reported per arm by `memory-steward outcomes` (`byRecipe`, `--recipe`) |
+| `skillWhisperer.maxCandidates` / `maxDirectCatalogSkills` / `maxMatchesPerTurn` / `maxInjectedChars` | `10` / `500` / `5` / `4000` | Candidate, live catalog, match and payload budgets; `0` = unlimited. |
+| `skillWhisperer.timeoutMs` | `3000` | Turn deadline; `0` = host prompt-hook deadline. |
 | `memoryWhisperer.enabled` | `false` | Requires explicit approved non-skill corpora, decision model key and host hooks |
 | `memoryWhisperer.corpora` | `[]` | Explicit known corpus names; required nonempty when enabled; no `all` or skills. `"extracted"` is accepted only when `extraction.enabled` and `extraction.publish` are both true; it then whispers published extracted facts, plus derived observations and crystals grounded in `extracted`. `"fleet"` is accepted only when `fleetCommons.enabled` is true; it then whispers cached Fleet Commons entries |
-| `memoryWhisperer.mode` | `"v2"` | `"v2"`: decision-model recall gate + corpus router and grounded topic extraction (up to three topics), run in parallel within `min(2 s, timeoutMs / 2)`; never calls a query-model API. `"legacy"`: opt-in rollback to one query pair per turn from `api` (or deterministic local queries). See [Memory Whisperer](retrieval.md#memory-whisperer) |
+| `memoryWhisperer.mode` | `"v2"` | `"v2"`: recall gate, corpus routing and grounded topic extraction in parallel. `"legacy"`: one query pair from `api` or deterministic local queries. |
 | `memoryWhisperer.api.endpoint` | Empty | **Legacy mode only.** Optional query-model API URL; unset or empty uses deterministic local queries. Still accepted in v2 so existing configs load, but ignored there (one `query_api_ignored` startup log note). |
 | `memoryWhisperer.api.apiKeyFile` | unset | **Legacy mode only.** Absolute path to a file containing the API bearer token. Missing credentials, timeouts, or API failures fall back to deterministic local queries before decision model judging. |
 | `memoryWhisperer.mlx` | unset | Deprecated: old absolute `{pythonPath, modelPath}` values are accepted but ignored for upgrade compatibility. Remove after configuring `api`. |
 | `memoryWhisperer.minUsefulness` | `0.5` | 0–1, minimum Noul yes-probability per candidate; explicit overrides are preserved |
-| `memoryWhisperer.maxHints` | `3` | 1–3 |
-| `memoryWhisperer.cooldownTurns` | `10` | 0–1,000; recently injected evidence |
-| `memoryWhisperer.timeoutMs` | `5000` | 1–10,000 total whisper deadline, not just the provider timeout. v2 planning (gate + extraction) uses at most half of it |
+| `memoryWhisperer.maxHints` | `3` | `0` = unlimited within candidate and payload budgets. |
+| `memoryWhisperer.cooldownTurns` | `10` | Turns before recently injected evidence can appear again. |
+| `memoryWhisperer.timeoutMs` | `5000` | Total whisper deadline in ms; `0` = host prompt-hook deadline. |
+| `memoryWhisperer.maxJudgeCandidates` / `maxFinalists` / `maxInjectedChars` | `6` / `4` / `5000` | Judge, finalist and payload budgets; `0` = unlimited. |
+| `memoryWhisperer.maxTopics` / `planningTurnShare` | `3` / `0.5` | Grounded v2 query topics and fraction of the turn budget for planning; `0` removes the corresponding limit. |
+| `memoryWhisperer.planningTimeoutMs` / `gateTimeoutMs` / `extractTimeoutMs` | `2000` / `1500` / `1500` | V2 planning and per-stage deadlines; `0` inherits enclosing deadlines. |
 | `memoryWhisperer.complementaryHints` | `false` | Optional extra redundancy judgment; does not expand retrieval or enable the feature |
 | `memoryWhisperer.derivedObservations` | `true` | Within an enabled Memory Whisperer, also whisper fresh, citation-verified `deep_thought` syntheses (`verified_synthesis` entries, listed first in the same `<memory>` block) whose question matches the turn. Matching is local (no model call), limited to the turn's `deep_thought` audience and approved corpora, and a synthesis is retired as soon as any QMD collection it searched changes. A multiplexed (non group/channel) session without a verified sender has no audience, so `deep_thought` neither reads nor writes its cache there |
 | `memoryWhisperer.derivedMaxHints` | `2` | `>= 0` verified syntheses whispered per turn (`0` = unlimited) |
@@ -480,15 +491,15 @@ contract; these tables explain their effects.
 | `expectationsWhisperer.maxPayloadChars` | `0` | `>= 0` characters for the whole block; entries are skipped, never sliced (`0` = unlimited) |
 | `expectationsWhisperer.includeWorkspaceBlockers` | `true` | Surface every open workspace-audience blocker on each eligible turn, not only on turns whose channel matches it. Never widens a channel or group blocker beyond its own conversation |
 | `safetyWhisperer.enabled` | `false` | Requires at least one scenario, decision-model credentials and host hooks; see [Safety Whisperer](#safety-whisperer) |
-| `safetyWhisperer.historyMessages` | `6` | 0–20 earlier visible messages, whole messages only, for resolving follow-ups |
-| `safetyWhisperer.timeoutMs` | `3000` | 1–10,000 total deadline (credential and request); the host hook timeout must exceed the slowest enabled whisperer |
-| `safetyWhisperer.excludedChannels` | `[]` | Up to 500 `{ provider, accountId, channelId, name? }`, matched case-insensitively; skips every scenario there |
-| `safetyWhisperer.scenarios` | `[]` | Up to 20; unique `id` of letters, digits, `.`, `_` or `-` |
-| `safetyWhisperer.scenarios[].instructions` | Required | Up to 2,000 characters: what the scenario covers, with exclusions; sent to the configured decision endpoint |
-| `safetyWhisperer.scenarios[].flaggedPrompt` | Required | Up to 2,000 characters, appended for matching unapproved requests; never sent to the decision endpoint |
+| `safetyWhisperer.historyMessages` | `6` | Earlier whole visible messages for resolving follow-ups |
+| `safetyWhisperer.timeoutMs` | `3000` | Total deadline in ms; `0` = host prompt-hook deadline. |
+| `safetyWhisperer.excludedChannels` | `[]` | `{ provider, accountId, channelId, name? }`, matched case-insensitively; skips every scenario there |
+| `safetyWhisperer.scenarios` | `[]` | Unique `id` of letters, digits, `.`, `_` or `-` |
+| `safetyWhisperer.scenarios[].instructions` | Required | What the scenario covers; sent to the configured decision endpoint |
+| `safetyWhisperer.scenarios[].flaggedPrompt` | Required | Appended for matching unapproved requests; never sent to the decision endpoint |
 | `safetyWhisperer.scenarios[].minProbability` | `0.4` | 0–1 minimum yes-probability that the current request is covered |
-| `safetyWhisperer.scenarios[].approvedRequestors` | `[]` | Up to 500 `{ provider, accountId, senderId, name? }`; `senderId` must match exactly; skip this scenario for them |
-| `safetyWhisperer.scenarios[].excludedChannels` | `[]` | Up to 500 channels where only this scenario is skipped |
+| `safetyWhisperer.scenarios[].approvedRequestors` | `[]` | `{ provider, accountId, senderId, name? }`; `senderId` must match exactly; skip this scenario for them |
+| `safetyWhisperer.scenarios[].excludedChannels` | `[]` | Channels where only this scenario is skipped |
 | `safetyWhisperer.scenarios[].agentIds` | Unset (every agent) | Non-empty list limits the scenario to these agents when one config serves several; normalized like OpenClaw agent IDs (lowercase) |
 | `safetyWhisperer.scenarios[].enabled` | `true` | Disabled scenarios are never sent to the decision endpoint |
 
@@ -498,19 +509,23 @@ contract; these tables explain their effects.
 | --- | --- | --- |
 | `people.enabled` | `false` | Store, Slack identity observation, people tools; independent of injection |
 | `people.whisperer.enabled` | `false` | Exact-identity prompt injection; requires people enabled |
-| `people.whisperer.maxChars` | `1200` | 1–4,000; combined identity/preferences context limit even when injection is off; the identity blurb retains its independent 70-word ceiling |
-| `people.todos.maxOpen` | `1000` | 1–10,000; bounded open data-quality todos with overflow accounting |
+| `people.whisperer.maxChars` | `1200` | Positive character budget for injected context and primer drafts. Blurbs still have a 70-word ceiling. |
+| `people.todos.maxOpen` | `1000` | Positive open data-quality todo limit with overflow accounting |
+| `people.slackDirectory.maxEntriesPerRun` | `200` | `0` follows all remaining Slack directory pages. Pass a returned `nextCursor` as `cursor` with the same account to resume. |
 | `people.learning.enabled` | Follows People Whisperer | Private nightly learning and complete weekly validation; [configuration, migration and rollout](people-learning.md) |
 | `people.learning.nightlySchedule` | `10 3 * * *` | Previous completed local day, all conversation types |
 | `people.learning.weeklySchedule` | `0 4 * * 0` | Every assertion for people active in the completed local week, plus legacy bootstrap |
 | `people.learning.agents.<id>` | Inherit | Per-agent opt-outs, schedules and timezone |
 | `peoplePrimer.enabled` | `false` | Requires people enabled + explicit approved corpora; controls evidence primer and automatic save review |
 | `peoplePrimer.corpora` | `[]` | Explicit configured non-skill evidence approvals; sessions means all indexed sessions |
-| `peoplePrimer.hitsPerQuestion` | `30` | 1–40 vector results for each of five identity/interaction questions, before provider grading |
+| `peoplePrimer.hitsPerQuestion` | `30` | Positive vector result budget per question, before provider grading |
 | `peoplePrimer.minScore` | `0.35` | 0–1 vector admission threshold |
 | `peoplePrimer.minUsefulness` | `0.8` | 0.5–1; all background eligibility dimensions must pass |
-| `peoplePrimer.maxEvidencePerQuestion` | `3` | 1–10 selected evidence references per question, **not** a cap on grading work |
+| `peoplePrimer.maxEvidencePerQuestion` | `3` | Positive budget for selected evidence references per question |
 | `peoplePrimer.timeoutMs` | `30000` | 1–60,000 per provider request, also used for draft/save review; tool's overall limit is 120 seconds |
+
+Pass the `revision` from `memory_people_inspect` as `expectedRevision` to
+`replace_dossier` to reject stale edits. A null revision means no prior change.
 
 ## Audits and advisory reviews
 
@@ -523,13 +538,15 @@ contract; these tables explain their effects.
 | `evidenceReview.corpora` | `[]` | Explicit non-skill approval; nonempty when enabled |
 | `responseAudit.enabled` | `false` | Operator-only response evaluation; requires approved senders and decision model |
 | `responseAudit.sentimentEnabled` | `true` | Within opted-in audit; false removes emotion questions without disabling quality judgments |
-| `responseAudit.senderIds` | `[]` | Up to 50 approved Slack sender IDs; nonempty when enabled; trusted human/owner metadata also required, explicit bots excluded |
+| `responseAudit.senderIds` | `[]` | Approved Slack sender IDs; nonempty when enabled; trusted human/owner metadata still required |
 | `responseAudit.chatTypes` | `['direct']` | Nonempty approved subset of direct/group/channel |
-| `responseAudit.historyMessages` | `6` | 0–20 preceding visible messages |
-| `responseAudit.lookbackDays` | `30` | 1–90 days |
-| `responseAudit.maxEpisodes` | `20` | 1–100 per run; a run need not clear the backlog |
-| `responseAudit.intervalMinutes` | `60` | 0–1,440; zero manual-only; persisted per-agent due time, bounded catch-up |
+| `responseAudit.historyMessages` | `6` | Preceding visible messages |
+| `responseAudit.lookbackDays` | `30` | `0` = all available transcript history |
+| `responseAudit.maxEpisodes` / `maxSessionsPerPass` | `20` / `100` | Episode judgments and sessions visited per pass; `0` removes the corresponding limit. |
+| `responseAudit.intervalMinutes` | `60` | `0` = manual-only; persisted per-agent due time |
 | `responseAudit.memoryCorpora` | `[]` | Optional file-only corpus approvals for current-index memory-gap investigation; separate from response transcript approval |
+| `extraction.intervalMinutes` / `historyMessages` / `maxBatches` | `60` / `6` / `5` | Schedule cadence, prior messages and batches per run. `0` batches = unlimited within the run deadline. |
+| `recallLedger.retentionDays` | `90` | `0` = never auto-prune |
 
 
 ## Host controls
@@ -661,12 +678,12 @@ retains the final say; this does not prevent wakes or guarantee silence.
 - Default off. Once enabled, omitted providers are enabled. Each channel entry's
   `enabled` also defaults true. Keys are canonical lowercase OpenClaw provider
   IDs (`imessage`, not the `imsg` CLI name), not individual room IDs.
-- The session key must confirm a group/channel. DMs (including threaded DMs),
-  unknown or shared-main routes, and internal/inter-session input are skipped.
+- The session key must match `myTurn.chatTypes` (default `["group", "channel"]`).
+  Opt in to DMs with `"direct"`. Unknown and internal/inter-session input are skipped.
   On an opted-in non-user surface, the host must explicitly attest to external
   user input. Without a run ID, My Turn skips rather than duplicate a decision
   on prompt rebuilds.
-- `historyMessages` is 1–50, default 10, **including the trigger**. Only
+- `historyMessages` is positive, default 10, **including the trigger**. Only
   host-confirmed human messages are sent, oldest first, with available sender labels.
   Assistant/agent/bot replies, internal/inter-session input, runtime carriers,
   context-excluded entries, tools, system messages, images and thinking are excluded.
@@ -883,8 +900,8 @@ change memories, retrieval, prompts, or dossiers.
 }
 ```
 
-Defaults: disabled; daily cadence; at most 100 attempted reviews per run; estimated
-30,000-token context budget, leaving room for questions under a 32k
+Defaults: disabled; daily cadence; at most 100 attempted reviews per run (`0` = unlimited); estimated
+30,000-token context budget (raise it for larger decision-model windows), leaving room for questions under a 32k
 state-plus-longest-question limit. `intervalMinutes: 0` makes inference manual-only;
 local baselines still refresh daily and on Gateway startup when Inside Out is enabled.
 `baselineMinInteractions` defaults to 20 (1–10,000) for each comparison population.
@@ -1385,6 +1402,10 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 | `steward.endpoint` | `https://codex.unblocklabs.ai/v1/responses` | HTTPS (or loopback HTTP) Responses endpoint without credentials, query or fragment |
 | `steward.apiKey` / `steward.apiKeyFile` | Unset | Explicit Steward credential (`apiKeyFile` must be an absolute path). When unset, the `decisionModel` credential is reused **only** when both endpoints share an origin |
 | `steward.maxActiveBackground` | `1` | `>= 1` concurrent background Steward passes per Gateway process |
+| `steward.shutdownGraceMs` | `5000` | Background drain grace in ms; `0` skips the wait. |
+| `steward.work.maxStrikes` | `3` | Deterministic failures before quarantine; `0` disables auto-quarantine. |
+| `steward.provider.maxTransientRetries` / `retryBaseMs` | `2` / `100` | HTTP retry count and base backoff. Zero retries disables retries; zero backoff still honors Retry-After. |
+| `steward.provider.maxSchemaRetries` / `maxResponseBytes` | `1` / `16777216` | Structured-completion retries and HTTP response size limit. `0` disables schema retries or removes the byte limit, respectively. |
 | `steward.deepThought.enabled` | `true` | Registers `deep_thought` |
 | `steward.deepThought.maxTurns` | `0` | `>= 0` model turns (`0` = unlimited); when `> 0`, a call's `maxHops` can only narrow it |
 | `steward.deepThought.maxToolCalls` | `0` | `>= 0` tool calls per investigation (`0` = unlimited) |

@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { Type, type Static } from "typebox";
 import { abortable } from "./abortable.js";
@@ -9,10 +8,11 @@ import {
   insertFreshObservationInTransaction, normalizeDeepThoughtQuestion,
 } from "./deep-thought-store.js";
 import { DEFAULTS } from "./defaults.js";
-import { redactSecrets, WORKSPACE_AUDIENCE } from "./expectations-store.js";
+import { redactSecrets, redactStructured, WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { MEMORY_CRYSTALS_COMPONENT, MEMORY_CRYSTALS_SCHEMA_VERSION, recordCoreMemory } from "./memory-crystals.js";
 import { immediateTransaction, tableExists } from "./memory-database.js";
+import { appendDailyLogFile } from "./steward-captains-log.js";
 import { claimMissStatus, createStewardFence, mergeCompletionUsage, releaseFencedClaim } from "./steward-pass.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import type { WorkClaim, WorkStore } from "./work-store.js";
@@ -631,12 +631,16 @@ type OvernightPhaseContext = {
   signal: AbortSignal; now: () => number; result: OvernightThinkingPassResult;
   /** Human recall rows of the mined chat types. */
   recall: readonly RecallRow[];
+  /** `recallChatTypes` (lowercased): the only chat types whose recall query text may reach a model. */
+  recallChatTypes: ReadonlySet<string>;
   workspaceVisible: (audienceKey: string, corpora: readonly string[]) => boolean;
   currentGenerations: (corpora: readonly string[]) => Promise<Record<string, number> | undefined>;
   provenFresh: (prior: PriorObservation | undefined, corpora: readonly string[]) => Promise<boolean>;
   complete: <T>(schema: typeof VOLTAIRE_DIFF_SCHEMA | typeof POSTMORTEM_SCHEMA, purpose: string, systemPrompt: string,
     payload: unknown) => Promise<T | undefined>;
   investigate: (candidate: Candidate, label: string) => Promise<OvernightInvestigateResult | undefined>;
+  /** Drops the pending replacement observation `investigate` queued for this result (e.g. its comparison failed). */
+  discardSave: (fresh: OvernightInvestigateResult) => void;
   investigated: ReadonlySet<string>;
 };
 
@@ -644,7 +648,8 @@ type OvernightPhaseContext = {
 async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
   minRecurrence: number; maxVoltaire: number; minConfidence: OvernightConfidence;
 }): Promise<PendingShift[]> {
-  const { options, db, agentId, signal, now, result, recall, workspaceVisible, currentGenerations, provenFresh, complete, investigate } = ctx;
+  const { options, db, agentId, signal, now, result, recall, workspaceVisible, currentGenerations, provenFresh, complete, investigate,
+    discardSave } = ctx;
   const { minRecurrence, maxVoltaire, minConfidence } = limits;
   const shifts: PendingShift[] = [];
   const candidates = new Map<string, Candidate>();
@@ -720,7 +725,8 @@ async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
       newCitations: fresh.citations.map(citation => ({ source: citationSource(citation), quote: citation.quote })),
       newOpenQuestions: (fresh.openQuestions ?? []).map(redactSecrets),
     });
-    if (!diff) continue;
+    // A failed comparison must not replace the prior conclusion, or the drift it would have caught is lost for good.
+    if (!diff) { discardSave(fresh); continue; }
     result.voltaire.compared++;
     const confidence = confidenceOf(diff.confidence);
     if (diff.shifted !== true || !confidence) continue;
@@ -742,7 +748,7 @@ async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
 
 /** Phase B: diagnose every undiagnosed `hurt` outcome once. */
 async function postmortemPhase(ctx: OvernightPhaseContext, maxPostmortems: number): Promise<ShortfallPostmortem[]> {
-  const { db, agentId, sinceMs, signal, now, result, complete } = ctx;
+  const { db, agentId, sinceMs, signal, now, result, complete, recallChatTypes } = ctx;
   const postmortems: ShortfallPostmortem[] = [];
   const outcomes = db.prepare(`SELECT o.* FROM memory_outcomes o WHERE o.agent_id=? AND o.verdict='hurt' AND o.measured_at>=?
     AND NOT EXISTS (SELECT 1 FROM shortfall_postmortems p WHERE p.outcome_id=o.id)
@@ -753,9 +759,11 @@ async function postmortemPhase(ctx: OvernightPhaseContext, maxPostmortems: numbe
   for (const outcome of outcomes) {
     signal.throwIfAborted();
     let signals: unknown = {};
-    try { signals = JSON.parse(redactSecrets(String(outcome.signals_json))); } catch { signals = {}; }
+    try { signals = redactStructured(JSON.parse(String(outcome.signals_json))); } catch { signals = {}; }
     const evidence = String(outcome.evidence_turn_id);
-    const recalled = evidence.startsWith("query:") ? queryText?.get(evidence.slice(6), agentId) : undefined;
+    const row = evidence.startsWith("query:") ? queryText?.get(evidence.slice(6), agentId) : undefined;
+    // Query text from a chat type outside `recallChatTypes` (e.g. DMs unless opted in) never reaches the model.
+    const recalled = row && recallChatTypes.has(String(row.chat_type ?? "").toLowerCase()) ? row : undefined;
     const data = await complete<ShortfallDiagnosis>(POSTMORTEM_SCHEMA, "overnight_postmortem", POSTMORTEM_PROMPT, {
       subjectKind: String(outcome.subject_kind), subjectId: redactSecrets(String(outcome.subject_id)),
       outcomeConfidence: Number(outcome.confidence), recipeHash: String(outcome.recipe_hash ?? "default"),
@@ -993,8 +1001,12 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
       return cleaned;
     };
 
+    const discardSave = (fresh: OvernightInvestigateResult) => {
+      const index = pendingSaves.findIndex(save => save.result === fresh);
+      if (index >= 0) pendingSaves.splice(index, 1);
+    };
     const phase: OvernightPhaseContext = { options, db, agentId, startedAt, sinceMs, timezone, signal, now, result, recall,
-      workspaceVisible, currentGenerations, provenFresh, complete, investigate, investigated };
+      recallChatTypes: chatTypes, workspaceVisible, currentGenerations, provenFresh, complete, investigate, discardSave, investigated };
     const pendingShifts = voltaireOn && options.investigate
       ? await voltaireDriftPhase(phase, { minRecurrence, maxVoltaire, minConfidence }) : [];
     const pendingPostmortems = postmortemsOn && tableExists(db, "memory_outcomes") ? await postmortemPhase(phase, maxPostmortems) : [];
@@ -1037,10 +1049,7 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
       const dateKey = overnightLocalParts(shift.detectedAtMs, timezone).dateKey;
       const markdown = formatVoltaireDailyLogNote(shift, priorDateIso);
       try {
-        if (options.dailyLogDir) {
-          mkdirSync(options.dailyLogDir, { recursive: true });
-          appendFileSync(join(options.dailyLogDir, `${dateKey}.md`), `\n${markdown}`, { encoding: "utf8" });
-        }
+        if (options.dailyLogDir) appendDailyLogFile(options.dailyLogDir, dateKey, `\n${markdown}`);
         await options.appendDailyLogNote?.({ agentId, dateKey, markdown, shift, priorDateIso });
         result.voltaire.dailyLogNotes++;
       } catch { result.errors.push("voltaire:daily_log_failed"); }

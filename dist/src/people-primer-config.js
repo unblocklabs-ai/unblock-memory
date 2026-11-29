@@ -4,10 +4,10 @@ import { DEFAULTS } from "./defaults.js";
 export const peoplePrimerSchema = Type.Object({
     enabled: Type.Boolean({ default: false }),
     corpora: Type.Array(Type.String({ minLength: 1 }), { default: [] }),
-    hitsPerQuestion: Type.Integer({ minimum: 1, maximum: 40, default: 30 }),
+    hitsPerQuestion: Type.Integer({ minimum: 1, default: 30 }),
     minScore: Type.Number({ minimum: 0, maximum: 1, default: 0.35 }),
     minUsefulness: Type.Number({ minimum: 0.5, maximum: 1, default: 0.8 }),
-    maxEvidencePerQuestion: Type.Integer({ minimum: 1, maximum: 10, default: 3 }),
+    maxEvidencePerQuestion: Type.Integer({ minimum: 1, default: 3 }),
     timeoutMs: Type.Optional(Type.Integer({ minimum: 1, maximum: 60000 })),
 }, { additionalProperties: false });
 export function resolvePeoplePrimer(value, corpora, peopleEnabled) {

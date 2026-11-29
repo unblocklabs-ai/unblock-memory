@@ -87,11 +87,11 @@
   "uiHints": {
     "myTurn.enabled": {
       "label": "My Turn",
-      "help": "Opt in to sending recent group/channel conversation text and agent identity to the configured decision model (default: https://codex.unblocklabs.ai/v1/decisions -> OpenRouter Liquid d1.2-ultra). Appends an advisory NO_REPLY hint only when the model clearly favors silence. DMs and internal wakes are excluded. Failures never prevent a turn. Requires hook conversation access and prompt injection. Disabled by default."
+      "help": "Opt in to sending recent conversation text from approved chat types and agent identity to the configured decision model (default: https://codex.unblocklabs.ai/v1/decisions -> OpenRouter Liquid d1.2-ultra). Appends an advisory NO_REPLY hint only when the model clearly favors silence. DMs require explicit opt-in; internal wakes are excluded. Failures never prevent a turn. Requires hook conversation access and prompt injection. Disabled by default."
     },
     "myTurn.historyMessages": {
       "label": "My Turn Message Window",
-      "help": "Recent host-confirmed human messages including the trigger (1-50, default 10). Agent/bot/internal messages and unverified bundled history are excluded. If the trigger cannot be verified human, My Turn skips without affecting the agent turn."
+      "help": "Recent host-confirmed human messages including the trigger (default 10). Agent/bot/internal messages and unverified bundled history are excluded. If the trigger cannot be verified human, My Turn skips without affecting the agent turn."
     },
     "myTurn.channels": {
       "label": "My Turn Channel Overrides",
@@ -277,13 +277,11 @@
           },
           "maxInteractions": {
             "type": "integer",
-            "minimum": 1,
-            "maximum": 10000
+            "minimum": 0
           },
           "maxContextTokens": {
             "type": "integer",
-            "minimum": 256,
-            "maximum": 30000
+            "minimum": 256
           },
           "baselineMinInteractions": {
             "type": "integer",
@@ -306,8 +304,7 @@
           },
           "intervalMinutes": {
             "type": "integer",
-            "minimum": 0,
-            "maximum": 1440
+            "minimum": 0
           },
           "chatTypes": {
             "type": "array",
@@ -322,13 +319,12 @@
           },
           "historyMessages": {
             "type": "integer",
-            "minimum": 0,
-            "maximum": 20
+            "minimum": 0
           },
           "maxBatches": {
             "type": "integer",
-            "minimum": 1,
-            "maximum": 50
+            "minimum": 0,
+            "description": "Maximum batches per run. 0 means unlimited within the run deadline."
           },
           "minSupport": {
             "type": "number",
@@ -456,7 +452,6 @@
           },
           "senderIds": {
             "type": "array",
-            "maxItems": 50,
             "items": {
               "type": "string",
               "pattern": "\\S"
@@ -466,7 +461,6 @@
           "chatTypes": {
             "type": "array",
             "minItems": 1,
-            "maxItems": 50,
             "items": {
               "type": "string",
               "enum": [
@@ -481,27 +475,29 @@
           },
           "historyMessages": {
             "type": "integer",
-            "minimum": 0,
-            "maximum": 20
+            "minimum": 0
           },
           "lookbackDays": {
             "type": "integer",
-            "minimum": 1,
-            "maximum": 90
+            "minimum": 0,
+            "description": "Days of transcript history; 0 includes all available history."
           },
           "maxEpisodes": {
             "type": "integer",
-            "minimum": 1,
-            "maximum": 100
+            "minimum": 0,
+            "description": "Maximum episodes judged per pass; 0 is unlimited."
           },
           "intervalMinutes": {
             "type": "integer",
+            "minimum": 0
+          },
+          "maxSessionsPerPass": {
+            "type": "integer",
             "minimum": 0,
-            "maximum": 1440
+            "description": "Maximum sessions visited per pass; 0 is unlimited."
           },
           "memoryCorpora": {
             "type": "array",
-            "maxItems": 50,
             "items": {
               "type": "string",
               "pattern": "\\S"
@@ -556,7 +552,6 @@
           "hitsPerQuestion": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 40,
             "default": 30
           },
           "minScore": {
@@ -574,7 +569,6 @@
           "maxEvidencePerQuestion": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 10,
             "default": 3
           },
           "timeoutMs": {
@@ -662,7 +656,7 @@
                 "syncIntervalMinutes": {
                   "type": "integer",
                   "minimum": 0,
-                  "maximum": 1440,
+                  "maximum": 35791,
                   "default": 5,
                   "description": "Check for session changes every N minutes while the Gateway runs; unchanged sessions skip indexing. 0 disables automatic sync. First check is after one interval."
                 },
@@ -683,9 +677,9 @@
                 },
                 "maxExpandedTokens": {
                   "type": "integer",
-                  "minimum": 1,
-                  "maximum": 10000,
-                  "default": 500
+                  "minimum": 0,
+                  "default": 500,
+                  "description": "Expanded session context token budget; 0 is unlimited."
                 }
               }
             },
@@ -729,6 +723,27 @@
           }
         ]
       },
+      "retrieval": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "defaultResults": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Result count when memory_search does not specify one."
+          },
+          "maxResults": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Operator ceiling for memory_search results; 0 imposes no ceiling."
+          },
+          "candidatesPerLane": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Candidate budget per retrieval lane; 0 uses all available candidates."
+          }
+        }
+      },
       "analysis": {
         "type": "object",
         "additionalProperties": false,
@@ -757,8 +772,7 @@
               },
               "maxChars": {
                 "type": "integer",
-                "minimum": 1,
-                "maximum": 4000
+                "minimum": 1
               }
             },
             "default": {
@@ -771,8 +785,18 @@
             "properties": {
               "maxOpen": {
                 "type": "integer",
-                "minimum": 1,
-                "maximum": 10000
+                "minimum": 1
+              }
+            }
+          },
+          "slackDirectory": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "maxEntriesPerRun": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Maximum entries per sync run; 0 follows all remaining pages."
               }
             }
           },
@@ -888,7 +912,7 @@
           "timeoutMs": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 10000
+            "maximum": 60000
           }
         }
       },
@@ -965,18 +989,62 @@
           },
           "maxHints": {
             "type": "integer",
-            "minimum": 1,
-            "maximum": 3
+            "minimum": 0,
+            "description": "Maximum recalled hints; 0 is unlimited within the candidate and context budgets."
           },
           "cooldownTurns": {
             "type": "integer",
-            "minimum": 0,
-            "maximum": 1000
+            "minimum": 0
           },
           "timeoutMs": {
             "type": "integer",
-            "minimum": 1,
-            "maximum": 10000
+            "minimum": 0,
+            "maximum": 2147483647,
+            "description": "Turn deadline in milliseconds; 0 inherits the host prompt-hook deadline."
+          },
+          "maxJudgeCandidates": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Maximum candidates judged per turn; 0 is unlimited."
+          },
+          "maxFinalists": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Maximum usefulness-ranked finalists; 0 is unlimited."
+          },
+          "maxInjectedChars": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Hint payload character budget; 0 is unlimited."
+          },
+          "maxTopics": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Maximum grounded query topics in v2; 0 is unlimited."
+          },
+          "planningTurnShare": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Share of the turn deadline available for v2 query planning; 0 disables the share clamp."
+          },
+          "planningTimeoutMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647,
+            "description": "Shared v2 planning deadline in milliseconds; 0 removes this separate deadline."
+          },
+          "gateTimeoutMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647,
+            "description": "V2 recall gate deadline in milliseconds; 0 inherits the decision and planning deadlines."
+          },
+          "extractTimeoutMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647,
+            "description": "V2 topic extraction deadline in milliseconds; 0 inherits the decision and planning deadlines."
           },
           "recipeHash": {
             "type": "string",
@@ -1109,8 +1177,18 @@
           },
           "historyMessages": {
             "type": "integer",
-            "minimum": 1,
-            "maximum": 50
+            "minimum": 1
+          },
+          "chatTypes": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "group",
+                "channel",
+                "direct"
+              ]
+            },
+            "description": "Approved chat types; group and channel by default. Add direct explicitly to enable DMs."
           },
           "channels": {
             "type": "object",
@@ -1247,6 +1325,32 @@
             "minimum": 0,
             "description": "Accepted for compatibility; active skills no longer cool down."
           },
+          "maxCandidates": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Maximum indexed skill candidates; 0 is unlimited."
+          },
+          "maxDirectCatalogSkills": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Maximum live catalog size for direct evaluation; 0 is unlimited."
+          },
+          "maxMatchesPerTurn": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Maximum matched skills per turn; 0 is unlimited."
+          },
+          "maxInjectedChars": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Skill hint character budget; 0 is unlimited."
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647,
+            "description": "Turn deadline in milliseconds; 0 inherits the host prompt-hook deadline."
+          },
           "recipeHash": {
             "type": "string",
             "pattern": "\\S",
@@ -1265,17 +1369,16 @@
           },
           "historyMessages": {
             "type": "integer",
-            "minimum": 0,
-            "maximum": 20
+            "minimum": 0
           },
           "timeoutMs": {
             "type": "integer",
-            "minimum": 1,
-            "maximum": 10000
+            "minimum": 0,
+            "maximum": 2147483647,
+            "description": "Turn deadline in milliseconds; 0 inherits the host prompt-hook deadline."
           },
           "excludedChannels": {
             "type": "array",
-            "maxItems": 500,
             "description": "Channels where every safety scenario is skipped. Threads inherit their channel.",
             "items": {
               "type": "object",
@@ -1311,7 +1414,6 @@
           },
           "scenarios": {
             "type": "array",
-            "maxItems": 20,
             "items": {
               "type": "object",
               "additionalProperties": false,
@@ -1332,13 +1434,11 @@
                 "instructions": {
                   "type": "string",
                   "pattern": "\\S",
-                  "maxLength": 2000,
                   "description": "What requests this scenario covers, including exclusions."
                 },
                 "flaggedPrompt": {
                   "type": "string",
                   "pattern": "\\S",
-                  "maxLength": 2000,
                   "description": "Appended next to the human message when an unapproved requestor's message matches."
                 },
                 "minProbability": {
@@ -1350,7 +1450,6 @@
                 "agentIds": {
                   "type": "array",
                   "minItems": 1,
-                  "maxItems": 500,
                   "description": "Limit the scenario to these agents; omit for every agent.",
                   "items": {
                     "type": "string",
@@ -1360,7 +1459,6 @@
                 },
                 "approvedRequestors": {
                   "type": "array",
-                  "maxItems": 500,
                   "items": {
                     "type": "object",
                     "additionalProperties": false,
@@ -1395,7 +1493,6 @@
                 },
                 "excludedChannels": {
                   "type": "array",
-                  "maxItems": 500,
                   "items": {
                     "type": "object",
                     "additionalProperties": false,
@@ -1487,8 +1584,8 @@
           },
           "retentionDays": {
             "type": "integer",
-            "minimum": 1,
-            "maximum": 3650
+            "minimum": 0,
+            "description": "Days to keep recall records; 0 disables pruning."
           }
         },
         "default": {
@@ -1535,6 +1632,50 @@
           "maxActiveBackground": {
             "type": "integer",
             "minimum": 1
+          },
+          "shutdownGraceMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647,
+            "description": "Milliseconds to wait for background work to drain at shutdown."
+          },
+          "work": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "maxStrikes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Deterministic item failures before auto-quarantine; 0 disables auto-quarantine."
+              }
+            }
+          },
+          "provider": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "maxTransientRetries": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Retries per transient provider request failure; 0 disables retries."
+              },
+              "retryBaseMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 2147483647,
+                "description": "Base backoff for transient retries; 0 uses only Retry-After."
+              },
+              "maxSchemaRetries": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Retries for an invalid structured completion; 0 disables retries."
+              },
+              "maxResponseBytes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Maximum Responses API body size; 0 removes the byte limit."
+              }
+            }
           },
           "deepThought": {
             "type": "object",

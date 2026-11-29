@@ -54,6 +54,7 @@ function withDriftOptions<T extends OptionChain>(command: T): T {
     .option("--level <metric=value>", "Sustained absolute level per metric; repeatable; 'off' disables", collect, []) as T;
 }
 import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
+import { afterStartupJitter } from "./startup-jitter.js";
 
 export function registerInsideOut(api: OpenClawPluginApi, config: UnblockMemoryConfig) {
   const paths = (cfg: OpenClawConfig, agentId: string) => {
@@ -137,7 +138,9 @@ export function registerInsideOut(api: OpenClawPluginApi, config: UnblockMemoryC
   let lifetime = new AbortController();
   // One lease owner per registration: hot-replaced instances contend through the shared work row.
   const owner = `inside-out:${process.pid}:${randomUUID()}`;
+  let cancelStart = () => {};
   const clearTimers = () => {
+    cancelStart();
     if (timer) { clearInterval(timer); timer = undefined; }
     if (baselineTimer) { clearInterval(baselineTimer); baselineTimer = undefined; }
   };
@@ -170,11 +173,14 @@ export function registerInsideOut(api: OpenClawPluginApi, config: UnblockMemoryC
   api.on("gateway_start", () => {
     clearTimers();
     if (lifetime.signal.aborted) lifetime = new AbortController();
-    // Local statistics remain available when inference is manual-only or lacks a key.
-    baselineTimer = setInterval(refresh, DEFAULTS.insideOut.baselineRefreshMs); baselineTimer.unref(); refresh();
-    if (config.decisionModel.enabled && config.insideOut.intervalMinutes) {
-      timer = setInterval(tick, config.insideOut.intervalMinutes * 60_000); timer.unref(); tick();
-    }
+    // Staggered against the other schedulers so a gateway boot doesn't stampede SQLite.
+    cancelStart = afterStartupJitter("insideOut", () => {
+      // Local statistics remain available when inference is manual-only or lacks a key.
+      baselineTimer = setInterval(refresh, DEFAULTS.insideOut.baselineRefreshMs); baselineTimer.unref(); refresh();
+      if (config.decisionModel.enabled && config.insideOut.intervalMinutes) {
+        timer = setInterval(tick, config.insideOut.intervalMinutes * 60_000); timer.unref(); tick();
+      }
+    });
   });
   // Abort active passes and baseline workers, and release leases in the same synchronous step (graceful stop
   // adds no strikes; the bumped attempt fences out any late write). A held lock costs at most 200ms: the

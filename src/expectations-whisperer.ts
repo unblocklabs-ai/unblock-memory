@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { DEFAULTS } from "./defaults.js";
+import { HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
 import { conversationAudienceKey, directAudienceKey } from "./expectations-store.js";
 import { nonBlank, record } from "./guards.js";
 import { queryUserText } from "./response-text.js";
@@ -239,11 +240,11 @@ function turnAudience(context: HookContext): TurnAudience {
   };
 }
 
-function readTriggers(dbPath: string, query: ExpectationsQuery): TriggeredExpectation[] {
+function readTriggers(dbPath: string, query: ExpectationsQuery, busyTimeoutMs: number): TriggeredExpectation[] {
   if (!existsSync(dbPath)) return [];
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    db.exec("PRAGMA busy_timeout = 50");
+    db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.trunc(busyTimeoutMs))}`);
     return selectTriggeredExpectations(db, query);
   } finally {
     db.close();
@@ -273,11 +274,12 @@ type Contribution = { appendContext: string };
 export function createExpectationsWhisperer(
   api: Pick<OpenClawPluginApi, "on">,
   dbPathForAgent: (agentId: string) => string,
-  config: Partial<ExpectationsWhispererConfig> = {},
+  config: Partial<ExpectationsWhispererConfig> & { busyTimeoutMs?: number } = {},
 ): WhispererPrompt {
   const { enabled, cooldownTurns, maxHints, maxPayloadChars, dueLeadMs, includeWorkspaceBlockers } = {
     ...EXPECTATIONS_WHISPERER_DEFAULTS, ...config,
   };
+  const busyTimeoutMs = config.busyTimeoutMs ?? HOT_PATH_BUSY_TIMEOUT_MS;
   if (!enabled) return () => undefined;
   const sessions = new WhispererAdmissionTracker<RecentHints, Contribution>({
     maxSessions: DEFAULTS.memoryWhisperer.maxTrackedSessions,
@@ -310,7 +312,7 @@ export function createExpectationsWhisperer(
       ...audience, agentId, nowMs: Date.now(),
       prompt: event.currentUserMessage ?? queryUserText(event.prompt, audience.senderId),
       dueLeadMs, includeWorkspaceBlockers,
-    });
+    }, busyTimeoutMs);
     const encoded: string[] = [];
     let chars = PREFIX.length + SUFFIX.length;
     for (const item of items) {

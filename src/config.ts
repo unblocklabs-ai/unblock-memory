@@ -12,7 +12,7 @@ import { DEFAULT_LEARNING, resolvePeopleLearning, type PeopleLearningConfig } fr
 import { resolveInsideOut, type InsideOutConfig } from "./inside-out.js";
 import { resolveSafetyWhisperer, type SafetyWhispererConfig } from "./safety-config.js";
 import { resolveMyTurn, type MyTurnConfig } from "./my-turn.js";
-import { resolveRecallLedger, type RecallLedgerConfig } from "./recall-ledger.js";
+import type { RecallLedgerConfig } from "./recall-ledger.js";
 import { resolveStewardConfig, type StewardConfig } from "./steward-config.js";
 import { SYNTHETIC_INPUT_FAMILIES, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { EXPECTATIONS_WHISPERER_DEFAULTS, type ExpectationsWhispererConfig } from "./expectations-whisperer.js";
@@ -26,7 +26,6 @@ import {
 
 const DEFAULT_PATHS = ["MEMORY.md", "USER.md", "memory/*.md", "memory/!(dreaming)/**/*.md"] as const;
 const DEFAULT_SESSION_MAX_EXPANDED_TOKENS = 500;
-const MAX_SESSION_MAX_EXPANDED_TOKENS = 10_000;
 
 export type FileCorpusConfig = {
   name: string;
@@ -78,12 +77,22 @@ export type WhispererTriggersConfig = {
   heartbeat: readonly WhispererName[];
 };
 
+const RETRIEVAL_DEFAULTS = DEFAULTS.retrieval;
+const skill = DEFAULTS.skillWhisperer;
+const SKILL_LIMITS = { maxCandidates: skill.maxCandidates, maxDirectCatalogSkills: skill.maxDirectCatalogSkills,
+  maxMatchesPerTurn: skill.maxMatchesPerTurn, maxInjectedChars: skill.maxInjectedChars, timeoutMs: skill.timeoutMs };
+const memory = DEFAULTS.memoryWhisperer;
+const MEMORY_LIMITS = { maxJudgeCandidates: memory.maxJudgeCandidates, maxFinalists: memory.maxFinalists,
+  maxInjectedChars: memory.maxInjectedChars, maxTopics: memory.maxTopics, planningTimeoutMs: memory.planningTimeoutMs,
+  gateTimeoutMs: memory.gateTimeoutMs, extractTimeoutMs: memory.extractTimeoutMs };
+
 export type UnblockMemoryConfig = {
   myTurn: MyTurnConfig;
   extraction: ExtractionConfig;
   /** Off by default: the sanitized fleet-wide Commons feed, projected into QMD as the searchable `"fleet"` corpus. */
   fleetCommons: FleetCommonsConfig;
   corpora: readonly CorpusConfig[];
+  retrieval: typeof RETRIEVAL_DEFAULTS;
   keepEmbeddingModelWarm: boolean;
   syntheticInput?: SyntheticInputFilterConfig;
   analysis: { executable?: string };
@@ -96,10 +105,11 @@ export type UnblockMemoryConfig = {
   people: {
     enabled: boolean;
     whisperer: { enabled: boolean; maxChars: number };
+    slackDirectory?: { maxEntriesPerRun: number };
     todos: { maxOpen: number };
     learning: PeopleLearningConfig;
   };
-  skillWhisperer: {
+  skillWhisperer: Partial<typeof SKILL_LIMITS> & {
     enabled: boolean;
     historyMessages: number;
     minScore: number;
@@ -108,7 +118,7 @@ export type UnblockMemoryConfig = {
     /** Retrieval recipe label stamped on skill routing exposures (A/B experiments). Resolved default: `"default"`. */
     recipeHash?: string;
   };
-  memoryWhisperer: {
+  memoryWhisperer: Partial<typeof MEMORY_LIMITS> & {
     enabled: boolean;
     complementaryHints: boolean;
     corpora: readonly string[];
@@ -116,6 +126,7 @@ export type UnblockMemoryConfig = {
     maxHints: number;
     cooldownTurns: number;
     timeoutMs: number;
+    planningTurnShare?: number;
     /**
      * `v2`: d1.2 recall gate + grounded topic extraction. `legacy`: the optional query-model API path.
      * Always set by `resolveConfig`; hand-built configs that omit it get the operational default (`v2`).
@@ -161,6 +172,7 @@ export type UnblockMemoryConfig = {
 export const DEFAULT_PEOPLE_CONFIG: UnblockMemoryConfig["people"] = {
   enabled: false,
   whisperer: { enabled: false, maxChars: DEFAULTS.people.defaultWhispererMaxChars },
+  slackDirectory: { maxEntriesPerRun: DEFAULTS.people.slackMaxEntriesPerRun },
   todos: { maxOpen: DEFAULTS.people.defaultTodosMaxOpen },
   learning: DEFAULT_LEARNING,
 };
@@ -210,7 +222,7 @@ function resolveDecisionModel(value: unknown): DecisionModelPluginConfig {
   const config = checkedConfig(value, ["enabled", "endpoint", "model", "apiKey", "apiKeyFile", "timeoutMs"], label);
   const enabled = config.enabled ?? true;
   if (typeof enabled !== "boolean") throw new Error(`unblock-memory ${label}.enabled must be a boolean`);
-  const timeoutMs = positiveInteger(config.timeoutMs, DEFAULT_DECISION_MODEL_CONFIG.timeoutMs, `${label}.timeoutMs`, 10_000);
+  const timeoutMs = integer(config.timeoutMs, DEFAULT_DECISION_MODEL_CONFIG.timeoutMs, `${label}.timeoutMs`, 1, 60_000);
   let resolved;
   try {
     resolved = resolveDecisionConfig({
@@ -242,6 +254,7 @@ function recipeHash(value: unknown, label: string): string {
 }
 
 const DEFAULT_SKILL_WHISPERER: UnblockMemoryConfig["skillWhisperer"] = {
+  ...SKILL_LIMITS,
   enabled: true,
   historyMessages: DEFAULTS.skillWhisperer.defaultHistoryMessages,
   minScore: DEFAULTS.skillWhisperer.defaultMinScore,
@@ -253,6 +266,8 @@ export type MemoryWhispererMode = "v2" | "legacy";
 const MEMORY_WHISPERER_MODES: readonly MemoryWhispererMode[] = ["v2", "legacy"];
 
 const DEFAULT_MEMORY_WHISPERER: UnblockMemoryConfig["memoryWhisperer"] = {
+  ...MEMORY_LIMITS,
+  planningTurnShare: DEFAULTS.memoryWhisperer.planningTurnShare,
   enabled: false, complementaryHints: false, corpora: [], minUsefulness: DEFAULTS.memoryWhisperer.defaultMinUsefulness,
   maxHints: DEFAULTS.memoryWhisperer.defaultMaxHints, cooldownTurns: DEFAULTS.memoryWhisperer.defaultCooldownTurns,
   timeoutMs: DEFAULTS.memoryWhisperer.defaultTimeoutMs, mode: DEFAULTS.memoryWhisperer.mode as MemoryWhispererMode,
@@ -348,10 +363,7 @@ function resolveMemoryWhisperer(value: unknown, corpora: readonly CorpusConfig[]
     throw new Error("unblock-memory memoryWhisperer.corpora must list configured non-skill corpora (or published \"extracted\" / enabled \"fleet\")");
   }
   if (enabled && !selected.length) throw new Error("unblock-memory enabled memoryWhisperer requires explicit corpora");
-  const cooldownTurns = config.cooldownTurns ?? DEFAULT_MEMORY_WHISPERER.cooldownTurns;
-  if (typeof cooldownTurns !== "number" || !Number.isInteger(cooldownTurns) || cooldownTurns < 0 || cooldownTurns > 1000) {
-    throw new Error("unblock-memory memoryWhisperer.cooldownTurns must be an integer between 0 and 1000");
-  }
+  const cooldownTurns = integer(config.cooldownTurns, DEFAULT_MEMORY_WHISPERER.cooldownTurns, "memoryWhisperer.cooldownTurns");
   const minUsefulness = probability(config.minUsefulness ?? DEFAULT_MEMORY_WHISPERER.minUsefulness,
     "unblock-memory memoryWhisperer.minUsefulness");
   const derivedObservations = config.derivedObservations ?? true;
@@ -382,8 +394,11 @@ function resolveMemoryWhisperer(value: unknown, corpora: readonly CorpusConfig[]
   return {
     enabled, complementaryHints, corpora: [...new Set(selected)], cooldownTurns, minUsefulness,
     mode: mode as MemoryWhispererMode,
-    maxHints: positiveInteger(config.maxHints, DEFAULT_MEMORY_WHISPERER.maxHints, "memoryWhisperer.maxHints", 3),
-    timeoutMs: positiveInteger(config.timeoutMs, DEFAULT_MEMORY_WHISPERER.timeoutMs, "memoryWhisperer.timeoutMs", 10_000),
+    maxHints: integer(config.maxHints, DEFAULT_MEMORY_WHISPERER.maxHints, "memoryWhisperer.maxHints"),
+    timeoutMs: integer(config.timeoutMs, DEFAULT_MEMORY_WHISPERER.timeoutMs, "memoryWhisperer.timeoutMs", 0, MAX_TIMER_MS),
+    planningTurnShare: probability(config.planningTurnShare === undefined
+      ? DEFAULTS.memoryWhisperer.planningTurnShare : config.planningTurnShare, "memoryWhisperer.planningTurnShare"),
+    ...resolveLimits(config, MEMORY_LIMITS, "memoryWhisperer"),
     api: resolveQueryApi(config.api),
     // A/B lab: an active brightness recipe labels its own exposures unless the operator chose a label.
     recipeHash: config.recipeHash === undefined && brightness.recipe !== "off"
@@ -540,21 +555,17 @@ function resolveCorpora(value: unknown): readonly CorpusConfig[] {
           `unblock-memory corpus sessions chatTypes must contain channel, group, or direct`,
         );
       }
-      const syncIntervalMinutes = corpus.syncIntervalMinutes ?? 5;
-      if (typeof syncIntervalMinutes !== "number" || !Number.isInteger(syncIntervalMinutes) ||
-        syncIntervalMinutes < 0 || syncIntervalMinutes > 1440) {
-        throw new Error("unblock-memory corpus sessions syncIntervalMinutes must be an integer between 0 and 1440");
-      }
+      const syncIntervalMinutes = integer(corpus.syncIntervalMinutes, 5, "corpus sessions syncIntervalMinutes",
+        0, Math.floor(MAX_TIMER_MS / 60_000));
       return {
         name: "sessions",
         syncIntervalMinutes,
         kind: "sessions",
         chatTypes: [...new Set(chatTypes)] as ChatType[],
-        maxExpandedTokens: positiveInteger(
+        maxExpandedTokens: integer(
           corpus.maxExpandedTokens,
           DEFAULT_SESSION_MAX_EXPANDED_TOKENS,
           "corpus sessions maxExpandedTokens",
-          MAX_SESSION_MAX_EXPANDED_TOKENS,
         ),
       };
     }
@@ -579,19 +590,35 @@ function resolveCorpora(value: unknown): readonly CorpusConfig[] {
   return corpora;
 }
 
-function positiveInteger(value: unknown, fallback: number, label: string, maximum: number): number {
-  const resolved = value ?? fallback;
+const MAX_TIMER_MS = 2_147_483_647;
+
+function integer(value: unknown, fallback: number, label: string, minimum = 0, maximum = Number.MAX_SAFE_INTEGER): number {
+  const resolved = value === undefined ? fallback : value;
   if (
     typeof resolved !== "number" ||
-    !Number.isInteger(resolved) ||
-    resolved < 1 ||
+    !Number.isSafeInteger(resolved) ||
+    resolved < minimum ||
     resolved > maximum
   ) {
     throw new Error(
-      `unblock-memory ${label} must be a positive integer no greater than ${maximum}`,
+      `unblock-memory ${label} must be a ${minimum === 1 ? "positive" : "non-negative"} integer` +
+        (maximum < Number.MAX_SAFE_INTEGER ? ` no greater than ${maximum}` : ""),
     );
   }
   return resolved;
+}
+
+function resolveLimits<K extends string>(config: Record<string, unknown>, defaults: Record<K, number>, label: string): Record<K, number> {
+  return Object.fromEntries((Object.keys(defaults) as K[]).map(key => [key,
+    integer(config[key], defaults[key], `${label}.${key}`, 0, /timeoutMs$/iu.test(key) ? MAX_TIMER_MS : undefined),
+  ])) as Record<K, number>;
+}
+
+function resolveRecallLedger(value: unknown): RecallLedgerConfig {
+  const config = checkedConfig(value === undefined ? {} : value, ["enabled", "retentionDays"], "recallLedger");
+  const enabled = config.enabled === undefined ? false : config.enabled;
+  if (typeof enabled !== "boolean") throw new Error("unblock-memory recallLedger.enabled must be a boolean");
+  return { enabled, retentionDays: integer(config.retentionDays, DEFAULTS.recallLedger.defaultRetentionDays, "recallLedger.retentionDays") };
 }
 
 function resolvePeople(value: unknown): UnblockMemoryConfig["people"] {
@@ -600,7 +627,7 @@ function resolvePeople(value: unknown): UnblockMemoryConfig["people"] {
     throw new Error("unblock-memory people must be an object");
   }
   const people = value as Record<string, unknown>;
-  assertOnlyKeys(people, ["enabled", "whisperer", "todos", "learning"], "people");
+  assertOnlyKeys(people, ["enabled", "whisperer", "todos", "learning", "slackDirectory"], "people");
 
   const enabled = people.enabled ?? false;
   if (typeof enabled !== "boolean")
@@ -623,27 +650,31 @@ function resolvePeople(value: unknown): UnblockMemoryConfig["people"] {
   }
   const todosRecord = todos as Record<string, unknown>;
   assertOnlyKeys(todosRecord, ["maxOpen"], "people.todos");
+  const directory = checkedConfig(people.slackDirectory === undefined ? {} : people.slackDirectory,
+    ["maxEntriesPerRun"], "people.slackDirectory");
 
   return {
     enabled,
     learning: resolvePeopleLearning(people.learning, enabled && whispererEnabled),
     whisperer: {
       enabled: whispererEnabled,
-      maxChars: positiveInteger(
+      maxChars: integer(
         whispererRecord.maxChars,
         DEFAULT_PEOPLE_CONFIG.whisperer.maxChars,
         "people.whisperer.maxChars",
-        4000,
+        1,
       ),
     },
     todos: {
-      maxOpen: positiveInteger(
+      maxOpen: integer(
         todosRecord.maxOpen,
         DEFAULT_PEOPLE_CONFIG.todos.maxOpen,
         "people.todos.maxOpen",
-        10_000,
+        1,
       ),
     },
+    slackDirectory: { maxEntriesPerRun: integer(directory.maxEntriesPerRun, DEFAULTS.people.slackMaxEntriesPerRun,
+      "people.slackDirectory.maxEntriesPerRun") },
   };
 }
 
@@ -651,10 +682,16 @@ export function resolveConfig(value: unknown): UnblockMemoryConfig {
   if (value === undefined || value === null) value = {};
   const config = checkedConfig(
     value,
-    ["corpora", "keepEmbeddingModelWarm", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput"],
+    ["corpora", "retrieval", "keepEmbeddingModelWarm", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput"],
     "config",
   );
   const corpora = resolveCorpora(config.corpora);
+  const rawRetrieval = checkedConfig(config.retrieval === undefined ? {} : config.retrieval, Object.keys(RETRIEVAL_DEFAULTS), "retrieval");
+  const retrieval = {
+    defaultResults: integer(rawRetrieval.defaultResults, RETRIEVAL_DEFAULTS.defaultResults, "retrieval.defaultResults", 1),
+    maxResults: integer(rawRetrieval.maxResults, RETRIEVAL_DEFAULTS.maxResults, "retrieval.maxResults"),
+    candidatesPerLane: integer(rawRetrieval.candidatesPerLane, RETRIEVAL_DEFAULTS.candidatesPerLane, "retrieval.candidatesPerLane"),
+  };
   const people = resolvePeople(config.people);
   const peoplePrimer = resolvePeoplePrimer(config.peoplePrimer, corpora, people.enabled);
   const evidenceReview = resolveEvidenceReview(config.evidenceReview, corpora);
@@ -680,7 +717,7 @@ export function resolveConfig(value: unknown): UnblockMemoryConfig {
   let skillWhisperer = DEFAULT_SKILL_WHISPERER;
   if (config.skillWhisperer !== undefined) {
     const value = checkedConfig(config.skillWhisperer,
-      ["enabled", "historyMessages", "minScore", "cooldownTurns", "recipeHash"], "skillWhisperer");
+      Object.keys(DEFAULT_SKILL_WHISPERER), "skillWhisperer");
     const enabled = value.enabled ?? DEFAULT_SKILL_WHISPERER.enabled;
     const historyMessages = value.historyMessages ?? DEFAULT_SKILL_WHISPERER.historyMessages;
     const rawMinScore = value.minScore ?? DEFAULT_SKILL_WHISPERER.minScore;
@@ -704,7 +741,8 @@ export function resolveConfig(value: unknown): UnblockMemoryConfig {
     ) {
       throw new Error("unblock-memory skillWhisperer.cooldownTurns must be a non-negative integer");
     }
-    skillWhisperer = { enabled, historyMessages, minScore, cooldownTurns, recipeHash: recipeHash(value.recipeHash, "skillWhisperer") };
+    skillWhisperer = { enabled, historyMessages, minScore, cooldownTurns, recipeHash: recipeHash(value.recipeHash, "skillWhisperer"),
+      ...resolveLimits(value, SKILL_LIMITS, "skillWhisperer") };
   }
   // Default-on means "on once skills exist": without a skills corpus it could never
   // hint, so it registers no prompt hook and reports inactive. An explicit true is
@@ -720,7 +758,7 @@ export function resolveConfig(value: unknown): UnblockMemoryConfig {
   if (fleetCommons.enabled && corpora.some(corpus => corpus.name === "fleet")) {
     throw new Error("unblock-memory fleetCommons reserves the derived corpus name fleet");
   }
-  return { corpora, keepEmbeddingModelWarm, analysis: analysisConfig, people, peoplePrimer, skillWhisperer,
+  return { corpora, retrieval, keepEmbeddingModelWarm, analysis: analysisConfig, people, peoplePrimer, skillWhisperer,
     syntheticInput: resolveSyntheticInput(config.syntheticInput),
     myTurn: resolveMyTurn(config.myTurn),
     extraction,

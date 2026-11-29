@@ -35,10 +35,10 @@ export type RecallPlan = {
 };
 type PlanStage = "gate" | "extraction";
 /**
- * Total gate + extraction budget: never more than half of the turn deadline, so at least 50% of
- * `memoryWhisperer.timeoutMs` always remains for QMD search and usefulness judging.
+ * Total gate + extraction budget. A positive share reserves part of the turn for retrieval;
+ * 0 disables that clamp. A return value of 0 means no separate planning deadline.
  */
-export declare function planningBudgetMs(turnTimeoutMs?: number, planningTimeoutMs?: number): number;
+export declare function planningBudgetMs(turnTimeoutMs?: number, planningTimeoutMs?: number, planningTurnShare?: number): number;
 /** Plain-text transcript for `/v1/extractions`, so returned spans index into exact conversation text. */
 export declare function conversationText(conversation: QueryConversation): string;
 /**
@@ -81,7 +81,8 @@ export declare function planRecall(params: DecisionAccess & {
     maxTopics?: number;
     gateTimeoutMs?: number;
     extractTimeoutMs?: number;
-    /** Turn deadline (`memoryWhisperer.timeoutMs`); planning never takes more than half of it. */
+    /** Turn deadline (`memoryWhisperer.timeoutMs`). */
     turnTimeoutMs?: number;
+    planningTurnShare?: number;
     planningTimeoutMs?: number;
 }): Promise<RecallPlan>;

@@ -77,24 +77,27 @@ type AnalysisReadMetadata = {
     analyzedAt: string | null;
     hint?: string;
 };
+type AnalysisPage = {
+    offset: number;
+    returned: number;
+    total: number;
+    hasMore: boolean;
+    nextOffset?: number;
+};
 export type MemoryClusterList = AnalysisReadMetadata & {
     status: "ok" | "not_analyzed";
     runId?: string;
     clusters: MemoryClusterSummary[];
     noise: MemoryClusterSummary | null;
+    /** Size-ordered cluster page; pass `nextOffset` back to read the rest. */
+    page?: AnalysisPage;
 };
 export type MemoryClusterDetail = AnalysisReadMetadata & {
     status: "ok" | "not_found" | "not_analyzed";
     runId?: string;
     cluster?: Omit<MemoryClusterSummary, "preview">;
     members?: MemoryAnalysisMember[];
-    page?: {
-        offset: number;
-        returned: number;
-        total: number;
-        hasMore: boolean;
-        nextOffset?: number;
-    };
+    page?: AnalysisPage;
 };
 export declare function ensureMemoryAnalysisSchema(db: AnalysisDatabase): void;
 export declare function markMemoryAnalysisStale(db: AnalysisDatabase): void;
@@ -109,6 +112,6 @@ export declare function runAnalysisWorker(params: {
 export declare function latestAnalysisRunId(db: AnalysisDatabase): string | undefined;
 export declare function latestAnalysisCollections(db: AnalysisDatabase): readonly string[] | undefined;
 export declare function readAnalysisSummary(db: AnalysisDatabase): MemoryAnalysisSummary | undefined;
-export declare function readClusters(db: AnalysisDatabase, requestedLimit?: number): MemoryClusterList;
+export declare function readClusters(db: AnalysisDatabase, requestedLimit?: number, requestedOffset?: number): MemoryClusterList;
 export declare function readCluster(db: AnalysisDatabase, clusterReferenceId: string, requestedLimit?: number, requestedOffset?: number, sort?: MemoryClusterSort, temporal?: TemporalReadOptions): MemoryClusterDetail;
 export {};

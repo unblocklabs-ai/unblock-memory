@@ -112,8 +112,10 @@ export class SessionSyncState {
     }
     /** Bumps on every manifest write; 0 before the first manifest exists. */
     revision() {
-        const row = this.#db.prepare("SELECT revision, manifest_json FROM session_sync_state WHERE agent_id=?").get(this.#agentId);
-        return row?.manifest_json === null || row === undefined ? 0 : Number(row.revision);
+        // Scalar only: never pull the (multi-MB) manifest into JS just to read its revision.
+        const row = this.#db.prepare("SELECT revision FROM session_sync_state WHERE agent_id=? AND manifest_json IS NOT NULL")
+            .get(this.#agentId);
+        return row === undefined ? 0 : Number(row.revision);
     }
     readManifest() {
         const stored = storedManifestJson(this.#db, this.#agentId);

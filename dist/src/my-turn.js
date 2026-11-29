@@ -9,19 +9,25 @@ import { messageText, takeRecentWithinTokens } from "./whisperer-context.js";
 import { decideWithModel, estimateDecisionTokens, isDecisionTimeout, resolveDecisionCredential } from "./decision-client.js";
 import { hasWhispererTrigger } from "./whisperer-prompt.js";
 import { WhispererAdmissionTracker } from "./whisperer-admission.js";
+import { chatTypeFromSessionKey } from "./session-chat-type.js";
+const DEFAULT_CHAT_TYPES = ["group", "channel"];
 export function resolveMyTurn(value) {
     const config = value === undefined ? {} : value;
     if (!isRecord(config))
         throw new Error("myTurn must be an object");
     for (const key of Object.keys(config)) {
-        if (!["enabled", "historyMessages", "channels"].includes(key))
+        if (!["enabled", "historyMessages", "channels", "chatTypes"].includes(key))
             throw new Error(`myTurn has unknown property: ${key}`);
     }
     const enabled = config.enabled ?? false, historyMessages = config.historyMessages ?? DEFAULTS.myTurn.defaultHistoryMessages;
     if (typeof enabled !== "boolean")
         throw new Error("myTurn.enabled must be a boolean");
-    if (typeof historyMessages !== "number" || !Number.isInteger(historyMessages) || historyMessages < 1 || historyMessages > 50) {
-        throw new Error("myTurn.historyMessages must be an integer between 1 and 50");
+    if (typeof historyMessages !== "number" || !Number.isSafeInteger(historyMessages) || historyMessages < 1) {
+        throw new Error("myTurn.historyMessages must be a positive integer");
+    }
+    const chatTypes = config.chatTypes === undefined ? DEFAULT_CHAT_TYPES : config.chatTypes;
+    if (!Array.isArray(chatTypes) || !chatTypes.every((type) => type === "group" || type === "channel" || type === "direct")) {
+        throw new Error("myTurn.chatTypes must be an array of group, channel or direct");
     }
     const raw = config.channels ?? {};
     if (!isRecord(raw))
@@ -36,7 +42,7 @@ export function resolveMyTurn(value) {
         }
         channels[provider] = { enabled: entry.enabled ?? true };
     }
-    return { enabled, historyMessages, channels };
+    return { enabled, historyMessages, channels, chatTypes: [...new Set(chatTypes)] };
 }
 const { timeoutMs: DEADLINE_MS, stateMaxTokens: MAX_STATE_TOKENS } = DEFAULTS.myTurn;
 const MAX_SESSIONS = 1_000;
@@ -90,14 +96,19 @@ function humanMessage(message) {
     if (envelope)
         return { role: "user", content: envelope.text, ...speaker };
 }
-/** Only canonical group/channel session shapes qualify; never infer chat type from prompt text. */
-function groupProvider(sessionKey, agentId) {
+/** Match the verified origin for provider-scoped keys, or use it for an unscoped DM. */
+function allowedProvider(sessionKey, agentId, provider, allowed) {
+    if (!provider)
+        return;
     const base = parseThreadSessionSuffix(sessionKey).baseSessionKey ?? sessionKey;
     const parsed = parseAgentSessionKey(base);
     if (!parsed || parsed.agentId !== agentId.toLowerCase())
         return;
-    const [provider, kind, peerId] = parsed.rest.split(":");
-    if ((kind === "group" || kind === "channel") && peerId)
+    const chatType = chatTypeFromSessionKey(base);
+    if (!chatType || !allowed.includes(chatType))
+        return;
+    const head = parsed.rest.split(":")[0];
+    if (head === provider || (chatType === "direct" && (parsed.rest === "main" || head === "direct" || head === "dm")))
         return provider;
 }
 function buildMyTurnState(params) {
@@ -143,8 +154,8 @@ export function registerMyTurn(api, config, decisionModel, diagnostics) {
         const provenance = "inputProvenance" in context ? context.inputProvenance : undefined;
         if (isRecord(provenance) ? provenance.kind !== "external_user" : surface && surface !== "user")
             return;
-        const provider = groupProvider(scope, agentId);
-        if (!provider || provider !== context.messageProvider?.toLowerCase() || config.channels[provider]?.enabled === false)
+        const provider = allowedProvider(scope, agentId, context.messageProvider?.toLowerCase(), config.chatTypes ?? DEFAULT_CHAT_TYPES);
+        if (!provider || config.channels[provider]?.enabled === false)
             return;
         if (!decisionModel.enabled) {
             diagnostics?.record(agentId, "myTurn", "decision_disabled");

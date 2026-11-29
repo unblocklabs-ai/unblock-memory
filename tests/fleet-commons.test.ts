@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import { createStore, type QMDStore } from "@unblocklabs/qmd";
 import manifest from "../openclaw.plugin.json" with { type: "json" };
 import {
-  FleetCommonsReader, fleetCitationsActive, fleetCommonsDocument, fleetCommonsHit, fleetCommonsPath, fleetCommonsUri,
+  FleetCommonsReader, feedOrigin, fleetCitationsActive, fleetCommonsDocument, fleetCommonsHit, fleetCommonsPath, fleetCommonsUri,
   getFleetCommonsEntry, readFleetCommonsEntries,
   resolveFleetCommonsConfig, summarizeFleetCommons, syncFleetCommons, validateFleetCommonsEntry,
   type FleetCommonsEntry,
@@ -159,6 +159,7 @@ test("HTTP sync uses bearer credentials and ETag, and prunes expired entries on 
   await writeFile(apiKeyFile, "fixture-secret\n");
   const config = resolveFleetCommonsConfig({ enabled: true, endpoint, apiKeyFile });
   const clock = t.mock.method(Date, "now", () => 100);
+  const permanent = { ...entry, source: "Operator runbook" };
   const temporary = { ...outage, expiresAt: 200 };
   const fetchImpl = t.mock.fn<typeof fetch>(async (url, init) => {
     assert.equal(url, endpoint);
@@ -168,7 +169,8 @@ test("HTTP sync uses bearer credentials and ETag, and prunes expired entries on 
       assert.equal(headers.get("if-none-match"), '"commons-v1"');
       return new Response(null, { status: 304 });
     }
-    return Response.json({ entries: [entry, temporary, { ...entry, id: "fixture-secret" }] }, { headers: { ETag: '"commons-v1"' } });
+    return Response.json({ entries: [{ ...permanent, expiresAt: null }, temporary, { ...entry, id: "fixture-secret" }] },
+      { headers: { ETag: '"commons-v1"' } });
   });
   const store = { syncProjectedCollection: t.mock.fn<QMDStore["syncProjectedCollection"]>(async () => projectionResult) };
   const options = { storePath, store, config, fetchImpl };
@@ -180,7 +182,7 @@ test("HTTP sync uses bearer credentials and ETag, and prunes expired entries on 
   assert.deepEqual(await syncFleetCommons(options), { status: "not_modified", changed: true, count: 1, rejected: [] });
   assert.equal(fetchImpl.mock.callCount(), 3);
   assert.equal(store.syncProjectedCollection.mock.callCount(), 2);
-  assert.deepEqual(readFleetCommonsEntries(storePath), [entry]);
+  assert.deepEqual(readFleetCommonsEntries(storePath), [permanent]);
   assert.equal(summarizeFleetCommons(storePath).lastSyncAt, 200);
 });
 
@@ -258,11 +260,10 @@ test("a failed QMD projection is retried on a 304 for the same feed", async t =>
 
 test("an HTTP deadline cancels a stalled response body without replacing the last good snapshot", async () => {
   await using dir = await fixture();
-  const storePath = join(dir.path, "cache.sqlite"), feedPath = join(dir.path, "feed.json");
+  const storePath = join(dir.path, "cache.sqlite");
   const store = { syncProjectedCollection: async () => projectionResult };
-  await writeFile(feedPath, JSON.stringify([entry]));
-  await syncFleetCommons({ storePath, store, config: resolveFleetCommonsConfig({ enabled: true, feedPath }) });
   const config = resolveFleetCommonsConfig({ enabled: true, endpoint, timeoutMs: 10 });
+  await syncFleetCommons({ storePath, store, config, fetchImpl: async () => Response.json([entry]) });
   // AbortSignal.timeout uses an unref'ed timer. A ref'ed guard keeps this isolated test alive.
   const guard = setTimeout(() => assert.fail("deadline did not fire"), 1_000);
   try {
@@ -333,18 +334,20 @@ test("maxFeedBytes rejects an oversized HTTP or file feed while streaming and ke
   assert.deepEqual(readFleetCommonsEntries(storePath), [entry]);
 
   // An endless body is cut off at the limit instead of being buffered.
+  const httpStorePath = join(dir.path, "http-cache.sqlite");
   let pulls = 0, cancelled = false;
   const endless = () => new Response(new ReadableStream<Uint8Array>({
     pull(controller) { pulls += 1; controller.enqueue(new Uint8Array(1024).fill(0x20)); },
     cancel() { cancelled = true; },
   }));
   const config = resolveFleetCommonsConfig({ enabled: true, endpoint, maxFeedBytes: 4096 });
-  await assert.rejects(syncFleetCommons({ storePath, store, config, fetchImpl: async () => endless() }), /maxFeedBytes/u);
+  await syncFleetCommons({ storePath: httpStorePath, store, config, fetchImpl: async () => Response.json([entry]) });
+  await assert.rejects(syncFleetCommons({ storePath: httpStorePath, store, config, fetchImpl: async () => endless() }), /maxFeedBytes/u);
   assert.ok(pulls <= 6 && cancelled, `stream stopped after ${pulls} chunks`);
   // A declared Content-Length over the limit fails before the body is read.
   const declared = t.mock.fn(async () => new Response("[]", { headers: { "Content-Length": "999999" } }));
-  await assert.rejects(syncFleetCommons({ storePath, store, config, fetchImpl: declared }), /maxFeedBytes/u);
-  assert.deepEqual(readFleetCommonsEntries(storePath), [entry]);
+  await assert.rejects(syncFleetCommons({ storePath: httpStorePath, store, config, fetchImpl: declared }), /maxFeedBytes/u);
+  assert.deepEqual(readFleetCommonsEntries(httpStorePath), [entry]);
   const big = { ...workaround, body: "Poll again. ".repeat(1_000) };
   await writeFile(feedPath, JSON.stringify([entry, big]));
   await syncFleetCommons({ storePath, store, config: resolveFleetCommonsConfig({ enabled: true, feedPath, maxFeedBytes: 0 }) });
@@ -514,6 +517,94 @@ test("FleetCommonsReader re-reads rows only after a commit and checks expiry in 
   assert.ok(prepare.mock.callCount() > beforeRead, "a commit by another connection triggers one re-read");
 });
 
+test("the consumer treats cached revisions as immutable: rollbacks and same-revision rewrites are rejected", async () => {
+  await using dir = await fixture();
+  const storePath = join(dir.path, "cache.sqlite"), feedPath = join(dir.path, "feed.json");
+  const store = { syncProjectedCollection: async () => projectionResult };
+  const options = { storePath, store, config: resolveFleetCommonsConfig({ enabled: true, feedPath }) };
+  const second = { ...entry, revision: 2, body: "Use jitter in the retry delay." };
+  await writeFile(feedPath, JSON.stringify([second, workaround]));
+  await syncFleetCommons(options);
+  await writeFile(feedPath, JSON.stringify([entry, { ...workaround, body: "Never poll; wait for the webhook." }]));
+  assert.deepEqual(await syncFleetCommons(options), { status: "synced", changed: false, count: 2, rejected: [
+    { id: "task-run", reasons: ["revision rollback: r1 is older than cached r2"] },
+    { id: "poll-after-create", reasons: ["conflicting content for cached revision r1"] },
+  ] });
+  assert.deepEqual(readFleetCommonsEntries(storePath), [workaround, second], "cached revisions are kept");
+  // Timestamp-only republication, a new revision, and omission are all still accepted.
+  await writeFile(feedPath, JSON.stringify([{ ...second, updatedAt: entry.updatedAt + 1 }, { ...workaround, revision: 2, body: "Wait." }]));
+  const accepted = await syncFleetCommons(options);
+  assert.deepEqual(accepted.status === "synced" && accepted.rejected, []);
+  await writeFile(feedPath, JSON.stringify([]));
+  await syncFleetCommons(options);
+  assert.deepEqual(readFleetCommonsEntries(storePath), []);
+});
+
+test("revision identity survives capacity eviction, expiry and omission, but is scoped to the original feed", async () => {
+  await using dir = await fixture();
+  const storePath = join(dir.path, "cache.sqlite"), feedPath = join(dir.path, "feed.json"), otherPath = join(dir.path, "other.json");
+  const store = { syncProjectedCollection: async () => projectionResult };
+  const sync = async (items: FleetCommonsEntry[], path = feedPath, maxEntries = 0) => {
+    await writeFile(path, JSON.stringify(items));
+    return syncFleetCommons({ storePath, store, config: resolveFleetCommonsConfig({ enabled: true, feedPath: path, maxEntries }) });
+  };
+  const rewrite = { ...entry, body: "Use an alternate retry strategy." };
+  for (const removal of [[outage, entry], [{ ...entry, expiresAt: Date.now() - 1 }], []]) {
+    await sync([entry]);
+    await sync(removal, feedPath, 1);
+    assert.equal(getFleetCommonsEntry(storePath, entry.id), undefined);
+    const result = await sync([rewrite]);
+    assert.equal(result.status === "synced" && result.rejected[0]?.id, entry.id);
+    assert.equal(getFleetCommonsEntry(storePath, entry.id), undefined);
+  }
+  assert.deepEqual(await sync([rewrite], otherPath), { status: "synced", count: 1, changed: true, rejected: [] });
+  assert.equal(getFleetCommonsEntry(storePath, entry.id)?.body, rewrite.body);
+  await sync([rewrite]);
+  assert.equal(getFleetCommonsEntry(storePath, entry.id), undefined, "switching back cannot retain the other origin's body");
+});
+
+test("tightening hygiene hides cached entries before the fetch completes and cannot retain them on revision conflict", async t => {
+  await using dir = await fixture();
+  const storePath = join(dir.path, "cache.sqlite");
+  const store = { syncProjectedCollection: async () => projectionResult };
+  const config = resolveFleetCommonsConfig({ enabled: true, endpoint });
+  const reader = new FleetCommonsReader(storePath);
+  t.after(() => reader.close());
+  const nowForbidden = { ...entry, body: "Use the internal rollout marker." };
+  await syncFleetCommons({ storePath, store, config, fetchImpl: async () => Response.json([nowForbidden, workaround]) });
+  assert.equal(reader.current(false).length, 2);
+  const requested = deferred<void>(), response = deferred<Response>();
+  const sync = syncFleetCommons({ storePath, store, config, forbiddenTerms: ["internal rollout marker"],
+    fetchImpl: () => { requested.resolve(); return response.promise; } });
+  await requested.promise;
+  const whileFetching = reader.current(false);
+  response.resolve(Response.json([entry, workaround]));
+  const result = await sync;
+  assert.deepEqual(whileFetching, [workaround]);
+  assert.equal(result.status === "synced" && result.rejected[0]?.id, entry.id);
+  assert.deepEqual(reader.current(false), [workaround]);
+  assert.equal(getFleetCommonsEntry(storePath, entry.id), undefined);
+});
+
+test("FleetCommonsReader ignores People writes but revokes entries deleted by a legacy writer", async t => {
+  await using dir = await fixture();
+  const storePath = join(dir.path, "cache.sqlite"), feedPath = join(dir.path, "feed.json");
+  const store = { syncProjectedCollection: async () => projectionResult };
+  await writeFile(feedPath, JSON.stringify([entry]));
+  await syncFleetCommons({ storePath, store, config: resolveFleetCommonsConfig({ enabled: true, feedPath }) });
+  const reader = new FleetCommonsReader(storePath);
+  t.after(() => reader.close());
+  assert.deepEqual(reader.current(false), [entry]);
+  using writer = new DatabaseSync(storePath);
+  writer.exec("CREATE TABLE people (id TEXT); INSERT INTO people VALUES ('slack-person')");
+  const statement = Object.getPrototypeOf(writer.prepare("SELECT 1"));
+  const prepare = t.mock.method(DatabaseSync.prototype, "prepare"), all = t.mock.method(statement, "all");
+  assert.deepEqual(reader.current(false), [entry]);
+  assert.equal(prepare.mock.callCount() + all.mock.callCount(), 0, "an unrelated commit does not re-decode Commons rows");
+  writer.exec("DELETE FROM fleet_commons_entries"); // Previous versions did not advance the generation on retraction.
+  assert.deepEqual(reader.current(false), []);
+});
+
 test("fleetCitationsActive invalidates citations of expired or retired entries", async () => {
   await using dir = await fixture();
   const storePath = join(dir.path, "cache.sqlite"), feedPath = join(dir.path, "feed.json");
@@ -530,4 +621,35 @@ test("fleetCitationsActive invalidates citations of expired or retired entries",
   assert.equal(fleetCitationsActive(db, ["fleet:retired@r1"], now), false, "retired");
   await syncFleetCommons({ storePath, store, config: resolveFleetCommonsConfig({ enabled: true, feedPath, allowExpired: true }) });
   assert.equal(fleetCitationsActive(db, ["fleet:queue-outage@r1"], temporary.expiresAt), true, "allowExpired keeps serving it");
+});
+
+test("FleetCommonsReader refuses entries synced from another configured feed origin, and legacy upgrade never poisons a new feed", async t => {
+  await using dir = await fixture();
+  const storePath = join(dir.path, "cache.sqlite"), feedA = join(dir.path, "feed-a.json"), feedB = join(dir.path, "feed-b.json");
+  const store = { syncProjectedCollection: async () => projectionResult };
+  const cfgA = resolveFleetCommonsConfig({ enabled: true, feedPath: feedA });
+  const cfgB = resolveFleetCommonsConfig({ enabled: true, feedPath: feedB });
+  const bodyB = { ...entry, body: "Completely separate feed B guidance for r1." };
+  await writeFile(feedA, JSON.stringify([entry]));
+  await writeFile(feedB, JSON.stringify([bodyB]));
+  await syncFleetCommons({ storePath, store, config: cfgA });
+  const readerA = new FleetCommonsReader(storePath, feedOrigin(cfgA));
+  t.after(() => readerA.close());
+  assert.deepEqual(readerA.current(false), [entry]);
+  // Another caller syncs feed B into the same DB: readerA must NOT serve feed B's body.
+  await syncFleetCommons({ storePath, store, config: cfgB });
+  assert.deepEqual(readerA.current(false), []);
+  // Simulate a legacy cache (no feed_origin meta row, no fleet_commons_revisions): feed-bound reader refuses unproven
+  // origin-less rows before upgrade, and first upgraded sync to feed B succeeds without legacy revision poisoning!
+  using raw = new DatabaseSync(storePath);
+  raw.exec("DELETE FROM fleet_commons_meta WHERE key = 'feed_origin'; DELETE FROM fleet_commons_revisions;");
+  raw.prepare("UPDATE fleet_commons_entries SET body = ?, content_sha256 = ? WHERE id = ?").run("Legacy feed A text", "legacysha", entry.id);
+  const readerB = new FleetCommonsReader(storePath, feedOrigin(cfgB));
+  t.after(() => readerB.close());
+  assert.deepEqual(readerB.current(false), [], "feed-bound reader refuses unproven origin-less legacy rows");
+  const upgraded = await syncFleetCommons({ storePath, store, config: cfgB });
+  assert.equal(upgraded.status === "synced", true);
+  assert.deepEqual(upgraded.status === "synced" && upgraded.rejected, []);
+  assert.equal(getFleetCommonsEntry(storePath, entry.id)?.body, bodyB.body);
+  assert.deepEqual(readerB.current(false), [bodyB]);
 });

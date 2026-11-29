@@ -160,11 +160,11 @@ export type PeopleShadowPassOptions = {
     timeoutMs?: number;
     /** Maximum model calls this pass; `0` or omitted = unlimited. */
     maxItems?: number;
-    /** Evidence handles per packet (most recent kept); `0` = unlimited. Default 16. */
+    /** Evidence handles per packet (most recent kept); `0` or omitted = unlimited. */
     maxHandles?: number;
-    /** Characters per excerpt; `0` = unlimited. Default 800. */
+    /** Characters per excerpt; `0` or omitted = unlimited. */
     maxExcerptChars?: number;
-    /** Largest approved export file read; `0` = unlimited. Default 4 MiB. */
+    /** Largest approved export file read; `0` or omitted = unlimited. */
     maxExportBytes?: number;
     /** Skip assertions the cron already resolved for the same manifest revision. */
     skipCronResolved?: boolean;

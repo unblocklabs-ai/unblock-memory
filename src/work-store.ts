@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
-import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase } from "./memory-database.js";
+import { DEFAULTS } from "./defaults.js";
+import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase, withBusyTimeout } from "./memory-database.js";
 
 // Loaded by plain-Node workers and offline tools: keep this module (and its imports) free of `openclaw`.
 
@@ -39,9 +40,18 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS work_items (
   PRIMARY KEY (kind, scope)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS work_items_due ON work_items(kind, status, due_at);`;
+/** Additive (schema stays v1): serves `interruptOwner` without scanning every row. */
+const RUNNING_OWNER_INDEX = "CREATE INDEX IF NOT EXISTS work_items_running_owner ON work_items(owner) WHERE status='running'";
 
 const SCHEMA_VERSION = 1;
-const DEFAULT_MAX_STRIKES = 3;
+/**
+ * Strikes before a `mode='item'` row quarantines (`steward.work.maxStrikes`). `0` disables automatic quarantine:
+ * it binds as SQL NULL, so `strikes >= NULL` is never true and the row keeps retrying.
+ */
+function strikeLimit(maxStrikes = DEFAULTS.steward.work.maxStrikes): number | null {
+  if (!Number.isSafeInteger(maxStrikes) || maxStrikes < 0) throw new RangeError("WorkStore maxStrikes must be a non-negative integer");
+  return maxStrikes === 0 ? null : maxStrikes;
+}
 const HEARTBEAT_BUSY_TIMEOUT_MS = 100;
 /** `gateway_stop` must never stall on a held write lock: a busy release lets the lease expire instead. */
 const INTERRUPT_BUSY_TIMEOUT_MS = 200;
@@ -119,11 +129,12 @@ function ensureWorkSchema(db: DatabaseSync): void {
   const ready = (version: unknown) => {
     if (version !== undefined && version !== SCHEMA_VERSION) throw new Error("Unsupported work store schema version");
     return version === SCHEMA_VERSION && Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='work_items'").get()) &&
-      hasProgress();
+      hasProgress() && Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='work_items_running_owner'").get());
   };
   ensureSchemaUnderWriteLock(db, () => ready(read()), () => {
     db.exec(SCHEMA);
     if (!hasProgress()) db.exec("ALTER TABLE work_items ADD COLUMN progressed_attempt INTEGER NOT NULL DEFAULT 0");
+    db.exec(RUNNING_OWNER_INDEX);
     db.prepare("INSERT OR IGNORE INTO memory_schema VALUES ('work',?)").run(SCHEMA_VERSION);
   });
 }
@@ -174,25 +185,27 @@ export class WorkStore {
     maxStrikes?: number; ignoreDueAt?: boolean; expectedInputRevision?: string; expectedRecipeHash?: string }): WorkClaim | undefined {
     requireDuration(options.leaseMs, "leaseMs");
     if (!options.owner) throw new Error("WorkStore owner is required");
-    const now = options.now ?? Date.now(), maxStrikes = options.maxStrikes ?? DEFAULT_MAX_STRIKES;
+    const now = options.now ?? Date.now(), maxStrikes = strikeLimit(options.maxStrikes);
     const scope = options.scope ?? null, mode = options.mode ?? null;
     return immediateTransaction(this.db, () => {
       // A strike means the expired attempt saved no progress of its own (a resumed crash counts too).
       // Released artifacts stay resumable as 'staged'.
+      // A scoped claim addresses one row by primary key instead of `? IS NULL OR scope=?` (which defeats the index).
+      const target = scope === null ? "" : " AND scope=?";
+      const targetArgs = scope === null ? [] : [scope];
       this.db.prepare(`UPDATE work_items SET
           strikes=strikes + (progressed_attempt < attempt),
           status=CASE WHEN mode='item' AND strikes + (progressed_attempt < attempt) >= ? THEN 'quarantined'
             WHEN artifact_json IS NOT NULL THEN 'staged' ELSE 'pending' END,
           owner=NULL, lease_until=0, last_error='lease expired', updated_at=?
-        WHERE kind=? AND status='running' AND lease_until<=? AND (? IS NULL OR scope=?)`)
-        .run(maxStrikes, now, options.kind, now, scope, scope);
+        WHERE kind=?${target} AND status='running' AND lease_until<=?`)
+        .run(maxStrikes, now, options.kind, ...targetArgs, now);
       const revision = options.expectedInputRevision ?? null, recipe = options.expectedRecipeHash ?? null;
       const row = this.db.prepare(`SELECT * FROM work_items
-        WHERE kind=? AND status IN ('pending','staged') AND (? OR due_at<=?)
-          AND (? IS NULL OR scope=?) AND (? IS NULL OR mode=?)
-          AND (? IS NULL OR input_revision=?) AND (? IS NULL OR recipe_hash=?)
+        WHERE kind=?${target} AND status IN ('pending','staged') AND (? OR due_at<=?)
+          AND (? IS NULL OR mode=?) AND (? IS NULL OR input_revision=?) AND (? IS NULL OR recipe_hash=?)
         ORDER BY due_at, scope LIMIT 1`)
-        .get(options.kind, Number(options.ignoreDueAt ?? false), now, scope, scope, mode, mode, revision, revision, recipe, recipe);
+        .get(options.kind, ...targetArgs, Number(options.ignoreDueAt ?? false), now, mode, mode, revision, revision, recipe, recipe);
       if (!row) return undefined;
       const current = item(row);
       const changed = this.db.prepare(`UPDATE work_items SET attempt=attempt+1, owner=?, lease_until=?, status='running',
@@ -213,7 +226,7 @@ export class WorkStore {
     const run = () => this.db.prepare(`UPDATE work_items SET lease_until=?, updated_at=?
       WHERE kind=? AND scope=? AND status='running' AND attempt=?`)
       .run(at + leaseMs, at, claim.kind, claim.scope, claim.attempt).changes;
-    const changed = options.busyTimeoutMs === undefined ? run() : this.#withBusyTimeout(options.busyTimeoutMs, run);
+    const changed = options.busyTimeoutMs === undefined ? run() : withBusyTimeout(this.db, options.busyTimeoutMs, run);
     if (!Number(changed)) throw new WorkFenceLostError(claim, "renew");
   }
 
@@ -276,7 +289,7 @@ export class WorkStore {
             WHEN artifact_json IS NOT NULL THEN 'staged' ELSE 'pending' END,
           due_at=CASE WHEN ? THEN due_at ELSE ? END, owner=NULL, lease_until=0, last_error=?, usage_json=COALESCE(?, usage_json), updated_at=?
         WHERE kind=? AND scope=? AND attempt=? AND status='running'`)
-        .run(strike, strike, options.maxStrikes ?? DEFAULT_MAX_STRIKES, preserve, options.retryAt ?? now, options.error.slice(0, 2000),
+        .run(strike, strike, strikeLimit(options.maxStrikes), preserve, options.retryAt ?? now, options.error.slice(0, 2000),
           options.usageJson ?? null, now, claim.kind, claim.scope, claim.attempt).changes;
       if (!Number(changed)) throw new WorkFenceLostError(claim, "fail");
       return this.get(claim.kind, claim.scope)!.status;
@@ -289,7 +302,7 @@ export class WorkStore {
    * 200ms for a held write lock, then throws `SQLITE_BUSY` (the lease simply expires instead).
    */
   interruptOwner(owner: string, now?: number): number {
-    return this.#withBusyTimeout(INTERRUPT_BUSY_TIMEOUT_MS, () => Number(this.db.prepare(`UPDATE work_items SET
+    return withBusyTimeout(this.db, INTERRUPT_BUSY_TIMEOUT_MS, () => Number(this.db.prepare(`UPDATE work_items SET
         status=CASE WHEN artifact_json IS NOT NULL THEN 'staged' ELSE 'pending' END,
         attempt=attempt+1, owner=NULL, lease_until=0, updated_at=? WHERE owner=? AND status='running'`)
       .run(now ?? Date.now(), owner).changes));
@@ -319,12 +332,6 @@ export class WorkStore {
     const live = this.db.prepare(`SELECT 1 FROM work_items WHERE kind=? AND scope=? AND attempt=? AND status='running'`)
       .get(claim.kind, claim.scope, claim.attempt);
     if (!live) throw new WorkFenceLostError(claim, action);
-  }
-
-  #withBusyTimeout<T>(busyTimeoutMs: number, fn: () => T): T {
-    const previous = Number(this.db.prepare("PRAGMA busy_timeout").get()?.timeout ?? 0);
-    this.db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.trunc(busyTimeoutMs))}`);
-    try { return fn(); } finally { this.db.exec(`PRAGMA busy_timeout=${previous}`); }
   }
 }
 

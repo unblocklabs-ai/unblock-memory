@@ -6,7 +6,7 @@ import { type PeopleLearningConfig } from "./people-learning-config.js";
 import { type InsideOutConfig } from "./inside-out.js";
 import { type SafetyWhispererConfig } from "./safety-config.js";
 import { type MyTurnConfig } from "./my-turn.js";
-import { type RecallLedgerConfig } from "./recall-ledger.js";
+import type { RecallLedgerConfig } from "./recall-ledger.js";
 import { type StewardConfig } from "./steward-config.js";
 import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { type ExpectationsWhispererConfig } from "./expectations-whisperer.js";
@@ -47,12 +47,34 @@ export type WhispererTriggersConfig = {
     subagent: readonly WhispererName[];
     heartbeat: readonly WhispererName[];
 };
+declare const RETRIEVAL_DEFAULTS: {
+    readonly defaultResults: number;
+    readonly maxResults: number;
+    readonly candidatesPerLane: number;
+};
+declare const SKILL_LIMITS: {
+    maxCandidates: number;
+    maxDirectCatalogSkills: number;
+    maxMatchesPerTurn: number;
+    maxInjectedChars: number;
+    timeoutMs: number;
+};
+declare const MEMORY_LIMITS: {
+    maxJudgeCandidates: number;
+    maxFinalists: number;
+    maxInjectedChars: number;
+    maxTopics: number;
+    planningTimeoutMs: number;
+    gateTimeoutMs: number;
+    extractTimeoutMs: number;
+};
 export type UnblockMemoryConfig = {
     myTurn: MyTurnConfig;
     extraction: ExtractionConfig;
     /** Off by default: the sanitized fleet-wide Commons feed, projected into QMD as the searchable `"fleet"` corpus. */
     fleetCommons: FleetCommonsConfig;
     corpora: readonly CorpusConfig[];
+    retrieval: typeof RETRIEVAL_DEFAULTS;
     keepEmbeddingModelWarm: boolean;
     syntheticInput?: SyntheticInputFilterConfig;
     analysis: {
@@ -77,12 +99,15 @@ export type UnblockMemoryConfig = {
             enabled: boolean;
             maxChars: number;
         };
+        slackDirectory?: {
+            maxEntriesPerRun: number;
+        };
         todos: {
             maxOpen: number;
         };
         learning: PeopleLearningConfig;
     };
-    skillWhisperer: {
+    skillWhisperer: Partial<typeof SKILL_LIMITS> & {
         enabled: boolean;
         historyMessages: number;
         minScore: number;
@@ -91,7 +116,7 @@ export type UnblockMemoryConfig = {
         /** Retrieval recipe label stamped on skill routing exposures (A/B experiments). Resolved default: `"default"`. */
         recipeHash?: string;
     };
-    memoryWhisperer: {
+    memoryWhisperer: Partial<typeof MEMORY_LIMITS> & {
         enabled: boolean;
         complementaryHints: boolean;
         corpora: readonly string[];
@@ -99,6 +124,7 @@ export type UnblockMemoryConfig = {
         maxHints: number;
         cooldownTurns: number;
         timeoutMs: number;
+        planningTurnShare?: number;
         /**
          * `v2`: d1.2 recall gate + grounded topic extraction. `legacy`: the optional query-model API path.
          * Always set by `resolveConfig`; hand-built configs that omit it get the operational default (`v2`).

@@ -46,7 +46,8 @@ test("reads Slack users in-process from the active resolved account", async () =
     },
   });
 
-  assert.deepEqual(await reader.listUsers({ accountId: "workspace", limit: 25 }), [
+  const page = await reader.listUsers({ accountId: "workspace", limit: 25 });
+  assert.deepEqual(page.entries, [
     {
       id: "U123",
       name: "Bek",
@@ -56,6 +57,7 @@ test("reads Slack users in-process from the active resolved account", async () =
       isDeactivated: undefined,
     },
   ]);
+  assert.equal(page.nextCursor, null);
   assert.deepEqual(inspected, [{ accountId: "workspace", cfg: runtimeConfig }]);
   assert.equal(requests[0]?.url.href, "https://slack.com/api/users.list?limit=25");
   assert.equal(requests[0]?.authorization, "Bearer resolved-token");
@@ -135,7 +137,7 @@ test("skips invalid Slack member IDs and omits invalid metadata; only display na
   assert.equal(saved?.avatarUrl, null);
 });
 
-test("Slack sync refuses malformed, oversized, and repeated cursors before writing any page", async t => {
+test("Slack sync refuses malformed, oversized, and repeated cursors before writing the page that returned them", async t => {
   const root = await mkdtemp(join(tmpdir(), "unblock-memory-slack-cursors-"));
   const store = new PeopleStore(join(root, "people.sqlite"), { maxOpenTodos: 10, maxBlurbChars: 1200 });
   t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
@@ -167,9 +169,54 @@ test("Slack sync refuses malformed, oversized, and repeated cursors before writi
     await assert.rejects(syncSlackDirectory({ store, reader, accountId: "default", limit: 2 }), error);
     assert.equal(requests.length, 2);
     assert.equal(requests[1]?.searchParams.get("cursor"), validCursor);
-    assert.equal(store.findIdentity("slack", "default", "U1"), undefined);
+    // Pages stream: the first page (valid cursor) is kept, the page carrying the bad cursor is never written.
+    assert.ok(store.findIdentity("slack", "default", "U1"));
     assert.equal(store.findIdentity("slack", "default", "U2"), undefined);
   }
+});
+
+test("an unlimited Slack sync writes page by page, yields between pages, and stops cleanly when cancelled", async t => {
+  const root = await mkdtemp(join(tmpdir(), "unblock-memory-slack-stream-"));
+  const store = new PeopleStore(join(root, "people.sqlite"), { maxOpenTodos: 10, maxBlurbChars: 1200 });
+  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  const controller = new AbortController();
+  let requests = 0;
+  const reader = createOpenClawSlackDirectory({
+    getConfig: () => ({}),
+    inspectAccount: async () => ({ botToken: "resolved-bot-token" }),
+    request: async () => {
+      requests += 1;
+      const page = requests;
+      // Page 1 is already in the store by the time page 2 is requested: nothing is buffered whole.
+      if (page === 2) assert.ok(store.findIdentity("slack", "default", "U1-a"), "page 1 was written before page 2 was fetched");
+      // Cancel from another task while page 2 is being delivered: the yield between pages lets it land.
+      if (page === 2) setImmediate(() => controller.abort());
+      return { ok: true, status: 200, json: async () => ({ ok: true,
+        members: [{ id: `U${page}-a` }, { id: `U${page}-b` }], response_metadata: { next_cursor: `cursor-${page}` } }) };
+    },
+  });
+  await assert.rejects(syncSlackDirectory({ store, reader, accountId: "default", limit: 0, signal: controller.signal }),
+    { name: "AbortError" });
+  assert.equal(requests, 2, "no page is fetched after cancellation");
+  assert.ok(store.findIdentity("slack", "default", "U2-b"), "pages written before cancellation are kept");
+  assert.equal(store.findIdentity("slack", "default", "U3-a"), undefined);
+
+  // Cancellation is also checked inside a page's write loop.
+  const midPage = new AbortController();
+  const upsert = store.upsertIdentity.bind(store);
+  let writes = 0;
+  t.mock.method(store, "upsertIdentity", (input: Parameters<typeof upsert>[0]) => {
+    writes += 1;
+    try { return upsert(input); } finally { midPage.abort(); }
+  });
+  const big = { listUsers: async ({ onPage }: Parameters<Parameters<typeof syncSlackDirectory>[0]["reader"]["listUsers"]>[0]) => {
+    await onPage?.(Array.from({ length: 5 }, (_, i) => ({ id: `M${i}` })));
+    return { entries: [], nextCursor: null };
+  } };
+  await assert.rejects(syncSlackDirectory({ store, reader: big, accountId: "default", limit: 0, signal: midPage.signal }), { name: "AbortError" });
+  assert.equal(writes, 1, "the write loop stops at the next entry");
+  assert.ok(store.findIdentity("slack", "default", "M0"));
+  assert.equal(store.findIdentity("slack", "default", "M1"), undefined);
 });
 
 test("directory sync repairs already-enriched ID names and primer searches the human name", async t => {
@@ -184,7 +231,7 @@ test("directory sync repairs already-enriched ID names and primer searches the h
   try {
     db.prepare("UPDATE person_identities SET display_name = ? WHERE person_id = ?").run("Mira Example", person.id);
   } finally { db.close(); }
-  const reader = { listUsers: async () => [{ id: "U123", name: "Mira Example" }] };
+  const reader = { listUsers: async () => ({ entries: [{ id: "U123", name: "Mira Example" }], nextCursor: null }) };
   const result = await syncSlackDirectory({ store, reader, accountId: "workspace", limit: 10 });
   assert.equal(result.updated, 1);
   assert.equal(result.unchanged, 0);
@@ -255,7 +302,7 @@ test("Slack deactivation preserves the existing person-wide policy for linked id
   db.prepare("UPDATE person_identities SET person_id = ? WHERE person_id = ?").run(slack.person.id, linked.person.id);
   db.close();
   const result = await syncSlackDirectory({ store, accountId: "workspace", limit: 10,
-    reader: { listUsers: async () => [{ id: "U1", isDeactivated: true }] },
+    reader: { listUsers: async () => ({ entries: [{ id: "U1", isDeactivated: true }], nextCursor: null }) },
   });
   assert.equal(result.updated, 1);
   assert.equal(store.listIdentities(slack.person.id).length, 2);
@@ -286,7 +333,7 @@ test("skips changed directory metadata for an unavailable person without mutatio
       syncedAt: "2026-08-28T12:00:00.000Z",
       reader: {
         async listUsers() {
-          return [{ id: "U123", name: "Changed Name", handle: "changed", isBot: false, isDeactivated: false }];
+          return { entries: [{ id: "U123", name: "Changed Name", handle: "changed", isBot: false, isDeactivated: false }], nextCursor: null };
         },
       },
     });
@@ -308,4 +355,30 @@ test("skips changed directory metadata for an unavailable person without mutatio
   } finally {
     store.close();
   }
+});
+
+test("syncSlackDirectory yields during mid-page failures so queued cancellation stops promptly instead of burning the whole page", async () => {
+  const controller = new AbortController();
+  let attempted = 0;
+  const fakeStore = {
+    findIdentity() {
+      attempted += 1;
+      if (attempted === 1) setImmediate(() => controller.abort(new Error("stop now")));
+      throw new Error("SQLITE_BUSY");
+    },
+    getPerson() { return undefined; },
+    upsertIdentity() { throw new Error("unreachable"); },
+  } as unknown as PeopleStore;
+  const page = Array.from({ length: 50 }, (_, i) => ({ id: `U${i}`, name: `User ${i}`, handle: `u${i}`, isBot: false, isDeactivated: false }));
+  await assert.rejects(
+    () => syncSlackDirectory({
+      store: fakeStore,
+      accountId: "workspace",
+      limit: 50,
+      signal: controller.signal,
+      reader: { async listUsers({ onPage }) { if (onPage) await onPage(page); return { entries: [], nextCursor: null }; } },
+    }),
+    /stop now/u,
+  );
+  assert.ok(attempted <= 2, `expected cancellation to stop after first failed write, got ${attempted}`);
 });

@@ -9,10 +9,20 @@ import { ExtractionStore } from "./extraction-store.js";
 import { extractionSessions } from "./extraction-source.js";
 import { dateOption } from "./date-option.js";
 import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
+import { afterStartupJitter } from "./startup-jitter.js";
+/** Bounded, content-free failure summary for logs: error class/code and the first message line, never prompts or transcripts. */
+function extractionFailureLog(agentId, error) {
+    const value = error instanceof Error ? error : undefined;
+    const code = error?.code;
+    const message = (value?.message ?? String(error)).split("\n", 1)[0]
+        // Redact anything credential-shaped before it reaches operator logs.
+        .replace(/\b(?:sk|pk|rk|xox[abprs])-[\w-]{8,}|\bBearer\s+\S+|\b[A-Za-z0-9_-]{32,}\b/gu, "[redacted]").slice(0, 200);
+    return { agentId, error: value?.name ?? typeof error, ...(typeof code === "string" || typeof code === "number" ? { code } : {}), message };
+}
 export function registerExtraction(api, config, runtime, deps) {
     // gateway_stop aborts `lifetime`; gateway_start replaces an aborted one. Its signal is the stopped flag.
     let lifetime = new AbortController();
-    let timer, running;
+    let timer, running, cancelStart = () => { };
     const activeRuns = new Set();
     const track = (pending) => {
         const settled = pending.then(() => undefined, () => undefined);
@@ -100,6 +110,7 @@ export function registerExtraction(api, config, runtime, deps) {
     }, { scope: "operator.admin" });
     api.on("gateway_stop", async () => {
         lifetime.abort();
+        cancelStart();
         if (timer)
             clearInterval(timer);
         timer = undefined;
@@ -120,14 +131,15 @@ export function registerExtraction(api, config, runtime, deps) {
                     if (result.status === "unavailable" || (result.status === "completed" && result.failed))
                         api.logger.warn("unblock-memory extraction unavailable; inspect memory-extract report");
                 }
-                catch {
+                catch (error) {
                     if (!signal.aborted)
-                        api.logger.warn("unblock-memory extraction unavailable");
+                        api.logger.warn(`unblock-memory extraction unavailable ${JSON.stringify(extractionFailureLog(agentId, error))}`);
                 }
             }
         })().finally(() => { running = undefined; });
     };
     api.on("gateway_start", () => {
+        cancelStart();
         if (timer)
             clearInterval(timer);
         timer = undefined;
@@ -135,8 +147,13 @@ export function registerExtraction(api, config, runtime, deps) {
             lifetime = new AbortController();
         if (!config.extraction.enabled || !config.extraction.intervalMinutes || !config.decisionModel.enabled)
             return;
-        timer = setInterval(tick, DEFAULTS.extraction.pollIntervalMs);
-        timer.unref();
-        tick();
+        // Staggered against the other gateway_start schedulers so boot doesn't stampede SQLite.
+        cancelStart = afterStartupJitter("extraction", () => {
+            if (lifetime.signal.aborted)
+                return;
+            timer = setInterval(tick, DEFAULTS.extraction.pollIntervalMs);
+            timer.unref();
+            tick();
+        });
     });
 }

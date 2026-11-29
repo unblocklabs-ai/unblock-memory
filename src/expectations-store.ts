@@ -148,16 +148,121 @@ export type ExpectationsSummary = {
   resolvedWithSurprise: number;
 };
 
-// Keep in step with steward-captains-log.ts's redactor (it is module-private there). Linear in the input: the credential
+// Shared by the steward runner, Captain's Log, Overnight and Crystals. Linear in the input: the credential
 // key is matched from its keyword (the identifier text before it is kept verbatim, exactly as an unbounded `[\w-]*` prefix
 // did), its identifier tail is bounded and atomic (`(?=(…))\2`), and the URL scheme is bounded, so a long hyphen- or
 // dot-joined run can never trigger an O(n²) rescan from every word boundary.
+const CREDENTIAL_HEADER = /(?:api[_ -]?key|token|credential|password|passwd|secret)[\w-]{0,64}["'`]?[ \t]*[:=][ \t]*/giu;
+const VALUE_STOP = /[\s,;]/u;
+const CONTAINER_DELIM = /[\s,;"'`\]})]/u;
+
+/** Forward-only single-pass scanner for credential values (quoted, nested `[...]`/`{...}`, or bare scalar) in O(N). */
+function scanCredentialValueEnd(text: string, start: number): number {
+  const len = text.length;
+  if (start >= len) return start;
+  const first = text[start]!;
+  if (first === "\r" || first === "\n") return start;
+  if (first === "\"" || first === "'" || first === "`") {
+    let i = start + 1;
+    while (i < len) {
+      const ch = text[i]!;
+      if (ch === "\r" || ch === "\n") return i;
+      if (ch === "\\" && i + 1 < len) { i += 2; continue; }
+      if (ch === first) return i + 1;
+      i += 1;
+    }
+    return i;
+  }
+  if (first === "[" || first === "{") {
+    let i = start;
+    const stack: string[] = [];
+    let quote: string | undefined;
+    while (i < len) {
+      const ch = text[i]!;
+      if (quote) {
+        if (ch === "\r" || ch === "\n") { quote = undefined; i += 1; continue; }
+        if (ch === "\\" && i + 1 < len) { i += 2; continue; }
+        if (ch === quote) quote = undefined;
+      } else if (ch === "\"" || ch === "'") {
+        quote = ch;
+      } else if (ch === "[" || ch === "{") {
+        stack.push(ch === "[" ? "]" : "}");
+      } else if (stack.length > 0 && ch === stack[stack.length - 1]) {
+        stack.pop();
+        if (stack.length === 0) {
+          i += 1;
+          // If the bracketed prefix is followed immediately by scalar text (e.g. `password=[prefix]suffix`), keep scanning.
+          if (i < len && !CONTAINER_DELIM.test(text[i]!)) {
+            while (i < len && !VALUE_STOP.test(text[i]!)) i += 1;
+          }
+          return i;
+        }
+      }
+      i += 1;
+    }
+    return i;
+  }
+  let i = start;
+  while (i < len && !VALUE_STOP.test(text[i]!)) i += 1;
+  return i;
+}
+
+function redactCredentialAssignments(text: string): string {
+  CREDENTIAL_HEADER.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  for (;;) {
+    CREDENTIAL_HEADER.lastIndex = cursor;
+    const match = CREDENTIAL_HEADER.exec(text);
+    if (!match) break;
+    const valueStart = match.index + match[0].length;
+    const valueEnd = scanCredentialValueEnd(text, valueStart);
+    if (valueEnd === valueStart) {
+      out += text.slice(cursor, valueStart);
+      cursor = valueStart;
+      continue;
+    }
+    out += text.slice(cursor, valueStart) + "[redacted]";
+    cursor = valueEnd;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
+// Forward-only credential value scanner: strictly O(N) on arbitrary/unterminated input, handles nested JSON arrays/objects
+// and embedded quotes without regex backtracking, and keeps bare scalars greedy up to whitespace/`,`/`;`.
 export function redactSecrets(text: string): string {
-  return text.replace(/https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9/_-]+/giu, "[redacted]")
+  const step1 = text.replace(/https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9/_-]+/giu, "[redacted]")
     .replace(/-----BEGIN [\w ]*PRIVATE KEY-----[\s\S]*?(?:-----END [\w ]*PRIVATE KEY-----|$)/gu, "[redacted]")
-    .replace(/\b(?:Bearer|Authorization\s*:\s*Basic)\s+[^\s"',;\]}]+|\b(?:sk-|xox[baprs]-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]+|\b(?:AKIA|ASIA)[A-Z0-9]{16}/giu, "[redacted]")
-    .replace(/((?:api[_ -]?key|token|credential|password|passwd|secret)(?=([\w-]{0,64}))\2["'`]?\s*[:=]\s*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|`(?:\\.|[^`\\\r\n])*`|[^\s,;]+)/giu, "$1[redacted]")
+    .replace(/\b(?:Bearer|Authorization\s*:\s*Basic)\s+[^\s"',;\]}]+|\b(?:sk-|xox[baprs]-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]+|\b(?:AKIA|ASIA)[A-Z0-9]{16}/giu, "[redacted]");
+  return redactCredentialAssignments(step1)
     .replace(/(\b[a-z][\w+.-]{0,32}:\/\/)[^\s/@:]+:[^\s/@]+@/giu, "$1[redacted]@");
+}
+
+const SECRET_KEY = /api[_ -]?key|token|credential|password|passwd|secret/iu;
+
+function redactAllLeaves(value: unknown, extraSecret?: string): unknown {
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return "[redacted]";
+  if (Array.isArray(value)) return value.map(item => redactAllLeaves(item, extraSecret));
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+    extraSecret ? key.replaceAll(extraSecret, "[redacted]") : key,
+    redactAllLeaves(item, extraSecret),
+  ]));
+}
+
+/**
+ * Redacts a JSON-shaped value without corrupting its structure: every string leaf goes through `redactSecrets` (after
+ * literally blanking `extraSecret`), and every scalar/nested value under a credential-named key is blanked outright.
+ */
+export function redactStructured(value: unknown, extraSecret?: string): unknown {
+  const text = (s: string) => redactSecrets(extraSecret ? s.replaceAll(extraSecret, "[redacted]") : s);
+  if (typeof value === "string") return text(value);
+  if (Array.isArray(value)) return value.map(item => redactStructured(item, extraSecret));
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+    extraSecret ? key.replaceAll(extraSecret, "[redacted]") : key,
+    SECRET_KEY.test(key) ? redactAllLeaves(item, extraSecret) : redactStructured(item, extraSecret),
+  ]));
 }
 
 const oneLine = (text: string) => redactSecrets(text).replace(/\s+/gu, " ").trim();

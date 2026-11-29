@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { selectJudgeConversation } from "./judge-context.js";
 import { DEFAULT_BRIGHTNESS_CONFIG, memorySubjectId } from "./memory-brightness.js";
-import { MEMORY_PASSAGE_CHARS, duplicateMemoryPassage } from "./memory-passage.js";
+import { MEMORY_PASSAGE_CHARS } from "./memory-passage.js";
 import { judgeMemoryPassage, memoryUsefulnessRequest } from "./decision-ranking.js";
 import { startTiming, retrievalParts, unaccounted } from "./retrieval-timing.js";
 import { parseDailyFilenameDateMs } from "./recall-ledger.js";
@@ -9,6 +9,27 @@ export function memoryPassageId(text) {
     return hashPassage(normalizePassage(text));
 }
 const normalizePassage = (text) => text.replace(/\s+/gu, " ").trim();
+/**
+ * The one candidate dedup: a repeated normalized excerpt, or lines overlapping an accepted passage from the same
+ * source. Accepts (and remembers) the passage when it is new.
+ */
+function passageDeduper() {
+    const seenText = new Set();
+    const rangesByPath = new Map();
+    return ({ path, startLine, endLine }, normalized) => {
+        if (seenText.has(normalized))
+            return true;
+        const ranges = rangesByPath.get(path);
+        if (ranges?.some(range => range.startLine <= endLine && startLine <= range.endLine))
+            return true;
+        seenText.add(normalized);
+        if (ranges)
+            ranges.push({ startLine, endLine });
+        else
+            rangesByPath.set(path, [{ startLine, endLine }]);
+        return false;
+    };
+}
 const hashPassage = (text) => createHash("sha256").update(text).digest("hex");
 function rankHits(entries, hitOf, brightness) {
     const baseline = (a, b) => hitOf(b).score - hitOf(a).score;
@@ -166,6 +187,21 @@ function reserveTopicFinalists(ranked, topicCount, limit) {
  * A single query pair (or one-element list) searches exactly as before; 2+ topic pairs search together (one
  * manager job when supported) and fuse with passage-level RRF, reserving a judge slot and a finalist slot per topic.
  */
+/** Default judgments in flight per search: an unlimited candidate pool must not open thousands of requests at once. */
+export const DEFAULT_MAX_CONCURRENT_JUDGMENTS = 8;
+/** Order-preserving `map` with at most `concurrency` calls in flight (`0` = unlimited). */
+async function mapConcurrent(items, concurrency, fn) {
+    if (!Number.isSafeInteger(concurrency) || concurrency < 0)
+        throw new RangeError("maxConcurrentJudgments must be a non-negative integer");
+    const results = new Array(items.length);
+    let next = 0;
+    const worker = async () => { while (next < items.length) {
+        const index = next++;
+        results[index] = await fn(items[index], index);
+    } };
+    await Promise.all(Array.from({ length: concurrency === 0 ? items.length : Math.min(concurrency, items.length) }, worker));
+    return results;
+}
 export async function searchMemory(manager, queries, options) {
     const { signal } = options;
     signal?.throwIfAborted();
@@ -208,11 +244,7 @@ export async function searchMemory(manager, queries, options) {
         ...(topicsFailed !== undefined ? { topicsFailed } : {}) };
     const trackTrace = Boolean(options.onTrace);
     const candidates = [];
-    // Up to two hits need at most one comparison; only larger lists need a dedup index.
-    const dedup = hits.length > 2 ? {
-        seenText: new Set(),
-        rangesByPath: new Map(),
-    } : undefined;
+    const isDuplicate = passageDeduper();
     const traces = [];
     const traceByCandidate = new Map();
     const endCandidatePrep = startTiming("candidatePrepMs", timings, signal);
@@ -241,24 +273,8 @@ export async function searchMemory(manager, queries, options) {
                 }
                 continue;
             }
-            if (dedup) {
-                if (dedup.seenText.has(normalized))
-                    continue;
-                const { path, startLine, endLine } = hit;
-                const ranges = dedup.rangesByPath.get(path);
-                if (ranges?.some(range => range.startLine <= endLine && startLine <= range.endLine))
-                    continue;
-                dedup.seenText.add(normalized);
-                if (ranges)
-                    ranges.push({ startLine, endLine });
-                else
-                    dedup.rangesByPath.set(path, [{ startLine, endLine }]);
-            }
-            else if (candidates.length) {
-                const previous = candidates[0].hit;
-                if (duplicateMemoryPassage({ ...hit, text: excerpt }, [{ ...previous, text: previous.snippet }]))
-                    continue;
-            }
+            if (isDuplicate(hit, normalized))
+                continue;
             const candidate = { ...hit, snippet: excerpt };
             candidates.push({ hit: candidate, topicRanks });
             if (trackTrace) {
@@ -333,7 +349,7 @@ export async function searchMemory(manager, queries, options) {
     const endJudge = startTiming("judgeMs", timings, signal);
     let judged;
     try {
-        judged = (await Promise.all(judgePool.map(async ({ hit, topicRanks }, candidateIndex) => {
+        judged = (await mapConcurrent(judgePool, options.maxConcurrentJudgments ?? DEFAULT_MAX_CONCURRENT_JUDGMENTS, async ({ hit, topicRanks }, candidateIndex) => {
             const requestStarted = performance.now();
             const trace = trackTrace ? traceByCandidate.get(hit) : undefined;
             try {
@@ -371,7 +387,7 @@ export async function searchMemory(manager, queries, options) {
                 options.onJudgment?.({ candidateIndex, elapsedMs: performance.now() - requestStarted, error });
                 return [];
             }
-        }))).flat();
+        })).flat();
     }
     finally {
         endJudge();

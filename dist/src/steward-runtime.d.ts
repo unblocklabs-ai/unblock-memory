@@ -19,7 +19,7 @@ export declare function tryAcquireBackgroundSlot(maxActive: number): (() => void
 export declare function activeBackgroundStewards(): number;
 /** Structural subset of `QmdMemoryManager` the Crystals and Overnight passes use. */
 type StewardMemoryManager = {
-    listClusters(limit?: number): Promise<MemoryClusterList>;
+    listClusters(limit?: number, offset?: number): Promise<MemoryClusterList>;
     fetchCluster(params: {
         clusterId: string;
         topK?: number;
@@ -72,6 +72,8 @@ type StewardRuntimeOptions = {
     workspaceDirForAgent?(cfg: OpenClawConfig, agentId: string): string;
     listAgents?(cfg: OpenClawConfig): string[];
     shutdownGraceMs?: number;
+    /** Window for the staggered first tick after `gateway_start` (default `startup.jitterMaxMs`; `0` starts at once). */
+    startupJitterMaxMs?: number;
     /** Test seam for the post-Captain's-Log d1.2 expectation check (defaults to `@unblocklabs/decisions`). */
     captainsLogDecide?: CaptainsLogDecide;
     /** Memory runtime bridge (lazy: the plugin builds its runtime after registering the Steward). Absent = Crystals skip. */

@@ -60,12 +60,12 @@ function transport(t: TestContext, respond: (body: RequestBody, init?: RequestIn
 }
 
 test("My Turn defaults off and validates its public configuration", () => {
-  assert.deepEqual(resolveConfig({}).myTurn, { enabled: false, historyMessages: 10, channels: {} });
+  assert.deepEqual(resolveConfig({}).myTurn, { enabled: false, historyMessages: 10, channels: {}, chatTypes: ["group", "channel"] });
   // Expectations Whisperer is default-on; with it off, a disabled My Turn registers no prompt hook.
   assert.equal(harness({}, credentials, undefined, undefined, { enabled: false }).hooks.has("before_prompt_build"), false);
   assert.deepEqual(resolveConfig({ myTurn: { enabled: true, channels: { slack: {}, imessage: { enabled: false } } } }).myTurn,
-    { enabled: true, historyMessages: 10, channels: { slack: { enabled: true }, imessage: { enabled: false } } });
-  for (const myTurn of [false, [], { enabled: "yes" }, { historyMessages: 0 }, { historyMessages: 51 },
+    { enabled: true, historyMessages: 10, chatTypes: ["group", "channel"], channels: { slack: { enabled: true }, imessage: { enabled: false } } });
+  for (const myTurn of [false, [], { enabled: "yes" }, { historyMessages: 0 }, { chatTypes: ["thread"] },
     { historyMessages: 1.5 }, { channels: [] }, { channels: { Slack: {} } }, { channels: { slack: false } },
     { channels: { slack: { enabled: "yes" } } }, { channels: { slack: { unknown: true } } }, { timeoutMs: 5000 }]) {
     assert.throws(() => resolveConfig({ myTurn }), /myTurn/);
@@ -114,6 +114,18 @@ test("disabled providers, DMs, unknown routes and internal wakes never call the 
   }
   assert.ok(await harness({ enabled: true, channels: { slack: {} } }).before(event(), context()));
   assert.equal(api.fetch.mock.callCount(), 3);
+});
+
+test("allowlisted direct chats accept canonical Slack DM keys without weakening origin checks", async t => {
+  const api = transport(t);
+  const h = harness({ enabled: true, chatTypes: ["direct"] });
+  for (const sessionKey of ["agent:bill:slack:work:direct:U1:thread:123", "agent:bill:direct:U1"]) {
+    assert.ok(await h.before(event(), context({ sessionKey })));
+  }
+  for (const sessionKey of ["agent:bill:slack:work:channel:C1", "agent:bill:telegram:direct:U1", "agent:other:slack:direct:U1"]) {
+    assert.equal(await h.before(event(), context({ sessionKey })), undefined);
+  }
+  assert.equal(api.fetch.mock.callCount(), 2);
 });
 
 test("the window includes only verified human messages, including the trigger once", async t => {

@@ -60,7 +60,7 @@ test("Decision model is enabled by default with optional explicit credentials, e
     { endpoint: "https://other.example/v1?" }, { endpoint: "https://other.example/v1#" },
     { endpoint: "https://other.example/v1?x=1" }, { endpoint: "https://other.example/v1#frag" },
     { model: " " }, { model: 123 }, { model: "liquid/d1.2-ultra-20261116" },
-    { timeoutMs: 0 }, { timeoutMs: 10001 }, { timeoutMs: 1.2 }]) {
+    { timeoutMs: 0 }, { timeoutMs: 60001 }, { timeoutMs: 1.2 }]) {
     assert.throws(() => resolveConfig({ decisionModel }), /decisionModel/);
   }
 });
@@ -137,12 +137,12 @@ test("validates the session sync interval and manual-only opt-out", () => {
   const resolve = (syncIntervalMinutes: unknown) => resolveConfig({
     corpora: [...DEFAULT_CORPORA, { name: "sessions", kind: "sessions", syncIntervalMinutes }],
   }).corpora[1];
-  for (const minutes of [0, 1, 5, 15, 60, 1440]) {
+  for (const minutes of [0, 1, 5, 15, 60, 1440, 35_791]) {
     const corpus = resolve(minutes);
     assert.ok(corpus?.kind === "sessions");
     assert.equal(corpus.syncIntervalMinutes, minutes);
   }
-  for (const invalid of [-1, 0.5, 1441, Infinity, "15", true]) {
+  for (const invalid of [-1, 0.5, 35_792, Infinity, "15", true]) {
     assert.throws(() => resolve(invalid), /syncIntervalMinutes/);
   }
 });
@@ -168,6 +168,7 @@ test("keeps PeopleSQL off by default and validates its bounded controls", () => 
       whisperer: { enabled: true, maxChars: 800 },
       todos: { maxOpen: 20 },
       learning: { ...DEFAULT_PEOPLE_CONFIG.learning, enabled: true },
+      slackDirectory: { maxEntriesPerRun: 200 },
     },
   );
   assert.throws(() => resolveConfig({ people: true }), /people must be an object/);
@@ -184,14 +185,12 @@ test("keeps PeopleSQL off by default and validates its bounded controls", () => 
     () => resolveConfig({ people: { whisperer: { maxChars: 1.5 } } }),
     /positive integer/,
   );
-  assert.throws(() => resolveConfig({ people: { whisperer: { maxChars: 4001 } } }), /4000/);
-  assert.throws(() => resolveConfig({ people: { todos: { maxOpen: 10_001 } } }), /10000/);
   assert.throws(() => resolveConfig({ people: { todos: { maxOpen: 0 } } }), /positive integer/);
   assert.throws(() => resolveConfig({ people: { extra: true } }), /unknown property/);
 });
 
 test("enables skill whispering by default only once a skills corpus exists and validates its lean controls", () => {
-  assert.deepEqual(resolveConfig(undefined).skillWhisperer, {
+  assert.partialDeepStrictEqual(resolveConfig(undefined).skillWhisperer, {
     enabled: false,
     historyMessages: 5,
     minScore: 0.5,
@@ -202,7 +201,7 @@ test("enables skill whispering by default only once a skills corpus exists and v
     { name: "memory", kind: "files", paths: ["MEMORY.md"] },
     { name: "skills", kind: "skills", paths: [" skills/**/SKILL.md "] },
   ];
-  assert.deepEqual(
+  assert.partialDeepStrictEqual(
     resolveConfig({
       corpora,
       skillWhisperer: { enabled: true, historyMessages: 0, minScore: 0.7, cooldownTurns: 0 },
@@ -308,13 +307,56 @@ test("validates the optional sessions corpus and defaults its chat types", () =>
     maxExpandedTokens: 800,
     syncIntervalMinutes: 5,
   });
-  assert.throws(() => resolveConfig({
-    corpora: [memory, {
-      name: "sessions",
-      kind: "sessions",
-      maxExpandedTokens: 10_001,
-    }],
-  }), /10000/);
+});
+
+test("host schema and runtime preserve large budgets and explicit zero sentinels", async () => {
+  const validate = await manifestValidator("unblock-memory:test:wave-1b-limits");
+  const requestors = Array.from({ length: 501 }, (_, i) => ({ provider: "slack", accountId: "default", senderId: `U${i}` }));
+  const scenario = { instructions: "a".repeat(2001), flaggedPrompt: "b".repeat(2001), approvedRequestors: requestors };
+  const input = {
+    corpora: [
+      { name: "memory", kind: "files", paths: ["MEMORY.md"] },
+      { name: "sessions", kind: "sessions", syncIntervalMinutes: 1500, maxExpandedTokens: 0 },
+    ],
+    decisionModel: { timeoutMs: 60_000 },
+    retrieval: { defaultResults: 25, maxResults: 0, candidatesPerLane: 0 },
+    memoryWhisperer: { maxHints: 0, timeoutMs: 25_000, cooldownTurns: 1001, planningTurnShare: 0,
+      maxTopics: 20, maxJudgeCandidates: 30, maxFinalists: 15, maxInjectedChars: 7500,
+      planningTimeoutMs: 21_000, gateTimeoutMs: 0, extractTimeoutMs: 18_000 },
+    skillWhisperer: { maxCandidates: 0, maxDirectCatalogSkills: 700, maxMatchesPerTurn: 10, maxInjectedChars: 9000, timeoutMs: 0 },
+    safetyWhisperer: { timeoutMs: 0, scenarios: Array.from({ length: 21 }, (_, i) => ({ ...scenario, id: `scenario-${i}` })) },
+    extraction: { intervalMinutes: 1500, historyMessages: 25, maxBatches: 0 },
+    responseAudit: { senderIds: requestors.map(r => r.senderId), intervalMinutes: 1500, historyMessages: 30,
+      lookbackDays: 0, maxEpisodes: 0, maxSessionsPerPass: 150 },
+    people: { whisperer: { maxChars: 4001 }, todos: { maxOpen: 10_001 }, slackDirectory: { maxEntriesPerRun: 0 } },
+    peoplePrimer: { hitsPerQuestion: 41, maxEvidencePerQuestion: 11 },
+    myTurn: { chatTypes: ["direct"], historyMessages: 51 },
+    recallLedger: { retentionDays: 0 },
+    steward: { shutdownGraceMs: 7500, work: { maxStrikes: 0 },
+      provider: { maxSchemaRetries: 3, retryBaseMs: 0, maxTransientRetries: 0, maxResponseBytes: 0 } },
+  };
+  const host = validate(input);
+  assert.equal(host.ok, true, JSON.stringify(host.errors));
+  const { corpora, ...rest } = input;
+  const resolved = resolveConfig(host.value);
+  assert.partialDeepStrictEqual(resolved, rest);
+  assert.partialDeepStrictEqual(resolved.corpora[1], corpora[1]);
+
+  const aboveOldCaps = { memoryWhisperer: { maxHints: 10, timeoutMs: 0 },
+    extraction: { maxBatches: 75 }, responseAudit: { lookbackDays: 730, maxEpisodes: 150 },
+    recallLedger: { retentionDays: 5000 }, safetyWhisperer: { timeoutMs: 25_000 } };
+  const large = validate(aboveOldCaps);
+  assert.equal(large.ok, true, JSON.stringify(large.errors));
+  assert.partialDeepStrictEqual(resolveConfig(large.value), aboveOldCaps);
+  for (const bad of [
+    { retrieval: { defaultResults: 0 } }, { retrieval: { candidatesPerLane: -1 } },
+    { memoryWhisperer: { planningTurnShare: 1.1 } }, { skillWhisperer: { maxCandidates: 1.5 } },
+    { responseAudit: { maxSessionsPerPass: -1 } }, { recallLedger: { retentionDays: -1 } },
+    { steward: { work: { maxStrikes: -1 } } }, { steward: { provider: { maxSchemaRetries: 1.5 } } },
+  ]) {
+    assert.equal(validate(bad).ok, false);
+    assert.throws(() => resolveConfig(bad));
+  }
 });
 
 test("analysis is opt-in and requires an absolute executable path", () => {

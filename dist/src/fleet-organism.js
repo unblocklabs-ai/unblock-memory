@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { DEFAULTS } from "./defaults.js";
 import { readFile } from "node:fs/promises";
 import { detectSentimentDrift } from "./emotion-baselines.js";
 import { ExpectationsStore } from "./expectations-store.js";
@@ -17,7 +18,7 @@ const PROPOSAL_KINDS = new Set([...SKILL_PROPOSAL_KINDS, "other"]);
 const looksPrivate = (value) => /[\/@]|[a-zA-Z]:\\|^\\\\|\b[ABCDEGTUW](?=[A-Z0-9]*\d)[A-Z0-9]{8,}\b|\b[a-fA-F\d]{8}(?:-[a-fA-F\d]{4}){3}-[a-fA-F\d]{12}\b/u.test(value) ||
     /^(?:sk-|xox[baprs]-|gh[pousr]_|github_pat_)[a-z0-9]|^[cudgwb]0[a-z0-9]{7,}\b|^\+?(?:\d[.()-]?){7,14}\d$/iu.test(value);
 /** Prometheus label and hub row keys stay short; `maxLength` 0 = unlimited. */
-export const isFleetAlias = (value, maxLength = 64) => typeof value === "string" && (!maxLength || value.length <= maxLength) &&
+export const isFleetAlias = (value, maxLength = DEFAULTS.fleetOrganism.maxAliasLength) => typeof value === "string" && (!maxLength || value.length <= maxLength) &&
     /^[a-z0-9][a-z0-9_.:-]*$/iu.test(value) && !looksPrivate(value);
 export const isFleetRecipeHash = (value) => SAFE_RECIPES.has(value) || /^[0-9a-f]{64}$/u.test(value);
 export const isFleetProposalKind = (value) => PROPOSAL_KINDS.has(value);
@@ -28,9 +29,12 @@ function read(source, fn) {
         return fn(source);
     return ExpectationsStore.readOnly(source, undefined, fn) ?? fn();
 }
-function identity({ nodeId, agentId, nowMs = Date.now() }) {
-    if (!isFleetAlias(nodeId) || !isFleetAlias(agentId))
+function identity({ nodeId, agentId, maxAliasLength = DEFAULTS.fleetOrganism.maxAliasLength, nowMs = Date.now() }) {
+    if (!Number.isSafeInteger(maxAliasLength) || maxAliasLength < 0)
+        throw new RangeError("Invalid fleet alias length");
+    if (!isFleetAlias(nodeId, maxAliasLength) || !isFleetAlias(agentId, maxAliasLength)) {
         throw new TypeError("Expected fleet node and agent aliases");
+    }
     if (!Number.isSafeInteger(nowMs) || nowMs < 0)
         throw new RangeError("Invalid collection time");
     return { schemaVersion: 1, nodeId, agentId, collectedAtMs: nowMs };

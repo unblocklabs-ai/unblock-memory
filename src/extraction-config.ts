@@ -24,9 +24,9 @@ export function resolveExtraction(value: unknown, corpora: readonly CorpusConfig
   }
   if (enabled && !chatTypes.length) throw new Error("extraction requires explicit approved chatTypes");
   if (enabled && corpora.some(c => c.name === "extracted")) throw new Error("extraction reserves the derived corpus name extracted");
-  const integer = (key: "intervalMinutes" | "historyMessages" | "maxBatches", min: number, max: number) => {
+  const integer = (key: "intervalMinutes" | "historyMessages" | "maxBatches") => {
     const n = v[key] ?? defaults[key];
-    if (typeof n !== "number" || !Number.isInteger(n) || n < min || n > max) throw new Error(`Invalid extraction.${key}`);
+    if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0) throw new Error(`Invalid extraction.${key}`);
     return n;
   };
   const probability = (key: "minSupport" | "minRetention" | "minReplacement") => {
@@ -34,7 +34,7 @@ export function resolveExtraction(value: unknown, corpora: readonly CorpusConfig
     if (typeof n !== "number" || !Number.isFinite(n) || n < 0 || n > 1) throw new Error(`Invalid extraction.${key}`);
     return n;
   };
-  return { enabled, publish, chatTypes: [...new Set(chatTypes)], intervalMinutes: integer("intervalMinutes", 0, 1440),
-    historyMessages: integer("historyMessages", 0, 20), maxBatches: integer("maxBatches", 1, 50),
+  return { enabled, publish, chatTypes: [...new Set(chatTypes)], intervalMinutes: integer("intervalMinutes"),
+    historyMessages: integer("historyMessages"), maxBatches: integer("maxBatches"),
     minSupport: probability("minSupport"), minRetention: probability("minRetention"), minReplacement: probability("minReplacement") };
 }

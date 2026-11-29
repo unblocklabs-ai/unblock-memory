@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import {
   conversationAudienceKey, directAudienceKey, EXPECTATIONS_COMPONENT, ExpectationsStore, getExpectation, isAdministrativePeopleTodo,
-  listExpectations, normalizeBlockerTopic, redactSecrets, summarizeExpectations, syncDeterministicExpectations,
+  listExpectations, normalizeBlockerTopic, redactSecrets, redactStructured, summarizeExpectations, syncDeterministicExpectations,
   withReadOnlyExpectations, type ExpectationInput,
 } from "../src/expectations-store.js";
 import { listCaptainsLogEntries, resolveCaptainsLogBlocker } from "../src/steward-captains-log.js";
@@ -216,6 +216,25 @@ test("upserts never pair the workspace audience with a conversation chat type", 
 test("Slack incoming webhook URLs are redacted with the other secrets", () => {
   const text = "Alerts go to https://hooks.slack.com/services/T0AAA111/B0BBB222/abcDEF123ghi_jk-l now";
   assert.equal(redactSecrets(text), "Alerts go to [redacted] now");
+});
+
+test("redactSecrets is greedy on unquoted values so no secret tail leaks, and is idempotent", () => {
+  for (const secret of ['Xk9]mQ2}vLp"7z', "]fixtureValue", 'ab\\"cd}tail']) {
+    const once = redactSecrets(`password=${secret} next`);
+    assert.equal(once, "password=[redacted] next", secret);
+    assert.equal(redactSecrets(once), once, "re-redacting already-redacted text changes nothing");
+  }
+  assert.equal(redactSecrets("token=[redacted]tail"), "token=[redacted]", "a fake [redacted] prefix cannot shield a tail");
+});
+
+test("redactStructured redacts string leaves and credential-named keys without corrupting JSON", () => {
+  const value = { members: [{ text: "Use the checklist. api_key=sk-fixture-secret" }, { text: 'password=Xk9]mQ2}vLp"7z' }],
+    password: "fixture", note: "the password:", next: "val", n: 1, nested: { db_token: 42, other: "keep LIT-SECRET" } };
+  const text = JSON.stringify(redactStructured(value, "LIT-SECRET"));
+  assert.deepEqual(JSON.parse(text), { members: [{ text: "Use the checklist. api_key=[redacted]" }, { text: "password=[redacted]" }],
+    password: "[redacted]", note: "the password:", next: "val", n: 1, nested: { db_token: "[redacted]", other: "keep [redacted]" } });
+  assert.doesNotMatch(text, /fixture|Xk9|vLp|LIT-SECRET/u);
+  assert.deepEqual(redactStructured(JSON.parse(text)), JSON.parse(text), "idempotent");
 });
 
 test("redactSecrets is linear on long hyphen-/dot-joined runs and still redacts keyed credentials and URL userinfo", () => {
@@ -433,4 +452,30 @@ test("deterministic ingestion mirrors people todos, parses arbitrary context saf
   db.prepare("UPDATE expectations SET status='dismissed', resolved_at_ms=? WHERE id=?").run(NOW, steward.id);
   assert.equal(syncDeterministicExpectations(db, "main", NOW + 30 * MINUTE).peopleTodos.reopened, 0);
   assert.equal(getExpectation(db, steward.id, "main")?.status, "dismissed");
+});
+
+test("redactStructured masks nested arrays/objects under credential-named keys and redactSecrets masks bracketed lists", () => {
+  const redacted = redactStructured({
+    apiKeys: ["synthetic-1", "synthetic-2"],
+    credentials: { primary: "synthetic-a", nested: [{ val: "synthetic-b" }] },
+    note: "safe",
+  }) as Record<string, unknown>;
+  assert.deepEqual(redacted, {
+    apiKeys: ["[redacted]", "[redacted]"],
+    credentials: { primary: "[redacted]", nested: [{ val: "[redacted]" }] },
+    note: "safe",
+  });
+  const plain = redactSecrets(`excerpt: {"apiKeys": [["a]b", "s1"], ["secret-two"]], "credentials": {"p": {"k": "s3"}}, "other": "ok"} password=[prefix]suffix`);
+  for (const secret of ["a]b", "s1", "secret-two", "s3", "suffix"]) assert.equal(plain.includes(secret), false, secret);
+  assert.equal(plain.includes(`"other": "ok"`), true);
+  // Pretty-printed multiline nested lists redact completely while preserving following non-secret fields.
+  const multiline = redactSecrets(JSON.stringify({ apiKeys: [["m1]x", "m2"], ["m3"]], other: "still-visible" }, null, 2));
+  for (const secret of ["m1]x", "m2", "m3"]) assert.equal(multiline.includes(secret), false, secret);
+  assert.equal(multiline.includes(`"other": "still-visible"`), true);
+  // Pathological repeated unterminated lists stay strictly linear.
+  const start = performance.now();
+  const pathological = "token=[ ".repeat(15_000);
+  const out = redactSecrets(pathological);
+  assert.equal(out, "token=[redacted]");
+  assert.ok(performance.now() - start < 200, "redactSecrets stays linear on repeated unterminated brackets");
 });

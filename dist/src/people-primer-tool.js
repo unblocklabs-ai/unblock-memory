@@ -7,20 +7,24 @@ import { resolveDecisionCredential } from "./decision-client.js";
 import { primePersonDossier } from "./people-primer.js";
 import { abortable } from "./abortable.js";
 import { backgroundWordCount, PEOPLE_BACKGROUND_MAX_WORDS } from "./people-background.js";
-const parameters = Type.Object({
-    personId: Type.String({ pattern: "\\S", maxLength: 1000 }),
-    agentName: Type.Optional(Type.String({ pattern: "\\S", maxLength: 100,
-        description: "Your human-facing name, e.g. Bill, when no agent identity name is configured. Never a person's name guessed from search results." })),
-    draft: Type.Optional(Type.Object({
-        blurb: Type.String({ pattern: "\\S", maxLength: DEFAULTS.people.defaultWhispererMaxChars, description: `Final background-only snippet, at most ${DEFAULTS.people.backgroundMaxWords} words. Supplying a draft reviews it instead of running searches.` }),
-        citations: Type.Array(Type.Object({
-            path: Type.String({ pattern: "^qmd://", maxLength: 2000 }),
-            from: Type.Integer({ minimum: 1 }), lines: Type.Integer({ minimum: 1, maximum: 120 }),
-        }, { additionalProperties: false }), { minItems: 1, maxItems: 3 }),
-    }, { additionalProperties: false })),
-}, { additionalProperties: false });
+function primerParameters(maxChars) {
+    return Type.Object({
+        personId: Type.String({ pattern: "\\S", maxLength: 1000 }),
+        agentName: Type.Optional(Type.String({ pattern: "\\S", maxLength: 100,
+            description: "Your human-facing name, e.g. Bill, when no agent identity name is configured. Never a person's name guessed from search results." })),
+        draft: Type.Optional(Type.Object({
+            blurb: Type.String({ pattern: "\\S", maxLength: maxChars,
+                description: `Background snippet (at most ${DEFAULTS.people.backgroundMaxWords} words). Supplying a draft reviews it instead of running searches.` }),
+            citations: Type.Array(Type.Object({
+                path: Type.String({ pattern: "^qmd://", maxLength: 2000 }),
+                from: Type.Integer({ minimum: 1 }), lines: Type.Integer({ minimum: 1, maximum: 120 }),
+            }, { additionalProperties: false }), { minItems: 1, maxItems: 3 }),
+        }, { additionalProperties: false })),
+    }, { additionalProperties: false });
+}
 export function registerPeoplePrimerTool(api, runtime, stores, config) {
     const running = new Set();
+    const parameters = primerParameters(config.people.whisperer.maxChars);
     api.registerTool(ctx => {
         const active = getContext(ctx);
         if (!active)

@@ -1,6 +1,8 @@
 import { DEFAULTS } from "./defaults.js";
 import { createHash, randomUUID } from "node:crypto";
-import { immediateTransaction, openMemoryDatabase } from "./memory-database.js";
+import { existsSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { HOT_PATH_BUSY_TIMEOUT_MS, immediateTransaction, openMemoryDatabase, requireRegularFile, tableExists } from "./memory-database.js";
 import { jsonHash } from "./json-hash.js";
 export class ExtractionLeaseLostError extends Error {
     constructor() {
@@ -81,6 +83,47 @@ function normalize(text) {
 function memoryDigest(normalizedText, evidence) {
     const citations = evidence.map(({ messageId, quote }) => JSON.stringify([messageId, normalize(quote)])).sort();
     return jsonHash([normalizedText, citations]);
+}
+function recordKeys(paths) {
+    return paths?.filter(path => /^[a-f0-9-]+\/[1-9]\d*$/.test(path)).map(path => path.split("/"));
+}
+function selectRecords(db, sessionId, paths) {
+    const keys = recordKeys(paths);
+    if (keys && !keys.length)
+        return [];
+    return db.prepare(`SELECT m.*,s.metadata FROM extracted_memories m JOIN extraction_sessions s USING(session_id)
+    WHERE status='active' ${sessionId === undefined ? "" : "AND session_id=?"}
+    ${keys ? `AND (m.id,m.revision) IN (VALUES ${keys.map(() => "(?,?)").join(",")})` : ""}
+    ORDER BY observed_at,id`).all(...(sessionId === undefined ? [] : [sessionId]), ...(keys?.flat() ?? []))
+        .map(r => ({ id: String(r.id), revision: Number(r.revision), text: String(r.text), sessionId: String(r.session_id),
+        observedAt: Number(r.observed_at), evidence: JSON.parse(String(r.evidence)), metadata: JSON.parse(String(r.metadata)), judgment: JSON.parse(String(r.judgment)) }));
+}
+/**
+ * Search hot path: one read-only connection, no DDL and no writable open. A store the worker never initialized
+ * (missing file or table) reads as empty. `readExtractedKeys` returns only the allowlist columns (`id`, `revision`, metadata).
+ */
+export function readExtractedRecords(path, options = {}) {
+    return withReadOnly(path, options.busyTimeoutMs, [], db => selectRecords(db, undefined, options.paths));
+}
+export function readExtractedKeys(path, options = {}) {
+    return withReadOnly(path, options.busyTimeoutMs, [], db => db.prepare(`SELECT m.id,m.revision,s.metadata
+    FROM extracted_memories m JOIN extraction_sessions s USING(session_id) WHERE status='active' ORDER BY observed_at,id`).all()
+        .map(r => ({ id: String(r.id), revision: Number(r.revision), metadata: JSON.parse(String(r.metadata)) })));
+}
+function withReadOnly(path, busyTimeoutMs, empty, read) {
+    if (!existsSync(path))
+        return empty;
+    requireRegularFile(path);
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+        db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${Math.max(0, Math.trunc(busyTimeoutMs ?? HOT_PATH_BUSY_TIMEOUT_MS))}`);
+        if (!tableExists(db, "extracted_memories") || !tableExists(db, "extraction_sessions"))
+            return empty;
+        return read(db);
+    }
+    finally {
+        db.close();
+    }
 }
 export class ExtractionStore {
     db;
@@ -201,15 +244,7 @@ export class ExtractionStore {
         });
     }
     records(sessionId, paths) {
-        const keys = paths?.filter(path => /^[a-f0-9-]+\/[1-9]\d*$/.test(path)).map(path => path.split("/"));
-        if (keys && !keys.length)
-            return [];
-        return this.db.prepare(`SELECT m.*,s.metadata FROM extracted_memories m JOIN extraction_sessions s USING(session_id)
-      WHERE status='active' ${sessionId === undefined ? "" : "AND session_id=?"}
-      ${keys ? `AND (m.id,m.revision) IN (VALUES ${keys.map(() => "(?,?)").join(",")})` : ""}
-      ORDER BY observed_at,id`).all(...(sessionId === undefined ? [] : [sessionId]), ...(keys?.flat() ?? []))
-            .map(r => ({ id: String(r.id), revision: Number(r.revision), text: String(r.text), sessionId: String(r.session_id),
-            observedAt: Number(r.observed_at), evidence: JSON.parse(String(r.evidence)), metadata: JSON.parse(String(r.metadata)), judgment: JSON.parse(String(r.judgment)) }));
+        return selectRecords(this.db, sessionId, paths);
     }
     reset(sessionId, cursor, owner, policyFingerprint) {
         immediateTransaction(this.db, () => {

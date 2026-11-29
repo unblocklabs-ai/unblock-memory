@@ -150,7 +150,6 @@ export type RecallPersonIdentity = {
 };
 /** Parses YYYY-MM-DD.md filenames (both `2026-11-20.md` under a rooted `memory/` source and `memory/2026-11-20.md`). */
 export declare function parseDailyFilenameDateMs(path: string): number | undefined;
-export declare function resolveRecallLedger(value: unknown): RecallLedgerConfig;
 export declare function openRecallLedger(path: string): DatabaseSync;
 /** Direct synchronous batch committer (also used in tests and standalone scripts). */
 export declare function writeRecallBatch(path: string, events: readonly RecallLedgerEvent[], options?: {

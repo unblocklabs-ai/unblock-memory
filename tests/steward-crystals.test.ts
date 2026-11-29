@@ -48,12 +48,15 @@ function fixture(t: TestContext) {
   const events: string[] = [];
   const load = (data: Cluster[], stale = false, runId = "run-1") => { clusters = data; state = { runId, stale }; };
   const analysis: CrystalsAnalysis = {
-    async listClusters(limit) {
-      events.push(`list:${limit}`);
+    async listClusters(limit = 20, offset = 0) {
+      events.push(offset ? `list:${limit}@${offset}` : `list:${limit}`);
       if (!state) return notAnalyzed;
+      const page = clusters.slice(offset, offset + limit);
+      const nextOffset = offset + page.length;
       return { status: "ok", ...state, staleSince: null, analyzedAt: AT, noise: null,
-        clusters: clusters.slice(0, limit).map(({ id, members }) => ({ clusterId: id,
-          size: members.length, availableSize: members.length, meanProbability: 0.9 })) };
+        clusters: page.map(({ id, members }) => ({ clusterId: id,
+          size: members.length, availableSize: members.length, meanProbability: 0.9 })),
+        page: { offset, returned: page.length, total: clusters.length, hasMore: nextOffset < clusters.length, nextOffset } };
     },
     async fetchCluster({ clusterId, memberLimit = 50, offset = 0 }) {
       events.push(`fetch:${clusterId}:${offset}:${memberLimit}`);
@@ -100,7 +103,7 @@ test("a stale analysis is reclustered under the lease, reread, and throttled by 
   assert.equal(first.status, "ok");
   assert.equal(first.reclustered, true);
   assert.equal(first.created, 1);
-  assert.deepEqual(f.events, ["list:7", "recluster", "list:7", "fetch:fresh:0:12"]);
+  assert.deepEqual(f.events.filter(event => !event.startsWith("fetch:")), ["list:7", "recluster", "list:7"]);
   assert.equal(f.item()?.dueAt, START + INTERVAL);
   assert.equal(JSON.parse(f.item()!.artifactJson!).lastReclusterAtMs, START);
   assert.equal((await f.run()).status, "not_due");
@@ -158,7 +161,9 @@ test("only grounded opaque handles persist; reordered inputs reverify without an
     { corpus: "memory", source_path: "qmd://memory/beta.md", doc_hash: beta.hash, chunk_pos: 0, chunk_len: beta.text.length, quote_sha256: hash(beta.text) },
   ]);
   const [before] = f.rows("SELECT id,tier,input_digest,revision,verified_ms,stale_after_ms FROM memory_crystals");
-  assert.equal(before?.input_digest, hash([alpha, beta, gamma].map(m => `${m.hash}:${m.seq}`).sort().join("\n")));
+  assert.match(String(before?.input_digest), /^[a-f0-9]{64}$/u);
+  assert.notEqual(before?.input_digest, hash([alpha, beta, gamma].map(m => `${m.hash}:${m.seq}`).sort().join("\n")),
+    "the digest also covers corpus membership and the synthesis recipe");
   assert.equal(before?.tier, "stm");
   assert.equal(before?.revision, 1);
   assert.equal(before?.stale_after_ms, START + 20_160 * MINUTE);
@@ -299,6 +304,87 @@ test("a superseded lease publishes neither late synthesis nor scheduled decay", 
   assert.equal(f.item()?.status, "pending");
   assert.equal(f.item()?.artifactJson, null);
   assert.equal(f.item()?.strikes, 0);
+});
+
+test("an interrupted unlimited pass keeps both completed synthesis and re-verification", async t => {
+  const f = fixture(t);
+  f.load([cluster("known")]);
+  assert.equal((await f.run()).created, 1);
+  f.advance();
+  f.load([cluster("known"), cluster("finished"), cluster("interrupted")]);
+  const controller = new AbortController();
+  f.setResponse(prompt => {
+    if (prompt.members[0]!.text.includes("interrupted")) controller.abort();
+    return synthesis(["m1"]);
+  });
+  const result = await f.run({ signal: controller.signal, maxClustersPerRun: 0 });
+  assert.equal(result.status, "aborted");
+  assert.deepEqual(f.rows("SELECT cluster_id, verified_ms FROM memory_crystals ORDER BY cluster_id"), [
+    { cluster_id: "finished", verified_ms: f.time() }, { cluster_id: "known", verified_ms: f.time() },
+  ]);
+});
+
+test("a pre-wave retired digest prevents resurrection even when stored citations are only a subset", async t => {
+  const f = fixture(t);
+  const evidence = cluster("legacy");
+  f.load([evidence]);
+  f.setResponse(() => synthesis(["m1"]));
+  assert.equal((await f.run()).created, 1);
+  const legacyDigest = hash(evidence.members.map(item => `${item.hash}:${item.seq}`).sort().join("\n"));
+  f.db.prepare("UPDATE memory_crystals SET status='retired', input_digest=?").run(legacyDigest);
+  f.advance();
+  const result = await f.run();
+  assert.equal(result.status, "ok");
+  assert.equal(result.synthesized, 0);
+  assert.deepEqual(f.rows("SELECT status, input_digest FROM memory_crystals"), [{ status: "retired", input_digest: legacyDigest }]);
+});
+
+test("only synthesis candidates are rehydrated and rechecked before their excerpts reach the prompt", async t => {
+  const f = fixture(t);
+  f.load([cluster("now-private"), cluster("first"), cluster("beyond-budget")]);
+  const reads = new Map<string, number>();
+  const fetchCluster: CrystalsAnalysis["fetchCluster"] = async request => {
+    const count = (reads.get(request.clusterId) ?? 0) + 1;
+    reads.set(request.clusterId, count);
+    const detail = await f.analysis.fetchCluster(request);
+    return { ...detail, members: detail.members?.map(item => ({ ...item, chunkPos: 0, chunkLen: item.text.length,
+      text: count === 1 ? item.text.replace("Release", "Preview") : item.text,
+      ...(count === 2 && request.clusterId === "now-private" ? { sourcePaths: ["sessions/private.md"] } : {}),
+    })) };
+  };
+  const result = await f.run({ analysis: { ...f.analysis, fetchCluster }, maxClustersPerRun: 1 });
+  assert.equal(result.created, 1);
+  assert.equal(result.skippedAudience, 1);
+  assert.deepEqual([...reads], [["now-private", 2], ["first", 2], ["beyond-budget", 1]]);
+  assert.equal(f.prompts.length, 1);
+  assert.match(f.prompts[0]!.members[0]!.text, /^Release evidence from first-/u);
+});
+
+test("pages past the first 50 clusters and 0 members per cluster means every member", async t => {
+  const f = fixture(t);
+  const big = { id: "big", members: Array.from({ length: 60 }, (_, index) => member(`big-${index}`)) };
+  f.load([big, ...Array.from({ length: 52 }, (_, index) => cluster(`c${String(index).padStart(2, "0")}`))]);
+  const result = await f.run({ maxClustersPerRun: 0, maxMembersPerCluster: 0 });
+  assert.equal(result.status, "ok");
+  assert.equal(result.created, 53, "clusters 51+ are reached");
+  assert.ok(f.events.includes("list:50@50"));
+  assert.ok(f.events.includes("fetch:big:50:50"), "members page at the native page size");
+  assert.equal(f.prompts.find(prompt => prompt.members.length > 3)?.members.length, 60, "0 = unlimited, not 50");
+});
+
+test("a corpus-membership change is not a free re-verification", async t => {
+  const f = fixture(t);
+  const members = [member("alpha"), member("beta"), member("gamma")];
+  f.load([{ id: "release", members }]);
+  assert.equal((await f.run()).created, 1);
+  f.advance();
+  // Same chunks (hash:seq), now served only from the knowledge corpus.
+  f.load([{ id: "release", members: members.map(item => ({ ...item, sourcePaths: [item.sourcePaths[0]!.replace("memory/", "knowledge/")],
+    eventTimeSource: item.eventTimeSource!.replace("memory/", "knowledge/") })) }]);
+  const second = await f.run();
+  assert.equal(second.skippedUnchanged, 0);
+  assert.equal(f.prompts.length, 2, "re-synthesized under the new audience");
+  assert.deepEqual(f.rows("SELECT corpora_json FROM memory_crystals"), [{ corpora_json: JSON.stringify(["knowledge"]) }]);
 });
 
 /* ───────────── v0.21.0 regressions ───────────── */

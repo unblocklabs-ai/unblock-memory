@@ -40,10 +40,18 @@ export type SkillCatalogEntry = {
     name: string;
     description: string;
     path: string;
+    /** Cached-catalog only: the realpath the catalog already validated against its skill source. */
+    canonicalPath?: string;
+    /** Cached-catalog only: hash of the whole catalog's canonical paths and descriptions. */
+    catalogRevision?: string;
 };
+/** Stable catalog fingerprint: sorted canonical paths with their descriptions (first entry per path wins). */
+export declare function skillCatalogRevision(entries: Iterable<readonly [string, Pick<SkillCatalogEntry, "description">]>): string;
 export type SkillSearchCandidate = SkillCatalogEntry & {
     score: number;
 };
+/** Ignore dependency and dot-directories below a watch root (the root itself may live under a dot-directory). */
+export declare function ignoredWatchPath(roots: readonly string[], path: string, isDirectory: boolean | undefined): boolean;
 export declare function readSkillCatalogEntry(path: string): SkillCatalogEntry;
 export declare function enableSecureDelete(store: QMDStore): void;
 export declare function cleanupRemovedDocuments(store: QMDStore, changedDocuments?: number): number;
@@ -139,12 +147,16 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
         analysisRunner?: AnalysisRunner;
         sessions?: ManagerSessionConfig;
         trackRecallLocators?: boolean;
+        /** `retrieval.candidatesPerLane`: passages per lane before fusion (default 10; `0` = backend maximum). */
+        candidatesPerLane?: number;
     });
     start(): Promise<void>;
     /**
      * Current QMD generation of every collection behind `corpora` (omitted or `["all"]` = every indexed collection), for
      * caches that must invalidate on any indexed change. Unknown corpora throw. Reads committed state without waiting
      * behind queued indexing, so a snapshot is never newer than what a search issued now could observe.
+     * A snapshot covering sessions also records the current `sessions.chatTypes` policy (`<collection>#chatTypes=…` at 0), so
+     * removing a chat type invalidates every answer cached under the wider policy (Deep Thought, Whisperer, Overnight).
      */
     getCollectionGenerations(corpora?: readonly string[]): Promise<Record<string, number>>;
     syncExtracted(): Promise<void>;
@@ -175,7 +187,7 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
      * Input that changed while the worker ran (a sync marked analysis stale) leaves the new run marked stale too.
      */
     recluster(options?: MemoryReclusterOptions, signal?: AbortSignal): Promise<MemoryAnalysisSummary>;
-    listClusters(limit?: number): Promise<MemoryClusterList>;
+    listClusters(limit?: number, offset?: number): Promise<MemoryClusterList>;
     reviewClaim(params: Omit<Parameters<typeof reviewIndexedClaim>[0], "db" | "sources" | "read"> & {
         corpora: readonly string[];
     }): Promise<{

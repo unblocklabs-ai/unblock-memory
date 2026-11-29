@@ -115,6 +115,18 @@ function readWatermark(json: string | null): Watermark {
   return value;
 }
 
+/** `injected_at` is `toISOString()` text: clamp to 4-digit years so the bound sorts as a string exactly as it does as time. */
+const isoBound = (ms: number) => new Date(Math.min(253_402_300_799_999, Math.max(0, ms))).toISOString();
+
+/** Additive indexes for the whisper-receipt window seek (the table belongs to the people store and may appear later). */
+function ensureReceiptIndexes(db: DatabaseSync): void {
+  const present = db.prepare(`SELECT count(*) n FROM sqlite_master WHERE type='index' AND tbl_name='person_whisper_receipts'
+    AND name IN ('person_whisper_receipts_injected','person_whisper_receipts_run')`).get()?.n;
+  if (present === 2) return;
+  db.exec(`CREATE INDEX IF NOT EXISTS person_whisper_receipts_injected ON person_whisper_receipts(injected_at, run_id);
+    CREATE INDEX IF NOT EXISTS person_whisper_receipts_run ON person_whisper_receipts(run_id, person_id, injected_at);`);
+}
+
 /** Read one page of distinct subjects. The tuple cursor also works when a turn contributes more rows than the cap. */
 function exposures(db: DatabaseSync, agentId: string, sweep: Sweep, limit: number): Row[] {
   const sources: string[] = [];
@@ -135,22 +147,28 @@ function exposures(db: DatabaseSync, agentId: string, sweep: Sweep, limit: numbe
       WHERE s.agent_id=b.agent AND s.created_at_ms BETWEEN b.since AND b.until AND j.type='text' AND j.value!=''`);
   }
   if (tableExists(db, "person_whisper_receipts")) {
+    ensureReceiptIndexes(db);
     const recipe = readTableColumns(db, "person_whisper_receipts").has("recipe_hash") ? "p.recipe_hash" : "NULL";
+    // Index-seek only the runs with a receipt inside the window, then take min(injected_at) over ALL of each run's rows,
+    // so the outer window filter still sees the true first injection (no full-table scan before the date filter).
     sources.push(`SELECT CAST(round(unixepoch(min(p.injected_at),'subsec')*1000) AS INTEGER), 'person_whisper',
       'receipt:'||p.run_id, p.person_id,
       0, NULL, NULL, p.run_id, ${recipe}, 1, NULL, NULL, NULL
-      FROM person_whisper_receipts p GROUP BY p.person_id,p.run_id`);
+      FROM person_whisper_receipts p
+      WHERE p.run_id IN (SELECT w.run_id FROM person_whisper_receipts w, bounds b WHERE w.injected_at BETWEEN b.since_iso AND b.until_iso)
+      GROUP BY p.person_id,p.run_id`);
   }
   if (!sources.length) return [];
   const c = sweep.after;
-  return db.prepare(`WITH bounds(agent,since,until) AS (VALUES (?,?,?)),
+  const since = Math.max(sweep.from, c?.at ?? sweep.from);
+  return db.prepare(`WITH bounds(agent,since,until,since_iso,until_iso) AS (VALUES (?,?,?,?,?)),
     exposures(at,kind,evidence,subject,source_id,session,session_key,run,recipe,delivered,provider,account,sender) AS (
       ${sources.join(" UNION ALL ")}
     )
     SELECT e.* FROM exposures e, bounds b WHERE e.at BETWEEN b.since AND b.until
       AND (e.at,e.kind,e.evidence,e.subject)>(?,?,?,?)
     ORDER BY e.at,e.kind,e.evidence,e.subject LIMIT ?`)
-    .all(agentId, Math.max(sweep.from, c?.at ?? sweep.from), sweep.through,
+    .all(agentId, since, sweep.through, isoBound(since), isoBound(sweep.through + 1),
       c?.at ?? sweep.from - 1, c?.kind ?? "", c?.evidence ?? "", c?.subject ?? "", limit);
 }
 

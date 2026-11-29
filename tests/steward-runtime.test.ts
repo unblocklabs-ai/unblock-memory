@@ -842,6 +842,17 @@ test("fleet-telemetry / fleet-brief export --agent-alias (default \"default\"), 
   assert.equal(existsSync(h.dbPath), false, "pushing never creates the local database");
 });
 
+test("a jittered gateway_start defers the first tick, and gateway_stop cancels the pending start", async t => {
+  const timers = t.mock.method(globalThis, "setInterval");
+  const h = harness(t, { ...OTHER_PASSES_OFF, skills: { enabled: true, intervalMinutes: 5 } }, () => ({ startupJitterMaxMs: 60_000 }));
+  h.handlers.get("gateway_start")!();
+  assert.equal(timers.mock.callCount(), 0, "no timer or tick until the subsystem's jitter elapses");
+  await h.runtime.stop();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(timers.mock.callCount(), 0, "a stopped gateway never starts the scheduler");
+  assert.equal(h.runnerRequests(), 0);
+});
+
 test("a 30-day skills interval never reaches setInterval as-is (32-bit overflow would fire every 1 ms)", async t => {
   const delays: number[] = [];
   t.mock.method(globalThis, "setInterval", ((_handler: () => void, delay?: number) => {

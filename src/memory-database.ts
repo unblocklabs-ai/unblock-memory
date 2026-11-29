@@ -6,6 +6,11 @@ import { DatabaseSync } from "node:sqlite";
 // Loaded by the Inside Out baseline worker (see inside-out-store.ts): keep this module free of `openclaw`.
 
 export const MEMORY_DATABASE = "unblock-memory.sqlite";
+/**
+ * Default lock wait for hot-path readers/observers (per-turn hooks): fail fast instead of stalling the gateway.
+ * `sqlite.hotPathBusyTimeoutMs` in `defaults.json` (or `UNBLOCK_MEMORY_DEFAULTS_FILE`); callers may still pass their own.
+ */
+export const HOT_PATH_BUSY_TIMEOUT_MS = DEFAULTS.sqlite.hotPathBusyTimeoutMs;
 
 const legacyStores = [
   { file: "curation.sqlite", component: "curation", tables: [
@@ -24,7 +29,8 @@ const legacyStores = [
 
 function identifier(name: string): string { return `"${name.replaceAll('"', '""')}"`; }
 
-function requireRegularFile(path: string): void {
+/** Refuses a symlink (or other non-regular entry) so a repointed link cannot open another agent's database. */
+export function requireRegularFile(path: string): void {
   const file = lstatSync(path, { throwIfNoEntry: false });
   if (file && !file.isFile()) throw new Error("Memory database must be a regular file, not a symlink");
 }
@@ -53,6 +59,8 @@ export function openMemoryDatabase(path: string, { busyTimeoutMs = DEFAULTS.sqli
   try {
     db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
     enableWal(db, busyTimeoutMs);
+    // Keep SQLite's default `synchronous=FULL`: under WAL, NORMAL can roll back the last commits on power loss, and privacy
+    // purges and publication receipts must survive it.
     db.exec(`PRAGMA foreign_keys=ON;
       PRAGMA trusted_schema=OFF;
       CREATE TABLE IF NOT EXISTS memory_schema (component TEXT PRIMARY KEY, version INTEGER NOT NULL) STRICT;`);
@@ -68,6 +76,15 @@ export function immediateTransaction<T>(db: DatabaseSync, fn: () => T): T {
   db.exec("BEGIN IMMEDIATE");
   try { const result = fn(); db.exec("COMMIT"); return result; }
   catch (error) { db.exec("ROLLBACK"); throw error; }
+}
+
+/** Runs `fn` with a temporary per-connection busy timeout, restoring the previous one afterwards. */
+export function withBusyTimeout<T>(db: DatabaseSync, busyTimeoutMs: number, fn: () => T): T {
+  const previous = Number(db.prepare("PRAGMA busy_timeout").get()?.timeout ?? 0);
+  const next = Math.max(0, Math.trunc(busyTimeoutMs));
+  if (next === previous) return fn();
+  db.exec(`PRAGMA busy_timeout=${next}`);
+  try { return fn(); } finally { db.exec(`PRAGMA busy_timeout=${previous}`); }
 }
 
 type LegacyStore = (typeof legacyStores)[number];

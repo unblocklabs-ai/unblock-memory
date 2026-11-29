@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { normalizeToolParameterSchema } from "@openclaw/ai/internal/tool-schema";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -15,7 +15,7 @@ import { resolveConfig, type UnblockMemoryConfig } from "../src/config.js";
 import type { QmdMemoryRuntime } from "../src/runtime.js";
 import { registerPeopleTools } from "../src/people-tools.js";
 import { PeopleStores } from "../src/people-store.js";
-import type { SlackDirectoryReader } from "../src/slack-directory.js";
+import { createOpenClawSlackDirectory, type SlackDirectoryReader } from "../src/slack-directory.js";
 import { reviewIndexedClaim } from "../src/evidence-review.js";
 import { reviewFixture } from "./helpers/review-store.js";
 
@@ -54,7 +54,7 @@ function resultJson(result: {
 async function harness(
   reader: SlackDirectoryReader = {
     async listUsers() {
-      return [];
+      return { entries: [], nextCursor: null };
     },
   },
   optionsOverride: { config?: UnblockMemoryConfig; runtime?: QmdMemoryRuntime } = {},
@@ -342,6 +342,24 @@ test("delete_dossier honors optional expectedRevision compare-and-swap", async t
   );
   assert.equal(deleted.status, "ok");
   assert.equal(h.store.getDossier(h.person.id), undefined);
+});
+
+test("inspect revision prevents stale manual replacements from overwriting newer dossiers", async t => {
+  const h = await writeHarness(t);
+  const inspect = async () => resultJson(await h.tool("memory_people_inspect").execute("inspect", {
+    view: "person", personId: h.person.id,
+  }));
+  const initial = (await inspect()).revision;
+  assert.equal(typeof initial, "string");
+  const first = await h.write({ expectedRevision: initial, manualVerification });
+  assert.equal(first.status, "ok");
+  const { revision } = await inspect();
+  assert.equal(revision, first.changeId);
+  assert.equal((await h.write({ dossier: { ...dossier, blurb: "Human approved revision." }, manualVerification })).status, "ok");
+  const stale = await h.write({ expectedRevision: revision, manualVerification });
+  assert.equal(stale.status, "conflict");
+  assert.equal(h.store.getDossier(h.person.id)?.dossier.blurb, "Human approved revision.");
+  assert.equal(h.store.listDossierChanges(h.person.id).length, 3);
 });
 
 test("cancelled reviews never save, including explicit manual writes", async t => {
@@ -645,7 +663,7 @@ test("manual Slack sync is ungated, idempotent, normalized, and preserves the ca
   const reader: SlackDirectoryReader = {
     async listUsers() {
       reads += 1;
-      return [
+      return { entries: [
         {
           id: "U123",
           name: "Directory Name",
@@ -653,7 +671,7 @@ test("manual Slack sync is ungated, idempotent, normalized, and preserves the ca
           avatarUrl: "https://example.test/bek.png",
         },
         { id: "U456", name: "New Person" },
-      ];
+      ], nextCursor: null };
     },
   };
   const testHarness = await harness(reader);
@@ -721,4 +739,49 @@ test("manual Slack sync is ungated, idempotent, normalized, and preserves the ca
   } finally {
     testHarness.stores.closeAll();
   }
+});
+
+test("Slack sync resumes at member 201 or follows every page with an unlimited run", async () => {
+  const cursor = "next+/page==";
+  const requests: Array<{ cursor: string | null; limit: string | null }> = [];
+  const reader = createOpenClawSlackDirectory({
+    getConfig: () => ({}),
+    inspectAccount: async () => ({ botToken: "synthetic-token" }),
+    request: async input => {
+      const query = new URL(input).searchParams;
+      const position = query.get("cursor");
+      requests.push({ cursor: position, limit: query.get("limit") });
+      assert.ok(position === null || position === cursor);
+      return Response.json({
+        ok: true,
+        members: position ? [{ id: "U201" }] : Array.from({ length: 200 }, (_, i) => ({ id: `U${i + 1}` })),
+        response_metadata: { next_cursor: position ? "" : cursor },
+      });
+    },
+  });
+  for (const maxEntriesPerRun of [200, 0]) {
+    const h = await harness(reader, { config: resolveConfig({ people: maxEntriesPerRun
+      ? { enabled: true } : { enabled: true, slackDirectory: { maxEntriesPerRun } } }) });
+    try {
+      const sync = async (input: Record<string, unknown>) => resultJson(await h.tool("memory_people_sync").execute("sync",
+        { accountId: "workspace", ...input }));
+      const store = h.stores.get("bill");
+      if (maxEntriesPerRun) {
+        const first = await sync({});
+        assert.equal(first.created, 200);
+        assert.equal(first.nextCursor, cursor);
+        assert.equal(store.findIdentity("slack", "workspace", "U201"), undefined);
+        const second = await sync({ cursor: first.nextCursor });
+        assert.equal(second.created, 1);
+        assert.equal(second.nextCursor, null);
+      } else {
+        const all = await sync({});
+        assert.equal(all.created, 201);
+        assert.equal(all.nextCursor, null);
+      }
+      assert.ok(store.findIdentity("slack", "workspace", "U201"));
+    } finally { h.stores.closeAll(); await rm(h.root, { recursive: true, force: true }); }
+  }
+  assert.deepEqual(requests, [{ cursor: null, limit: "200" }, { cursor, limit: "200" },
+    { cursor: null, limit: "200" }, { cursor, limit: "200" }]);
 });

@@ -166,6 +166,13 @@ function secret(value: string | undefined, file: string | undefined, name: strin
 
 type Credential = { digest: Buffer; nodeId?: string };
 
+/** 127.0.0.0/8 and ::1, including their IPv4-mapped IPv6 forms. */
+function isLoopbackAddress(address: string | undefined): boolean {
+  if (!address) return false;
+  const v4 = address.replace(/^::ffff:/iu, "");
+  return address === "::1" || /^127(?:\.\d{1,3}){3}$/u.test(v4);
+}
+
 function openHubDatabase(path: string): DatabaseSync {
   if (path !== ":memory:") {
     // The DB may contain private briefs. Use owner-only permissions and refuse symlinks.
@@ -312,8 +319,11 @@ export function createFleetOrganismHub(options: HubOptions) {
 
     async function route(request: IncomingMessage, response: ServerResponse) {
       const hosts = request.headersDistinct.host;
-      if (loopbackOnly && (hosts?.length !== 1 || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/iu.test(hosts[0] ?? ""))) {
-        return json(response, 403, { error: "Loopback Host required when any role has no token" });
+      // The Host header is client-controlled; the peer address is not. Both must be loopback while any role is open,
+      // so a hub bound beyond loopback (whatever its CLI wrapper did) never serves an anonymous role remotely.
+      if (loopbackOnly && (!isLoopbackAddress(request.socket.remoteAddress) ||
+          hosts?.length !== 1 || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/iu.test(hosts[0] ?? ""))) {
+        return json(response, 403, { error: "Loopback client and Host required when any role has no token" });
       }
       const url = new URL(request.url ?? "/", "http://localhost");
       const { pathname } = url;

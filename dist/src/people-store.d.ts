@@ -104,6 +104,22 @@ export type Company = {
     createdAt: string;
     updatedAt: string;
 };
+type IdentityInput = {
+    provider: string;
+    accountScope: string;
+    externalId: string;
+    displayName?: string;
+    realName?: string;
+    handle?: string;
+    avatarUrl?: string;
+    title?: string;
+    isBot?: boolean;
+    isDeactivated?: boolean;
+    seenAt?: string;
+    syncedAt?: string;
+};
+/** Default window in which a repeat inbound sighting with unchanged metadata skips the `last_seen_at` write. */
+export declare const OBSERVATION_COALESCE_MS = 60000;
 /**
  * `FROM ... WHERE` selecting person `?`'s dossier (`d`) only while it is exactly the content of its latest change
  * (`c`), a `replace` that a verification (`v`) certified. Any later edit makes the dossier unverified again.
@@ -117,31 +133,33 @@ export declare const VERIFIED_DOSSIER_SQL = "\n  FROM person_dossiers d\n  JOIN 
 export declare function recordDossierVerificationInTransaction(db: DatabaseSync, personId: string, revision: string | null, verification: string, now?: string): void;
 export declare class PeopleStore {
     #private;
+    /**
+     * `busyTimeoutMs` bounds the lock wait of the open itself (WAL switch, schema and migration), so a hot-path cold start
+     * fails fast instead of stalling a turn; the connection then reverts to the main default for later callers.
+     */
     constructor(path: string, options: {
         maxOpenTodos: number;
         maxBlurbChars: number;
+        busyTimeoutMs?: number;
     });
     close(): void;
     getPrimerJudgment(key: string): unknown;
     cachePrimerJudgment(personId: string, key: string, judgment: unknown): void;
-    upsertIdentity(input: {
-        provider: string;
-        accountScope: string;
-        externalId: string;
-        displayName?: string;
-        realName?: string;
-        handle?: string;
-        avatarUrl?: string;
-        title?: string;
-        isBot?: boolean;
-        isDeactivated?: boolean;
-        seenAt?: string;
-        syncedAt?: string;
-    }): {
+    upsertIdentity(input: IdentityInput): {
         person: Person;
         identity: PersonIdentity;
         created: boolean;
     };
+    /**
+     * Hot-path inbound sighting (one per Slack message). Reads outside the write lock and skips the write when the
+     * identity was seen within `coalesceMs` with unchanged metadata; otherwise writes atomically (first creation and
+     * the inactive-person check stay under `BEGIN IMMEDIATE`) without hydrating a read-back result.
+     */
+    observeIdentity(input: Omit<IdentityInput, "syncedAt">, options?: {
+        coalesceMs?: number;
+    }): "coalesced" | "created" | "updated" | "inactive";
+    /** Runs `fn` with a temporary lock wait on this store's connection (hot-path callers fail fast). */
+    withBusyTimeout<T>(busyTimeoutMs: number, fn: () => T): T;
     findPersonByIdentity(provider: string, accountScope: string, externalId: string): Person | undefined;
     getPerson(personId: string): Person | undefined;
     listIdentities(personId: string): PersonIdentity[];
@@ -209,7 +227,10 @@ export declare class PeopleStores {
         maxOpenTodos: number;
         maxBlurbChars: number;
     });
-    get(agentId: string): PeopleStore;
+    /** `busyTimeoutMs` bounds only a cold open of this agent's store (see `PeopleStore`); a cached store is returned as is. */
+    get(agentId: string, options?: {
+        busyTimeoutMs?: number;
+    }): PeopleStore;
     closeAll(): void;
 }
 export {};

@@ -59,6 +59,8 @@ type SearchBrightness = {
  * A single query pair (or one-element list) searches exactly as before; 2+ topic pairs search together (one
  * manager job when supported) and fuse with passage-level RRF, reserving a judge slot and a finalist slot per topic.
  */
+/** Default judgments in flight per search: an unlimited candidate pool must not open thousands of requests at once. */
+export declare const DEFAULT_MAX_CONCURRENT_JUDGMENTS = 8;
 export declare function searchMemory(manager: MemoryCandidateManager, queries: QueryPair | readonly QueryPair[], options: CorpusSearchOptions & {
     apiKey?: string;
     endpoint?: string;
@@ -70,6 +72,8 @@ export declare function searchMemory(manager: MemoryCandidateManager, queries: Q
     allowRetrievalFallback?: boolean;
     /** Cap top retrieval-ranked candidates sent to the decision endpoint (after dedup and cooldown filtering). */
     maxJudgeCandidates?: number;
+    /** Judgments in flight at once (default 8; `0` = unlimited). Every judged candidate is still judged. */
+    maxConcurrentJudgments?: number;
     minUsefulness?: number;
     excludedPassages?: ReadonlyMap<string, number>;
     /** Adjust finalist order only, after usefulness gating. Returned scores remain unadjusted. */

@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
@@ -131,6 +131,24 @@ test("a hub with any anonymous role rejects non-loopback and missing Host header
   }
   for (const host of ["localhost", "127.0.0.1:8787", "[::1]:8787"]) assert.equal(await status(dev.base, host), 200, host);
   assert.equal(await status(locked.base, "fleet.example.test"), 200);
+});
+
+test("an anonymous-role hub bound beyond loopback refuses remote peers even with a spoofed loopback Host", async t => {
+  const lan = Object.values(networkInterfaces()).flat().find(address => address?.family === "IPv4" && !address.internal)?.address;
+  if (!lan) return t.skip("no non-loopback IPv4 interface");
+  const hub = createFleetOrganismHub({ dbPath: ":memory:", readToken: "read" });
+  hub.listen(0, "0.0.0.0");
+  await once(hub, "listening");
+  t.after(() => new Promise<void>(resolve => hub.close(() => resolve())));
+  const address = hub.address();
+  assert.ok(address && typeof address !== "string");
+  const status = (host: string) => new Promise<number | undefined>((resolve, reject) => {
+    const req = request(`http://${host}:${address.port}/api/v1/commons`, { setHost: false,
+      headers: { Host: "localhost", Authorization: "Bearer read" } }, response => { response.resume(); resolve(response.statusCode); });
+    req.on("error", reject).end();
+  });
+  assert.equal(await status(lan), 403, "remote peer");
+  assert.equal(await status("127.0.0.1"), 200, "loopback peer");
 });
 
 test("an oversized streaming POST gets 413 and closes instead of waiting for the rest of the body", { timeout: 3000 }, async t => {

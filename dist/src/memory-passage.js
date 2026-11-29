@@ -2,12 +2,6 @@ import { DEFAULTS } from "./defaults.js";
 import { meetingRevisionAnnotation, meetingSpeakerSpans } from "./loggie-projection.js";
 import { sessionContextSpans } from "./session-projector.js";
 export const MEMORY_PASSAGE_CHARS = DEFAULTS.memoryWhisperer.judgmentExcerptChars;
-/** Deduplicate matching excerpts and overlapping lines from the same source. */
-export function duplicateMemoryPassage(passage, previous) {
-    const normalized = (text) => text.replace(/\s+/gu, " ").trim();
-    return previous.some(other => normalized(other.text) === normalized(passage.text) ||
-        (other.path === passage.path && other.startLine <= passage.endLine && passage.startLine <= other.endLine));
-}
 /** Preserve a complete match and, when it fits, its whole turn/message context. */
 export async function expandSessionSearchHit(result, maxTokens, countTokens, maxChars = Infinity, messages) {
     const leaf = { text: result.bestChunk, position: result.chunkPos };

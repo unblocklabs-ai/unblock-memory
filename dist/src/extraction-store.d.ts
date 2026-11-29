@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import type { ExtractionMessage, MemoryProposal } from "./extraction-model.js";
 import type { SessionMetadata } from "./session-projector.js";
 export type ExtractionSession = SessionMetadata & {
@@ -36,8 +37,20 @@ export declare function extractionPolicyFingerprint(params: {
     validatorModel?: string;
 }): string;
 export declare function buildCompleteRevision(sourceRevision: string, policyFingerprint: string): string;
+export type ExtractedKey = Pick<ExtractedRecord, "id" | "revision" | "metadata">;
+/**
+ * Search hot path: one read-only connection, no DDL and no writable open. A store the worker never initialized
+ * (missing file or table) reads as empty. `readExtractedKeys` returns only the allowlist columns (`id`, `revision`, metadata).
+ */
+export declare function readExtractedRecords(path: string, options?: {
+    paths?: readonly string[];
+    busyTimeoutMs?: number;
+}): ExtractedRecord[];
+export declare function readExtractedKeys(path: string, options?: {
+    busyTimeoutMs?: number;
+}): ExtractedKey[];
 export declare class ExtractionStore {
-    readonly db: import("node:sqlite").DatabaseSync;
+    readonly db: DatabaseSync;
     constructor(path: string);
     close(): void;
     liveSince(): number;

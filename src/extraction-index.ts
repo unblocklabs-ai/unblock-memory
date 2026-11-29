@@ -1,16 +1,19 @@
 import type { QMDStore } from "@unblocklabs/qmd";
 import type { CorpusMemorySearchResult } from "./contracts.js";
-import { hasMemoryTable } from "./memory-database.js";
-import { ExtractionStore, type ExtractedRecord } from "./extraction-store.js";
+import { readExtractedKeys, readExtractedRecords, type ExtractedKey, type ExtractedRecord } from "./extraction-store.js";
 
 export const EXTRACTED_COLLECTION = "unblock-extracted";
 export const EXTRACTED_PREFIX = `qmd://${EXTRACTED_COLLECTION}/`;
-export function extractedPath(record: ExtractedRecord): string { return `${record.id}/${record.revision}`; }
+export function extractedPath(record: Pick<ExtractedRecord, "id" | "revision">): string { return `${record.id}/${record.revision}`; }
 export function extractedUri(record: ExtractedRecord): string { return `${EXTRACTED_PREFIX}${extractedPath(record)}`; }
+/** Read-only (search hot path): never opens the production database writable. */
 export function extractedRecords(storePath: string, paths?: readonly string[]): ExtractedRecord[] {
-  if (paths?.length === 0 || !hasMemoryTable(storePath, "extracted_memories")) return [];
-  const store = new ExtractionStore(storePath);
-  try { return store.records(undefined, paths); } finally { store.close(); }
+  if (paths?.length === 0) return [];
+  return readExtractedRecords(storePath, paths ? { paths } : {});
+}
+/** Narrow allowlist lookup (`id`, `revision`, session metadata) for search scoping. */
+export function extractedKeys(storePath: string): ExtractedKey[] {
+  return readExtractedKeys(storePath);
 }
 export function extractedHit(record: ExtractedRecord, score: number): CorpusMemorySearchResult {
   return { path: extractedUri(record), startLine: 1, endLine: 1, score,

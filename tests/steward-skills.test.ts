@@ -255,6 +255,10 @@ test("pitfall patches are grounded in hurt outcomes + shortfall postmortems, red
   f.db.prepare(`INSERT INTO shortfall_postmortems (id,agent_id,outcome_id,evidence_turn_id,subject_kind,subject_id,root_cause,diagnosis,recommended_fix,confidence,analyzed_at_ms)
     VALUES ('p1',?,'o1','route:rk1','skill',?,'wrong_skill','Deploy ran before migrations','Document running migrations first','high',?)`)
     .run(AGENT, f.skillPath, START - 30 * MINUTE);
+  // o3 was re-scored `helped`: its earlier shortfall postmortem must not ground a pitfall any more.
+  f.db.prepare(`INSERT INTO shortfall_postmortems (id,agent_id,outcome_id,evidence_turn_id,subject_kind,subject_id,root_cause,diagnosis,recommended_fix,confidence,analyzed_at_ms)
+    VALUES ('p3',?,'o3','route:rk2','skill',?,'wrong_skill','Stale diagnosis','Stale fix','high',?)`)
+    .run(AGENT, f.skillPath, START - 20 * MINUTE);
   const before = f.live();
   const { runner, calls } = fakeRunner({ pitfall: req => {
     const { evidence } = JSON.parse(req.userPrompt) as { evidence: Array<{ id: string }> };

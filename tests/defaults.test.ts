@@ -46,17 +46,45 @@ test("operational override files reject malformed JSON, unknown keys and invalid
     ['{"extraction":{"inputTargetTokens":31000}}', /token budgets conflict/u],
     ['{"extraction":{"leaseMs":9000}}', /heartbeat must be shorter/u],
     ['{"memoryWhisperer":{"defaultApiEndpoint":"file:///tmp/query"}}', /memoryWhisperer.defaultApiEndpoint/u],
-    ['{"skillWhisperer":{"maxDirectCatalogSkills":0}}', /skillWhisperer.maxDirectCatalogSkills/u],
+    ['{"skillWhisperer":{"maxDirectCatalogSkills":-1}}', /skillWhisperer.maxDirectCatalogSkills/u],
     ['{"skillWhisperer":{"catalogBatchSize":81}}', /skillWhisperer.catalogBatchSize/u],
     ['{"skillWhisperer":{"maxMatchesPerTurn":1.5}}', /skillWhisperer.maxMatchesPerTurn/u],
     ['{"skillWhisperer":{"maxActiveSkillsPerSession":0}}', /skillWhisperer.maxActiveSkillsPerSession/u],
-    ['{"skillWhisperer":{"maxInjectedChars":32001}}', /skillWhisperer.maxInjectedChars/u],
+    ['{"skillWhisperer":{"maxInjectedChars":-1}}', /skillWhisperer.maxInjectedChars/u],
     ['{"skillWhisperer":{"maxDescriptionChars":0}}', /skillWhisperer.maxDescriptionChars/u],
     ['{"skillWhisperer":{"sessionRetentionDays":-1}}', /skillWhisperer.sessionRetentionDays/u],
   ] as const) {
     write(content);
     assert.throws(() => loadOperationalDefaults(file), expected);
   }
+});
+
+test("operational zero sentinels survive importing defaults with an override file", t => {
+  const { file, write } = overrideFixture(t);
+  const overrides = {
+    startup: { jitterMaxMs: 0 },
+    extraction: { intervalMinutes: 0, historyMessages: 0, maxBatches: 0 },
+    retrieval: { maxResults: 0, candidatesPerLane: 0 },
+    skillWhisperer: { timeoutMs: 0, maxCandidates: 0, maxDirectCatalogSkills: 0, maxMatchesPerTurn: 0, maxInjectedChars: 0,
+      defaultHistoryMessages: 0, defaultCooldownTurns: 0 },
+    memoryWhisperer: { maxFinalists: 0, maxJudgeCandidates: 0, maxInjectedChars: 0, maxTopics: 0,
+      planningTimeoutMs: 0, gateTimeoutMs: 0, extractTimeoutMs: 0, planningTurnShare: 0,
+      defaultMaxHints: 0, defaultCooldownTurns: 0, defaultTimeoutMs: 0 },
+    safetyWhisperer: { defaultHistoryMessages: 0, defaultTimeoutMs: 0 },
+    people: { slackMaxEntriesPerRun: 0 },
+    insideOut: { defaultIntervalMinutes: 0, defaultMaxInteractions: 0 },
+    responseAudit: { defaultHistoryMessages: 0, defaultLookbackDays: 0, defaultMaxEpisodes: 0, maxSessionsPerPass: 0, defaultIntervalMinutes: 0 },
+    recallLedger: { defaultRetentionDays: 0 },
+    steward: { shutdownGraceMs: 0, work: { maxStrikes: 0 },
+      provider: { maxTransientRetries: 0, retryBaseMs: 0, maxSchemaRetries: 0, maxResponseBytes: 0 } },
+    fleetOrganism: { maxAliasLength: 0 },
+  };
+  write(JSON.stringify(overrides));
+  const run = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
+    `import { DEFAULTS } from "./src/defaults.ts"; console.log(JSON.stringify(DEFAULTS));`],
+  { env: { ...process.env, UNBLOCK_MEMORY_DEFAULTS_FILE: file }, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.partialDeepStrictEqual(JSON.parse(run.stdout), overrides);
 });
 
 test("a retired top-level training section in an override file is ignored, not rejected", t => {
@@ -68,7 +96,7 @@ test("a retired top-level training section in an override file is ignored, not r
   write('{"extraction":{"training":1}}');
   assert.throws(() => loadOperationalDefaults(file), /Unknown operational default extraction.training/u,
     "only the retired top-level section is ignored");
-  write('{"memoryWhisperer":{"planningTimeoutMs":0}}');
+  write('{"memoryWhisperer":{"planningTimeoutMs":-1}}');
   assert.throws(() => loadOperationalDefaults(file), /memoryWhisperer.planningTimeoutMs/u);
 });
 
@@ -76,9 +104,6 @@ test("decision pack limits are bounded startup overrides", t => {
   const { file, write } = overrideFixture(t);
   const limits = {
     extraction: {
-      replacementOptionsPerChoice: 20,
-      replacementBatchSize: 5,
-      replacementBatchMaxPayloadBytes: 60_000,
       validatorBatchSize: 4,
       validatorBatchMaxStateBytes: 240_000,
     },
@@ -105,7 +130,6 @@ test("decision pack limits are bounded startup overrides", t => {
 test("deprecated decision pack limits normalize to byte keys without hiding conflicting overrides", t => {
   const { file, write } = overrideFixture(t);
   for (const [section, alias, key] of [
-    ["extraction", "replacementBatchMaxChars", "replacementBatchMaxPayloadBytes"],
     ["extraction", "validatorBatchMaxChars", "validatorBatchMaxStateBytes"],
     ["review", "maxRedundancyChars", "maxRedundancyStateBytes"],
     ["quality", "judgeBatchMaxChars", "judgeBatchMaxStateBytes"],

@@ -91,9 +91,13 @@ test("resolveConfig and openclaw.plugin.json manifest declare recallLedger with 
 
   assert.throws(() => resolveConfig({ recallLedger: { enabled: "yes" } }), /boolean/);
   assert.throws(() => resolveConfig({ recallLedger: { enabled: null } }), /boolean/);
-  assert.throws(() => resolveConfig({ recallLedger: { retentionDays: 0 } }), /integer between 1/);
-  assert.throws(() => resolveConfig({ recallLedger: { retentionDays: null } }), /integer between 1/);
-  assert.throws(() => resolveConfig({ recallLedger: { bogus: true } }), /unknown recallLedger key/);
+  // `0` = never auto-prune (matches the manifest's `minimum: 0`); the old 3650-day ceiling is gone.
+  assert.deepEqual(resolveConfig({ recallLedger: { retentionDays: 0 } }).recallLedger, { enabled: false, retentionDays: 0 });
+  assert.equal(resolveConfig({ recallLedger: { retentionDays: 10_000 } }).recallLedger.retentionDays, 10_000);
+  for (const retentionDays of [null, -1, 1.5, "30"]) {
+    assert.throws(() => resolveConfig({ recallLedger: { retentionDays } }), /recallLedger\.retentionDays/);
+  }
+  assert.throws(() => resolveConfig({ recallLedger: { bogus: true } }), /recallLedger has unknown property: bogus/);
 
   const manifest = JSON.parse(await readFile(new URL("../openclaw.plugin.json", import.meta.url), "utf8")) as {
     configSchema: { properties: { recallLedger?: { additionalProperties: boolean; properties: Record<string, unknown> } } };
@@ -102,6 +106,27 @@ test("resolveConfig and openclaw.plugin.json manifest declare recallLedger with 
   assert.equal(manifest.configSchema.properties.recallLedger.additionalProperties, false);
   assert.ok("enabled" in manifest.configSchema.properties.recallLedger.properties);
   assert.ok("retentionDays" in manifest.configSchema.properties.recallLedger.properties);
+});
+
+test("an existing v1 ledger self-heals the additive Brightness and retention indexes on open", async () => {
+  const root = await tempDir();
+  try {
+    const dbPath = join(root, MEMORY_DATABASE);
+    const indexes = ["idx_recall_hits_path_time", "idx_skill_routing_time", "idx_skill_open_time"];
+    openRecallLedger(dbPath).close();
+    const legacy = new DatabaseSync(dbPath);
+    try { for (const name of indexes) legacy.exec(`DROP INDEX ${name}`); } finally { legacy.close(); }
+    const db = openRecallLedger(dbPath);
+    try {
+      for (const name of indexes) assert.ok(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?").get(name), name);
+      const plan = (sql: string) => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(row => String(row.detail)).join("\n");
+      assert.match(plan("SELECT hit_at_ms FROM recall_hits WHERE source_path='a' AND hit_at_ms BETWEEN 1 AND 2"), /idx_recall_hits_path_time/);
+      assert.match(plan("DELETE FROM skill_routing_events WHERE created_at_ms < 5"), /idx_skill_routing_time/);
+      assert.match(plan("DELETE FROM skill_open_events WHERE created_at_ms < 5"), /idx_skill_open_time/);
+    } finally { db.close(); }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("openRecallLedger migrates a populated v1 database without losing hits and rejects unknown versions", async () => {
@@ -251,6 +276,9 @@ test("writeRecallBatch is idempotent on event_key, surfaces CHECK violations, an
     );
     assert.equal(second.written, 7);
     assert.equal(second.pruned, 4);
+    // `retentionDays: 0` = never auto-prune, even when the writer asks for a prune pass far in the future.
+    assert.deepEqual(writeRecallBatch(dbPath, [], { retentionDays: 0, nowMs: freshMs + 10_000 * 86_400_000, prune: true }),
+      { written: 0, pruned: 0 });
 
     const verify = openRecallLedger(dbPath);
     try {

@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { fleetCitationsActive } from "./fleet-commons.js";
 import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase } from "./memory-database.js";
+import { chatTypeFromSessionKey } from "./session-chat-type.js";
 // Loaded by plain-Node workers and offline tools (Voltaire Drift, whisper prefetch): keep this module free of `openclaw`.
 /**
  * Durable `deep_thought` state:
@@ -58,7 +59,9 @@ CREATE TABLE IF NOT EXISTS derived_observations (
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS derived_observations_one_fresh
   ON derived_observations(agent_id, question_hash, audience_key, corpora_json) WHERE status='fresh';
-CREATE INDEX IF NOT EXISTS derived_observations_agent_status ON derived_observations(agent_id, status, created_at);`;
+CREATE INDEX IF NOT EXISTS derived_observations_agent_status ON derived_observations(agent_id, status, created_at);
+CREATE INDEX IF NOT EXISTS derived_observations_audience_recent
+  ON derived_observations(agent_id, audience_key, created_at DESC, id) WHERE status='fresh';`;
 /* ───────────────────────────── Canonical forms ───────────────────────────── */
 /** Lowercase, NFKC, collapsed whitespace, leading/trailing punctuation trimmed. */
 export function normalizeDeepThoughtQuestion(question) {
@@ -102,14 +105,13 @@ function generationsMatch(recorded, current) {
 export function derivedObservationGenerationsFresh(recorded, current) {
     return current !== undefined && Object.keys(current).length > 0 && generationsMatch(recorded, current);
 }
-/** Mirrors the host's `parseRawSessionConversationRef`: `[agent:<id>:]<provider>:(group|channel):<id>…` is shared. */
+/**
+ * Shared group/channel conversation per the plugin-wide `chatTypeFromSessionKey` parser (provider- and account-scoped
+ * keys alike). Ambiguous keys such as `agent:main:slack:group:direct:u1` resolve `direct` there and stay private.
+ */
 function sharedConversationSession(sessionKey) {
-    const parts = sessionKey.split(":");
-    const offset = parts[0]?.trim().toLowerCase() === "agent" ? 2 : 0;
-    if (parts.length < offset + 3 || parts[offset]?.trim().toLowerCase() === "agent")
-        return false;
-    const kind = parts[offset + 1]?.trim().toLowerCase();
-    return (kind === "group" || kind === "channel") && !!parts.slice(offset + 2).join(":").trim();
+    const type = chatTypeFromSessionKey(sessionKey);
+    return type === "group" || type === "channel";
 }
 /**
  * The default `deep_thought` cache audience key. A group/channel session key already names one shared conversation,
@@ -365,7 +367,9 @@ function ensureSchema(db) {
             throw new Error("Unsupported deep_thought store schema version");
         return version === SCHEMA_VERSION &&
             Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='deep_thought_jobs'").get()) &&
-            Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='derived_observations'").get());
+            Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='derived_observations'").get()) &&
+            // Additive index: older stores re-run the idempotent schema once to gain it.
+            Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='derived_observations_audience_recent'").get());
     };
     ensureSchemaUnderWriteLock(db, () => ready(read()), () => {
         db.exec(SCHEMA);

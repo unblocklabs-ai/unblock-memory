@@ -12,6 +12,7 @@ import {
   cleanupRemovedDocuments,
   enableSecureDelete,
   expandSessionSearchHit,
+  ignoredWatchPath,
   QmdMemoryManager,
   type ManagerStore,
 } from "../src/manager.js";
@@ -768,7 +769,11 @@ test("lists YAML skill metadata in source order and refreshes it without opening
     storeFactory: async () => { throw new Error("Catalog listing must not open QMD"); },
   });
   try {
-    assert.deepEqual(await manager.listSkills(), expected);
+    const listed = await manager.listSkills();
+    assert.deepEqual(listed.map(({ name, description, path }) => ({ name, description, path })), expected);
+    // Cached entries carry the validated realpath and one shared catalog revision.
+    assert.deepEqual(listed.map(entry => entry.canonicalPath), await Promise.all(expected.map(entry => realpath(entry.path))));
+    assert.equal(new Set(listed.map(entry => entry.catalogRevision)).size, 1);
     await writeFile(expected[0]!.path, "---\nname: skill-0\ndescription: Updated.\n---\n");
     await waitFor(async () => (await manager.listSkills())[0]?.description === "Updated.", "catalog refresh");
   } finally {
@@ -835,7 +840,8 @@ test("keeps skills out of QMD while direct skill search watches frontmatter", as
     assert.deepEqual(await manager.search("deploy"), []);
     assert.deepEqual(await manager.search("deploy", { corpora: ["all"] }), []);
     await assert.rejects(manager.search("deploy", { corpora: ["skills"] }), /unknown corpus: skills/);
-    assert.deepEqual(await manager.searchSkills("deploy", 0.6, 10), [
+    const found = await manager.searchSkills("deploy", 0.6, 10);
+    assert.deepEqual(found.map(({ canonicalPath: _canonical, catalogRevision: _revision, ...rest }) => rest), [
       {
         name: "deploy-helper",
         description: "Deploy releases safely.",
@@ -848,6 +854,11 @@ test("keeps skills out of QMD while direct skill search watches frontmatter", as
         path: join(workspace, "global-skills", "bundle", "inspect", "SKILL.md"),
         score: 1,
       },
+    ]);
+    // Candidates carry the catalog's validated realpath (through the symlinked bundle) for per-turn reuse.
+    assert.deepEqual(found.map(entry => entry.canonicalPath), [
+      await realpath(join(workspace, "skills", "deploy", "SKILL.md")),
+      await realpath(join(workspace, "global-skills", "bundle", "inspect", "SKILL.md")),
     ]);
     assert.equal((await manager.readFile({
       relPath: `qmd://${skills!.collection}/deploy/SKILL.md`,
@@ -1770,6 +1781,46 @@ test("refuses reclustering while QMD reports chunks needing embedding", async ()
   }
 });
 
+test("listClusters forwards offset so callers can page past the first cluster page", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unblock-memory-cluster-pages-"));
+  const backing = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
+  const store = createManagerStore({
+    internal: backing.internal,
+    async update() {
+      return { collections: 0, indexed: 0, updated: 0, unchanged: 1, removed: 0, skipped: 0, needsEmbedding: 0 };
+    },
+    async embed() { return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 }; },
+    async close() { await backing.close(); },
+  });
+  const manager = new QmdMemoryManager({ dbPath: backing.dbPath, workspaceDir: root, sources: [], storeFactory: async () => store });
+  try {
+    await manager.start();
+    backing.internal.db.prepare(`INSERT INTO memory_analysis_runs
+      (id, created_at, completed_at, input_digest, model, embedding_fingerprint, dimensions, params_json, stale_at)
+      VALUES ('run', 'now', 'done', 'digest', 'model', 'fingerprint', 768, '{}', NULL)`).run();
+    const cluster = backing.internal.db.prepare(
+      "INSERT INTO memory_analysis_clusters (run_id, cluster_id, size, mean_probability) VALUES ('run', ?, ?, 0.9)");
+    const member = backing.internal.db.prepare(`INSERT INTO memory_analysis_memberships
+      (run_id, hash, seq, cluster_id, probability, outlier_score, x, y) VALUES ('run', ?, 0, ?, 0.9, 0, 0, 0)`);
+    for (const [clusterId, size] of [[0, 3], [1, 2]] as const) {
+      cluster.run(clusterId, size);
+      for (let i = 0; i < size; i++) member.run(`hash-${clusterId}-${i}`, clusterId);
+    }
+
+    const first = await manager.listClusters(1);
+    assert.equal(first.status, "ok");
+    assert.deepEqual(first.clusters.map(entry => entry.size), [3]);
+    assert.equal(first.page?.hasMore, true);
+    assert.equal(first.page?.nextOffset, 1);
+    const second = await manager.listClusters(1, 1);
+    assert.equal(second.page?.offset, 1);
+    assert.deepEqual(second.clusters.map(entry => entry.size), [2]);
+    assert.equal(second.page?.hasMore, false);
+  } finally {
+    await manager.close();
+  }
+});
+
 test("keeps analysis fresh for a no-op sync and marks it stale before embedding changed inputs", async () => {
   const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-invalidation-"));
   const backing = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
@@ -2267,6 +2318,136 @@ test("reports per-collection QMD generations for named corpora and advances only
     assert.equal(after[memory.collection], before[memory.collection], "an unchanged collection keeps its generation");
     assert.ok(after[projects.collection]! > before[projects.collection]!, "an indexed edit advances its collection");
     await assert.rejects(manager.getCollectionGenerations(["nope"]), /unknown corpus/u);
+  } finally {
+    await manager.close();
+  }
+});
+
+test("the recursive watcher prunes dependency and dot-directories below its roots only", () => {
+  const roots = [join("/ws", ".openclaw", "skills"), join("/ws", "MEMORY.md")];
+  const below = (...parts: string[]) => join(roots[0]!, ...parts);
+  assert.equal(ignoredWatchPath(roots, roots[0]!, true), false, "a root under a dot-directory is still watched");
+  assert.equal(ignoredWatchPath(roots, below("deploy", "SKILL.md"), false), false);
+  for (const name of ["node_modules", ".git", ".venv"]) {
+    assert.equal(ignoredWatchPath(roots, below(name), undefined), true, `${name} pruned before stats`);
+    assert.equal(ignoredWatchPath(roots, below("pkg", name, "x", "SKILL.md"), false), true);
+  }
+  assert.equal(ignoredWatchPath(roots, below(".cache"), true), true);
+  assert.equal(ignoredWatchPath(roots, below(".notes.md"), false), false, "dot-files are not directories");
+  assert.equal(ignoredWatchPath(roots, roots[1]!, false), false);
+  assert.equal(ignoredWatchPath(roots, join("/elsewhere", "node_modules"), true), false);
+});
+
+test("the current sessions.chatTypes policy hides already-indexed sessions from search and memory_get before resync", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "unblock-memory-session-chat-policy-"));
+  const databasePath = join(root, "openclaw-agent.sqlite");
+  const statePath = join(root, MEMORY_DATABASE);
+  const agent = createAgentDatabase(databasePath);
+  insertSession(agent, { sessionId: "dm", chatType: "direct",
+    message: { type: "message", message: { role: "user", content: "Policyneedle private direct message" } } });
+  insertSession(agent, { sessionId: "room", chatType: "channel",
+    message: { type: "message", message: { role: "user", content: "Policyneedle shared channel message" } } });
+  agent.close();
+  const open = async (chatTypes: ("channel" | "direct")[]) => {
+    const source = resolveSessionSource(join(root, "sessions"), chatTypes);
+    const backing = await createStore({ dbPath: join(root, "index.sqlite"),
+      config: { collections: { [source.collection]: { projected: true } } } });
+    backing.internal.db.exec("CREATE TABLE IF NOT EXISTS vectors_vec (hash_seq TEXT PRIMARY KEY, embedding BLOB)");
+    t.mock.method(backing.internal, "searchVec", async () => []);
+    t.mock.method(backing, "embed", async () => ({ docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 }));
+    return { source, manager: new QmdMemoryManager({ dbPath: backing.dbPath, workspaceDir: root, sources: [source],
+      storeFactory: async () => backing,
+      sessions: { agentId: "main", agentName: "Agent", chatTypes, maxExpandedTokens: 500,
+        collection: source.collection, databasePath, statePath, timezone: "UTC" } }) };
+  };
+  const search = (manager: QmdMemoryManager) => manager.searchCandidates({ lex: "Policyneedle", vec: "Policyneedle" },
+    { corpora: ["sessions"], maxSnippetChars: 1200 }).then(hits => hits.map(hit => hit.session?.chatType).sort());
+  const before = await open(["channel", "direct"]);
+  let paths: string[] = [];
+  let generationsBefore: Record<string, number> = {};
+  try {
+    await before.manager.start();
+    assert.equal((await before.manager.syncSessions()).updated, 2);
+    paths = Object.values(readSessionManifest(statePath).sessions).map(session => `qmd://${before.source.collection}/${session.documentPath}`);
+    assert.deepEqual(await search(before.manager), ["channel", "direct"]);
+    generationsBefore = await before.manager.getCollectionGenerations(["sessions"]);
+  } finally { await before.manager.close(); }
+
+  // `direct` removed from config; no resync has retracted its document yet.
+  const after = await open(["channel"]);
+  try {
+    await after.manager.start();
+    assert.deepEqual(await search(after.manager), ["channel"]);
+    const reads = await Promise.all(paths.map(relPath => after.manager.readFile({ relPath })));
+    assert.deepEqual(reads.map(read => read.status).sort(), ["not_found", "ok"]);
+    assert.match(reads.find(read => read.status === "ok")!.text, /shared channel/);
+    // Cached answers (Deep Thought, Whisperer, Overnight) verify against this snapshot: the policy key change invalidates them.
+    const generationsAfter = await after.manager.getCollectionGenerations(["sessions"]);
+    const collection = after.source.collection;
+    assert.equal(generationsAfter[collection], generationsBefore[collection], "no reindex happened");
+    assert.equal(generationsBefore[`${collection}#chatTypes=channel,direct`], 0);
+    assert.deepEqual(Object.keys(generationsAfter).sort(), [collection, `${collection}#chatTypes=channel`]);
+  } finally { await after.manager.close(); }
+});
+
+test("the watcher classifies a path by its deepest root, so a nested dot-directory corpus is never pruned", () => {
+  const workspace = join("/ws"), approved = join("/ws", "notes", ".approved");
+  for (const roots of [[workspace, approved], [approved, workspace]]) {
+    assert.equal(ignoredWatchPath(roots, approved, true), false, "the nested corpus root itself is watched");
+    assert.equal(ignoredWatchPath(roots, join(approved, "deal", "memo.md"), false), false, "files below it are watched");
+    assert.equal(ignoredWatchPath(roots, join(workspace, "notes", ".cache"), true), true, "other dot-dirs stay pruned");
+    assert.equal(ignoredWatchPath(roots, join(approved, "node_modules"), undefined), true);
+  }
+});
+
+test("cluster fetches and reviews enforce the current sessions.chatTypes policy on already-analyzed members", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unblock-memory-cluster-chat-policy-"));
+  const source = resolveSource(root, root);
+  const sessionSource = resolveSessionSource(join(root, "sessions"), ["channel"]);
+  const databasePath = join(root, "openclaw-agent.sqlite");
+  createAgentDatabase(databasePath).close();
+  const backing = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
+  const manager = new QmdMemoryManager({
+    dbPath: backing.dbPath, curationPath: join(root, "curation.sqlite"), workspaceDir: root, sources: [source, sessionSource],
+    storeFactory: async () => createManagerStore({ internal: backing.internal, async close() { await backing.close(); } }),
+    sessions: { agentId: "main", agentName: "Agent", chatTypes: ["channel"], maxExpandedTokens: 500,
+      collection: sessionSource.collection, databasePath, statePath: join(root, MEMORY_DATABASE), timezone: "UTC" },
+  });
+  try {
+    await manager.start();
+    const db = backing.internal.db;
+    const insertContent = db.prepare("INSERT INTO content(hash, doc, created_at) VALUES (?, ?, 'now')");
+    const insertDocument = db.prepare(`INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active)
+      VALUES (?, ?, 'Memory', ?, 'now', '2026-08-20T00:00:00Z', 1)`);
+    const insertVector = db.prepare(`INSERT INTO content_vectors (hash, seq, pos, chunk_len, model, embed_fingerprint, total_chunks, embedded_at)
+      VALUES (?, 0, 0, ?, 'model', 'fingerprint', 1, 'now')`);
+    for (const [hash, holders] of [
+      ["dm-only", [[sessionSource.collection, "slack/direct/dm.md"]]],
+      ["dm-two", [[sessionSource.collection, "slack/direct/dm-two.md"]]],
+      ["room", [[sessionSource.collection, "slack/channel/room.md"]]],
+      ["shared", [[source.collection, "shared.md"], [sessionSource.collection, "slack/direct/shared.md"]]],
+    ] as const) {
+      insertContent.run(hash, `${hash} content`);
+      for (const [collection, path] of holders) insertDocument.run(collection, path, hash);
+      insertVector.run(hash, `${hash} content`.length);
+    }
+    db.prepare(`INSERT INTO memory_analysis_runs (id, created_at, completed_at, input_digest, model, embedding_fingerprint, dimensions, params_json, stale_at)
+      VALUES ('run', 'now', 'done', 'digest', 'model', 'fingerprint', 768, '{}', NULL)`).run();
+    db.prepare("INSERT INTO memory_analysis_clusters VALUES ('run', 1, 3, 0.9), ('run', 2, 1, 0.9)").run();
+    db.prepare(`INSERT INTO memory_analysis_memberships VALUES ('run', 'dm-only', 0, 1, 0.9, 0.1, 0, 0, 1),
+      ('run', 'room', 0, 1, 0.8, 0.1, 0, 0, 2), ('run', 'shared', 0, 1, 0.7, 0.1, 0, 0, 3), ('run', 'dm-two', 0, 2, 0.9, 0.1, 0, 0, 1)`).run();
+
+    const detail = await manager.fetchCluster({ clusterId: clusterReference("run", 1), topK: 10 });
+    assert.deepEqual(detail.members?.map(member => member.hash), ["room", "shared"], "a DM-only member is revoked");
+    assert.equal(detail.page?.returned, 2);
+    const shared = detail.members!.find(member => member.hash === "shared")!;
+    assert.ok(shared.sourcePaths.length > 0 && shared.sourcePaths.every(path => !path.includes("/direct/")), "DM aliases are stripped");
+    assert.doesNotMatch(JSON.stringify(detail), /dm-only|\/direct\//u);
+
+    const review = await manager.reviewCluster({ clusterId: clusterReference("run", 2), corpora: ["sessions"], apiKey: "unused",
+      endpoint: "http://127.0.0.1:9/never", timeoutMs: 1000, signal: AbortSignal.timeout(5000) });
+    assert.deepEqual(review, { status: "unavailable", reason: "No complete bounded members in approved corpora" },
+      "a review never samples a revoked DM member");
   } finally {
     await manager.close();
   }

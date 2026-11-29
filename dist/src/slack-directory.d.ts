@@ -9,10 +9,20 @@ type SlackDirectoryEntry = {
     isDeactivated?: boolean;
 };
 export type SlackDirectoryReader = {
+    /**
+     * With `onPage`, each validated page is handed over as it arrives (and not returned in `entries`), so an unlimited
+     * directory is never buffered whole and cancelling between pages keeps what was already written.
+     */
     listUsers(params: {
         accountId: string;
         limit: number;
-    }): Promise<readonly SlackDirectoryEntry[]>;
+        cursor?: string;
+        signal?: AbortSignal;
+        onPage?: (entries: readonly SlackDirectoryEntry[]) => void | Promise<void>;
+    }): Promise<{
+        entries: readonly SlackDirectoryEntry[];
+        nextCursor: string | null;
+    }>;
 };
 type SlackAccountInspector = (params: {
     channelId: "slack";
@@ -35,6 +45,8 @@ export declare function syncSlackDirectory(params: {
     reader: SlackDirectoryReader;
     accountId: string;
     limit: number;
+    cursor?: string;
+    signal?: AbortSignal;
     syncedAt?: string;
 }): Promise<{
     created: number;
@@ -45,5 +57,6 @@ export declare function syncSlackDirectory(params: {
     status: "ok";
     accountId: string;
     received: number;
+    nextCursor: string | null;
 }>;
 export {};

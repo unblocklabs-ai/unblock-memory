@@ -672,6 +672,7 @@ export function purgeEmotionProfile(db: DatabaseSync, personId: string, options:
   const counts = { baselines: 0, assessments: 0, grades: 0, captainsLogEntries: 0, outcomes: 0 };
   if (!tableExists(db, "inside_out")) return counts;
   initializeEmotionBaselines(db);
+  ensurePurgedMessages(db);
   return immediateTransaction(db, () => {
     db.prepare(`INSERT INTO inside_out_person_generations (person_id, generation) VALUES (?, 1)
       ON CONFLICT(person_id) DO UPDATE SET generation = generation + 1`).run(personId);
@@ -679,6 +680,10 @@ export function purgeEmotionProfile(db: DatabaseSync, personId: string, options:
       // Collected before the tombstone clears the link: these are the only grades the derived ledgers could cite.
       const purged = db.prepare("SELECT DISTINCT session_id, message_id FROM inside_out WHERE person_id=?").all(personId)
         .map(row => [String(row.session_id), String(row.message_id)] as const);
+      // Rubric-independent: a later endpoint or rubric change must not re-send these replies, even as context.
+      const tombstone = db.prepare("INSERT OR IGNORE INTO inside_out_purged_messages (session_id, message_id, purged_at) VALUES (?, ?, ?)");
+      const now = Date.now();
+      for (const [session, message] of purged) tombstone.run(session, message, now);
       counts.assessments += Number(db.prepare(`DELETE FROM inside_out_deviations WHERE (interaction_id,rubric) IN
         (SELECT interaction_id,rubric FROM inside_out WHERE person_id=?)`).run(personId).changes);
       // Intensity, its distribution and valence are person-scoped emotion data too; drift reads only these columns.
@@ -692,6 +697,33 @@ export function purgeEmotionProfile(db: DatabaseSync, personId: string, options:
     counts.baselines = Number(db.prepare("DELETE FROM person_emotion_baselines WHERE person_id=?").run(personId).changes);
     return counts;
   });
+}
+
+/**
+ * `(session_id, message_id)` purge tombstones keyed independently of rubric/endpoint. Creating the table backfills it
+ * from legacy per-rubric `PURGED_GRADE` rows so upgraded stores keep every earlier erasure.
+ */
+function ensurePurgedMessages(db: DatabaseSync) {
+  if (tableExists(db, "inside_out_purged_messages")) return;
+  const ensure = () => {
+    if (tableExists(db, "inside_out_purged_messages")) return;
+    db.exec(`CREATE TABLE inside_out_purged_messages (
+      session_id TEXT NOT NULL, message_id TEXT NOT NULL, purged_at INTEGER NOT NULL, PRIMARY KEY(session_id, message_id)
+    ) STRICT, WITHOUT ROWID`);
+    if (tableExists(db, "inside_out")) {
+      db.prepare(`INSERT OR IGNORE INTO inside_out_purged_messages (session_id, message_id, purged_at)
+        SELECT session_id, message_id, MAX(reviewed_at) FROM inside_out WHERE error=? GROUP BY session_id, message_id`).run(PURGED_GRADE);
+    }
+  };
+  if (db.isTransaction) ensure(); else immediateTransaction(db, ensure);
+}
+
+/** Membership test for purge tombstones; ensures the table first. */
+export function purgedMessageReader(db: DatabaseSync): (sessionId: string, messageId: string) => boolean {
+  ensurePurgedMessages(db);
+  // Per-message lookups (not a snapshot) so a purge committing mid-pass is honored before the next request.
+  const lookup = db.prepare("SELECT 1 FROM inside_out_purged_messages WHERE session_id=? AND message_id=?");
+  return (sessionId, messageId) => lookup.get(sessionId, messageId) !== undefined;
 }
 
 const CAPTAINS_LOG_SALIENCE = ["salience_score", "emotional_intensity", "relative_salience", "salience_signals_json"] as const;

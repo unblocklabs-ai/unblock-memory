@@ -2,7 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { immediateTransaction, MEMORY_DATABASE, openMemoryDatabase } from "./memory-database.js";
+import { immediateTransaction, MEMORY_DATABASE, openMemoryDatabase, withBusyTimeout } from "./memory-database.js";
 import { resolveStateDir } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import { normalizeAgentIdStrict } from "openclaw/plugin-sdk/routing";
 import { Type } from "typebox";
@@ -87,6 +87,33 @@ function required(value, label) {
 }
 function optional(value) {
     return value?.trim() || null;
+}
+/** Default window in which a repeat inbound sighting with unchanged metadata skips the `last_seen_at` write. */
+export const OBSERVATION_COALESCE_MS = 60_000;
+function seenWithin(lastSeenAt, now, windowMs) {
+    if (lastSeenAt === null)
+        return false;
+    // Out-of-order (older) sightings coalesce too: they would only move `last_seen_at` backwards.
+    return Date.parse(now) - Date.parse(lastSeenAt) < windowMs;
+}
+/** True when writing this observation would change nothing but `last_seen_at`/`updated_at`. */
+function observationUnchanged(row, owner, input) {
+    if (input.isDeactivated === true)
+        return false;
+    const same = (value, current) => {
+        const next = optional(value);
+        return next === null || next === current;
+    };
+    if (!same(input.displayName, row.display_name) || !same(input.realName, row.real_name) ||
+        !same(input.handle, row.handle) || !same(input.avatarUrl, row.avatar_url) || !same(input.title, row.title))
+        return false;
+    if (input.isBot !== undefined && Number(input.isBot) !== row.is_bot)
+        return false;
+    if (input.isDeactivated !== undefined && Number(input.isDeactivated) !== row.is_deactivated)
+        return false;
+    // A pending placeholder-name repair is a real change.
+    const name = [optional(input.displayName), optional(input.realName)].find(value => value !== null && value !== row.external_id);
+    return !(name && owner.display_name === row.external_id && owner.preferred_name === null);
 }
 function dossierReason(value) {
     const reason = required(value, "reason");
@@ -237,17 +264,28 @@ export class PeopleStore {
     #maxBlurbChars;
     #primerCacheReady = false;
     #dossierVerificationReady = false;
+    /**
+     * `busyTimeoutMs` bounds the lock wait of the open itself (WAL switch, schema and migration), so a hot-path cold start
+     * fails fast instead of stalling a turn; the connection then reverts to the main default for later callers.
+     */
     constructor(path, options) {
-        this.#db = openMemoryDatabase(path);
+        this.#db = openMemoryDatabase(path, options.busyTimeoutMs === undefined ? {} : { busyTimeoutMs: options.busyTimeoutMs });
         this.#maxOpenTodos = options.maxOpenTodos;
         this.#maxBlurbChars = options.maxBlurbChars;
         try {
             this.#migrate();
             // The second index serves cross-scope matches (inside-out-store PERSON_MATCH).
+            // Additive, self-healing indexes: the dossier-change one serves the latest-rowid revision lookup,
+            // the people ones serve both listActivePeople shapes in index order.
             this.#db.exec(`CREATE INDEX IF NOT EXISTS person_identities_person
         ON person_identities(person_id, provider, account_scope, external_id);
         CREATE INDEX IF NOT EXISTS person_identities_provider_external
-        ON person_identities(provider, external_id)`);
+        ON person_identities(provider, external_id);
+        CREATE INDEX IF NOT EXISTS person_dossier_changes_person ON person_dossier_changes(person_id);
+        CREATE INDEX IF NOT EXISTS people_active_seen_id ON people(status, last_seen_at DESC, id);
+        CREATE INDEX IF NOT EXISTS people_seen_id ON people(last_seen_at DESC, id)`);
+            if (options.busyTimeoutMs !== undefined)
+                this.#db.exec(`PRAGMA busy_timeout=${DEFAULTS.sqlite.mainBusyTimeoutMs}`);
         }
         catch (error) {
             this.#db.close();
@@ -294,89 +332,116 @@ export class PeopleStore {
     )`);
     }
     upsertIdentity(input) {
+        return immediateTransaction(this.#db, () => {
+            const { personId, created } = this.#writeIdentity(input);
+            const personRow = this.#personRow(personId);
+            const identityRow = this.#identityRow(input.provider.trim(), input.accountScope.trim(), input.externalId.trim());
+            return { person: person(personRow), identity: identity(identityRow), created };
+        });
+    }
+    /**
+     * Hot-path inbound sighting (one per Slack message). Reads outside the write lock and skips the write when the
+     * identity was seen within `coalesceMs` with unchanged metadata; otherwise writes atomically (first creation and
+     * the inactive-person check stay under `BEGIN IMMEDIATE`) without hydrating a read-back result.
+     */
+    observeIdentity(input, options = {}) {
+        const coalesceMs = options.coalesceMs ?? OBSERVATION_COALESCE_MS;
+        const now = input.seenAt ?? new Date().toISOString();
+        const observation = { ...input, seenAt: now };
+        if (coalesceMs > 0) {
+            const existing = this.#identityRow(required(input.provider, "provider"), required(input.accountScope, "accountScope"), required(input.externalId, "externalId"));
+            const owner = existing && this.#personRow(existing.person_id);
+            if (existing && owner?.status === "active" && observationUnchanged(existing, owner, observation) &&
+                seenWithin(existing.last_seen_at, now, coalesceMs) && seenWithin(owner.last_seen_at, now, coalesceMs))
+                return "coalesced";
+        }
+        const result = immediateTransaction(this.#db, () => this.#writeIdentity(observation));
+        return result.created ? "created" : result.active ? "updated" : "inactive";
+    }
+    /** Runs `fn` with a temporary lock wait on this store's connection (hot-path callers fail fast). */
+    withBusyTimeout(busyTimeoutMs, fn) {
+        return withBusyTimeout(this.#db, busyTimeoutMs, fn);
+    }
+    /** Caller holds the write lock. */
+    #writeIdentity(input) {
         const provider = required(input.provider, "provider");
         const accountScope = required(input.accountScope, "accountScope");
         const externalId = required(input.externalId, "externalId");
         const directorySync = input.syncedAt !== undefined;
         const now = input.seenAt ?? input.syncedAt ?? new Date().toISOString();
-        return immediateTransaction(this.#db, () => {
-            const existing = this.#identityRow(provider, accountScope, externalId);
-            const personId = existing?.person_id ?? randomUUID();
-            if (existing) {
-                const existingPerson = this.#personRow(personId);
-                if (existingPerson.status !== "active") {
-                    return { person: person(existingPerson), identity: identity(existing), created: false };
-                }
+        const existing = this.#identityRow(provider, accountScope, externalId);
+        const personId = existing?.person_id ?? randomUUID();
+        if (existing) {
+            const existingPerson = this.#personRow(personId);
+            if (existingPerson.status !== "active")
+                return { personId, created: false, active: false };
+        }
+        if (!existing) {
+            const displayName = optional(input.displayName) ?? optional(input.realName) ?? externalId;
+            this.#db
+                .prepare(`
+        INSERT INTO people
+          (id, display_name, status, injection_enabled, last_seen_at, created_at, updated_at)
+        VALUES (?, ?, 'active', 1, ?, ?, ?)
+      `)
+                .run(personId, displayName, directorySync ? null : now, now, now);
+            this.#db
+                .prepare(`
+        INSERT INTO person_identities
+          (person_id, provider, account_scope, external_id, display_name, real_name,
+           handle, avatar_url, title, is_bot, is_deactivated, first_seen_at,
+           last_seen_at, last_synced_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+                .run(personId, provider, accountScope, externalId, optional(input.displayName), optional(input.realName), optional(input.handle), optional(input.avatarUrl), optional(input.title), input.isBot === undefined ? null : Number(input.isBot), Number(input.isDeactivated ?? false), now, now, input.syncedAt ?? null);
+            if (provider === "slack" && !directorySync) {
+                this.#upsertTodoRow({
+                    deduplicationKey: `needs-enrichment:slack:${accountScope}:${externalId}`,
+                    kind: "needs_enrichment",
+                    context: { personId, provider, accountScope, externalId },
+                }, now);
             }
-            if (!existing) {
-                const displayName = optional(input.displayName) ?? optional(input.realName) ?? externalId;
-                this.#db
-                    .prepare(`
-          INSERT INTO people
-            (id, display_name, status, injection_enabled, last_seen_at, created_at, updated_at)
-          VALUES (?, ?, 'active', 1, ?, ?, ?)
-        `)
-                    .run(personId, displayName, directorySync ? null : now, now, now);
-                this.#db
-                    .prepare(`
-          INSERT INTO person_identities
-            (person_id, provider, account_scope, external_id, display_name, real_name,
-             handle, avatar_url, title, is_bot, is_deactivated, first_seen_at,
-             last_seen_at, last_synced_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `)
-                    .run(personId, provider, accountScope, externalId, optional(input.displayName), optional(input.realName), optional(input.handle), optional(input.avatarUrl), optional(input.title), input.isBot === undefined ? null : Number(input.isBot), Number(input.isDeactivated ?? false), now, now, input.syncedAt ?? null);
-                if (provider === "slack" && !directorySync) {
-                    this.#upsertTodoRow({
-                        deduplicationKey: `needs-enrichment:slack:${accountScope}:${externalId}`,
-                        kind: "needs_enrichment",
-                        context: { personId, provider, accountScope, externalId },
-                    }, now);
-                }
+        }
+        else {
+            this.#db
+                .prepare(`
+        UPDATE person_identities SET
+          display_name = COALESCE(?, display_name),
+          real_name = COALESCE(?, real_name),
+          handle = COALESCE(?, handle),
+          avatar_url = COALESCE(?, avatar_url),
+          title = COALESCE(?, title),
+          is_bot = COALESCE(?, is_bot),
+          is_deactivated = COALESCE(?, is_deactivated),
+          last_seen_at = ?,
+          last_synced_at = COALESCE(?, last_synced_at)
+        WHERE provider = ? AND account_scope = ? AND external_id = ?
+      `)
+                .run(optional(input.displayName), optional(input.realName), optional(input.handle), optional(input.avatarUrl), optional(input.title), input.isBot === undefined ? null : Number(input.isBot), input.isDeactivated === undefined ? null : Number(input.isDeactivated), now, input.syncedAt ?? null, provider, accountScope, externalId);
+            const displayName = [optional(input.displayName), optional(input.realName)]
+                .find(name => name !== null && name !== externalId);
+            if (displayName) {
+                // Repair generated ID placeholders without renaming an established person.
+                this.#db.prepare(`
+          UPDATE people SET display_name = ?, updated_at = ?
+          WHERE id = ? AND display_name = ? AND preferred_name IS NULL
+        `).run(displayName, now, personId, externalId);
             }
-            else {
+            if (!directorySync) {
                 this.#db
-                    .prepare(`
-          UPDATE person_identities SET
-            display_name = COALESCE(?, display_name),
-            real_name = COALESCE(?, real_name),
-            handle = COALESCE(?, handle),
-            avatar_url = COALESCE(?, avatar_url),
-            title = COALESCE(?, title),
-            is_bot = COALESCE(?, is_bot),
-            is_deactivated = COALESCE(?, is_deactivated),
-            last_seen_at = ?,
-            last_synced_at = COALESCE(?, last_synced_at)
-          WHERE provider = ? AND account_scope = ? AND external_id = ?
-        `)
-                    .run(optional(input.displayName), optional(input.realName), optional(input.handle), optional(input.avatarUrl), optional(input.title), input.isBot === undefined ? null : Number(input.isBot), input.isDeactivated === undefined ? null : Number(input.isDeactivated), now, input.syncedAt ?? null, provider, accountScope, externalId);
-                const displayName = [optional(input.displayName), optional(input.realName)]
-                    .find(name => name !== null && name !== externalId);
-                if (displayName) {
-                    // Repair generated ID placeholders without renaming an established person.
-                    this.#db.prepare(`
-            UPDATE people SET display_name = ?, updated_at = ?
-            WHERE id = ? AND display_name = ? AND preferred_name IS NULL
-          `).run(displayName, now, personId, externalId);
-                }
-                if (!directorySync) {
-                    this.#db
-                        .prepare("UPDATE people SET last_seen_at = ?, updated_at = ? WHERE id = ?")
-                        .run(now, now, personId);
-                }
+                    .prepare("UPDATE people SET last_seen_at = ?, updated_at = ? WHERE id = ?")
+                    .run(now, now, personId);
             }
-            if (input.isDeactivated === true) {
-                this.#db
-                    .prepare(`
-          UPDATE people SET status = 'unavailable', injection_enabled = 0,
-            updated_at = ? WHERE id = ?
-        `)
-                    .run(now, personId);
-            }
-            const personRow = this.#personRow(personId);
-            const identityRow = this.#identityRow(provider, accountScope, externalId);
-            return { person: person(personRow), identity: identity(identityRow), created: !existing };
-        });
+        }
+        if (input.isDeactivated === true) {
+            this.#db
+                .prepare(`
+        UPDATE people SET status = 'unavailable', injection_enabled = 0,
+          updated_at = ? WHERE id = ?
+      `)
+                .run(now, personId);
+        }
+        return { personId, created: !existing, active: true };
     }
     findPersonByIdentity(provider, accountScope, externalId) {
         const row = this.#db
@@ -445,15 +510,11 @@ export class PeopleStore {
         });
     }
     listActivePeople(limit = 50, offset = 0, includeInactive = false) {
-        return this.#db
-            .prepare(`
-      SELECT * FROM people
-      WHERE (? OR status = 'active')
-      ORDER BY last_seen_at DESC, id
-      LIMIT ? OFFSET ?
-    `)
-            .all(includeInactive ? 1 : 0, limit, offset)
-            .map((row) => person(row));
+        // Separate shapes so each is served in order by its own index (no `? OR status=...` temp B-tree sort).
+        const sql = includeInactive
+            ? "SELECT * FROM people ORDER BY last_seen_at DESC, id LIMIT ? OFFSET ?"
+            : "SELECT * FROM people WHERE status = 'active' ORDER BY last_seen_at DESC, id LIMIT ? OFFSET ?";
+        return this.#db.prepare(sql).all(limit, offset).map((row) => person(row));
     }
     findIdentity(provider, accountScope, externalId) {
         const row = this.#identityRow(provider, accountScope, externalId);
@@ -884,6 +945,9 @@ export class PeopleStore {
         }
     }
     #migrate() {
+        // Already current: never take the write lock (a hot-path open must not queue behind a writer just to confirm this).
+        if (this.#db.prepare("SELECT version FROM memory_schema WHERE component='people'").get()?.version === 4)
+            return;
         return immediateTransaction(this.#db, () => {
             // Re-read under the write lock so concurrent first opens cannot both migrate.
             const version = this.#db.prepare("SELECT version FROM memory_schema WHERE component='people'").get()?.version
@@ -1016,14 +1080,15 @@ export class PeopleStores {
         this.#stateRoot = options.stateRoot ?? resolveStateDir();
         this.#options = options;
     }
-    get(agentId) {
+    /** `busyTimeoutMs` bounds only a cold open of this agent's store (see `PeopleStore`); a cached store is returned as is. */
+    get(agentId, options = {}) {
         const normalized = normalizeAgentIdStrict(agentId);
         if (!normalized.ok || normalized.value !== agentId)
             throw new Error(`invalid agent id: ${agentId}`);
         const canonicalAgentId = normalized.value;
         let store = this.#stores.get(canonicalAgentId);
         if (!store) {
-            store = new PeopleStore(join(agentStateDir(canonicalAgentId, this.#stateRoot), MEMORY_DATABASE), this.#options);
+            store = new PeopleStore(join(agentStateDir(canonicalAgentId, this.#stateRoot), MEMORY_DATABASE), options.busyTimeoutMs === undefined ? this.#options : { ...this.#options, busyTimeoutMs: options.busyTimeoutMs });
             this.#stores.set(canonicalAgentId, store);
         }
         return store;

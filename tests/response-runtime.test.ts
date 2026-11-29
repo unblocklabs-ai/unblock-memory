@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdtemp, mkdtempDisposable, mkdir, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { registerResponseAudit } from "../src/response-runtime.js";
 import { resolveConfig } from "../src/config.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
 import { ResponseAuditStore } from "../src/response-store.js";
+import { responseCohort } from "../src/response-audit.js";
+import { agentStateDir } from "../src/agent-paths.js";
+import { MEMORY_DATABASE } from "../src/memory-database.js";
 import { DatabaseSync } from "node:sqlite";
 
 test("response audit registers operator CLI even in metadata mode but schedules only with full opt-in", () => {
@@ -28,6 +33,33 @@ test("decision model opt-out and zero interval prevent response scheduling", () 
     const api = { registerCli() {}, on() { assert.fail("must not schedule"); } } as unknown as OpenClawPluginApi;
     registerResponseAudit(api, resolveConfig({ responseAudit: { enabled: true, senderIds: ["owner"] }, ...overrides }));
   }
+});
+
+test("the report CLI includes old episodes when lookbackDays is zero", async t => {
+  await using root = await mkdtempDisposable(join(tmpdir(), "response-report-"));
+  const previous = process.env.OPENCLAW_STATE_DIR;
+  process.env.OPENCLAW_STATE_DIR = root.path;
+  t.after(() => { if (previous === undefined) delete process.env.OPENCLAW_STATE_DIR; else process.env.OPENCLAW_STATE_DIR = previous; });
+  const config = resolveConfig({ responseAudit: { enabled: true, senderIds: ["owner"], lookbackDays: 0, intervalMinutes: 0 } });
+  const storePath = join(agentStateDir("main"), MEMORY_DATABASE);
+  await mkdir(dirname(storePath), { recursive: true });
+  new ResponseAuditStore(storePath).close();
+  using db = new DatabaseSync(storePath);
+  const cohort = responseCohort(config.responseAudit, config.decisionModel.model, config.decisionModel.endpoint);
+  db.prepare(`INSERT INTO response_results (cohort,id,session_id,input_hash,episode_at,active,status)
+    VALUES (?, 'old', 's', 'hash', ?, 1, 'pending')`).run(cohort, Date.UTC(2020, 0, 1));
+
+  const commander = createRequire(import.meta.resolve("openclaw/plugin-sdk/session-store-runtime")).resolve("commander");
+  const { Command } = await import(pathToFileURL(commander).href) as { Command: new () => { parseAsync(args: string[]): Promise<unknown> } };
+  const program = new Command();
+  const api = { registerCli(register: (context: unknown) => void) {
+    register({ program, config: { agents: { entries: { main: { agentDir: root.path, workspace: root.path } } } } });
+  } } as unknown as OpenClawPluginApi;
+  const log = t.mock.method(console, "log", () => {});
+  registerResponseAudit(api, config);
+  await program.parseAsync(["node", "openclaw", "memory-responses", "report", "--episode", "old"]);
+  const report = JSON.parse(String(log.mock.calls[0]?.arguments[0]));
+  assert.equal(report.episode?.id, "old");
 });
 
 test("scheduler waits for its interval, prevents overlap, and cancels in-flight inference on stop", { timeout: 5000 }, async t => {

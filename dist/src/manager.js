@@ -3,8 +3,8 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { basename, dirname, relative, resolve, sep } from "node:path";
-import { EXTRACTED_COLLECTION, EXTRACTED_PREFIX, extractedRecords, extractedPath, extractedHit, extractedUri, syncExtractedIndex } from "./extraction-index.js";
-import { FLEET_COMMONS_COLLECTION, FLEET_COMMONS_PREFIX, FleetCommonsReader, fleetCommonsDocument, fleetCommonsHit, fleetCommonsPath, fleetCommonsUri, syncFleetCommons, } from "./fleet-commons.js";
+import { EXTRACTED_COLLECTION, EXTRACTED_PREFIX, extractedKeys, extractedRecords, extractedPath, extractedHit, extractedUri, syncExtractedIndex } from "./extraction-index.js";
+import { FLEET_COMMONS_COLLECTION, FLEET_COMMONS_PREFIX, FleetCommonsReader, feedOrigin, fleetCommonsDocument, fleetCommonsHit, fleetCommonsPath, fleetCommonsUri, syncFleetCommons, } from "./fleet-commons.js";
 import chokidar from "chokidar";
 import picomatch from "picomatch";
 import { isScalar, parseDocument } from "yaml";
@@ -30,6 +30,39 @@ export { expandSessionSearchHit } from "./memory-passage.js";
 const WATCH_DEBOUNCE_MS = DEFAULTS.sqlite.watchDebounceMs;
 const WATCH_RETRY_MS = DEFAULTS.sqlite.watchRetryMs;
 const MANAGER_CLOSED_ERROR = "QmdMemoryManager is closed";
+/** Stable catalog fingerprint: sorted canonical paths with their descriptions (first entry per path wins). */
+export function skillCatalogRevision(entries) {
+    const byPath = new Map();
+    for (const [path, entry] of entries)
+        if (!byPath.has(path))
+            byPath.set(path, entry.description);
+    const hash = createHash("sha256");
+    for (const path of [...byPath.keys()].sort())
+        hash.update(JSON.stringify([path, byPath.get(path)]));
+    return hash.digest("hex").slice(0, 16);
+}
+/** Dependency/VCS/tool trees never hold watched Markdown worth a recursive walk. */
+function isIgnoredWatchDirectory(name) {
+    return name === "node_modules" || name.startsWith(".");
+}
+/** Ignore dependency and dot-directories below a watch root (the root itself may live under a dot-directory). */
+export function ignoredWatchPath(roots, path, isDirectory) {
+    // The deepest containing root wins, so an explicitly configured dot-directory corpus nested in a broader root is watched.
+    const root = roots.filter(candidate => path === candidate || path.startsWith(candidate.endsWith(sep) ? candidate : candidate + sep))
+        .reduce((deepest, candidate) => deepest === undefined || candidate.length > deepest.length ? candidate : deepest, undefined);
+    if (root === undefined)
+        return false;
+    const parts = relative(root, path).split(sep).filter(Boolean);
+    const last = parts.pop();
+    if (parts.some(isIgnoredWatchDirectory))
+        return true;
+    if (last === undefined)
+        return false;
+    // Before stats arrive, only the unambiguous heavy trees are pruned; other dot-names wait for `isDirectory`.
+    if (last === "node_modules" || last === ".git" || last === ".venv")
+        return true;
+    return isDirectory === true && isIgnoredWatchDirectory(last);
+}
 function readSkillSource(source) {
     const entries = [];
     const visitedDirectories = new Set();
@@ -267,9 +300,9 @@ function sessionFilterPredicate(filter) {
         (accountId === undefined || metadata.accountId?.trim() === accountId) &&
         (conversationId === undefined || metadata.conversationId?.trim() === conversationId);
 }
-function sessionAllowedPaths(metadataByPath, collection, filter) {
+function sessionAllowedPaths(metadataByPath, collection, filter, chatTypes) {
     const matches = sessionFilterPredicate(filter);
-    return { [collection]: [...metadataByPath].flatMap(([path, metadata]) => matches(metadata) ? [path] : []) };
+    return { [collection]: [...metadataByPath].flatMap(([path, metadata]) => chatTypes.includes(metadata.chatType) && matches(metadata) ? [path] : []) };
 }
 /** Splits a raw `qmd://<collection>/<relative path>` hit URI; the remainder is kept verbatim. */
 function parseQmdUri(file) {
@@ -321,6 +354,7 @@ export class QmdMemoryManager {
     #analysisRunner;
     #sessions;
     #trackRecallLocators;
+    #candidatesPerLane;
     #store;
     #storePromise;
     #curation;
@@ -393,6 +427,7 @@ export class QmdMemoryManager {
         this.#analysisRunner = params.analysisRunner ?? runAnalysisWorker;
         this.#sessions = params.sessions;
         this.#trackRecallLocators = params.trackRecallLocators ?? false;
+        this.#candidatesPerLane = params.candidatesPerLane;
     }
     async start() {
         this.#assertOpen();
@@ -457,7 +492,8 @@ export class QmdMemoryManager {
         this.#watcher = chokidar.watch(paths, {
             ignoreInitial: true,
             persistent: false,
-            ignored: (path, stats) => Boolean(stats && !stats.isDirectory() && !path.toLowerCase().endsWith(".md")),
+            ignored: (path, stats) => ignoredWatchPath(paths, path, stats?.isDirectory()) ||
+                Boolean(stats && !stats.isDirectory() && !path.toLowerCase().endsWith(".md")),
         });
         this.#watchReady = new Promise((resolve) => {
             this.#watcher?.once("ready", () => {
@@ -644,6 +680,8 @@ export class QmdMemoryManager {
      * Current QMD generation of every collection behind `corpora` (omitted or `["all"]` = every indexed collection), for
      * caches that must invalidate on any indexed change. Unknown corpora throw. Reads committed state without waiting
      * behind queued indexing, so a snapshot is never newer than what a search issued now could observe.
+     * A snapshot covering sessions also records the current `sessions.chatTypes` policy (`<collection>#chatTypes=…` at 0), so
+     * removing a chat type invalidates every answer cached under the wider policy (Deep Thought, Whisperer, Overnight).
      */
     getCollectionGenerations(corpora) {
         return this.#runFenced(async () => {
@@ -652,6 +690,10 @@ export class QmdMemoryManager {
             const generations = {};
             for (const collection of collections)
                 generations[collection] = await store.getCollectionGeneration(collection);
+            const sessions = this.#sessions;
+            if (sessions && collections.includes(sessions.collection)) {
+                generations[`${sessions.collection}#chatTypes=${[...sessions.chatTypes].sort().join(",")}`] = 0;
+            }
             return generations;
         });
     }
@@ -693,7 +735,7 @@ export class QmdMemoryManager {
         const config = this.#fleetCommons;
         if (!config)
             return [];
-        this.#fleetReader ??= new FleetCommonsReader(this.#curationPath);
+        this.#fleetReader ??= new FleetCommonsReader(this.#curationPath, feedOrigin(config));
         return this.#fleetReader.current(config.allowExpired);
     }
     #freshFleetHits(hits) {
@@ -716,24 +758,73 @@ export class QmdMemoryManager {
         }
     }
     #currentExtracted(paths, filter) {
+        if (!this.#publishedExtraction)
+            return [];
+        return this.#publishedScope(extractedRecords(this.#curationPath, paths?.filter(path => path.startsWith(EXTRACTED_PREFIX))
+            .map(path => path.slice(EXTRACTED_PREFIX.length))), filter);
+    }
+    #publishedScope(records, filter) {
         const extraction = this.#publishedExtraction;
         if (!extraction)
             return [];
-        const records = extractedRecords(this.#curationPath, paths?.filter(path => path.startsWith(EXTRACTED_PREFIX))
-            .map(path => path.slice(EXTRACTED_PREFIX.length)))
-            .filter(r => extraction.chatTypes.includes(r.metadata.chatType));
+        const published = records.filter(r => extraction.chatTypes.includes(r.metadata.chatType));
         if (!filter)
-            return records;
+            return published;
         const matches = sessionFilterPredicate(filter);
-        return records.filter(r => matches(r.metadata));
+        return published.filter(r => matches(r.metadata));
+    }
+    /**
+     * The current `sessions.chatTypes` policy, enforced at read time: a chat type removed from config stops
+     * surfacing immediately, even before a resync physically retracts its already-indexed documents.
+     */
+    #sessionChatTypeAllowed(relativePath) {
+        const sessions = this.#sessions;
+        if (!sessions)
+            return false;
+        // Projected paths are `<provider>/<chatType>/...`; the manifest is authoritative when it knows the document.
+        const chatType = this.#sessionMetadata.get(relativePath)?.chatType ?? relativePath.split("/")[1];
+        return sessions.chatTypes.includes(chatType ?? "");
+    }
+    /** `qmd://<collection>/<path>` is readable unless it is a session transcript outside the current chat-type policy. */
+    #sessionUriAllowed(uri) {
+        const match = /^qmd:\/\/([^/]+)\/(.+)$/u.exec(uri.trim());
+        return !match || !this.#sessions || match[1] !== this.#sessions.collection || this.#sessionChatTypeAllowed(match[2]);
+    }
+    /** Review sources under the current chat-type policy: a removed chat type's projected paths stop resolving. */
+    #reviewSources(corpora) {
+        const chatTypes = this.#sessions?.chatTypes ?? [];
+        return [...this.#sources.values()].filter(source => corpora.includes(source.corpus)).flatMap(source => source.kind !== "sessions"
+            ? [source] : chatTypes.length ? [{ ...source, pattern: `*/@(${chatTypes.join("|")})/**/*.md` }] : []);
+    }
+    /** Drops cluster members held only by out-of-policy session transcripts, and their out-of-policy aliases. */
+    #clusterInPolicy(db, detail) {
+        const sessions = this.#sessions;
+        if (!sessions || !detail.members)
+            return detail;
+        const holders = db.prepare("SELECT collection, path FROM documents WHERE hash = ? AND active = 1");
+        const members = detail.members.flatMap(member => {
+            const readable = holders.all(member.hash)
+                .some(row => row.collection !== sessions.collection || this.#sessionChatTypeAllowed(row.path));
+            if (!readable)
+                return [];
+            const sourcePaths = member.sourcePaths.filter(path => this.#sessionUriAllowed(path));
+            const eventTimeSource = this.#sessionUriAllowed(member.eventTimeSource) ? member.eventTimeSource : sourcePaths[0] ?? "";
+            return [{ ...member, sourcePaths, eventTimeSource }];
+        });
+        return { ...detail, members, ...(detail.page ? { page: { ...detail.page, returned: members.length } } : {}) };
     }
     /** Search scope: session-filtered transcripts plus currently published extracted memories and Fleet Commons entries. */
     #allowedPaths(collections, filter) {
         const sessions = this.#sessions;
-        const allowed = filter && sessions && collections.includes(sessions.collection)
-            ? sessionAllowedPaths(this.#sessionMetadata, sessions.collection, filter) : undefined;
+        const sessionScoped = sessions !== undefined && collections.includes(sessions.collection);
+        // Only pay for a full allowlist when a filter asks for one or indexed documents fall outside the chat-type policy.
+        const outOfPolicy = sessionScoped && [...this.#sessionMetadata.values()].some(m => !sessions.chatTypes.includes(m.chatType));
+        const allowed = sessionScoped && (filter || outOfPolicy)
+            ? sessionAllowedPaths(this.#sessionMetadata, sessions.collection, filter ?? {}, sessions.chatTypes) : undefined;
+        // Narrow read-only lookup: `id`/`revision` plus the metadata the scope needs, not full records.
         const extracted = collections.includes(EXTRACTED_COLLECTION)
-            ? { [EXTRACTED_COLLECTION]: this.#currentExtracted(undefined, filter).map(extractedPath) } : undefined;
+            ? { [EXTRACTED_COLLECTION]: this.#publishedExtraction
+                    ? this.#publishedScope(extractedKeys(this.#curationPath), filter).map(extractedPath) : [] } : undefined;
         const fleet = collections.includes(FLEET_COMMONS_COLLECTION)
             ? { [FLEET_COMMONS_COLLECTION]: this.#currentFleet().map(fleetCommonsPath) } : undefined;
         return extracted || fleet ? { ...allowed, ...extracted, ...fleet } : allowed;
@@ -952,18 +1043,38 @@ export class QmdMemoryManager {
         this.#reclusterInFlight = result.then(() => undefined, () => undefined);
         return result;
     }
-    listClusters(limit) {
-        return this.#enqueue(async () => readClusters((await this.#getAnalysisStore()).internal.db, limit));
+    #clusterSummaryInPolicy(db, summary) {
+        const sessions = this.#sessions;
+        if (!sessions || !summary.preview)
+            return summary;
+        const holders = db.prepare("SELECT collection, path FROM documents WHERE hash = ? AND active = 1");
+        const readable = holders.all(summary.preview.hash)
+            .some(row => row.collection !== sessions.collection || this.#sessionChatTypeAllowed(row.path));
+        if (!readable) {
+            const { preview: _omitted, ...rest } = summary;
+            return rest;
+        }
+        const sourcePaths = summary.preview.sourcePaths.filter(path => this.#sessionUriAllowed(path));
+        return { ...summary, preview: { ...summary.preview, sourcePaths } };
+    }
+    listClusters(limit, offset) {
+        return this.#enqueue(async () => {
+            const db = (await this.#getAnalysisStore()).internal.db;
+            const list = readClusters(db, limit, offset);
+            if (!this.#sessions)
+                return list;
+            return {
+                ...list,
+                clusters: list.clusters.map(cluster => this.#clusterSummaryInPolicy(db, cluster)),
+                ...(list.noise ? { noise: this.#clusterSummaryInPolicy(db, list.noise) } : {}),
+            };
+        });
     }
     reviewClaim(params) {
-        return this.#review(params.signal, context => reviewIndexedClaim({ ...params, ...context,
-            sources: [...this.#sources.values()].filter(source => params.corpora.includes(source.corpus)),
-        }));
+        return this.#review(params.signal, context => reviewIndexedClaim({ ...params, ...context, sources: this.#reviewSources(params.corpora) }));
     }
     reviewCluster(params) {
-        return this.#review(params.signal, context => reviewClusterIngestion({ ...params, ...context,
-            sources: [...this.#sources.values()].filter(source => params.corpora.includes(source.corpus)),
-        }));
+        return this.#review(params.signal, context => reviewClusterIngestion({ ...params, ...context, sources: this.#reviewSources(params.corpora) }));
     }
     async #review(callerSignal, run) {
         const signal = AbortSignal.any([callerSignal, this.#reviewLifetime.signal]);
@@ -990,7 +1101,7 @@ export class QmdMemoryManager {
         return this.#enqueue(async () => {
             const db = (await this.#getAnalysisStore()).internal.db;
             this.#loadTemporalAnnotations(db);
-            const detail = readCluster(db, params.clusterId, params.topK, params.offset, params.sort, { sessionCollection: this.#sessions?.collection });
+            const detail = this.#clusterInPolicy(db, readCluster(db, params.clusterId, params.topK, params.offset, params.sort, { sessionCollection: this.#sessions?.collection }));
             if (params.sort === "date_asc" || params.sort === "date_desc") {
                 for (const member of detail.members ?? []) {
                     if (member.eventTime !== null)
@@ -1275,7 +1386,10 @@ export class QmdMemoryManager {
             opts.signal?.throwIfAborted();
             let candidates;
             try {
-                candidates = await timeStage(lane === "lex" ? "bm25Ms" : "vectorMs", timings, signal, () => discoverLaneCandidates(store, queries[lane], collections, lane, opts.signal, allowedPaths, lane === "vec" ? vectorTrace(timings, signal) : undefined));
+                candidates = await timeStage(lane === "lex" ? "bm25Ms" : "vectorMs", timings, signal, () => discoverLaneCandidates(store, queries[lane], collections, lane, {
+                    signal: opts.signal, allowedPaths, ...(lane === "vec" ? { trace: vectorTrace(timings, signal) } : {}),
+                    ...(this.#candidatesPerLane !== undefined ? { candidatesPerLane: this.#candidatesPerLane } : {}),
+                }));
             }
             finally {
                 if (lane === "vec" && timings?.vectorMs !== undefined) {
@@ -1350,6 +1464,8 @@ export class QmdMemoryManager {
             }
             const source = uri ? this.#sources.get(uri.collection) : undefined;
             if (!uri || !source?.corpus)
+                continue;
+            if (source.kind === "sessions" && !this.#sessionChatTypeAllowed(uri.relativePath))
                 continue;
             const item = await this.#renderIndexedHit(hit, source, uri.relativePath, locator, {
                 tokenizer, maxSnippetChars: opts?.maxSnippetChars, whisperer,
@@ -1446,10 +1562,13 @@ export class QmdMemoryManager {
                     }
                     const key = entry.name.toLowerCase();
                     if (!byName.has(key))
-                        byName.set(key, entry);
+                        byName.set(key, { ...entry, canonicalPath: canonical });
                 }
             }
-            this.#skillCatalog = { entries: [...byName.values()], aliases };
+            // Resolved once per catalog build, so per-turn consumers skip realpath/stat/glob work for every skill.
+            const entries = [...byName.values()];
+            const catalogRevision = skillCatalogRevision(entries.map(entry => [entry.canonicalPath, entry]));
+            this.#skillCatalog = { entries: entries.map(entry => ({ ...entry, catalogRevision })), aliases };
         }
         return this.#skillCatalog.entries;
     }
@@ -1511,6 +1630,8 @@ export class QmdMemoryManager {
             }
             const safe = parseSafeVirtualPath(relPath, this.#sources);
             if (!safe || safe.source.kind === "skills")
+                return notFound();
+            if (safe.source.kind === "sessions" && !this.#sessionChatTypeAllowed(safe.relativePath))
                 return notFound();
             await this.#operationChain;
             const store = await this.#getStore();

@@ -25,6 +25,7 @@ import { buildPeopleShadowReport, runPeopleShadowPass, PEOPLE_SHADOW_KIND, } fro
 import { listShortfallPostmortems, listVoltaireShifts, OVERNIGHT_KIND, overnightLocalParts, runOvernightThinkingPass, summarizeOvernightThinking, withinQuietHours, } from "./steward-overnight.js";
 import { runStewardSkillsPass, SKILLS_WORK_KIND, } from "./steward-skills.js";
 import { WorkStore } from "./work-store.js";
+import { afterStartupJitter } from "./startup-jitter.js";
 /* ═════════════════════════ Background semaphore ═════════════════════════ */
 const BACKGROUND_SLOTS = Symbol.for("unblock-memory.steward.backgroundSlots");
 function slots() {
@@ -131,7 +132,7 @@ function captainsLogPassOptions(config, base, pluginConfig) {
 /** Analysis adapter over one agent's memory manager. `recluster` is offered only with a configured analysis worker. */
 function crystalsAnalysis(manager, analysisExecutable) {
     return {
-        listClusters: limit => manager.listClusters(limit),
+        listClusters: (limit, offset) => manager.listClusters(limit, offset),
         fetchCluster: ({ clusterId, memberLimit, sort, offset }) => manager.fetchCluster({
             clusterId, ...(memberLimit !== undefined ? { topK: memberLimit } : {}), ...(sort ? { sort } : {}),
             ...(offset !== undefined ? { offset } : {}),
@@ -291,6 +292,7 @@ export function registerStewardRuntime(api, options) {
     const openStores = new Set();
     let lifetime = new AbortController();
     let timer;
+    let cancelStart = () => { };
     let running;
     const lastResults = new Map();
     const lastCaptainsLogResults = new Map();
@@ -399,6 +401,7 @@ export function registerStewardRuntime(api, options) {
                             includeResponseAudit: options.config.peopleShadow.includeResponseAudit,
                             dbPath, agentId, workStore: store, runner, owner, signal,
                             maxItems: options.config.peopleShadow.maxItemsPerRun, timeoutMs: options.config.peopleShadow.timeoutMs,
+                            maxStrikes: options.config.work.maxStrikes,
                         }));
                     }
                     if (options.config.captainsLog.enabled && runner && !signal.aborted) {
@@ -500,6 +503,7 @@ export function registerStewardRuntime(api, options) {
         return running;
     };
     const stop = async () => {
+        cancelStart();
         if (timer) {
             clearInterval(timer);
             timer = undefined;
@@ -529,6 +533,7 @@ export function registerStewardRuntime(api, options) {
             crystals.enabled || overnight.enabled || skills.enabled);
     if (enabled) {
         api.on("gateway_start", () => {
+            cancelStart();
             if (timer)
                 clearInterval(timer);
             if (lifetime.signal.aborted)
@@ -549,9 +554,12 @@ export function registerStewardRuntime(api, options) {
             if (skills.enabled)
                 intervals.push(skills.intervalMinutes);
             const intervalMs = Math.min(MAX_WAKE_INTERVAL_MS, Math.max(1, Math.min(...intervals)) * 60_000);
-            timer = setInterval(() => { void tick(); }, intervalMs);
-            timer.unref();
-            void tick();
+            // Staggered against the other schedulers so a gateway boot doesn't stampede SQLite.
+            cancelStart = afterStartupJitter("steward", () => {
+                timer = setInterval(() => { void tick(); }, intervalMs);
+                timer.unref();
+                void tick();
+            }, options.startupJitterMaxMs);
         });
         api.on("gateway_stop", stop);
     }

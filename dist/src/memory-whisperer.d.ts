@@ -25,7 +25,8 @@ type DerivedObservationWhisperOptions = {
     minTokenOverlap?: number;
     /** Minimum shared meaningful tokens for a non-exact match (default 2). */
     minSharedTokens?: number;
-    /** Payload budget for the derived entries (default `memoryWhisperer.maxInjectedChars`; `0` = unlimited). Entries are never sliced. */
+    /** Payload budget for the derived entries (default `memoryWhisperer.maxInjectedChars`; `0` = unlimited). Entries are never sliced.
+     * The whole `<memory>` block (raw + derived + crystals) also stays within one shared `maxInjectedChars`. */
     maxPayloadChars?: number;
     /** Turns a whispered synthesis stays suppressed in a session (default `memoryWhisperer.cooldownTurns`). */
     cooldownTurns?: number;
@@ -44,7 +45,7 @@ type CrystalWhisperOptions = {
     minTokenOverlap?: number;
     minSharedTokens?: number;
     ltmRankBoost?: number;
-    /** Payload budget for the crystal entries (default `memoryWhisperer.maxInjectedChars`; `0` = unlimited). */
+    /** Payload budget for the crystal entries (default `memoryWhisperer.maxInjectedChars`; `0` = unlimited), within the shared block budget. */
     maxPayloadChars?: number;
     /** Count emitted crystals (STM→LTM promotion evidence). Default: a best-effort write to the existing database. */
     recordHits?: (agentId: string, ids: readonly string[]) => void;

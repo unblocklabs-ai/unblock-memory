@@ -34,7 +34,8 @@ type MemberLocator = "chunkPos" | "chunkLen" | "sourceCollections";
  */
 type CrystalAnalysisMember = Omit<NativeAnalysisMember, MemberLocator> & Partial<Pick<NativeAnalysisMember, MemberLocator>>;
 export type CrystalsAnalysis = {
-    listClusters(limit?: number): Promise<MemoryClusterList>;
+    /** Size-ordered page; adapters that ignore `offset` (no `page` echo) are read as a single page. */
+    listClusters(limit?: number, offset?: number): Promise<MemoryClusterList>;
     fetchCluster(params: {
         clusterId: string;
         memberLimit?: number;
@@ -54,7 +55,7 @@ export type CrystalsPassOptions = {
     runner?: Pick<StewardRunner, "complete">;
     /** Maps native QMD collection IDs to trusted corpus names; unresolved IDs are ineligible. */
     corpusForCollection?: (collection: string) => string | undefined;
-    /** Limit passed to the analysis list API, independent of the per-pass synthesis budget. */
+    /** Page size for the analysis list API; the pass always pages through every cluster (the synthesis budget is separate). */
     maxClusters?: number;
     intervalMinutes?: number;
     reclusterMinIntervalMinutes?: number;
@@ -104,6 +105,6 @@ export type CrystalsPassResult = Outcome & Counts & {
     /** Per-cluster model failures (`<clusterId>:<code>`) that did not stop the pass: the rest still published and decayed. */
     errors: string[];
 };
-/** Run one per-agent scheduled pass. Publication, decay and re-arming share the WorkStore commit fence. */
+/** Run one per-agent scheduled pass. Publish each completed crystal before starting the next synthesis. */
 export declare function runCrystalsPass(options: CrystalsPassOptions): Promise<CrystalsPassResult>;
 export {};

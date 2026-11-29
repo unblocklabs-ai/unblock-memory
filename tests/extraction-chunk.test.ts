@@ -246,14 +246,15 @@ test("poisoned or mismatched fragment bookmarks rewind cleanly and recover on re
     extractorModel: config.decisionModel.model,
     validatorModel: config.decisionModel.model,
   });
+  const STALE_FACTS = 101;
   const store = new ExtractionStore(storePath);
   try {
     const owner = store.claim(false, 0)!;
     store.checkpoint(session, owner, 0, currentPolicy);
     store.commit({
       session, expected: null, cursor: "unblock-extraction:v1:{poisoned", context: [],
-      // Even a session above the old prior-fact cap must reach the source reset.
-      accepted: Array.from({ length: DEFAULTS.extraction.maxExistingFacts + 1 }, (_, i) => ({
+      // Even a session above the retired 100-fact prior cap (prior facts are now uncapped) must reach the source reset.
+      accepted: Array.from({ length: STALE_FACTS }, (_, i) => ({
         proposal: { text: "Stale fact.", replaces: null, evidence: [{ messageId: String(i), quote: "project" }] }, observedAt: 1000, judgment: {},
       })),
       owner, version: EXTRACTION_VERSION, policyFingerprint: currentPolicy,
@@ -279,7 +280,7 @@ test("poisoned or mismatched fragment bookmarks rewind cleanly and recover on re
     assert.equal(verify.readCheckpoint(session.sessionId)?.cursor, null);
     assert.deepEqual(verify.records(session.sessionId), []);
     assert.equal(verify.db.prepare("SELECT count(*) AS n FROM extracted_memories WHERE status='withdrawn'").get()!.n,
-      DEFAULTS.extraction.maxExistingFacts + 1);
+      STALE_FACTS);
   } finally { verify.close(); }
 
   // Run 2: cleanly extracts from cursor=null instead of looping on the poisoned bookmark.

@@ -103,11 +103,21 @@ type AnalysisReadMetadata = {
   hint?: string;
 };
 
+type AnalysisPage = {
+  offset: number;
+  returned: number;
+  total: number;
+  hasMore: boolean;
+  nextOffset?: number;
+};
+
 export type MemoryClusterList = AnalysisReadMetadata & {
   status: "ok" | "not_analyzed";
   runId?: string;
   clusters: MemoryClusterSummary[];
   noise: MemoryClusterSummary | null;
+  /** Size-ordered cluster page; pass `nextOffset` back to read the rest. */
+  page?: AnalysisPage;
 };
 
 export type MemoryClusterDetail = AnalysisReadMetadata & {
@@ -115,13 +125,7 @@ export type MemoryClusterDetail = AnalysisReadMetadata & {
   runId?: string;
   cluster?: Omit<MemoryClusterSummary, "preview">;
   members?: MemoryAnalysisMember[];
-  page?: {
-    offset: number;
-    returned: number;
-    total: number;
-    hasMore: boolean;
-    nextOffset?: number;
-  };
+  page?: AnalysisPage;
 };
 
 type RunRow = {
@@ -667,12 +671,14 @@ function noiseRow(db: AnalysisDatabase, runId: string): ClusterRow | undefined {
 export function readClusters(
   db: AnalysisDatabase,
   requestedLimit = DEFAULT_CLUSTER_LIMIT,
+  requestedOffset = 0,
 ): MemoryClusterList {
   const run = latestValidRun(db);
   if (!run) {
     return { status: "not_analyzed", ...readMetadata(), clusters: [], noise: null };
   }
   const limit = Math.max(1, Math.min(MAX_CLUSTER_LIMIT, Math.floor(requestedLimit)));
+  const offset = Math.max(0, Math.floor(requestedOffset));
   const rows = db.prepare(`
     SELECT
       c.cluster_id,
@@ -686,8 +692,11 @@ export function readClusters(
     FROM memory_analysis_clusters c
     WHERE c.run_id = ?
     ORDER BY c.size DESC, c.cluster_id
-    LIMIT ?
-  `).all<ClusterRow>(run.id, limit);
+    LIMIT ? OFFSET ?
+  `).all<ClusterRow>(run.id, limit, offset);
+  const total = db.prepare("SELECT COUNT(*) AS total FROM memory_analysis_clusters WHERE run_id = ?").get<{ total: number }>(run.id)?.total ?? 0;
+  const nextOffset = offset + rows.length;
+  const hasMore = nextOffset < total;
   let remainingBytes = DEFAULTS.analysis.totalExcerptMaxBytes;
   let remainingAliases = MAX_TOTAL_ALIASES;
   const clusters = rows.map((row) => {
@@ -704,6 +713,7 @@ export function readClusters(
     ...readMetadata(run),
     clusters,
     noise: noise ? toSummary(db, run, noise) : null,
+    page: { offset, returned: rows.length, total, hasMore, ...(hasMore ? { nextOffset } : {}) },
   };
 }
 

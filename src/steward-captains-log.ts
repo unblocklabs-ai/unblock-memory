@@ -2,13 +2,14 @@ import { createHash } from "node:crypto";
 import {
   appendFileSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 import { abortable } from "./abortable.js";
 import type { ChatType } from "./config.js";
 import { DEFAULTS } from "./defaults.js";
+import { purgedMessageReader } from "./emotion-baselines.js";
 import { readSessionMessageSalience, resolveEmotionalSalienceOptions, salienceKey, type EmotionalSalienceOptions, type EmotionalSalienceSignal } from "./emotional-salience.js";
 import { redactSecrets } from "./expectations-store.js";
 import { liveTranscriptMessageId } from "./inside-out-sources.js";
@@ -252,6 +253,10 @@ type PassOutcome =
 export type CaptainsLogPassResult = { sessions: number; nextDueAt?: number; usage?: StewardUsage } & PassOutcome;
 
 const LOG_HEADING = "## Captain's Log (";
+/**
+ * Our own automation, matched only against trusted provenance: the host-assigned session key, or the task text of a
+ * host-authored cron/synthetic turn. Human prose that merely mentions "Captain's Log" never excludes a session.
+ */
 const AUTOMATION = /captain[’']?s[\s_-]+log|unblock-memory:people-learning|deep-thought-smoke/iu;
 const INJECTED_CONTEXT = /^(?:<relevant-memories>)/u;
 const ROUTINE_PING = /^(?:\/?(?:status|health)(?:\s+(?:check|ping|update))?|ping|pong|ok|no reply|nothing new|no action needed|(?:nothing|no changes|no issues|no updates)(?: to report| found)?|all (?:good|systems (?:operational|healthy))|(?:everything|systems?) (?:is |are )?(?:ok|healthy|operational))[.!?\s]*$/iu;
@@ -288,7 +293,6 @@ function readExcerpts(options: CaptainsLogPassOptions, from: number, to: number,
       // The shared reader handles active branches, cold storage, index readiness, and compression.
       const snapshot = reader.read(sessionId, { maxEvents: Infinity, maxBytes: Infinity });
       if (snapshot.kind !== "ready") continue;
-      const firstRoles = new Set<Message["role"]>();
       const candidates: (Message & { seq: number; eventJson: string; createdAt: number })[] = [];
       const unattendedTurn = unattendedTurnTracker();
       let automated = false;
@@ -297,10 +301,9 @@ function readExcerpts(options: CaptainsLogPassOptions, from: number, to: number,
         const classified = transcriptMessage(row.eventJson, options.syntheticInput);
         if (!classified) continue;
         const { role, input } = classified;
-        if (unattendedTurn(role, input) || isSyntheticEvidence(input)) continue;
-        if (!firstRoles.has(role)) {
-          if (AUTOMATION.test(input.text)) { automated = true; break; }
-          firstRoles.add(role);
+        if (unattendedTurn(role, input) || isSyntheticEvidence(input)) {
+          if (role === "user" && AUTOMATION.test(input.text)) { automated = true; break; }
+          continue;
         }
         if (eligible && !ROUTINE_PING.test(input.text)) {
           candidates.push({ role, text: input.text, seq: row.seq, eventJson: row.eventJson, createdAt: row.createdAt });
@@ -334,19 +337,22 @@ function dailyStamp(time: number, timezone: string): { day: string; time: string
   return { day: `${part("year")}-${part("month")}-${part("day")}`, time: `${part("hour")}:${part("minute")} ${part("timeZoneName")}` };
 }
 
-function dailyPath(workspaceDir: string, day: string): string {
-  const memoryDir = join(realpathSync(workspaceDir), "memory");
-  const dir = lstatSync(memoryDir, { throwIfNoEntry: false });
-  if (dir && (!dir.isDirectory() || realpathSync(memoryDir) !== memoryDir)) {
-    throw new Error("Captain's Log refuses a symlink or non-directory at workspace memory/");
+/** `<dir>/<day>.md` under a canonical parent, refusing a symlinked or non-directory `dir` and a symlinked or non-file log. */
+function dailyFilePath(dir: string, day: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/u.test(day)) throw new Error("Captain's Log daily-log day must be YYYY-MM-DD");
+  const stat = lstatSync(dir, { throwIfNoEntry: false });
+  if (stat && (!stat.isDirectory() || realpathSync(dir) !== dir)) {
+    throw new Error("Captain's Log refuses a symlink or non-directory daily-log directory");
   }
-  const path = join(memoryDir, `${day}.md`);
+  const path = join(dir, `${day}.md`);
   const file = lstatSync(path, { throwIfNoEntry: false });
   if (file && (!file.isFile() || realpathSync(path) !== path)) {
     throw new Error("Captain's Log refuses a symlink or non-file daily log");
   }
   return path;
 }
+
+const dailyPath = (workspaceDir: string, day: string) => dailyFilePath(join(realpathSync(workspaceDir), "memory"), day);
 
 function withDailyFile<T>(path: string, flags: number, use: (fd: number) => T): T {
   const fd = openSync(path, flags | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
@@ -365,14 +371,38 @@ function readDaily(path: string): string {
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return ""; throw error; }
 }
 
-function appendDaily(workspaceDir: string, day: string, expectedPath: string, markdown: string): void {
-  if (dailyPath(workspaceDir, day) !== expectedPath) throw new Error("Captain's Log workspace changed during completion");
+function appendDaily(workspaceDir: string, expectedPath: string, markdown: string, receipt: PendingAppend,
+  withFence: (append: () => void) => void): void {
+  if (dailyPath(workspaceDir, receipt.day) !== expectedPath) throw new Error("Captain's Log workspace changed during completion");
   mkdirSync(dirname(expectedPath), { recursive: true });
-  if (dailyPath(workspaceDir, day) !== expectedPath) throw new Error("Captain's Log workspace changed before append");
-  withDailyFile(expectedPath, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT, fd => {
+  if (dailyPath(workspaceDir, receipt.day) !== expectedPath) throw new Error("Captain's Log workspace changed before append");
+  withDailyFile(expectedPath, constants.O_RDWR | constants.O_APPEND | constants.O_CREAT, fd => {
+    withFence(() => {
+      if (sectionMatches(readFileSync(fd, "utf8"), receipt.hash, receipt.sectionChars) <= receipt.priorMatches) {
+        appendFileSync(fd, markdown, "utf8");
+      }
+    });
+    fsyncSync(fd);
+  });
+}
+
+function writeDaily(path: string, markdown: string): void {
+  withDailyFile(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT, fd => {
     appendFileSync(fd, markdown, "utf8");
     fsyncSync(fd);
   });
+}
+
+/**
+ * Checked append to `<dir>/<day>.md` (e.g. Overnight shift notes): the directory and log are never followed through a
+ * symlink (no-follow open + inode recheck), and the write is fsynced. Returns the log path.
+ */
+export function appendDailyLogFile(dir: string, day: string, markdown: string): string {
+  const absolute = resolve(dir);
+  mkdirSync(absolute, { recursive: true }); // A symlinked leaf is a no-op here and refused below.
+  const path = dailyFilePath(join(realpathSync(dirname(absolute)), basename(absolute)), day);
+  writeDaily(path, markdown);
+  return path;
 }
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -477,19 +507,25 @@ function captureEntries(entries: Static<typeof CAPTAINS_LOG_SCHEMA>["entries"], 
 const entryId = (agentId: string, receipt: Pick<PendingAppend, "day" | "hash">, ordinal: number) =>
   hash(JSON.stringify([agentId, receipt.day, receipt.hash, ordinal]));
 
-function persistEntries(db: DatabaseSync, agentId: string, receipt: PendingAppend): void {
-  if (!receipt.entries?.length) return;
+function persistEntries(db: DatabaseSync, agentId: string, receipt: PendingAppend): CapturedEntry[] {
+  if (!receipt.entries?.length) return [];
   const insert = db.prepare(`INSERT INTO captains_log_entries
     (id, agent_id, day, captured_at_ms, section_hash, ordinal, topic, summary, blocked, channels_json, session_refs_json,
      native_channels_json, salience_score, emotional_intensity, relative_salience, salience_signals_json)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`);
-  for (const [ordinal, entry] of receipt.entries.entries()) {
+  let purged: ReturnType<typeof purgedMessageReader> | undefined;
+  return receipt.entries.map((entry, ordinal) => {
     const id = entryId(agentId, receipt, ordinal);
+    const { salienceScore, emotionalIntensity, relativeSalience, salienceSignals, ...text } = entry;
+    // Match the purge path: if any cited grade was erased, discard the whole derived signal, not the log text.
+    if (salienceSignals?.signals.some(({ sessionId, messageId }) =>
+      (purged ??= purgedMessageReader(db))(sessionId, messageId))) entry = text;
     insert.run(id, agentId, receipt.day, receipt.capturedAtMs, receipt.hash, ordinal, entry.topic, entry.summary,
       Number(entry.blocked), JSON.stringify(entry.channels), JSON.stringify(entry.sessionRefs), JSON.stringify(entry.nativeChannels ?? []),
       entry.salienceScore ?? null, entry.emotionalIntensity ?? null, entry.relativeSalience ?? null,
       entry.salienceSignals ? JSON.stringify(entry.salienceSignals) : null);
-  }
+    return entry;
+  });
 }
 
 function sectionMatches(log: string, digest: string, chars: number): number {
@@ -581,6 +617,8 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
     while (claim && snapshot.recovered) {
       // Commit the recovered rows before a fresh receipt can replace their only durable copy.
       const { watermark, recovered } = snapshot;
+      // The previous attempt may have stopped after writing bytes but before its fsync.
+      withDailyFile(dailyPath(workspaceDir, recovered.day), constants.O_RDWR, fsyncSync);
       const at = now();
       finish(watermark, db => persistEntries(db, agentId, recovered), at);
       claim = acquireClaim(at);
@@ -644,13 +682,17 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
       capturedAtMs: startedAt, sessionMaxSeq: sequences, entries };
     signal.throwIfAborted();
     workStore.stageArtifact(claim, { stage: "pending_append", artifactJson: JSON.stringify({ ...watermark, pendingAppend: receipt }), now: now() });
-    finish(applyCapture(watermark, startedAt, sequences, receipt.hash), db => {
-      persistEntries(db, agentId, receipt);
-      appendDaily(workspaceDir, stamp.day, filePath, markdown);
-    });
+    const held = claim;
+    // Serialize marker-check and write with lease takeover; keep fsync outside the SQLite write transaction.
+    appendDaily(workspaceDir, filePath, markdown, receipt, write => workStore.withFence(held, () => {
+      signal.throwIfAborted();
+      write();
+    }));
+    let published: CapturedEntry[] = [];
+    finish(applyCapture(watermark, startedAt, sequences, receipt.hash), db => { published = persistEntries(db, agentId, receipt); });
     return result({ status: "appended", filePath, markdown, sectionHash: digest, capturedAtMs: startedAt,
       // Grade payloads stay in the private ledger; the CLI result carries only the scalar scores.
-      entries: entries.map(({ salienceSignals: _signals, ...entry }, ordinal) => ({ ...entry, id: entryId(agentId, receipt, ordinal) })) });
+      entries: published.map(({ salienceSignals: _signals, ...entry }, ordinal) => ({ ...entry, id: entryId(agentId, receipt, ordinal) })) });
   } catch (error) {
     return options.signal?.aborted ? release("aborted") : release("failed", fence.lost(error)
       ? "fence_lost" : redactSecrets(error instanceof Error ? error.message : String(error)));

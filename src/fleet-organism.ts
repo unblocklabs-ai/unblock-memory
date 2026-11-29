@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { DEFAULTS } from "./defaults.js";
 import { readFile } from "node:fs/promises";
 import type { DatabaseSync } from "node:sqlite";
 import { detectSentimentDrift, type SentimentDriftMetric, type SentimentDriftOptions } from "./emotion-baselines.js";
@@ -21,7 +22,7 @@ const looksPrivate = (value: string) =>
   /[\/@]|[a-zA-Z]:\\|^\\\\|\b[ABCDEGTUW](?=[A-Z0-9]*\d)[A-Z0-9]{8,}\b|\b[a-fA-F\d]{8}(?:-[a-fA-F\d]{4}){3}-[a-fA-F\d]{12}\b/u.test(value) ||
   /^(?:sk-|xox[baprs]-|gh[pousr]_|github_pat_)[a-z0-9]|^[cudgwb]0[a-z0-9]{7,}\b|^\+?(?:\d[.()-]?){7,14}\d$/iu.test(value);
 /** Prometheus label and hub row keys stay short; `maxLength` 0 = unlimited. */
-export const isFleetAlias = (value: unknown, maxLength = 64): value is string =>
+export const isFleetAlias = (value: unknown, maxLength = DEFAULTS.fleetOrganism.maxAliasLength): value is string =>
   typeof value === "string" && (!maxLength || value.length <= maxLength) &&
   /^[a-z0-9][a-z0-9_.:-]*$/iu.test(value) && !looksPrivate(value);
 export const isFleetRecipeHash = (value: string) => SAFE_RECIPES.has(value) || /^[0-9a-f]{64}$/u.test(value);
@@ -62,6 +63,7 @@ type SnapshotOptions = {
   /** Operator-assigned infrastructure aliases, not customer, person, or channel identifiers. */
   nodeId: string;
   agentId: string;
+  maxAliasLength?: number;
   /** Local selection key when it differs from the reporting alias. Never exported. */
   sourceAgentId?: string;
   nowMs?: number;
@@ -76,8 +78,12 @@ function read<T>(source: Source, fn: (db?: DatabaseSync) => T): T {
   return ExpectationsStore.readOnly<T | undefined>(source, undefined, fn) ?? fn();
 }
 
-function identity({ nodeId, agentId, nowMs = Date.now() }: SnapshotOptions): SnapshotIdentity {
-  if (!isFleetAlias(nodeId) || !isFleetAlias(agentId)) throw new TypeError("Expected fleet node and agent aliases");
+function identity({ nodeId, agentId, maxAliasLength = DEFAULTS.fleetOrganism.maxAliasLength,
+  nowMs = Date.now() }: SnapshotOptions): SnapshotIdentity {
+  if (!Number.isSafeInteger(maxAliasLength) || maxAliasLength < 0) throw new RangeError("Invalid fleet alias length");
+  if (!isFleetAlias(nodeId, maxAliasLength) || !isFleetAlias(agentId, maxAliasLength)) {
+    throw new TypeError("Expected fleet node and agent aliases");
+  }
   if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new RangeError("Invalid collection time");
   return { schemaVersion: 1, nodeId, agentId, collectedAtMs: nowMs };
 }

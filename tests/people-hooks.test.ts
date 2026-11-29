@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { access, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import type { OpenClawPluginApi, OpenClawPluginToolFactory } from "openclaw/plugin-sdk/plugin-entry";
 import { resolveConfig, type UnblockMemoryConfig } from "../src/config.js";
@@ -1241,4 +1242,50 @@ test("queues multiple run-less Slack messages in the same thread while failing c
 test("renders only the bounded stored blurb", () => {
   assert.equal(renderPeopleWhisper("  useful context  ", 8), "useful c");
   assert.equal(renderPeopleWhisper("   ", 8), undefined);
+});
+
+test("inbound observations fail fast on a held write lock and coalesce repeat sightings", async () => {
+  const testHarness = await harness();
+  try {
+    const store = testHarness.stores.get("bill");
+    const path = join(testHarness.stateRoot, "agents", "bill", "unblock-memory", "unblock-memory.sqlite");
+    const message = { from: "slack:C123", content: "hello", timestamp: Date.parse("2026-11-29T12:00:00Z"),
+      metadata: { senderName: "Mira", senderUsername: "mira" } };
+    testHarness.received(message, slackContext);
+    const person = store.findPersonByIdentity("slack", "workspace-a", "U123")!;
+    assert.equal(person.lastSeenAt, "2026-11-29T12:00:00.000Z");
+
+    const holder = new DatabaseSync(path);
+    holder.exec("BEGIN IMMEDIATE");
+    try {
+      // A repeat sighting with unchanged metadata needs no write lock at all.
+      testHarness.received({ ...message, timestamp: Date.parse("2026-11-29T12:00:20Z") }, slackContext);
+      assert.deepEqual(testHarness.warnings, []);
+      // A first sighting must write: it waits the hot-path timeout (250ms), not the 5s gateway-wide default.
+      const started = performance.now();
+      testHarness.received(message, { ...slackContext, senderId: "U999" });
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed >= 150 && elapsed < 2_000, `waited ${elapsed}ms`);
+      assert.match(testHarness.warnings.join("\n"), /people observation failed/);
+    } finally {
+      holder.exec("ROLLBACK");
+      holder.close();
+    }
+  } finally {
+    testHarness.stores.closeAll();
+  }
+});
+
+test("cold-start store opens from the message and prompt hooks carry the hot-path lock timeout", async t => {
+  const testHarness = await harness();
+  const get = t.mock.method(testHarness.stores, "get");
+  try {
+    testHarness.received({ from: "slack:C123", content: "hi", metadata: { senderName: "Bek" } }, slackContext);
+    testHarness.received({ from: "slack:C123", content: "hi", threadId: "1.0", runId: "run-cold" }, slackContext);
+    await testHarness.before?.({ prompt: "hi", messages: [] }, promptContext("U123", "run-cold"));
+    assert.ok(get.mock.callCount() >= 3, String(get.mock.callCount()));
+    for (const call of get.mock.calls) assert.deepEqual(call.arguments, ["bill", { busyTimeoutMs: 250 }]);
+  } finally {
+    testHarness.stores.closeAll();
+  }
 });

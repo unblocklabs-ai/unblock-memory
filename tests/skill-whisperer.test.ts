@@ -167,7 +167,10 @@ test("400 skills route directly in five parallel batches with a 3-second request
     assert.deepEqual(requests.map(({ skills }) => skills.length), [80, 80, 80, 80, 80]);
     assert.deepEqual(requests.flatMap(({ skills }) => skills.map(({ name }) => name)).sort(),
       candidates.map(({ name }) => name).sort());
-    assert.deepEqual(timeout.mock.calls.map(({ arguments: [ms] }) => ms), [3000, 3000, 3000, 3000, 3000]);
+    // Each request gets the remaining run budget (just under 3 s by now).
+    const sent = timeout.mock.calls.map(({ arguments: [ms] }) => ms);
+    assert.equal(sent.length, 5);
+    assert.ok(sent.every(ms => ms > 2_500 && ms <= 3000), String(sent));
   } finally {
     release();
     await result;
@@ -189,6 +192,20 @@ test("400 skills route directly in five parallel batches with a 3-second request
     assert.deepEqual(JSON.parse(String(route.emitted_json)), [candidates[399].path]);
     assert.deepEqual([route.input_tokens, route.output_tokens], [52, 8]);
   } finally { db.close(); h.stop(); }
+});
+
+test("cached catalog entries reuse their canonical path and revision instead of resolving every skill per turn", async t => {
+  const candidates = Array.from({ length: 5 }, (_, index) => ({ ...hit(`skill-${index}`), catalogRevision: "cached-rev" }))
+    .map(entry => ({ ...entry, canonicalPath: entry.path }));
+  const runtime = catalogRuntime(candidates);
+  let resolved = 0;
+  const h = harness({ ...runtime, resolveSkillPath(params, path) { resolved++; return runtime.resolveSkillPath(params, path); } });
+  t.mock.method(globalThis, "fetch", async (...[_url, init]: Parameters<typeof globalThis.fetch>) =>
+    scores(decisionState(init), name => name === "skill-0" ? 0.9 : 0.1));
+  const result = await h.before(prompt(), ctx("cached"));
+  assert.match(result?.appendContext ?? "", /<skill name="skill-0"/);
+  // Only the selected addition is re-verified on disk before pinning; the other catalog skills are never resolved.
+  assert.equal(resolved, 1);
 });
 
 test("skill recipe hashes are stable across config key order and change with routing settings", () => {
@@ -756,4 +773,35 @@ test("a senderless turn records request text only in a known shared (channel/gro
     assert.equal(byRun.get("group-run")?.request_text, "Deploy for the group");
     assert.equal(byRun.get("oversized-run")?.request_text, null, "oversized >512K prompt is omitted fail-closed");
   } finally { db.close(); }
+});
+
+test("per-request Decisions timeouts never exceed the SDK's 60 s ceiling, even under a longer run budget", async t => {
+  const h = harness(catalogRuntime([hit("deploy")]), active, {}, { ...enabled, timeoutMs: 120_000 } as typeof enabled);
+  const timeout = t.mock.method(AbortSignal, "timeout");
+  t.mock.method(globalThis, "fetch", async (...[_url, init]: Parameters<typeof globalThis.fetch>) => scores(decisionState(init)));
+  try {
+    assert.match((await h.prompt(prompt(), ctx("long-budget")))?.appendContext ?? "", /name="deploy"/);
+    const sent = timeout.mock.calls.map(({ arguments: [ms] }) => ms);
+    assert.ok(sent.length > 0 && sent.every(ms => ms > 0 && ms <= DEFAULTS.decisionModel.unboundedTimeoutMs), String(sent));
+  } finally { h.stop(); }
+});
+
+test("timeoutMs 0 is bounded by the host abort signal, else by the host's prompt-hook timeout; a stalled catalog never hangs", async () => {
+  const stalled: Runtime = { listSkills: () => new Promise(() => {}), searchSkills: async () => [], resolveSkillPath: () => undefined };
+  const unbounded = { ...enabled, timeoutMs: 0 } as typeof enabled;
+  const hostTimed = harness(stalled, active, { plugins: { entries: { "unblock-memory": { hooks: { timeouts: { before_prompt_build: 30 } } } } } } as
+    OpenClawPluginApi["config"], unbounded);
+  try {
+    const started = performance.now();
+    assert.equal(await hostTimed.prompt(prompt(), ctx("host-timeout")), undefined);
+    assert.ok(performance.now() - started < 5_000, "the configured host hook timeout bounds the run");
+  } finally { hostTimed.stop(); }
+
+  const signalled = harness(stalled, active, {}, unbounded);
+  const controller = new AbortController();
+  try {
+    const pending = signalled.prompt(prompt(), { ...ctx("host-abort"), abortSignal: controller.signal } as Context);
+    setTimeout(() => controller.abort(), 20);
+    assert.equal(await pending, undefined, "the host abort signal ends the run");
+  } finally { signalled.stop(); }
 });

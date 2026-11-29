@@ -15,7 +15,7 @@ import {
 } from "./decision-client.js";
 import { readInsideOutSources, type InsideOutSource } from "./inside-out-sources.js";
 import {
-  INSIDE_OUT_EMOTIONS, PURGED_GRADE, deviationReader, detectSentimentDrift, emotionBaselineHistory, insideOutValenceSql,
+  INSIDE_OUT_EMOTIONS, PURGED_GRADE, deviationReader, purgedMessageReader, detectSentimentDrift, emotionBaselineHistory, insideOutValenceSql,
   intensityProfiles, intensityReader, summarizeSentimentDrift, type SentimentDriftOptions,
 } from "./emotion-baselines.js";
 import { PERSON_MATCH, openInsideOutStore, refreshInsideOutBaselinesAsync } from "./inside-out-store.js";
@@ -106,9 +106,14 @@ export function resolveInsideOut(value: unknown): InsideOutConfig {
     if (typeof n !== "number" || !Number.isInteger(n) || n < min || n > max) throw new Error(`Invalid insideOut.${key}`);
     return n;
   };
-  return { enabled, intervalMinutes: integer("intervalMinutes", 0, 10080), maxInteractions: integer("maxInteractions", 1, 10000),
-    maxContextTokens: integer("maxContextTokens", 256, 30000), baselineMinInteractions: integer("baselineMinInteractions", 1, 10000) };
+  // `maxInteractions: 0` means unlimited; the context budget has no ceiling beyond what the operator's model accepts.
+  return { enabled, intervalMinutes: integer("intervalMinutes", 0, 10080),
+    maxInteractions: integer("maxInteractions", 0, Number.MAX_SAFE_INTEGER),
+    maxContextTokens: integer("maxContextTokens", 256, Number.MAX_SAFE_INTEGER), baselineMinInteractions: integer("baselineMinInteractions", 1, 10000) };
 }
+
+const exhausted = (config: UnblockMemoryConfig, result: { reviewed: number; failed: number }) =>
+  config.insideOut.maxInteractions > 0 && result.reviewed + result.failed >= config.insideOut.maxInteractions;
 
 type Message = { id: string; role: "user" | "assistant"; text: string; human?: string };
 function humanIdentity(source: InsideOutSource, message: NonNullable<InsideOutSource["events"][number]["message"]>) {
@@ -120,7 +125,7 @@ function humanIdentity(source: InsideOutSource, message: NonNullable<InsideOutSo
 }
 
 function* interactions(source: InsideOutSource, budget: number, cached: (id: string) => boolean, after: number,
-  syntheticInput?: SyntheticInputFilterConfig) {
+  syntheticInput?: SyntheticInputFilterConfig, purged: (sessionId: string, messageId: string) => boolean = () => false) {
   let history: Message[] = [], thread: string | undefined;
   const at = (e: InsideOutSource["events"][number]) => e.message?.role === "user" && typeof e.message.timestamp === "number"
     ? e.message.timestamp : Date.parse(e.timestamp ?? "");
@@ -162,6 +167,8 @@ function* interactions(source: InsideOutSource, budget: number, cached: (id: str
     const { channel, sender, human } = humanIdentity(source, m);
     const message: Message = { id: event.id ?? jsonHash(event), role: parsed.role, text,
       ...(parsed.role === "user" ? { human } : {}) };
+    // An operator-purged reply is never a target nor history context for another target, under any rubric.
+    if (purged(source.sessionId, message.id)) continue;
     const assistant = parsed.role === "user" && event.seq > after ? history.findLastIndex(item => item.role === "assistant") : -1;
     const id = assistant >= 0 ? jsonHash([source.sessionId, message.id]) : "";
     if (assistant >= 0 && !cached(id)) {
@@ -242,6 +249,7 @@ type ReviewContext = {
   result: InsideOutRunResult;
   statements: {
     person?: PreparedStatement;
+    purged: (sessionId: string, messageId: string) => boolean;
     existing: PreparedStatement;
     retryable: PreparedStatement;
     save: PreparedStatement;
@@ -356,7 +364,7 @@ async function reviewSource(
   retryPass?: { retryIds: Set<string>; retryCutoff: number },
 ): Promise<void> {
   const { apiKey, config, rubric, signal, retry, sessionId: scopedSessionId, result, statements, work, claim } = context;
-  const budgetExhausted = () => result.reviewed + result.failed >= config.insideOut.maxInteractions;
+  const budgetExhausted = () => exhausted(config, result);
   signal?.throwIfAborted();
   const prior = statements.checkpoint.get(reader.source, rubric);
   const sessionId = reader.sessionId ?? prior?.session_id;
@@ -377,16 +385,20 @@ async function reviewSource(
     if (skip) result.cached++;
     return skip;
   };
-  for (const interaction of interactions(source, config.insideOut.maxContextTokens, cached, after, config.syntheticInput)) {
+  for (const interaction of interactions(source, config.insideOut.maxContextTokens, cached, after, config.syntheticInput,
+    statements.purged)) {
     signal?.throwIfAborted();
     if (budgetExhausted()) return;
     // Recheck retry eligibility immediately before inference so purged grades are never re-sent to the decision model.
     if (retryPass && !statements.retryable.get(interaction.id, rubric, ...retryableGradeArgs(retry, retryPass.retryCutoff))) {
       continue;
     }
+    if (statements.purged(source.sessionId, interaction.messageId)) continue;
+    // This history was retained across earlier awaits; its previous purge checks may no longer be current.
+    interaction.state.history = interaction.state.history.filter(message => !statements.purged(source.sessionId, message.id));
     const { probabilities, intensity, error, model } = await gradeInteraction(interaction, { apiKey, config, signal });
     // Fenced on the lease attempt: a pass that lost its lease (hot replacement, expiry) can never publish late.
-    const saved = work.withFence(claim, () => statements.save.run(
+    const saved = work.withFence(claim, () => statements.purged(source.sessionId, interaction.messageId) ? undefined : statements.save.run(
       interaction.id, rubric, source.sessionId, interaction.messageId, interaction.assistantId,
       interaction.human, interaction.sender, interaction.channel, source.source, interaction.targetAt, Date.now(), model,
       Number(interaction.trimmed), ...probabilities, error,
@@ -395,7 +407,7 @@ async function reviewSource(
       intensity ? INTENSITY_RUBRIC : null, error ? null : insideOutValence(probabilities),
       PURGED_GRADE,
     ));
-    if (Number(saved.changes) > 0) {
+    if (saved && Number(saved.changes) > 0) {
       if (error) result.failed++; else result.reviewed++;
     }
   }
@@ -466,6 +478,7 @@ export async function runInsideOut(options: InsideOutRunOptions) {
         person: tableExists(store, "person_identities")
           ? store.prepare(`SELECT (${PERSON_MATCH}) person_id FROM (SELECT ? channel,? human_key,? sender_id) e`)
           : undefined,
+        purged: purgedMessageReader(store),
         existing: store.prepare("SELECT 1 FROM inside_out WHERE interaction_id=? AND rubric=?"),
         retryable: store.prepare(`SELECT 1 FROM inside_out WHERE interaction_id=? AND rubric=? AND ${RETRYABLE_GRADE}`),
         // Never let a late errored write replace a successful grade, and never revive a purge tombstone.
@@ -504,7 +517,7 @@ export async function runInsideOut(options: InsideOutRunOptions) {
           (source,rubric,session_id,signature,revision,last_seq) VALUES(?,?,?,?,?,?)`),
       },
     };
-    const budgetExhausted = () => result.reviewed + result.failed >= config.insideOut.maxInteractions;
+    const budgetExhausted = () => exhausted(config, result);
     // Discover unseen work across all sources first. Failures never rewind the forward cursor.
     for await (const reader of readInsideOutSources(options, result.errors)) {
       await reviewSource(reader, context);

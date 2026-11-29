@@ -4,7 +4,7 @@ import { basename } from "node:path";
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { UnblockMemoryConfig } from "./config.js";
 import { DEFAULTS } from "./defaults.js";
-import { readSkillCatalogEntry, type SkillCatalogEntry, type SkillSearchCandidate } from "./manager.js";
+import { readSkillCatalogEntry, skillCatalogRevision, type SkillCatalogEntry, type SkillSearchCandidate } from "./manager.js";
 import { scoreSkillCatalog } from "./decision-ranking.js";
 import { isDecisionTimeout, resolveDecisionCredential, DecisionRequestError } from "./decision-client.js";
 import { buildSkillWhispererQuery, MAX_SKILL_QUERY_CHARS, recentSkillMessages } from "./whisperer-context.js";
@@ -23,6 +23,8 @@ const MAX_SEEN_RUNS = 64;
 const DAY_MS = 86_400_000;
 const RETENTION_MS = settings.sessionRetentionDays * DAY_MS;
 export const SKILL_WHISPERER_TIMEOUT_MS = settings.timeoutMs;
+/** OpenClaw's default `before_prompt_build` hook timeout, used when the host configures none and passes no abort signal. */
+const HOST_PROMPT_HOOK_TIMEOUT_MS = 15_000;
 
 type RuntimeParams = { cfg: OpenClawConfig; agentId: string };
 type SkillWhispererRuntime = {
@@ -155,14 +157,14 @@ function mergeCompactedSkills(inherited: readonly ActiveSkillEntry[], successor:
   return [...merged.values()].slice(0, settings.maxActiveSkillsPerSession);
 }
 
-function renderSkills(entries: readonly ActiveSkillEntry[], emitted?: string[]): string | undefined {
+function renderSkills(entries: readonly ActiveSkillEntry[], maxChars: number, emitted?: string[]): string | undefined {
   const header = "<skills>\nRelevant skills for this conversation (load SKILL.md via skills_read or read before following a skill's instructions):\n";
   const footer = "</skills>";
   let block = header;
   for (const entry of inActivationOrder(entries)) {
     const open = `- <skill name="${attribute(entry.name)}" path="${attribute(entry.canonicalPath)}">`;
     const close = "</skill>\n";
-    const remaining = settings.maxInjectedChars - block.length - open.length - close.length - footer.length;
+    const remaining = maxChars - block.length - open.length - close.length - footer.length;
     if (remaining < 0) break;
     const description = entry.description.replace(/\s+/gu, " ").trim();
     const text = descriptionWithin(description, block === header ? remaining : Infinity);
@@ -191,6 +193,17 @@ export function registerSkillWhisperer(
 ): WhispererPrompt | undefined {
   if (!config.enabled) return;
   const recipeHash = nonBlank(recallLedger?.recipeHash) ?? "default";
+  // Resolved `skillWhisperer` limits; `0` is unlimited (and `timeoutMs: 0` inherits the host prompt-hook deadline).
+  const unlimited = (value: number | undefined, fallback: number) => (value ?? fallback) || Number.POSITIVE_INFINITY;
+  const limits = {
+    maxCandidates: unlimited(config.maxCandidates, settings.maxCandidates),
+    maxDirectCatalogSkills: unlimited(config.maxDirectCatalogSkills, settings.maxDirectCatalogSkills),
+    maxMatchesPerTurn: unlimited(config.maxMatchesPerTurn, settings.maxMatchesPerTurn),
+    maxInjectedChars: unlimited(config.maxInjectedChars, settings.maxInjectedChars),
+    timeoutMs: config.timeoutMs ?? SKILL_WHISPERER_TIMEOUT_MS,
+  };
+  const hooks = api.config?.plugins?.entries?.["unblock-memory"]?.hooks;
+  const hostDeadlineMs = Math.min(hooks?.timeouts?.before_prompt_build || hooks?.timeoutMs || HOST_PROMPT_HOOK_TIMEOUT_MS, 2_147_483_647);
   const sessions = new Map<string, SessionState>();
   const ended = new Map<string, Set<string>>();
   const stores = new Map<string, { store: SkillSessionStore; prunedAt: number }>();
@@ -250,7 +263,8 @@ export function registerSkillWhisperer(
   const catalogFor = <T extends SkillCatalogEntry>(params: RuntimeParams, entries: readonly T[]) => {
     const catalog = new Map<string, T>();
     for (const entry of entries) {
-      const path = runtime.resolveSkillPath(params, entry.path);
+      // Cached catalog entries already carry their validated realpath: no per-skill realpath/stat/glob per turn.
+      const path = entry.canonicalPath ?? runtime.resolveSkillPath(params, entry.path);
       if (path && !catalog.has(path)) catalog.set(path, entry);
     }
     return catalog;
@@ -261,7 +275,8 @@ export function registerSkillWhisperer(
     return [...state.skills?.values() ?? []].flatMap(entry => {
       const live = catalog?.get(entry.canonicalPath);
       // A catalog's lexical path may be a configured symlink to the canonical file.
-      if (entry.lastUsedAtMs < cutoff || runtime.resolveSkillPath(params, live?.path ?? entry.canonicalPath) !== entry.canonicalPath) return [];
+      const canonical = live?.canonicalPath ?? runtime.resolveSkillPath(params, live?.path ?? entry.canonicalPath);
+      if (entry.lastUsedAtMs < cutoff || canonical !== entry.canonicalPath) return [];
       return [live ? { ...entry, name: live.name, description: live.description } : entry];
     });
   };
@@ -304,9 +319,19 @@ export function registerSkillWhisperer(
     state.lastRunId = runId;
     const controller = new AbortController();
     state.controller = controller;
+    const hostContext = context as Record<string, unknown>;
+    // `timeoutMs: 0` inherits the host deadline: its abort signal when passed, else its configured hook timeout.
+    const hostSignal = hostContext.abortSignal instanceof AbortSignal ? hostContext.abortSignal : undefined;
+    const budgetMs = limits.timeoutMs || (hostSignal ? 0 : hostDeadlineMs);
+    const deadlineAt = budgetMs ? performance.now() + budgetMs : undefined;
     const deadline = new AbortController();
-    const timer = setTimeout(() => deadline.abort(new DOMException("Skill deadline", "TimeoutError")), SKILL_WHISPERER_TIMEOUT_MS);
-    const signal = AbortSignal.any([controller.signal, state.lifetime.signal, deadline.signal]);
+    const timer = budgetMs
+      ? setTimeout(() => deadline.abort(new DOMException("Skill deadline", "TimeoutError")), budgetMs)
+      : undefined;
+    const signal = AbortSignal.any([controller.signal, state.lifetime.signal, deadline.signal, ...(hostSignal ? [hostSignal] : [])]);
+    // Each Decisions request gets what is left of the run, never more than the SDK's 60 s per-request ceiling.
+    const requestTimeoutMs = () => Math.max(1, Math.ceil(Math.min(deadlineAt === undefined ? decisionModel.timeoutMs || Infinity
+      : deadlineAt - performance.now(), DEFAULTS.decisionModel.unboundedTimeoutMs)));
     const ownsRun = () => !controller.signal.aborted && sessions.get(key) === state && state.lastRunId === runId;
     const params = paramsFor(agentId);
     let catalog: Map<string, SkillCatalogEntry> | undefined;
@@ -314,7 +339,6 @@ export function registerSkillWhisperer(
     const diagnose = (outcome: Parameters<WhispererDiagnostics["record"]>[2]) => diagnostics?.record(agentId, "skill", outcome);
     const started = performance.now();
     const emitted: string[] = [];
-    const hostContext = context as Record<string, unknown>;
     const chatType = nonBlank(hostContext.chatType)?.toLowerCase() ?? chatTypeFromSessionKey(context.sessionKey);
     // The sender identity lets person erasure reach this row directly (no recall query need exist for the run). A turn
     // without one could never be erased by person, so its request text is recorded only in a KNOWN shared scope
@@ -334,7 +358,7 @@ export function registerSkillWhisperer(
 
     const emit = (entries: readonly ActiveSkillEntry[], added = false) => {
       const rendered: string[] = [];
-      const block = renderSkills(entries, rendered);
+      const block = renderSkills(entries, limits.maxInjectedChars, rendered);
       if (route) emitted.push(...rendered);
       if (!block) return;
       state.rendered ??= new Set();
@@ -359,9 +383,9 @@ export function registerSkillWhisperer(
         signal.throwIfAborted();
         if (live) catalog = catalogFor(params, live);
         if (route && catalog) {
-          const hash = createHash("sha256");
-          for (const path of [...catalog.keys()].sort()) hash.update(JSON.stringify([path, catalog.get(path)!.description]));
-          route.catalogRevision = hash.digest("hex").slice(0, 16);
+          const cached = live?.[0]?.catalogRevision;
+          route.catalogRevision = cached !== undefined && live!.every(entry => entry.catalogRevision === cached)
+            ? cached : skillCatalogRevision(catalog);
         }
         const entries = activeSkills(state, params, catalog);
         prune(state, entries, store);
@@ -371,18 +395,18 @@ export function registerSkillWhisperer(
         signal.throwIfAborted();
         if (!apiKey) diagnose(decisionModel.enabled ? "missing_key" : "decision_disabled");
         const recent = recentSkillMessages(event.messages, config.historyMessages);
-        const direct = apiKey && live && live.length <= settings.maxDirectCatalogSkills;
+        const direct = apiKey && live && live.length <= limits.maxDirectCatalogSkills;
         if (route) route.mode = direct ? "direct" : apiKey ? "search" : "fallback";
         const candidates: ReadonlyMap<string, SkillCatalogEntry & { score?: number }> = direct && catalog
           ? catalog
           : catalogFor(params, (await abortable(runtime.searchSkills(params,
-            buildSkillWhispererQuery(event.prompt, recent), apiKey ? -1 : config.minScore, settings.maxCandidates,
+            buildSkillWhispererQuery(event.prompt, recent), apiKey ? -1 : config.minScore, limits.maxCandidates,
           ), signal)).filter(candidate => apiKey || candidate.score >= config.minScore));
         signal.throwIfAborted();
         const eligible = [...candidates].filter(([path]) => !skills.has(path));
         const recordScores = (scores: readonly { index: number; score: number }[]) => {
           if (!route) return;
-          route.scores = scores.slice(0, Math.max(settings.maxDirectCatalogSkills, settings.maxCandidates)).map(({ index, score }) => {
+          route.scores = scores.slice(0, Math.max(limits.maxDirectCatalogSkills, limits.maxCandidates)).map(({ index, score }) => {
             const [path, { name }] = eligible[index]!;
             return { path, name, score };
           });
@@ -394,8 +418,8 @@ export function registerSkillWhisperer(
         }
         if (!eligible.length) diagnose("no_candidates");
         const matches = !eligible.length ? [] : apiKey ? await scoreSkillCatalog({
-          apiKey, endpoint: decisionModel.endpoint, model: decisionModel.model, timeoutMs: SKILL_WHISPERER_TIMEOUT_MS, signal,
-          ...decisionConversation(event.prompt, recent), candidates: eligible.map(([, candidate]) => candidate),
+          apiKey, endpoint: decisionModel.endpoint, model: decisionModel.model, timeoutMs: requestTimeoutMs(), signal,
+          maxMatches: limits.maxMatchesPerTurn, ...decisionConversation(event.prompt, recent), candidates: eligible.map(([, candidate]) => candidate),
           onAllScores: route && recordScores,
           onUsage: route && (usage => Object.assign(route, usage)),
           onBatchFailure: (batchIndex, error) => {
@@ -406,7 +430,7 @@ export function registerSkillWhisperer(
               errorCode: error instanceof DecisionRequestError ? error.code : "unexpected",
               httpStatus: error instanceof DecisionRequestError ? error.status : undefined }));
           },
-        }) : eligible.slice(0, settings.maxMatchesPerTurn).map(([, candidate], index) => ({ index, score: candidate.score }));
+        }) : eligible.slice(0, limits.maxMatchesPerTurn).map(([, candidate], index) => ({ index, score: candidate.score }));
         if (eligible.length && !matches.length) diagnose("rejected");
         signal.throwIfAborted();
 

@@ -4,9 +4,8 @@ import { Value } from "typebox/value";
 import { abortable, abortedByTimeout } from "./abortable.js";
 import { isRecord, record } from "./guards.js";
 import { o200kTokenCount } from "./o200k.js";
+import { redactSecrets, redactStructured } from "./expectations-store.js";
 const json = (schema) => schema;
-/** Bounded transient retries per request (408/429/5xx, interrupted streams, connection resets). */
-const TRANSIENT_RETRIES = 2;
 class Fault extends Error {
     code;
     retryAfterMs;
@@ -177,7 +176,7 @@ async function credential(deps, a) {
         throw new Fault("missing_credentials", "No usable Steward credential");
     return token;
 }
-async function envelope(response, signal) {
+async function envelope(response, signal, maxBytes) {
     const reader = response.body?.getReader();
     if (!reader)
         return undefined;
@@ -189,7 +188,7 @@ async function envelope(response, signal) {
             if (done)
                 break;
             bytes += value.byteLength;
-            if (bytes > 16 * 1024 * 1024)
+            if (maxBytes > 0 && bytes > maxBytes)
                 throw invalid("Provider response exceeds byte limit");
             chunks.push(value);
         }
@@ -225,7 +224,8 @@ function providerFault(response, body) {
     if (body?.status !== undefined && body.status !== "completed")
         return invalid("Provider response did not complete");
 }
-async function post(deps, a, token, body, retries, beforeSend) {
+async function post(deps, a, token, body, beforeSend) {
+    const { maxTransientRetries, retryBaseMs, maxResponseBytes } = deps.config.provider;
     for (let retry = 0;; retry++) {
         a.check();
         beforeSend?.();
@@ -234,7 +234,7 @@ async function post(deps, a, token, body, retries, beforeSend) {
         try {
             response = await abortable((deps.fetch ?? fetch)(deps.config.endpoint, { method: "POST", redirect: "error", signal: a.signal,
                 headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body }), a.signal);
-            const json = await envelope(response, a.signal);
+            const json = await envelope(response, a.signal, maxResponseBytes);
             const u = record(json?.usage);
             a.account({ inputTokens: u?.input_tokens, outputTokens: u?.output_tokens, cachedInputTokens: record(u?.input_tokens_details)?.cached_tokens,
                 reasoningTokens: record(u?.output_tokens_details)?.reasoning_tokens, costUsd: u?.cost_usd });
@@ -255,12 +255,14 @@ async function post(deps, a, token, body, retries, beforeSend) {
             a.check();
             const fault = error instanceof Fault ? error : (response && providerFault(response)) ??
                 new Fault("transient_provider", "Provider connection failed");
-            if (fault.code !== "transient_provider" || retry >= retries)
+            if (fault.code !== "transient_provider" || retry >= maxTransientRetries)
                 throw fault;
-            const wait = Math.max(fault.retryAfterMs, (1 + Math.random()) * 100 * 2 ** retry);
-            if (wait >= a.deadline - performance.now())
+            const backoff = retryBaseMs ? (1 + Math.random()) * retryBaseMs * 2 ** retry : 0;
+            const wait = Math.max(fault.retryAfterMs, backoff);
+            if (wait >= a.deadline - performance.now() || wait > 2_147_483_647)
                 throw fault;
-            await delay(wait, undefined, { signal: a.signal });
+            if (wait > 0)
+                await delay(wait, undefined, { signal: a.signal });
         }
     }
 }
@@ -269,12 +271,21 @@ function baseRequest(req, config) {
     return { model: req.model ?? config.model, instructions: req.systemPrompt, stream: false, store: false,
         ...(effort === "off" ? {} : { reasoning: { effort } }) };
 }
-function redactSecrets(text, token) {
-    return (token ? text.replaceAll(token, "[redacted]") : text)
-        .replace(/https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9/_-]+/giu, "[redacted]").replace(/\bBearer\s+[^\s"',;\]}]+|\b(?:sk-|xox[baprs]-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]+|\b(?:AKIA|ASIA)[A-Z0-9]{16}/gi, "[redacted]");
+/**
+ * Redacts a prompt or tool result. Serialized JSON is parsed and redacted leaf-by-leaf (the greedy plain-text redactor could
+ * swallow its delimiters); anything else is plain text. The active runner token is always blanked literally.
+ */
+function redactRunnerText(text, token) {
+    if (/^\s*[[{]/u.test(text)) {
+        try {
+            return JSON.stringify(redactStructured(JSON.parse(text), token));
+        }
+        catch { /* not JSON: plain text */ }
+    }
+    return redactSecrets(token ? text.replaceAll(token, "[redacted]") : text);
 }
 function toolText(value, token, max) {
-    const text = redactSecrets(typeof value === "string" ? value : JSON.stringify(value) ?? "null", token);
+    const text = typeof value === "string" ? redactRunnerText(value, token) : JSON.stringify(redactStructured(value, token)) ?? "null";
     return max <= 0 || text.length <= max ? text : text.slice(0, max).replace(/[\uD800-\uDBFF]$/u, "");
 }
 export function createStewardRunner(deps) {
@@ -286,16 +297,22 @@ export function createStewardRunner(deps) {
                 const host = deps.useHostLlm ? deps.hostLlmComplete : undefined;
                 const token = host ? undefined : await credential(deps, a);
                 const wireSchema = toStrictJsonSchema(req.schema);
-                let prompt = redactSecrets(req.userPrompt, token);
+                const prompt = redactRunnerText(req.userPrompt, token);
+                const maxSchemaRetries = req.maxRetries ?? deps.config.provider.maxSchemaRetries;
+                if (!Number.isSafeInteger(maxSchemaRetries) || maxSchemaRetries < 0)
+                    throw budget("maxSchemaRetries");
                 for (let pass = 0;; pass++) {
                     a.check();
+                    const userPrompt = pass > 0
+                        ? prompt + "\nYour previous output did not match the schema. Return only a JSON value matching the requested schema."
+                        : prompt;
                     let model, text;
                     if (host) {
                         a.usage.requests++;
                         let reply;
                         try {
                             reply = await abortable(host({ model: req.model ?? deps.config.model, systemPrompt: req.systemPrompt,
-                                messages: [{ role: "user", content: prompt }], responseFormat: json(req.schema), reasoning: req.reasoning ?? deps.config.reasoning,
+                                messages: [{ role: "user", content: userPrompt }], responseFormat: json(req.schema), reasoning: req.reasoning ?? deps.config.reasoning,
                                 purpose: req.purpose, signal: a.signal }), a.signal);
                         }
                         catch (error) {
@@ -319,8 +336,8 @@ export function createStewardRunner(deps) {
                     }
                     else {
                         const reply = await post(deps, a, token, JSON.stringify({ ...baseRequest(req, deps.config),
-                            input: [{ role: "user", content: prompt }], text: { format: { type: "json_schema", name: "steward_output",
-                                    schema: wireSchema, strict: true } } }), TRANSIENT_RETRIES);
+                            input: [{ role: "user", content: userPrompt }], text: { format: { type: "json_schema", name: "steward_output",
+                                    schema: wireSchema, strict: true } } }));
                         text = reply.output.filter(i => i.type === "message" && Array.isArray(i.content))
                             .flatMap(i => i.content).map(record).filter(i => i?.type === "output_text" && typeof i.text === "string").map(i => i.text).join("");
                         model = reply.model;
@@ -330,9 +347,8 @@ export function createStewardRunner(deps) {
                         a.check();
                         return { ok: true, data, usage: a.receipt(), model, backend: host ? "host_llm" : "responses_api" };
                     }
-                    if (pass || (req.maxRetries ?? 1) <= 0)
+                    if (pass >= maxSchemaRetries)
                         throw invalid("Completion does not match schema");
-                    prompt += "\nYour previous output did not match the schema. Return only a JSON value matching the requested schema.";
                 }
             }
             catch (error) {
@@ -382,7 +398,7 @@ async function run(deps, req) {
             parameters: toStrictJsonSchema(submit), strict: true };
         const tools = [...req.tools.map(({ name, description, parameters }) => ({ type: "function", name, description, parameters: toStrictJsonSchema(parameters), strict: true })), submitTool];
         const token = await credential(deps, a);
-        const input = [{ role: "user", content: redactSecrets(req.userPrompt, token) }];
+        const input = [{ role: "user", content: redactRunnerText(req.userPrompt, token) }];
         const seen = new Set();
         let model;
         /** One model turn. When `maxInputTokens > 0`, it bounds each request body; transient retries resend it uncharged. */
@@ -393,7 +409,7 @@ async function run(deps, req) {
             if (maxInput > 0 && o200kTokenCount(body) > maxInput)
                 throw budget("maxInputTokens");
             let dispatched = false;
-            const reply = await post(deps, a, token, body, TRANSIENT_RETRIES, () => { if (!dispatched) {
+            const reply = await post(deps, a, token, body, () => { if (!dispatched) {
                 dispatched = true;
                 turns++;
             } });
@@ -409,7 +425,7 @@ async function run(deps, req) {
                 return { name: item.name, id: item.call_id, args: parse(item.arguments) };
             });
         };
-        const report = (name, ok, elapsedMs) => req.onToolCall?.({ name: redactSecrets(name, token).slice(0, 128), ok, elapsedMs });
+        const report = (name, ok, elapsedMs) => req.onToolCall?.({ name: redactRunnerText(name, token).slice(0, 128), ok, elapsedMs });
         /** Decode a strict-mode submission (optional keys arrive as null) and validate it against the caller's schema. */
         const accept = (args) => {
             const decoded = stripOptionalNulls(args, submit);

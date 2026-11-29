@@ -339,6 +339,19 @@ export function listCrystals(db, filter) {
     ORDER BY brightness DESC, verified_ms DESC, id LIMIT ?`).all(...params, limit || -1).map(crystal);
 }
 /**
+ * Pure re-verification: renew `verified_ms` and the `stm` decay clock of an ACTIVE crystal whose audience and input
+ * digest still match. The single write path both `upsertCrystal` and the Crystal Steward use; false when nothing matched.
+ */
+export function reverifyCrystal(db, input) {
+    if (!hasTables(db, ["memory_crystals"]))
+        return false;
+    const brightness = input.brightness === undefined ? null : requireBrightness(input.brightness);
+    return Number(db.prepare(`UPDATE memory_crystals SET verified_ms=MAX(verified_ms,?), brightness=COALESCE(?,brightness),
+      stale_after_ms=CASE WHEN tier='ltm' THEN NULL ELSE ? END
+    WHERE id=? AND agent_id=? AND audience_key=? AND status='active' AND input_digest=?`)
+        .run(input.nowMs, brightness, optionalTime(input.staleAfterMs, "staleAfterMs"), input.id, input.agentId, input.audienceKey, input.inputDigest).changes) > 0;
+}
+/**
  * Create, re-verify, refresh or revise a crystal (see `UpsertCrystalResult.action`). Atomic; joins a caller's open
  * transaction. The audience of an existing crystal is never changed. Creates the schema on first use.
  */
@@ -385,8 +398,8 @@ export function upsertCrystal(db, input) {
         const nextStale = existing.tier === "ltm" ? null : input.staleAfterMs === undefined ? existing.staleAfterMs : staleAfterMs;
         const nextBrightness = brightness ?? existing.brightness;
         if (existing.inputDigest === inputDigest) {
-            db.prepare("UPDATE memory_crystals SET verified_ms=MAX(verified_ms, ?), brightness=?, stale_after_ms=? WHERE id=?")
-                .run(now, nextBrightness, nextStale, id);
+            reverifyCrystal(db, { id, agentId, audienceKey: existing.audienceKey, inputDigest, staleAfterMs: nextStale,
+                brightness: nextBrightness, nowMs: now });
             return { action: "verified", crystal: getCrystal(db, id, agentId), coreMemoriesAdded: [], audienceLocked };
         }
         const contentChanged = existing.title !== title || existing.summary !== summary;

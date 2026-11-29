@@ -1,15 +1,15 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { Type } from "typebox";
 import { abortable } from "./abortable.js";
 import { canonicalCorpora, deepThoughtAudienceKey, deepThoughtQuestionHash, derivedObservationGenerationsFresh, DeepThoughtStore, insertFreshObservationInTransaction, normalizeDeepThoughtQuestion, } from "./deep-thought-store.js";
 import { DEFAULTS } from "./defaults.js";
-import { redactSecrets, WORKSPACE_AUDIENCE } from "./expectations-store.js";
+import { redactSecrets, redactStructured, WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { MEMORY_CRYSTALS_COMPONENT, MEMORY_CRYSTALS_SCHEMA_VERSION, recordCoreMemory } from "./memory-crystals.js";
 import { immediateTransaction, tableExists } from "./memory-database.js";
+import { appendDailyLogFile } from "./steward-captains-log.js";
 import { claimMissStatus, createStewardFence, mergeCompletionUsage, releaseFencedClaim } from "./steward-pass.js";
 import { humanEvidenceText, syntheticFamilyEnabled } from "./synthetic-input.js";
 // Loaded by plain-Node workers and offline tools (`memory-steward overnight`): keep this module free of `openclaw`.
@@ -455,7 +455,7 @@ function priorFromRow(row) {
 }
 /** Phase A: re-investigate moved or recurring questions and diff the old conclusion against the new one. */
 async function voltaireDriftPhase(ctx, limits) {
-    const { options, db, agentId, signal, now, result, recall, workspaceVisible, currentGenerations, provenFresh, complete, investigate } = ctx;
+    const { options, db, agentId, signal, now, result, recall, workspaceVisible, currentGenerations, provenFresh, complete, investigate, discardSave } = ctx;
     const { minRecurrence, maxVoltaire, minConfidence } = limits;
     const shifts = [];
     const candidates = new Map();
@@ -546,8 +546,11 @@ async function voltaireDriftPhase(ctx, limits) {
             newCitations: fresh.citations.map(citation => ({ source: citationSource(citation), quote: citation.quote })),
             newOpenQuestions: (fresh.openQuestions ?? []).map(redactSecrets),
         });
-        if (!diff)
+        // A failed comparison must not replace the prior conclusion, or the drift it would have caught is lost for good.
+        if (!diff) {
+            discardSave(fresh);
             continue;
+        }
         result.voltaire.compared++;
         const confidence = confidenceOf(diff.confidence);
         if (diff.shifted !== true || !confidence)
@@ -572,7 +575,7 @@ async function voltaireDriftPhase(ctx, limits) {
 }
 /** Phase B: diagnose every undiagnosed `hurt` outcome once. */
 async function postmortemPhase(ctx, maxPostmortems) {
-    const { db, agentId, sinceMs, signal, now, result, complete } = ctx;
+    const { db, agentId, sinceMs, signal, now, result, complete, recallChatTypes } = ctx;
     const postmortems = [];
     const outcomes = db.prepare(`SELECT o.* FROM memory_outcomes o WHERE o.agent_id=? AND o.verdict='hurt' AND o.measured_at>=?
     AND NOT EXISTS (SELECT 1 FROM shortfall_postmortems p WHERE p.outcome_id=o.id)
@@ -584,13 +587,15 @@ async function postmortemPhase(ctx, maxPostmortems) {
         signal.throwIfAborted();
         let signals = {};
         try {
-            signals = JSON.parse(redactSecrets(String(outcome.signals_json)));
+            signals = redactStructured(JSON.parse(String(outcome.signals_json)));
         }
         catch {
             signals = {};
         }
         const evidence = String(outcome.evidence_turn_id);
-        const recalled = evidence.startsWith("query:") ? queryText?.get(evidence.slice(6), agentId) : undefined;
+        const row = evidence.startsWith("query:") ? queryText?.get(evidence.slice(6), agentId) : undefined;
+        // Query text from a chat type outside `recallChatTypes` (e.g. DMs unless opted in) never reaches the model.
+        const recalled = row && recallChatTypes.has(String(row.chat_type ?? "").toLowerCase()) ? row : undefined;
         const data = await complete(POSTMORTEM_SCHEMA, "overnight_postmortem", POSTMORTEM_PROMPT, {
             subjectKind: String(outcome.subject_kind), subjectId: redactSecrets(String(outcome.subject_id)),
             outcomeConfidence: Number(outcome.confidence), recipeHash: String(outcome.recipe_hash ?? "default"),
@@ -854,8 +859,13 @@ export async function runOvernightThinkingPass(options) {
             }
             return cleaned;
         };
+        const discardSave = (fresh) => {
+            const index = pendingSaves.findIndex(save => save.result === fresh);
+            if (index >= 0)
+                pendingSaves.splice(index, 1);
+        };
         const phase = { options, db, agentId, startedAt, sinceMs, timezone, signal, now, result, recall,
-            workspaceVisible, currentGenerations, provenFresh, complete, investigate, investigated };
+            recallChatTypes: chatTypes, workspaceVisible, currentGenerations, provenFresh, complete, investigate, discardSave, investigated };
         const pendingShifts = voltaireOn && options.investigate
             ? await voltaireDriftPhase(phase, { minRecurrence, maxVoltaire, minConfidence }) : [];
         const pendingPostmortems = postmortemsOn && tableExists(db, "memory_outcomes") ? await postmortemPhase(phase, maxPostmortems) : [];
@@ -899,10 +909,8 @@ export async function runOvernightThinkingPass(options) {
             const dateKey = overnightLocalParts(shift.detectedAtMs, timezone).dateKey;
             const markdown = formatVoltaireDailyLogNote(shift, priorDateIso);
             try {
-                if (options.dailyLogDir) {
-                    mkdirSync(options.dailyLogDir, { recursive: true });
-                    appendFileSync(join(options.dailyLogDir, `${dateKey}.md`), `\n${markdown}`, { encoding: "utf8" });
-                }
+                if (options.dailyLogDir)
+                    appendDailyLogFile(options.dailyLogDir, dateKey, `\n${markdown}`);
                 await options.appendDailyLogNote?.({ agentId, dateKey, markdown, shift, priorDateIso });
                 result.voltaire.dailyLogNotes++;
             }

@@ -1238,3 +1238,94 @@ test("migrates version 3 to version 4 without changing existing people data", as
     migrated.close();
   }
 });
+
+test("observeIdentity coalesces unchanged repeat sightings without a write and keeps changes and inactive people atomic", async () => {
+  const path = await temporaryPath();
+  const store = new PeopleStore(path, options);
+  const db = new DatabaseSync(path);
+  try {
+    const base = { provider: "slack", accountScope: "workspace", externalId: "U1", displayName: "Mira", handle: "mira" };
+    assert.equal(store.observeIdentity({ ...base, seenAt: "2026-11-29T12:00:00.000Z" }), "created");
+    // `data_version` moves on this observer connection whenever another connection commits.
+    const commits = () => Number(db.prepare("PRAGMA data_version").get()!.data_version);
+    const seen = () => db.prepare("SELECT p.last_seen_at person, i.last_seen_at identity FROM people p JOIN person_identities i ON i.person_id=p.id").get();
+    const writesBefore = commits();
+    // Same metadata inside the window, including an out-of-order older event: no write lock, no row change.
+    assert.equal(store.observeIdentity({ ...base, seenAt: "2026-11-29T12:00:30.000Z" }), "coalesced");
+    assert.equal(store.observeIdentity({ ...base, seenAt: "2026-11-29T11:59:00.000Z" }), "coalesced");
+    assert.equal(store.observeIdentity({ provider: "slack", accountScope: "workspace", externalId: "U1", seenAt: "2026-11-29T12:00:40.000Z" }), "coalesced");
+    assert.deepEqual({ ...seen() }, { person: "2026-11-29T12:00:00.000Z", identity: "2026-11-29T12:00:00.000Z" });
+    assert.equal(commits(), writesBefore, "coalesced sightings never commit");
+    // Changed metadata or an elapsed window still writes.
+    assert.equal(store.observeIdentity({ ...base, handle: "mira.new", seenAt: "2026-11-29T12:00:45.000Z" }), "updated");
+    assert.equal(store.findIdentity("slack", "workspace", "U1")?.handle, "mira.new");
+    assert.equal(store.observeIdentity({ ...base, handle: "mira.new", seenAt: "2026-11-29T12:02:00.000Z" }), "updated");
+    assert.deepEqual({ ...seen() }, { person: "2026-11-29T12:02:00.000Z", identity: "2026-11-29T12:02:00.000Z" });
+    assert.equal(store.observeIdentity({ ...base, handle: "mira.new", seenAt: "2026-11-29T12:03:00.000Z" }, { coalesceMs: 0 }), "updated");
+    assert.notEqual(commits(), writesBefore);
+    // Inactive people are checked under the write lock and never touched.
+    const person = store.findPersonByIdentity("slack", "workspace", "U1")!;
+    store.softDeletePerson(person.id);
+    assert.equal(store.observeIdentity({ ...base, handle: "other", seenAt: "2026-11-29T13:00:00.000Z" }), "inactive");
+    assert.equal(store.findIdentity("slack", "workspace", "U1")?.handle, "mira.new");
+    // A placeholder name still gets repaired even when everything else matches.
+    store.observeIdentity({ provider: "slack", accountScope: "workspace", externalId: "U2", seenAt: "2026-11-29T12:00:00.000Z" });
+    store.observeIdentity({ provider: "slack", accountScope: "workspace", externalId: "U2", displayName: "Ravi", seenAt: "2026-11-29T12:00:10.000Z" });
+    assert.equal(store.findPersonByIdentity("slack", "workspace", "U2")?.displayName, "Ravi");
+  } finally {
+    db.close();
+    store.close();
+  }
+});
+
+test("listActivePeople and the latest dossier revision are served by indexes without a temp B-tree sort", async () => {
+  const path = await temporaryPath();
+  const store = new PeopleStore(path, options);
+  const db = new DatabaseSync(path);
+  try {
+    const plan = (sql: string, ...args: (string | number)[]) =>
+      db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map(row => String(row.detail)).join("\n");
+    for (const sql of ["SELECT * FROM people ORDER BY last_seen_at DESC, id LIMIT 50 OFFSET 0",
+      "SELECT * FROM people WHERE status = 'active' ORDER BY last_seen_at DESC, id LIMIT 50 OFFSET 0",
+      "SELECT id FROM person_dossier_changes WHERE person_id = 'p' ORDER BY rowid DESC LIMIT 1"]) {
+      assert.doesNotMatch(plan(sql), /TEMP B-TREE/u, sql);
+      assert.match(plan(sql), /USING (COVERING )?INDEX/u, sql);
+    }
+    const seen = (externalId: string, seenAt: string) => store.upsertIdentity({ provider: "slack", accountScope: "w", externalId, seenAt }).person;
+    const old = seen("U1", "2026-11-01T00:00:00.000Z");
+    seen("U2", "2026-11-03T00:00:00.000Z");
+    seen("U3", "2026-11-02T00:00:00.000Z");
+    store.softDeletePerson(old.id);
+    assert.deepEqual(store.listActivePeople().map(person => person.lastSeenAt), ["2026-11-03T00:00:00.000Z", "2026-11-02T00:00:00.000Z"]);
+    assert.deepEqual(store.listActivePeople(50, 0, true).map(person => person.lastSeenAt),
+      ["2026-11-03T00:00:00.000Z", "2026-11-02T00:00:00.000Z", "2026-11-01T00:00:00.000Z"]);
+  } finally {
+    db.close();
+    store.close();
+  }
+});
+
+test("a hot-path cold open fails fast behind a writer and skips the write lock once the schema is current", async () => {
+  const path = await temporaryPath();
+  const locker = new DatabaseSync(path);
+  locker.exec("PRAGMA journal_mode=WAL; CREATE TABLE lock_probe(x); BEGIN IMMEDIATE; INSERT INTO lock_probe VALUES (0)");
+  try {
+    const started = performance.now();
+    assert.throws(() => new PeopleStore(path, { ...options, busyTimeoutMs: 20 }), /locked|busy/iu, "an unmigrated store needs the lock");
+    assert.ok(performance.now() - started < 2_000, "the hot-path timeout, not the 5 s main default, bounds the wait");
+  } finally { locker.exec("ROLLBACK"); }
+  new PeopleStore(path, options).close(); // migrate once
+  locker.exec("BEGIN IMMEDIATE; INSERT INTO lock_probe VALUES (1)");
+  try {
+    const store = new PeopleStore(path, { ...options, busyTimeoutMs: 20 });
+    try {
+      assert.equal(store.findPersonByIdentity("slack", "default", "U404"), undefined,
+        "a current schema opens without BEGIN IMMEDIATE and reads behind the writer");
+    } finally { store.close(); }
+  } finally { locker.exec("ROLLBACK"); locker.close(); }
+  const stores = new PeopleStores({ stateRoot: await mkdtemp(join(tmpdir(), "people-stores-")), ...options });
+  try {
+    const store = stores.get("main", { busyTimeoutMs: 20 });
+    assert.equal(stores.get("main"), store, "cached after the cold open");
+  } finally { stores.closeAll(); }
+});

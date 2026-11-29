@@ -165,6 +165,8 @@ export declare function purgeEmotionProfile(db: DatabaseSync, personId: string, 
     captainsLogEntries: number;
     outcomes: number;
 };
+/** Membership test for purge tombstones; ensures the table first. */
+export declare function purgedMessageReader(db: DatabaseSync): (sessionId: string, messageId: string) => boolean;
 declare const INTENSITY_VERSION = "intensity-upper-tail-v1";
 export type RelativeIntensity = {
     version: typeof INTENSITY_VERSION;

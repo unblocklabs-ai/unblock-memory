@@ -13,7 +13,6 @@ import type { SyntheticInputFamily } from "./synthetic-input.js";
  * (which rejects any other version) still opens the ledger. Opens self-heal missing additive objects.
  */
 export const RECALL_LEDGER_SCHEMA_VERSION = 1;
-const MAX_RETENTION_DAYS = 3650;
 
 export type RecallLedgerConfig = {
   enabled: boolean;
@@ -195,34 +194,6 @@ export function parseDailyFilenameDateMs(path: string): number | undefined {
   return ms;
 }
 
-export function resolveRecallLedger(value: unknown): RecallLedgerConfig {
-  const defaultRetentionDays = DEFAULTS.recallLedger.defaultRetentionDays;
-  if (value === undefined) return { enabled: false, retentionDays: defaultRetentionDays };
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("unblock-memory recallLedger must be an object");
-  }
-  const config = value as Record<string, unknown>;
-  for (const key of Object.keys(config)) {
-    if (key !== "enabled" && key !== "retentionDays") {
-      throw new Error(`unknown recallLedger key: ${key}`);
-    }
-  }
-  const enabled = config.enabled === undefined ? false : config.enabled;
-  if (typeof enabled !== "boolean") {
-    throw new Error("unblock-memory recallLedger.enabled must be a boolean");
-  }
-  const retentionDays = config.retentionDays === undefined ? defaultRetentionDays : config.retentionDays;
-  if (
-    typeof retentionDays !== "number" ||
-    !Number.isInteger(retentionDays) ||
-    retentionDays < 1 ||
-    retentionDays > MAX_RETENTION_DAYS
-  ) {
-    throw new Error(`unblock-memory recallLedger.retentionDays must be an integer between 1 and ${MAX_RETENTION_DAYS}`);
-  }
-  return { enabled, retentionDays };
-}
-
 const RECIPE_HASH_TYPE = "TEXT NOT NULL DEFAULT 'default'";
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS recall_queries (
@@ -313,6 +284,7 @@ CREATE INDEX IF NOT EXISTS idx_recall_hits_session_time ON recall_hits (target_s
 CREATE INDEX IF NOT EXISTS idx_recall_hits_disp_time ON recall_hits (disposition, hit_at_ms);
 CREATE INDEX IF NOT EXISTS idx_recall_reads_time ON recall_reads (read_at_ms);
 CREATE INDEX IF NOT EXISTS idx_recall_reads_path_time ON recall_reads (source_path, read_at_ms);
+CREATE INDEX IF NOT EXISTS idx_recall_hits_path_time ON recall_hits (source_path, hit_at_ms);
 
 CREATE TABLE IF NOT EXISTS skill_routing_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -340,6 +312,7 @@ CREATE TABLE IF NOT EXISTS skill_routing_events (
   sender_id TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_skill_routing_agent_time ON skill_routing_events (agent_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_skill_routing_time ON skill_routing_events (created_at_ms);
 
 CREATE TABLE IF NOT EXISTS skill_open_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -354,6 +327,7 @@ CREATE TABLE IF NOT EXISTS skill_open_events (
   was_pinned INTEGER NOT NULL CHECK(was_pinned IN (0,1))
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_skill_open_agent_time ON skill_open_events (agent_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_skill_open_time ON skill_open_events (created_at_ms);
 `;
 
 const ADDITIVE_TABLES = ["recall_queries", "recall_hits", "recall_reads", "skill_routing_events", "skill_open_events"];
@@ -363,7 +337,8 @@ const ADDITIVE_COLUMNS = {
     sender_id: "TEXT" },
 };
 /** Indexes added after v1 shipped: an existing v1 database gains them on its next open (all `IF NOT EXISTS`). */
-const ADDITIVE_INDEXES = ["recall_queries_agent_run"];
+// Brightness reads hits by `source_path`; retention deletes skill events by `created_at_ms` across agents.
+const ADDITIVE_INDEXES = ["recall_queries_agent_run", "idx_recall_hits_path_time", "idx_skill_routing_time", "idx_skill_open_time"];
 /** Pre-release Phase B builds stamped 2 for the same additive layout; heal those back to 1 for rollback safety. */
 const PRE_RELEASE_VERSION = 2;
 

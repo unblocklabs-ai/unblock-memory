@@ -129,7 +129,7 @@ export function safetyStatus(cfg, config) {
         typeof hooks.timeoutMs === "number" ? hooks.timeoutMs : undefined;
     const reason = disabledReason(hooks, config);
     // The host times out the plugin's whole prompt contribution, so the slowest whisperer sets the bar.
-    const slowestMs = Math.max(safety.timeoutMs, config.memoryWhisperer.enabled ? config.memoryWhisperer.timeoutMs : 0, config.skillWhisperer.enabled ? SKILL_WHISPERER_TIMEOUT_MS : 0);
+    const slowestMs = Math.max(safety.timeoutMs, config.memoryWhisperer.enabled ? config.memoryWhisperer.timeoutMs : 0, config.skillWhisperer.enabled ? config.skillWhisperer.timeoutMs ?? SKILL_WHISPERER_TIMEOUT_MS : 0);
     // OpenClaw defaults to steering: a message sent during an active run joins it without a new prompt build.
     const queue = record(record(root?.messages)?.queue);
     const byChannel = record(queue?.byChannel);

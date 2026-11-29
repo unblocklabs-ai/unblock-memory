@@ -37,9 +37,6 @@ const CLAIM_EVIDENCE_MAX = 50;
 const PROPOSAL_STAGE = "proposal";
 const PROMPT_VERSION = 2;
 /** Defaults only: every limit is configurable and `0` means unlimited. */
-const DEFAULT_MAX_HANDLES = 16;
-const DEFAULT_EXCERPT_CHARS = 800;
-const DEFAULT_MAX_EXPORT_BYTES = 4 * 1024 * 1024;
 const DEFAULT_LEASE_MS = DEFAULTS.steward.leaseMs;
 /** The People store's own audit-reason column limit (`people-store.ts` dossierReason). */
 const DOSSIER_REASON_CHARS = 1_000;
@@ -266,9 +263,9 @@ function readApprovedExport(exportRoot, session, person, maxExportBytes) {
 function clip(text, max) {
     return max <= 0 || text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
-/** Non-negative configured limit; `undefined` → default. `0` stays `0` (unlimited). */
-function limit(value, fallback) {
-    return value === undefined || !Number.isFinite(value) ? fallback : Math.max(0, Math.trunc(value));
+/** Non-negative configured limit; `undefined` (or non-finite) and `0` mean unlimited, matching the config default. */
+function limit(value) {
+    return value === undefined || !Number.isFinite(value) ? 0 : Math.max(0, Math.trunc(value));
 }
 /** Mints attempt-scoped opaque handles (`ev_1`…) over bounded, person- and account-fenced excerpts. */
 function mintPersonPacket(manifest, personId, options) {
@@ -276,9 +273,9 @@ function mintPersonPacket(manifest, personId, options) {
     const person = manifest.roster.find(p => p.personId === personId);
     if (!person)
         return packet;
-    const maxHandles = limit(options.maxHandles, options.defaultMaxHandles ?? DEFAULT_MAX_HANDLES);
-    const maxChars = limit(options.maxExcerptChars, DEFAULT_EXCERPT_CHARS);
-    const maxExportBytes = limit(options.maxExportBytes, DEFAULT_MAX_EXPORT_BYTES);
+    const maxHandles = limit(options.maxHandles);
+    const maxChars = limit(options.maxExcerptChars);
+    const maxExportBytes = limit(options.maxExportBytes);
     const excerpts = [];
     const sessionsById = new Map(manifest.sessions.map(s => [s.sessionId, s]));
     const excerpt = (sessionId, seq, role, timestamp, text) => {
@@ -949,7 +946,9 @@ function checkpointManifest(input) {
         // claims do not make an interaction-only person part of it.
         const assertionCohort = new Set(manifest.assertions.filter(a => !stewardApplied.get(a.personId)?.has(claimKey(a.category, a.statement))).map(a => a.personId));
         // Bind full validation to the dossier revisions observed now; any later edit fails the finalizer's revision check.
-        const verificationTargets = cohort.flatMap(personId => input.people.getDossier(personId)
+        // Only people whose dossier assertions were adjudicated: an interaction-only review never read the rest of the
+        // dossier, so it must not certify that revision (Steward's own appends re-stamp an already-verified dossier).
+        const verificationTargets = [...assertionCohort].flatMap(personId => input.people.getDossier(personId)
             ? [{ personId, revision: input.people.getDossierRevision(personId) }] : []);
         const coverage = ledger.checkpoint(manifest.id, patch, input.now, undefined, (receiptId, db) => {
             for (const target of verificationTargets) {
@@ -1328,6 +1327,13 @@ export async function runPeopleShadowPass(options) {
             if (!claimed)
                 continue;
             const { claim, priorUsage } = claimed;
+            // Same live pause/opt-out gate as interaction learning: release without a strike and never dispatch or publish.
+            if (!livePersonActive(options.dbPath, task.assertion.personId)) {
+                tryFail(options.workStore, claim, "Person is paused or inactive: assertion review is review-only", false, maxStrikes);
+                result.skipped += 1;
+                result.items.push({ scope: task.scope, outcome: "skipped", detail: "paused" });
+                continue;
+            }
             if (claim.stage === PROPOSAL_STAGE && artifactRevision(claim.artifactJson) === task.revision) {
                 const stagedArtifact = parseArtifact(claim.artifactJson);
                 const publish = stagedArtifact && stagedArtifact.assertionId === task.assertion.id && stagedArtifact.personId === task.assertion.personId
@@ -1431,7 +1437,7 @@ export async function runPeopleShadowPass(options) {
                 continue;
             }
             const packet = mintPersonPacket(task.manifest, task.personId, {
-                exportRoot, maxHandles: options.maxInteractionHandles, defaultMaxHandles: 0,
+                exportRoot, maxHandles: options.maxInteractionHandles,
                 maxExcerptChars: options.maxExcerptChars, maxExportBytes: options.maxExportBytes
             });
             if (options.includeResponseAudit !== false) {
@@ -1482,7 +1488,7 @@ export async function runPeopleShadowPass(options) {
             }
             const artifact = {
                 ...base, source: "model", result: verified.result,
-                decisions: screenProposals(verified.result, minted, dossierNow.dossier, { minConfidence, maxNewClaims: limit(options.maxNewClaimsPerPerson, 0) }),
+                decisions: screenProposals(verified.result, minted, dossierNow.dossier, { minConfidence, maxNewClaims: limit(options.maxNewClaimsPerPerson) }),
                 ...(usage ? { usage } : {}),
                 proposedAt: new Date(now()).toISOString(),
             };

@@ -62,6 +62,8 @@ export declare class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
         fleetCommons?: FleetCommonsConfig;
         syntheticInput?: ManagerSessionConfig["syntheticInput"];
         recallLedgerEnabled?: boolean;
+        /** `retrieval.candidatesPerLane`: passages per lane before fusion (`0` = backend maximum). */
+        candidatesPerLane?: number;
         onError?: (error: unknown) => void;
     });
     memoryDatabasePath(agentId: string): string;

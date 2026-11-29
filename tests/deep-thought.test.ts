@@ -339,6 +339,25 @@ test("concurrency cap returns busy without stampeding; slots are released", asyn
   assert.equal((await execute(make(), { question: "d" })).status, "complete", "capacity is restored");
 });
 
+test("the wall deadline starts at admission and bounds setup: a hung manager times out or cancels, never hangs", async () => {
+  const { runtime } = fakeRuntime();
+  let runnerCalls = 0;
+  const hungRuntime: DeepThoughtRuntime = { ...runtime, getMemorySearchManager: () => new Promise(() => {}) };
+  const runner: RunRunner = { run: async () => { runnerCalls += 1; throw new Error("unreachable"); } };
+  const timedOut = await execute(createDeepThoughtTool(toolContext(),
+    deps(hungRuntime, runner, { config: { ...CONFIG, timeoutMs: 20 } })), { question: "slow setup" });
+  assert.equal(timedOut.status, "timed_out");
+  assert.equal(activeDeepThoughts(), 0);
+
+  const controller = new AbortController();
+  const pending = execute(createDeepThoughtTool(toolContext(), deps(hungRuntime, runner, { config: { ...CONFIG, timeoutMs: 0 } })),
+    { question: "cancel setup" }, controller.signal);
+  setTimeout(() => controller.abort(), 5);
+  assert.equal((await pending).status, "cancelled");
+  assert.equal(activeDeepThoughts(), 0);
+  assert.equal(runnerCalls, 0, "setup never completed, so the runner never started");
+});
+
 test("wall timeout, caller abort, runner failure and turn budget all terminate cleanly", async () => {
   const { runtime } = fakeRuntime();
   // Like the real runner, an aborted run resolves with a failure (never rejects).
@@ -431,23 +450,28 @@ test("end-to-end through the real StewardRunner: tool calls, submit_result and u
   assert.equal(recorded.searches.length, 1);
 });
 
-test("quote grounding: verbatim or high token overlap with the cited source's own returned text; never another source's", async () => {
-  const { runtime } = fakeRuntime([hit("launch"), { ...hit("budget"), snippet: "Budget review: Q3 spend is frozen until December." }]);
+test("quote grounding: a contiguous normalized phrase inside one of the cited source's own excerpts; never another source's", async () => {
+  const { runtime } = fakeRuntime([hit("launch"), { ...hit("budget"), snippet: "Budget review: Q3 spend is frozen until December." },
+    { ...hit("release"), snippet: "The team did not approve the release. Mira\u2019s team didn\u2019t ship \u2014 yet." }]);
   const { runner } = scriptedRunner([
     [{ call: "search_memory", args: { bm25Query: "launch", vectorQuery: "launch" } },
       { call: "read_memory", args: { path: "qmd://memory/launch.md" } }],
     { submit: () => ({ answer: "Friday; spend frozen.", confidence: "high", citations: [
       { source: "qmd://memory/launch.md#L2", quote: "Launch moved to Friday (2026-11-20)." },
       { source: "qmd://memory/budget.md", quote: "Q3 spend is frozen until December" },
+      { source: "qmd://memory/release.md", quote: "mira's team didn't ship - yet" },
       { source: "qmd://memory/budget.md", quote: "spend frozen until December for Q3" },
+      { source: "qmd://memory/release.md", quote: "The team did approve the release" },
+      { source: "qmd://memory/budget.md", quote: "pend is frozen" },
       { source: "qmd://memory/budget.md", quote: "the launch moved to Friday" },
       { source: "qmd://memory/launch.md", quote: "" },
     ] }) },
   ]);
   const outcome = await execute(createDeepThoughtTool(toolContext(), deps(runtime, runner)), { question: "q" });
   assert.deepEqual(outcome.citations.map(c => c.quote), ["Launch moved to Friday (2026-11-20).", "Q3 spend is frozen until December",
-    "spend frozen until December for Q3"], "read_memory content and reordered-but-overlapping quotes are grounded");
-  assert.equal(outcome.unverifiedCitationsDropped, 2, "another source's text and empty quotes do not ground a citation");
+    "mira's team didn't ship - yet"], "verbatim phrases survive case, whitespace, smart-quote and dash differences");
+  assert.equal(outcome.unverifiedCitationsDropped, 5,
+    "reordered words, a dropped negation, partial words, another source's text and empty quotes never ground a citation");
 });
 
 test("lookup_person skips people excluded from injection (injectionEnabled === false)", async t => {
@@ -988,4 +1012,41 @@ test("headless skipSave never saves or supersedes an observation and reports the
   assert.deepEqual(outcome.collectionGenerations, { memory: 2 }, "the pre-run snapshot is handed back to the caller");
   assert.equal(outcome.unverifiedCitationsDropped, undefined);
   assert.equal(store.getDerivedObservation(prior.id)!.status, "fresh", "the prior conclusion is NOT superseded before the caller commits");
+});
+
+test("a cached answer stops being served the moment the sessions.chatTypes policy fingerprint narrows", async t => {
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("no network in tests"); });
+  const store = storeFixture(t).open();
+  const { runtime } = fakeRuntime();
+  const { runner, requests } = scriptedRunner([...GROUNDED, ...GROUNDED]);
+  // The manager's snapshot carries `<sessions>#chatTypes=…` alongside the collection generations.
+  let policy = "sessions#chatTypes=channel,direct";
+  const getCollectionGenerations = () => ({ memory: 3, sessions: 7, [policy]: 0 });
+  const tool = () => createDeepThoughtTool(toolContext({ requesterSenderId: "U1" }), deps(runtime, runner, { store, getCollectionGenerations }));
+  assert.equal((await execute(tool(), { question: "When did the launch move?" })).cached, undefined);
+  assert.equal((await execute(tool(), { question: "When did the launch move?" })).cached, true, "same policy: served");
+  policy = "sessions#chatTypes=channel";
+  const narrowed = await execute(tool(), { question: "When did the launch move?" });
+  assert.equal(narrowed.cached, undefined, "removing direct invalidates the DM-era answer");
+  assert.equal(requests.length, 2);
+});
+
+test("admission's generations lookup is bounded by the job deadline and caller cancellation, even with syncWaitMs 0", async t => {
+  t.after(() => cancelAllDeepThoughtJobs());
+  const store = storeFixture(t).open();
+  const { runtime } = fakeRuntime();
+  const { runner, requests } = scriptedRunner([...GROUNDED]);
+  const stalled = () => new Promise<Record<string, number>>(() => {});
+  const headless = deps(runtime, runner, { config: { ...CONFIG, timeoutMs: 50 }, store, getCollectionGenerations: stalled });
+  const timedOut = await runDeepThoughtInvestigation(headless, { cfg: {} as OpenClawConfig, agentId: "main", question: "Q?", audienceKey: "a" });
+  assert.equal(timedOut.status, "timed_out");
+
+  const unbounded = deps(runtime, runner, { config: { ...CONFIG, timeoutMs: 0 }, store, getCollectionGenerations: stalled });
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 20);
+  const cancelled = await runDeepThoughtInvestigation(unbounded,
+    { cfg: {} as OpenClawConfig, agentId: "main", question: "Q?", audienceKey: "a", signal: controller.signal });
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(requests.length, 0, "nothing ran");
+  assert.equal(activeDeepThoughts(), 0, "no slot leaked");
 });

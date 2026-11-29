@@ -47,5 +47,7 @@ type TriggeredExpectation = {
 };
 /** Return eligible, triggered open rows in display order. Does not write or apply session/payload limits. */
 export declare function selectTriggeredExpectations(db: DatabaseSync, query: ExpectationsQuery): TriggeredExpectation[];
-export declare function createExpectationsWhisperer(api: Pick<OpenClawPluginApi, "on">, dbPathForAgent: (agentId: string) => string, config?: Partial<ExpectationsWhispererConfig>): WhispererPrompt;
+export declare function createExpectationsWhisperer(api: Pick<OpenClawPluginApi, "on">, dbPathForAgent: (agentId: string) => string, config?: Partial<ExpectationsWhispererConfig> & {
+    busyTimeoutMs?: number;
+}): WhispererPrompt;
 export {};

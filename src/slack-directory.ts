@@ -14,9 +14,19 @@ type SlackDirectoryEntry = {
 };
 
 export type SlackDirectoryReader = {
-  listUsers(params: { accountId: string; limit: number }): Promise<readonly SlackDirectoryEntry[]>;
+  /**
+   * With `onPage`, each validated page is handed over as it arrives (and not returned in `entries`), so an unlimited
+   * directory is never buffered whole and cancelling between pages keeps what was already written.
+   */
+  listUsers(params: { accountId: string; limit: number; cursor?: string; signal?: AbortSignal;
+    onPage?: (entries: readonly SlackDirectoryEntry[]) => void | Promise<void> }): Promise<{
+    entries: readonly SlackDirectoryEntry[];
+    nextCursor: string | null;
+  }>;
 };
 
+// Slack recommends at most 200 users per HTTP request; a sync can follow multiple pages.
+const SLACK_PAGE_SIZE = 200;
 type SlackAccountInspector = (params: {
   channelId: "slack";
   cfg: OpenClawConfig;
@@ -100,7 +110,11 @@ export function createOpenClawSlackDirectory(params: {
   const inspectAccount = params.inspectAccount ?? inspectReadOnlyChannelAccount;
   const request: SlackRequest = params.request ?? fetch;
   return {
-    async listUsers({ accountId, limit }) {
+    async listUsers({ accountId, limit, cursor: startCursor, signal, onPage }) {
+      signal?.throwIfAborted();
+      if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("Invalid Slack directory limit");
+      let cursor = startCursor === undefined ? undefined : opaqueValue(startCursor, DEFAULTS.people.slackCursorMaxChars);
+      if (startCursor !== undefined && !cursor) throw new Error("Invalid Slack directory cursor");
       const cfg = params.getConfig();
       if (!cfg) throw new Error("OpenClaw runtime config is unavailable");
       const account = await inspectAccount({ channelId: "slack", cfg, accountId }).catch(() => {
@@ -113,14 +127,18 @@ export function createOpenClawSlackDirectory(params: {
 
       const entries: SlackDirectoryEntry[] = [];
       const cursors = new Set<string>();
-      let cursor: string | undefined;
-      while (entries.length < limit) {
+      if (cursor) cursors.add(cursor);
+      let received = 0;
+      while (limit === 0 || received < limit) {
+        signal?.throwIfAborted();
         const url = new URL(DEFAULTS.people.slackApiUrl);
-        url.searchParams.set("limit", String(Math.min(limit, 200)));
+        const pageSize = limit === 0 ? SLACK_PAGE_SIZE : Math.min(limit - received, SLACK_PAGE_SIZE);
+        url.searchParams.set("limit", String(pageSize));
         if (cursor) url.searchParams.set("cursor", cursor);
+        const deadline = AbortSignal.timeout(DEFAULTS.people.slackTimeoutMs);
         const response = await request(url, {
           headers: { authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(DEFAULTS.people.slackTimeoutMs),
+          signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
         }).catch(() => {
           throw new Error("Slack directory request failed before receiving a response");
         });
@@ -136,16 +154,18 @@ export function createOpenClawSlackDirectory(params: {
         const next = paginationCursor(payload.response_metadata);
         if (next && cursors.has(next)) throw new Error("Slack directory returned a repeated cursor");
         const members = Array.isArray(payload.members) ? payload.members : [];
-        for (const member of members) {
-          const entry = slackEntry(member);
-          if (entry) entries.push(entry);
-          if (entries.length === limit) break;
-        }
+        if (members.length > pageSize) throw new Error("Slack directory returned more members than requested");
+        const page = members.flatMap(member => slackEntry(member) ?? []);
+        received += page.length;
+        if (onPage) await onPage(page);
+        else entries.push(...page);
+        cursor = next;
         if (!next) break;
         cursors.add(next);
-        cursor = next;
+        // Let cancellation and other work run between pages of an unlimited sync.
+        await new Promise(resolve => setImmediate(resolve));
       }
-      return entries;
+      return { entries, nextCursor: cursor ?? null };
     },
   };
 }
@@ -155,19 +175,18 @@ export async function syncSlackDirectory(params: {
   reader: SlackDirectoryReader;
   accountId: string;
   limit: number;
+  cursor?: string;
+  signal?: AbortSignal;
   syncedAt?: string;
 }) {
-  const entries = await params.reader.listUsers({
-    accountId: params.accountId,
-    limit: params.limit,
-  });
   const counts = { created: 0, updated: 0, unchanged: 0, skipped: 0, failed: 0 };
   const syncedAt = params.syncedAt ?? new Date().toISOString();
-  for (const entry of entries.slice(0, params.limit)) {
+  let received = 0;
+  const writeEntry = (entry: SlackDirectoryEntry) => {
     const externalId = opaqueValue(entry.id, DEFAULTS.people.slackIdMaxChars);
     if (!externalId) {
       counts.skipped += 1;
-      continue;
+      return;
     }
     const name = displayName(entry.name);
     const handle = opaqueValue(entry.handle, DEFAULTS.people.slackHandleMaxChars);
@@ -177,7 +196,7 @@ export async function syncSlackDirectory(params: {
       const existingPerson = existing ? params.store.getPerson(existing.personId) : undefined;
       if (existing && existingPerson?.status !== "active") {
         counts.skipped += 1;
-        continue;
+        return;
       }
       const changed =
         existing !== undefined &&
@@ -203,11 +222,38 @@ export async function syncSlackDirectory(params: {
     } catch {
       counts.failed += 1;
     }
-  }
+  };
+  const write = async (entries: readonly SlackDirectoryEntry[]) => {
+    let sinceYield = 0;
+    for (const entry of entries) {
+      params.signal?.throwIfAborted();
+      received += 1;
+      const before = Date.now();
+      const prevFailed = counts.failed;
+      writeEntry(entry);
+      sinceYield += 1;
+      // Yield promptly on lock contention/failures or periodically so cancellation and gateway I/O never stall for a full page.
+      if (sinceYield >= 8 || counts.failed > prevFailed || Date.now() - before >= 15) {
+        sinceYield = 0;
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    }
+  };
+  // Pages are written as they arrive; a reader that does not stream returns its entries instead.
+  const { entries, nextCursor } = await params.reader.listUsers({
+    accountId: params.accountId,
+    limit: params.limit,
+    cursor: params.cursor,
+    signal: params.signal,
+    onPage: write,
+  });
+  params.signal?.throwIfAborted();
+  await write(entries);
   return {
     status: "ok" as const,
     accountId: params.accountId,
-    received: entries.length,
+    received,
+    nextCursor,
     ...counts,
   };
 }

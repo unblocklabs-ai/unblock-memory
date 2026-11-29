@@ -70,12 +70,12 @@ export declare function fleetCommonsHit(entry: FleetCommonsEntry, score: number,
     start: number;
 }): CorpusMemorySearchResult;
 /**
- * A long-lived read-only view of the cache for search and reads: rows are re-read only after some connection commits
- * (`PRAGMA data_version`), and expiry is checked in memory, so a search never reopens SQLite.
+ * A long-lived read-only view. Fingerprint only Commons metadata and row identities: legacy retractions need no
+ * generation bump, and unrelated writes to the shared database never cause a body reload.
  */
 export declare class FleetCommonsReader {
     #private;
-    constructor(path: string);
+    constructor(path: string, expectedOrigin?: string);
     /** Cached entries servable at `nowMs` (expired ones drop out between syncs unless `allowExpired`). */
     current(allowExpired: boolean, nowMs?: number): FleetCommonsEntry[];
     close(): void;
@@ -113,6 +113,7 @@ export type FleetCommonsSyncResult = {
         reasons: string[];
     }>;
 };
+export declare const feedOrigin: (config: FleetCommonsConfig) => string;
 /** The caller owns scheduling and the projected QMD store; serialize syncs for each cache within this process. */
 export declare function syncFleetCommons(options: FleetCommonsSyncOptions): Promise<FleetCommonsSyncResult>;
 export {};

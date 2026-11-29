@@ -1,5 +1,6 @@
 import { DEFAULTS } from "./defaults.js";
 import { setImmediate } from "node:timers/promises";
+import { responseLookbackStart } from "./response-config.js";
 import { abortable } from "./abortable.js";
 import { decisionModelScope, resolveDecisionCredential, DEFAULT_DECISION_MODEL } from "./decision-client.js";
 import { RESPONSE_EXTRACTOR_VERSION, ResponseTranscriptReader } from "./response-episodes.js";
@@ -87,15 +88,18 @@ export async function auditResponses(options) {
         // The first store open may have imported people into the shared database.
         people = new ResponsePeople(options.peoplePath);
         reader = new ResponseTranscriptReader(options.databasePath, agentId);
-        const since = now - config.responseAudit.lookbackDays * 86400_000;
+        const since = responseLookbackStart(config.responseAudit.lookbackDays, now);
+        const maxEpisodes = config.responseAudit.maxEpisodes || Infinity;
+        const maxSessions = config.responseAudit.maxSessionsPerPass || Infinity;
         store?.reviews.refresh(cohort, since);
         const cursor = store?.cursor(cohort) ?? "";
         const tracked = new Set(store?.activeSessions(cohort, since) ?? []);
-        const sessions = [...new Set([...reader.sessions(config.responseAudit, now, cursor).map(s => s.sessionId),
+        const discovered = await reader.sessions(config.responseAudit, now, cursor, signal);
+        const sessions = [...new Set([...discovered.map(s => s.sessionId),
                 ...[...tracked].filter(id => id > cursor)])].sort();
-        coverage.sessionLimitReached = sessions.length > 100;
+        coverage.sessionLimitReached = sessions.length > maxSessions;
         let stoppedForBudget = false;
-        for (const session of sessions.slice(0, 100)) {
+        for (const session of sessions.slice(0, maxSessions)) {
             await setImmediate();
             signal.throwIfAborted();
             coverage.sessions++;
@@ -140,7 +144,7 @@ export async function auditResponses(options) {
                     coverage.cachedOrBackoff++;
                     continue;
                 }
-                if (coverage.attempted >= config.responseAudit.maxEpisodes) {
+                if (coverage.attempted >= maxEpisodes) {
                     coverage.deferredByLimit++;
                     continue;
                 }
@@ -155,7 +159,7 @@ export async function auditResponses(options) {
             // Let stop/cancellation handlers run between bounded synchronous session reads.
             await setImmediate();
             store?.advance(cohort, session);
-            if (coverage.attempted >= config.responseAudit.maxEpisodes && session !== sessions.at(-1)) {
+            if (coverage.attempted >= maxEpisodes && session !== sessions.at(-1)) {
                 stoppedForBudget = true;
                 coverage.deferredByLimit++; // At least one unvisited session; precise episode count is not yet known.
                 break;

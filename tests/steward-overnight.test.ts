@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -275,6 +275,40 @@ test("Voltaire: low-confidence shifts are skipped (and DM audiences never reach 
   assert.equal(existsSync(dailyLogDir), false);
 });
 
+test("Voltaire: a failed comparison never publishes the replacement observation", async t => {
+  const f = fixture(t);
+  const prior = f.observe(QUESTION, "Bek loves Adidas.", 3);
+  const { runner, calls } = fakeRunner({}); // No responder: the diff call fails.
+  const probe = investigator(() => ({ answer: "Bek only wears Yeezys now." }));
+  const result = await runOvernightThinkingPass(f.options({ runner, investigate: probe.investigate, postmortemsEnabled: false,
+    preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 4 }) }));
+  assert.equal(calls.length, 1);
+  assert.deepEqual(result.errors, ["overnight_voltaire:provider_error"]);
+  assert.equal(result.voltaire.compared, 0);
+  assert.equal(result.savedObservations, 0);
+  assert.deepEqual(new DeepThoughtStore(f.workStore.db).listDerivedObservations({ agentId: AGENT, status: "fresh" }).map(obs => obs.id),
+    [prior.id], "the prior conclusion stays current so the next pass can still catch the drift");
+});
+
+test("Voltaire: a symlinked daily-log directory is refused (checked no-follow append)", async t => {
+  const f = fixture(t);
+  f.observe(QUESTION, "Bek loves Adidas.", 3);
+  f.recallQuery(QUESTION, START - 3 * DAY);
+  const outside = join(f.root, "outside");
+  mkdirSync(outside);
+  const dailyLogDir = join(f.root, "linked-memory");
+  symlinkSync(outside, dailyLogDir);
+  const { runner } = fakeRunner({ voltaire: () => ({ shifted: true, shiftType: "contradicted", confidence: "high",
+    priorTruth: "Bek loves Adidas.", newTruth: "Bek only wears Yeezys.", summary: "Switched." }) });
+  const probe = investigator(() => ({ answer: "Bek only wears Yeezys now.", derivedObservationId: "obs_yeezy" }));
+  const result = await runOvernightThinkingPass(f.options({ runner, investigate: probe.investigate, postmortemsEnabled: false,
+    preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 4 }), dailyLogDir, dailyLogCorpora: ["notes"] }));
+  assert.equal(result.voltaire.shifts, 1);
+  assert.equal(result.voltaire.dailyLogNotes, 0);
+  assert.ok(result.errors.includes("voltaire:daily_log_failed"));
+  assert.deepEqual(readdirSync(outside), []);
+});
+
 test("Voltaire: a first answer to a recurring question seeds a derived observation without a diff call", async t => {
   const f = fixture(t);
   f.recallQuery("Who owns the LMNT launch?", START - 4 * DAY);
@@ -376,6 +410,25 @@ test("post-mortems: each hurt outcome is diagnosed once and stored; re-runs are 
   assert.equal(second.status, "empty");
   assert.equal(calls.length, 1, "0 duplicate calls");
   assert.equal(listShortfallPostmortems(f.dbPath).length, 1);
+});
+
+test("post-mortems: recall query text from a chat type outside recallChatTypes never reaches the model", async t => {
+  for (const recallChatTypes of [undefined, ["channel", "group", "direct"]]) {
+    await t.test(recallChatTypes ? "direct opted in" : "default", async t => {
+      const f = fixture(t);
+      new OutcomeLedgerStore(f.workStore.db).close();
+      const evidence = f.recallQuery("What did my doctor say about the biopsy?", START - DAY,
+        { sessionKey: "agent:main:slack:direct:u1", chatType: "direct" });
+      f.workStore.db.prepare(`INSERT INTO memory_outcomes (id, agent_id, subject_kind, subject_id, verdict, confidence,
+        evidence_turn_id, signals_json, measured_at) VALUES (?,?,?,?,?,?,?,?,?)`)
+        .run("out-dm", AGENT, "memory_hit", "memory/2026-10-01.md", "hurt", 0.8, `query:${evidence}`, "{}", START - DAY);
+      const { runner, calls } = fakeRunner({ postmortem: () => ({ rootCause: "other", confidence: "low", diagnosis: "d", recommendedFix: "f" }) });
+      const result = await runOvernightThinkingPass(f.options({ runner, voltaireEnabled: false, preAnswerEnabled: false,
+        ...(recallChatTypes ? { recallChatTypes } : {}) }));
+      assert.equal(result.postmortems.analyzed, 1);
+      assert.equal(calls[0]!.payload.recallQuery, recallChatTypes ? "What did my doctor say about the biopsy?" : undefined);
+    });
+  }
 });
 
 test("post-mortems: a missing Outcome Ledger table is skipped gracefully", async t => {

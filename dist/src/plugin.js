@@ -61,7 +61,7 @@ const searchParameters = Type.Object({
         accountId: Type.Optional(Type.String({ pattern: "\\S" })),
         conversationId: Type.Optional(Type.String({ pattern: "\\S" })),
     }, { additionalProperties: false, description: "Restricts session documents only; selected file corpora remain eligible. Not an audience access control." })),
-    maxResults: Type.Optional(Type.Integer({ minimum: 1, maximum: 20, description: "Maximum hits; default 5." })),
+    maxResults: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Maximum hits; defaults to the configured retrieval limit." })),
     minUsefulness: Type.Optional(Type.Number({ minimum: 0, maximum: 1, description: "Minimum decision model usefulness probability; default 0.7. Not confidence in factual truth. Not applied to unjudged retrieval fallback." })),
 }, { additionalProperties: false });
 const getParameters = Type.Object({
@@ -191,7 +191,7 @@ function formatSearchResponse(search) {
         details: payload,
     };
 }
-function createSearchTool(runtime, ctx, decisionModel, diagnostics, recallLedger) {
+function createSearchTool(runtime, ctx, decisionModel, retrieval, diagnostics, recallLedger) {
     const active = getContext(ctx);
     if (!active)
         return null;
@@ -209,7 +209,8 @@ function createSearchTool(runtime, ctx, decisionModel, diagnostics, recallLedger
             const enqueueToolQuery = toolQueryRecorder(recallLedger, active, decisionModel, { eventKey, createdAtMs }, request);
             try {
                 signal?.throwIfAborted();
-                const { bm25Query, vectorQuery, corpora, sessionFilter, maxResults, minUsefulness, } = Value.Parse(searchParameters, params);
+                const { bm25Query, vectorQuery, corpora, sessionFilter, maxResults: requestedResults, minUsefulness, } = Value.Parse(searchParameters, params);
+                const maxResults = Math.min(requestedResults ?? retrieval.defaultResults, retrieval.maxResults || Infinity);
                 const queries = { lex: bm25Query.trim(), vec: vectorQuery.trim() };
                 const normalizedCorpora = corpora?.map((corpus) => corpus.trim());
                 request.corpora = normalizedCorpora?.length && !normalizedCorpora.includes("all")
@@ -645,20 +646,25 @@ export function registerUnblockMemory(api) {
         pluginConfig: config,
         createRunner: () => config.steward.enabled ? stewardRunner() : undefined,
         memory: () => stewardMemory,
+        shutdownGraceMs: config.steward.shutdownGraceMs,
     });
     if (api.registrationMode === "cli-metadata") {
         registerExtraction(api, config);
         return;
     }
-    const runtime = new QmdMemoryRuntime(config.corpora, {
+    // These consumers compare against a numeric cap; normalize the public zero sentinel at registration.
+    const extraction = config.extraction.maxBatches === 0 ? { ...config.extraction, maxBatches: Infinity } : config.extraction;
+    const runtime = new QmdMemoryRuntime(config.corpora.map(corpus => corpus.kind === "sessions" && corpus.maxExpandedTokens === 0
+        ? { ...corpus, maxExpandedTokens: Infinity } : corpus), {
         analysisExecutable: config.analysis.executable,
         keepEmbeddingModelWarm: config.keepEmbeddingModelWarm,
-        extraction: config.extraction,
+        extraction,
         fleetCommons: config.fleetCommons,
         syntheticInput: config.syntheticInput,
         recallLedgerEnabled: config.recallLedger.enabled,
+        candidatesPerLane: config.retrieval.candidatesPerLane,
     });
-    registerExtraction(api, config, runtime);
+    registerExtraction(api, { ...config, extraction }, runtime);
     const capability = {
         deterministicRecallToolName: "memory_search",
         supportsPrivateTranscriptRecall: false,
@@ -727,14 +733,21 @@ export function registerUnblockMemory(api) {
         return manager.getCollectionGenerations(corpora);
     };
     const whisperer = config.memoryWhisperer;
+    // Mirror the host's effective prompt-hook timeout when a whisperer has no separate timeout.
+    const hooks = api.config?.plugins?.entries?.["unblock-memory"]?.hooks;
+    const hostDeadlineMs = hooks?.timeouts?.before_prompt_build || hooks?.timeoutMs || 15_000;
+    const whispererDeadlineMs = Math.min(hostDeadlineMs, 2_147_483_647);
     const brightness = whisperer.brightness && whisperer.brightness.recipe !== "off" ? whisperer.brightness : undefined;
     registerWhispererPrompt(api, {
-        memory: registerMemoryWhisperer(api, runtime, config.memoryWhisperer, config.decisionModel, diagnostics, recallLedger, {
+        memory: registerMemoryWhisperer(api, runtime, {
+            ...whisperer, maxHints: whisperer.maxHints || Infinity, timeoutMs: whisperer.timeoutMs || whispererDeadlineMs,
+        }, config.decisionModel, diagnostics, recallLedger, {
             syntheticInput: config.syntheticInput,
             ...(whisperer.derivedObservations ? {
                 derivedObservations: {
                     dbPathForAgent: memoryDatabasePath,
                     maxHints: whisperer.derivedMaxHints,
+                    maxPayloadChars: whisperer.maxInjectedChars,
                     minTokenOverlap: whisperer.derivedMinTokenOverlap,
                     minSharedTokens: whisperer.derivedMinSharedTokens,
                     // Same per-agent index snapshot deep_thought stamps on a synthesis; any advance retires the whisper.
@@ -746,6 +759,7 @@ export function registerUnblockMemory(api) {
                 crystals: {
                     dbPathForAgent: memoryDatabasePath,
                     maxHints: whisperer.crystalMaxHints,
+                    maxPayloadChars: whisperer.maxInjectedChars,
                     minTokenOverlap: whisperer.crystalMinTokenOverlap,
                     minSharedTokens: whisperer.crystalMinSharedTokens,
                     ltmRankBoost: whisperer.crystalLtmRankBoost,
@@ -764,14 +778,16 @@ export function registerUnblockMemory(api) {
         // A disabled whisperer must not register the conversation-access prompt hook at all.
         expectations: config.expectationsWhisperer.enabled
             ? createExpectationsWhisperer(api, memoryDatabasePath, config.expectationsWhisperer) : undefined,
-        safety: registerSafetyWhisperer(api, config, diagnostics),
+        safety: registerSafetyWhisperer(api, config.safetyWhisperer.timeoutMs === 0 ? {
+            ...config, safetyWhisperer: { ...config.safetyWhisperer, timeoutMs: whispererDeadlineMs },
+        } : config, diagnostics),
     }, config.whispererTriggers);
     api.on("gateway_stop", () => runtime.close());
     // memory_search never applies Brightness, so it never carries a label derived from the whisperer's brightness recipe.
     const searchRecipeHash = brightness && whisperer.recipeHash === brightnessRecipeHash(brightness.recipe)
         ? undefined : whisperer.recipeHash;
     const searchLedger = recallLedger && searchRecipeHash ? { ...recallLedger, recipeHash: searchRecipeHash } : recallLedger;
-    api.registerTool((ctx) => createSearchTool(runtime, ctx, config.decisionModel, diagnostics, searchLedger), { names: ["memory_search"] });
+    api.registerTool((ctx) => createSearchTool(runtime, ctx, config.decisionModel, config.retrieval, diagnostics, searchLedger), { names: ["memory_search"] });
     api.registerTool((ctx) => createGetTool(runtime, ctx, recallLedger), { names: ["memory_get"] });
     api.registerTool((ctx) => createSyncSessionsTool(runtime, ctx), {
         names: ["memory_sync_sessions"],

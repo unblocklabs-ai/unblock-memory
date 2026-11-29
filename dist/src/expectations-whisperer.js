@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { DEFAULTS } from "./defaults.js";
+import { HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
 import { conversationAudienceKey, directAudienceKey } from "./expectations-store.js";
 import { nonBlank, record } from "./guards.js";
 import { queryUserText } from "./response-text.js";
@@ -169,12 +170,12 @@ function turnAudience(context) {
         channelLabel: context.channelLabel ?? nonBlank(chat?.name ?? chat?.label),
     };
 }
-function readTriggers(dbPath, query) {
+function readTriggers(dbPath, query, busyTimeoutMs) {
     if (!existsSync(dbPath))
         return [];
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
-        db.exec("PRAGMA busy_timeout = 50");
+        db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.trunc(busyTimeoutMs))}`);
         return selectTriggeredExpectations(db, query);
     }
     finally {
@@ -200,6 +201,7 @@ export function createExpectationsWhisperer(api, dbPathForAgent, config = {}) {
     const { enabled, cooldownTurns, maxHints, maxPayloadChars, dueLeadMs, includeWorkspaceBlockers } = {
         ...EXPECTATIONS_WHISPERER_DEFAULTS, ...config,
     };
+    const busyTimeoutMs = config.busyTimeoutMs ?? HOT_PATH_BUSY_TIMEOUT_MS;
     if (!enabled)
         return () => undefined;
     const sessions = new WhispererAdmissionTracker({
@@ -235,7 +237,7 @@ export function createExpectationsWhisperer(api, dbPathForAgent, config = {}) {
             ...audience, agentId, nowMs: Date.now(),
             prompt: event.currentUserMessage ?? queryUserText(event.prompt, audience.senderId),
             dueLeadMs, includeWorkspaceBlockers,
-        });
+        }, busyTimeoutMs);
         const encoded = [];
         let chars = PREFIX.length + SUFFIX.length;
         for (const item of items) {

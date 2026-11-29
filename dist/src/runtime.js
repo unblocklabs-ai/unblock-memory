@@ -42,6 +42,7 @@ export class QmdMemoryRuntime {
     #stateRoot;
     #onError;
     #recallLedgerEnabled;
+    #candidatesPerLane;
     #managers = new Map();
     #closingManagers = new Map();
     #activeSessionSyncs = new Map();
@@ -217,6 +218,7 @@ export class QmdMemoryRuntime {
         this.#keepEmbeddingModelWarm = options.keepEmbeddingModelWarm ?? true;
         this.#stateRoot = options.stateRoot ?? resolveStateDir();
         this.#recallLedgerEnabled = options.recallLedgerEnabled ?? false;
+        this.#candidatesPerLane = options.candidatesPerLane;
         this.#onError = options.onError;
     }
     memoryDatabasePath(agentId) {
@@ -637,6 +639,7 @@ export class QmdMemoryRuntime {
             analysisExecutable: this.#analysisExecutable,
             sessions,
             trackRecallLocators: this.#recallLedgerEnabled,
+            ...(this.#candidatesPerLane !== undefined ? { candidatesPerLane: this.#candidatesPerLane } : {}),
         });
     }
     async #startManager(agentId, entry) {

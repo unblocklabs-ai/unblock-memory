@@ -21,7 +21,7 @@ export declare function runExtraction(params: {
     reason?: undefined;
     processed?: undefined;
     accepted?: undefined;
-    rejected?: undefined;
+    readonly rejected?: undefined;
     unchanged?: undefined;
     failed?: undefined;
 } | {
@@ -29,7 +29,7 @@ export declare function runExtraction(params: {
     reason: string;
     processed?: undefined;
     accepted?: undefined;
-    rejected?: undefined;
+    readonly rejected?: undefined;
     unchanged?: undefined;
     failed?: undefined;
 } | {
@@ -37,7 +37,7 @@ export declare function runExtraction(params: {
     reason?: undefined;
     processed?: undefined;
     accepted?: undefined;
-    rejected?: undefined;
+    readonly rejected?: undefined;
     unchanged?: undefined;
     failed?: undefined;
 } | {

@@ -238,6 +238,16 @@ export type StewardConfig = {
     apiKey?: string;
     apiKeyFile?: string;
     maxActiveBackground: number;
+    shutdownGraceMs: number;
+    work: {
+        maxStrikes: number;
+    };
+    provider: {
+        maxTransientRetries: number;
+        retryBaseMs: number;
+        maxSchemaRetries: number;
+        maxResponseBytes: number;
+    };
     deepThought: StewardDeepThoughtConfig;
     peopleShadow: StewardPeopleShadowConfig;
     captainsLog: StewardCaptainsLogConfig;

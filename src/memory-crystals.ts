@@ -523,6 +523,33 @@ export function listCrystals(db: DatabaseSync, filter: ListCrystalsFilter): Memo
     ORDER BY brightness DESC, verified_ms DESC, id LIMIT ?`).all(...params, limit || -1).map(crystal);
 }
 
+export type ReverifyCrystalInput = {
+  id: string;
+  agentId: string;
+  audienceKey: string;
+  /** Only a crystal still built from exactly this input is renewed. */
+  inputDigest: string;
+  /** `stm` expiry (epoch ms, `null` = never); always `NULL` for `ltm`. */
+  staleAfterMs: number | null;
+  /** Omitted keeps the current brightness. */
+  brightness?: number;
+  nowMs: number;
+};
+
+/**
+ * Pure re-verification: renew `verified_ms` and the `stm` decay clock of an ACTIVE crystal whose audience and input
+ * digest still match. The single write path both `upsertCrystal` and the Crystal Steward use; false when nothing matched.
+ */
+export function reverifyCrystal(db: DatabaseSync, input: ReverifyCrystalInput): boolean {
+  if (!hasTables(db, ["memory_crystals"])) return false;
+  const brightness = input.brightness === undefined ? null : requireBrightness(input.brightness);
+  return Number(db.prepare(`UPDATE memory_crystals SET verified_ms=MAX(verified_ms,?), brightness=COALESCE(?,brightness),
+      stale_after_ms=CASE WHEN tier='ltm' THEN NULL ELSE ? END
+    WHERE id=? AND agent_id=? AND audience_key=? AND status='active' AND input_digest=?`)
+    .run(input.nowMs, brightness, optionalTime(input.staleAfterMs, "staleAfterMs"), input.id, input.agentId, input.audienceKey,
+      input.inputDigest).changes) > 0;
+}
+
 /**
  * Create, re-verify, refresh or revise a crystal (see `UpsertCrystalResult.action`). Atomic; joins a caller's open
  * transaction. The audience of an existing crystal is never changed. Creates the schema on first use.
@@ -570,8 +597,8 @@ export function upsertCrystal(db: DatabaseSync, input: UpsertCrystalInput): Upse
     const nextBrightness = brightness ?? existing.brightness;
 
     if (existing.inputDigest === inputDigest) {
-      db.prepare("UPDATE memory_crystals SET verified_ms=MAX(verified_ms, ?), brightness=?, stale_after_ms=? WHERE id=?")
-        .run(now, nextBrightness, nextStale, id);
+      reverifyCrystal(db, { id, agentId, audienceKey: existing.audienceKey, inputDigest, staleAfterMs: nextStale,
+        brightness: nextBrightness, nowMs: now });
       return { action: "verified", crystal: getCrystal(db, id, agentId)!, coreMemoriesAdded: [], audienceLocked };
     }
 

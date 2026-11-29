@@ -11,7 +11,7 @@ import { resolveConfig } from "../src/config.js";
 import { PeopleStore } from "../src/people-store.js";
 import { Worker } from "node:worker_threads";
 import { baselineFingerprint, baselineInputSnapshot, detectSentimentDrift, deviationReader, intensityProfiles, intensityReader,
-  refreshEmotionBaselines, type SentimentDriftReport } from "../src/emotion-baselines.js";
+  purgedMessageReader, refreshEmotionBaselines, type SentimentDriftReport } from "../src/emotion-baselines.js";
 import { ResponseAuditStore } from "../src/response-store.js";
 import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
 import { runInsideOut, reportInsideOut, refreshInsideOutBaselines, reportInsideOutBaselines, linkInsideOutPeople,
@@ -1102,4 +1102,17 @@ test("purging Bob in a shared session never hands his frustration to Alice, and 
   assert.deepEqual({ ...stored("in-shared"), signals_json: JSON.parse(String(stored("in-shared").signals_json)) },
     { verdict: "helped", confidence: 0.8, signals_json: { read: true, baselineCount: 12, reason: "read" } }, "verdicts are preserved");
   assert.deepEqual(JSON.parse(String(stored("elsewhere").signals_json)), JSON.parse(outcomeSignals), "other sessions are untouched");
+});
+
+test("legacy per-rubric purge tombstones backfill the rubric-independent (session, message) tombstone table", async () => {
+  const db = openInsideOutStore(join(await mkdtemp(join(tmpdir(), "purge-backfill-")), "unblock-memory.sqlite"));
+  try {
+    db.prepare(`INSERT INTO inside_out (interaction_id,rubric,session_id,message_id,assistant_id,human_key,sender_id,channel,source,
+      reviewed_at,model,context_trimmed,error) VALUES ('i1','old-rubric','s1','m1','a1','h','u','slack','src',1,'m',0,'Purged by operator'),
+      ('i2','old-rubric','s1','m2','a1','h','u','slack','src',1,'m',0,NULL)`).run();
+    const purged = purgedMessageReader(db);
+    assert.equal(purged("s1", "m1"), true, "legacy rubric-keyed purge carries over");
+    assert.equal(purged("s1", "m2"), false);
+    assert.equal(purged("s2", "m1"), false, "tombstones are session-scoped");
+  } finally { db.close(); }
 });
