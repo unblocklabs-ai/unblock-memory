@@ -644,7 +644,9 @@ function stewardRunnerFactory(config) {
 export function registerUnblockMemory(api) {
     const config = resolveConfig(api.pluginConfig);
     registerPeopleLearningCli(api, config);
-    registerResponseAudit(api, config);
+    // Scheduled audits hand their transcript threads to the runtime, so its shutdown drains them.
+    let responseTranscriptWorkers;
+    registerResponseAudit(api, config, () => responseTranscriptWorkers);
     registerInsideOut(api, config);
     const stewardRunner = stewardRunnerFactory(config);
     // Set once the QMD runtime exists (never in `cli-metadata` mode); the Crystals/Overnight passes read it lazily.
@@ -673,6 +675,7 @@ export function registerUnblockMemory(api) {
         recallLedgerEnabled: config.recallLedger.enabled,
         candidatesPerLane: config.retrieval.candidatesPerLane,
     });
+    responseTranscriptWorkers = runtime.responseTranscriptWorkers;
     registerExtraction(api, { ...config, extraction }, runtime);
     const capability = {
         deterministicRecallToolName: "memory_search",

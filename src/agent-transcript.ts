@@ -80,6 +80,7 @@ export class AgentTranscriptReader {
   readonly #schemaVersion: number;
   readonly #compressed: boolean;
   readonly #cold: boolean;
+  readonly #coldColumns: ReadonlySet<SQLOutputValue>;
   readonly #utf8Storage: boolean;
   readonly #indexed: boolean;
   readonly #classified: boolean;
@@ -100,7 +101,8 @@ export class AgentTranscriptReader {
     if ((version >= 23 || payload.has("event_zstd") || payload.has("event_utf8_bytes")) && !this.#compressed) {
       throw new Error("Unsupported transcript compression capabilities");
     }
-    this.#cold = columns("session_transcript_cold_archives").has("session_id");
+    this.#coldColumns = columns("session_transcript_cold_archives");
+    this.#cold = this.#coldColumns.has("session_id");
     if (version >= 20 && !this.#cold) throw new Error("Unsupported transcript cold-storage capabilities");
     const index = columns("session_transcript_index_state");
     this.#indexed = ["session_id", "indexed_seq", "needs_rebuild"].every(name => index.has(name));
@@ -111,6 +113,17 @@ export class AgentTranscriptReader {
   /** Include storage availability in incremental fingerprints, not just hot row counts. */
   coldSql(sessionIdExpression: string): string {
     return this.#cold ? `EXISTS (SELECT 1 FROM session_transcript_cold_archives cold WHERE cold.session_id=${sessionIdExpression})` : "0";
+  }
+
+  /**
+   * `0` while hot, else the archive's identity `cold:<generation>:<last_seq>` (absent columns read as empty), so an
+   * incremental fingerprint stays stable while a session stays archived and changes when it is re-archived or restored.
+   */
+  coldMarkerSql(sessionIdExpression: string): string {
+    if (!this.#cold) return "0";
+    const column = (name: string) => this.#coldColumns.has(name) ? `COALESCE(cold.${name},'')` : "''";
+    return `COALESCE((SELECT 'cold:'||${column("generation")}||':'||${column("last_seq")}
+      FROM session_transcript_cold_archives cold WHERE cold.session_id=${sessionIdExpression}),0)`;
   }
 
   /**

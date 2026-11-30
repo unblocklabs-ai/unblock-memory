@@ -55,6 +55,11 @@ export declare class AgentTranscriptReader {
     /** Include storage availability in incremental fingerprints, not just hot row counts. */
     coldSql(sessionIdExpression: string): string;
     /**
+     * `0` while hot, else the archive's identity `cold:<generation>:<last_seq>` (absent columns read as empty), so an
+     * incremental fingerprint stays stable while a session stays archived and changes when it is re-archived or restored.
+     */
+    coldMarkerSql(sessionIdExpression: string): string;
+    /**
      * Collects every decoded row: only for callers that bound it with explicit `limits` or need the whole array.
      * Unbounded consumers (session sync, Inside Out, Steward) stream through {@link forEachActiveEvent} instead.
      * Caller owns a transaction so metadata, cold marker, bounds and rows share one snapshot.

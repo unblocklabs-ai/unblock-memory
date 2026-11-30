@@ -768,6 +768,7 @@ test("a cold-archived session with zero hot rows holds capture time and its audi
   db.exec("CREATE TABLE session_transcript_cold_archives (session_id TEXT PRIMARY KEY, last_seq INTEGER, archived_at INTEGER)");
   insertSession(db, { sessionId: "frozen", chatType: "channel" });
   db.prepare("INSERT INTO session_transcript_cold_archives VALUES ('frozen', 5, ?)").run(START - 30 * MINUTE);
+  db.prepare("UPDATE session_windows SET ended_at = ? WHERE session_id = 'frozen'").run(START - 40 * MINUTE);
   f.seed("live", "Unrelated chatter.", "channel", START - 5 * MINUTE);
   const result = await f.run();
   assert.equal(result.swept, 0);
@@ -1070,6 +1071,7 @@ test("a cold archive with an outstanding sequence arriving during the final mode
   }, f => {
     // The host archives through seq 2 (never seen by the sweep), in the window.
     f.database().prepare("INSERT INTO session_transcript_cold_archives VALUES ('ops', 2, ?)").run(START - 2 * MINUTE);
+    f.database().prepare("UPDATE session_windows SET ended_at = ? WHERE session_id = 'ops'").run(START - 3 * MINUTE);
   });
   assert.equal(f.rows().find(row => row.id === item.id)!.status, "open", "'kept' is not committed past archived evidence");
   assert.equal(Object.hasOwn(JSON.parse(f.item()!.artifactJson!).sweptAtMs, item.id), false, "sweptAtMs does not advance");

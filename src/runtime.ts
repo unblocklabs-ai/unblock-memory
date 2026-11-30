@@ -16,6 +16,7 @@ import type { MemoryPluginRuntimeContract } from "./contracts.js";
 import { QmdMemoryManager, type ManagerSessionConfig, type SkillCatalogEntry } from "./manager.js";
 import { resolveTimezone } from "./session-projector.js";
 import { createSessionSyncWorkerTracker, unchangedSessionSync, type SessionSyncResult } from "./session-sync.js";
+import { createWorkerTracker } from "./worker-threads.js";
 import {
   SessionSyncState, legacySessionArtifactsRetirable, removeLegacySessionSyncArtifacts, type SessionSyncReceipt,
 } from "./session-sync-state.js";
@@ -91,6 +92,8 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
   readonly #runningSyncs = new Set<{ work: WorkStore; abort: AbortController }>();
   /** This runtime's session-sync threads: shutdown drains only these, never another runtime's. */
   readonly #sessionSyncWorkers = createSessionSyncWorkerTracker();
+  /** This runtime's Response Audit transcript threads (handed to its scheduler); shutdown drains them with the rest. */
+  readonly responseTranscriptWorkers = createWorkerTracker();
   #shutdownStarted = false;
   #reloadFences = 0;
   #closeAllFences = 0;
@@ -224,6 +227,18 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     if (this.#reloadFences > 0) return "memory runtime is reloading";
     if (this.#closeAllFences > 0) return "memory runtime is closing";
     return undefined;
+  }
+
+  /**
+   * Mirror admission onto this runtime's worker trackers, synchronously: a source or sync still holding a tracker
+   * cannot spawn a thread after (or during) a retiring drain. Shutdown is permanent, so `close()` never reopens them.
+   */
+  #fenceWorkers(): void {
+    const reason = this.#admissionBlockedReason();
+    for (const workers of [this.#sessionSyncWorkers, this.responseTranscriptWorkers]) {
+      if (reason) workers.fence(reason);
+      else workers.unfence();
+    }
   }
 
   #reportError(error: unknown): void {
@@ -529,6 +544,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
       };
     }
     this.#reloadFences += 1;
+    this.#fenceWorkers();
     this.#pauseSessionSyncSchedule();
     let resumed = false;
     let drainPromise: Promise<{ errors: readonly unknown[] }> | undefined;
@@ -549,7 +565,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
               }
             } while (!resumed && this.#hasWorkToDrain());
             // A settled sync's snapshot thread may still be terminating: retired means none of them is still live.
-            if (!resumed) await this.#sessionSyncWorkers.drain();
+            if (!resumed) await Promise.all([this.#sessionSyncWorkers.drain(), this.responseTranscriptWorkers.drain()]);
             return { errors };
           })();
         }
@@ -559,6 +575,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
         if (resumed) return;
         resumed = true;
         this.#reloadFences = Math.max(0, this.#reloadFences - 1);
+        this.#fenceWorkers();
         this.#maybeResumeSessionSyncSchedule();
       },
     };
@@ -613,6 +630,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
 
   async closeAllMemorySearchManagers(): Promise<void> {
     this.#closeAllFences += 1;
+    this.#fenceWorkers();
     this.stopSessionSyncSchedule();
     let failure: PromiseRejectedResult | undefined;
     try {
@@ -623,10 +641,11 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
         const settled = await batch;
         failure ??= settled.find(outcome => outcome.status === "rejected");
       }
-      // An aborted sync settles at once but its snapshot thread is still terminating: stop only once it exited.
-      await this.#sessionSyncWorkers.drain();
+      // An aborted sync (or audit read) settles at once but its thread is still terminating: stop only once it exited.
+      await Promise.all([this.#sessionSyncWorkers.drain(), this.responseTranscriptWorkers.drain()]);
     } finally {
       this.#closeAllFences = Math.max(0, this.#closeAllFences - 1);
+      this.#fenceWorkers();
     }
     if (failure) throw failure.reason;
   }
@@ -634,6 +653,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
   async close(): Promise<void> {
     if (this.#closePromise) return this.#closePromise;
     this.#shutdownStarted = true;
+    this.#fenceWorkers();
     this.stopFleetCommonsSchedule();
     this.#fleetCommonsLifetime.abort(new Error("memory runtime is closing"));
     this.#interruptSessionSyncs();

@@ -2,6 +2,7 @@ import { type TranscriptReadLimits } from "./agent-transcript.js";
 import type { ChatType } from "./config.js";
 import { createSessionProjector, type SessionMetadata, type SessionProjectionInput } from "./session-projector.js";
 import type { IndexedSession, SessionManifest } from "./session-sync-state.js";
+import { createWorkerTracker, type WorkerTracker } from "./worker-threads.js";
 /** v10: Loggie retry copies are deduplicated before retention, so v9 documents must reproject on upgrade. */
 export declare const PROJECTOR_VERSION = 10;
 export type SessionSyncResult = {
@@ -18,10 +19,13 @@ export type SessionSyncResult = {
     skipReason?: "no_changes" | "no_indexable_changes";
     diagnostics?: SessionSyncDiagnostics;
 };
-/** Why a changed window could not be read this run (`error` = the read threw). */
+/**
+ * Why a window could not be read this run (`error` = the read threw). `cold` counts every host-archived window in the
+ * snapshot: archival is normal lifecycle, so those windows keep their documents (or stay skipped) without failing.
+ */
 type TranscriptUnavailableReason = "cold" | "oversized" | "unreadable" | "stale" | "error";
 type SessionSyncDiagnostics = NonNullable<SessionProjectionInput["diagnostics"]> & {
-    /** Failed windows by exact reason; omitted when every changed window was readable. */
+    /** Unreadable windows by exact reason (all but `cold` failed); omitted when every window was readable. */
     unavailable?: Partial<Record<TranscriptUnavailableReason, number>>;
 };
 type WindowRow = {
@@ -35,7 +39,8 @@ type WindowRow = {
     sourceGeneration: string | null;
     maxSeq: number | null;
     activeEventCount: number;
-    cold: number;
+    /** `0` while hot, else the archive identity (see {@link AgentTranscriptReader.coldMarkerSql}). */
+    cold: number | string;
 };
 type Projector = ReturnType<typeof createSessionProjector>;
 type Projection = ReturnType<Projector["finish"]>;
@@ -116,7 +121,7 @@ export type SessionManifestStore = {
     write(manifest: SessionManifest): void;
 };
 /** The slice of a manifest a snapshot compares against: cloned to the worker without the bulky message spans. */
-type SnapshotManifest = Pick<SessionManifest, "projectionKey" | "ignoredSessions" | "failedSessions"> & {
+type SnapshotManifest = Pick<SessionManifest, "projectionKey" | "ignoredSessions" | "failedSessions" | "coldSessions" | "preservedSessionPaths"> & {
     sessions: Record<string, Pick<IndexedSession, "documentPath" | "projectionKey" | "sourceFingerprint" | "projectorVersion">>;
 };
 /** Plain, structured-cloneable inputs of one snapshot pass (the `session-sync-worker` `workerData`). */
@@ -139,26 +144,15 @@ export type SnapshotRequest = {
  */
 export declare function readSnapshot(params: SnapshotRequest, consume: (window: SnapshotWindow) => void): void;
 /** One runtime's session-sync worker threads, each tracked from spawn until its thread has actually exited. */
-export type SessionSyncWorkerTracker = ReturnType<typeof createSessionSyncWorkerTracker>;
-export declare function createSessionSyncWorkerTracker(): {
-    track(exited: Promise<void>): void;
-    /** Workers spawned and not yet exited (diagnostics and tests). */
-    readonly size: number;
-    /**
-     * Resolves once every worker tracked so far, including ones still terminating after an abort, has exited. Runtime
-     * shutdown awaits its own tracker so "stopped" means none of its session-sync threads still holds a database open.
-     */
-    drain(): Promise<void>;
-};
+export type SessionSyncWorkerTracker = WorkerTracker;
+export declare const createSessionSyncWorkerTracker: typeof createWorkerTracker;
 /** Tracker for direct callers outside a runtime (each runtime owns its own). */
 export declare const defaultSessionSyncWorkers: {
+    admit(): void;
+    fence(reason: string): void;
+    unfence(): void;
     track(exited: Promise<void>): void;
-    /** Workers spawned and not yet exited (diagnostics and tests). */
     readonly size: number;
-    /**
-     * Resolves once every worker tracked so far, including ones still terminating after an abort, has exited. Runtime
-     * shutdown awaits its own tracker so "stopped" means none of its session-sync threads still holds a database open.
-     */
     drain(): Promise<void>;
 };
 /** `session-sync-worker` `workerData`: the pass, plus a 4-byte ack slot the parent advances per consumed window. */
@@ -183,8 +177,14 @@ export declare function sessionMetadataByPath(manifest: SessionManifest): Map<st
  * - Incremental (manifest generation equals QMD's): upsert changed documents, retract removed ones.
  * - Reconcile (force, legacy import, or anyone else changed the collection): re-read every window and, when all
  *   succeed, atomically replace the collection's complete document set (`syncProjectedCollection`). When some windows
- *   fail (cold, unreadable), keep their existing documents, upsert the rest and retract only true strays, then certify
- *   the generation anyway: the failed windows stay in `failedSessions` and are retried incrementally.
+ *   fail (unreadable, stale) or are host-archived, keep their existing documents, upsert the rest and retract only true
+ *   strays, then certify the generation anyway: failed windows stay in `failedSessions` and are retried incrementally.
+ * - Host-archived (cold) windows are normal lifecycle, never failures: a projected one keeps its document, entry and
+ *   reserved path (`unchanged`), one never projected is `skipped`; both keep whatever QMD holds at their path and record
+ *   their archive identity in `coldSessions` so quiet checks stay quiet until the archive changes or the host restores
+ *   the window, which re-reads and re-upserts it (as it does a previously failed one).
+ * - A cold or failed window with no entry records the path it preserves in `preservedSessionPaths`, so that path stays
+ *   reserved and is retracted once the window is deleted, restored empty, or re-projected elsewhere.
  * The manifest is persisted only after QMD accepted the writes; a crash in between reconciles next time.
  * `beforeWrite` runs before every QMD mutation (a fence probe may abort `signal` there), then `signal` is checked.
  */

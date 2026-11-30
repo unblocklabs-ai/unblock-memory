@@ -5,7 +5,7 @@ import { responseEpisodeLimits, responseLimitOverrides, responseLookbackStart } 
 import type { ResolvedSource } from "./sources.js";
 import { abortable } from "./abortable.js";
 import { decisionModelScope, resolveDecisionCredential, DEFAULT_DECISION_MODEL } from "./decision-client.js";
-import { RESPONSE_EXTRACTOR_VERSION, ResponseTranscriptReader, type ResponseEpisode } from "./response-episodes.js";
+import { RESPONSE_EXTRACTOR_VERSION, ResponseTranscriptSource, type ResponseEpisode } from "./response-episodes.js";
 import {
   responseRubricVersion,
   RESPONSE_STAGE_VERSIONS,
@@ -20,6 +20,7 @@ import { responseMemoryCandidates } from "./response-memory.js";
 import { assessResponseStages } from "./response-stages.js";
 import { ResponsePeople } from "./response-identity.js";
 import { jsonHash } from "./json-hash.js";
+import type { WorkerTracker } from "./worker-threads.js";
 
 export function responseCohort(config: UnblockMemoryConfig["responseAudit"], model = DEFAULT_DECISION_MODEL, endpoint?: string) {
   return responseRubricVersion(model, endpoint) + ":" + jsonHash({
@@ -69,6 +70,8 @@ export type ResponseAuditOptions = {
   config: UnblockMemoryConfig; sources: readonly ResolvedSource[];
   signal?: AbortSignal; dryRun?: boolean;
   peoplePath?: string;
+  /** The owning runtime's transcript worker tracker (default: one module-wide tracker for CLI and tests). */
+  workers?: WorkerTracker;
 };
 
 /** All inference is outside memory's mutation queue and outside transcript DB transactions. */
@@ -83,7 +86,7 @@ export async function auditResponses(options: ResponseAuditOptions) {
     catch { return { status: "unavailable" as const, reason: "Credentials unavailable or audit cancelled" }; }
     if (!key) return { status: "unavailable" as const, reason: "Decision model API key not configured" };
   }
-  let reader: ResponseTranscriptReader | undefined, store: CancellableAuditStore | undefined, lease: string | undefined;
+  let store: CancellableAuditStore | undefined, lease: string | undefined;
   let people: ResponsePeople | undefined;
   const now = Date.now();
   const coverage = { sessions: 0, sessionLimitReached: false, sessionsOverBudget: 0, completedResponses: 0,
@@ -101,14 +104,15 @@ export async function auditResponses(options: ResponseAuditOptions) {
     }
     // The first store open may have imported people into the shared database.
     people = new ResponsePeople(options.peoplePath);
-    reader = new ResponseTranscriptReader(options.databasePath, agentId);
+    // Discovery and every transcript read run off the gateway thread; abort terminates the in-flight read.
+    const reader = new ResponseTranscriptSource(options.databasePath, agentId, { signal, workers: options.workers });
     const since = responseLookbackStart(config.responseAudit.lookbackDays, now);
     const maxEpisodes = config.responseAudit.maxEpisodes || Infinity;
     const maxSessions = config.responseAudit.maxSessionsPerPass || Infinity;
     store?.reviews.refresh(cohort, since);
     const cursor = store?.cursor(cohort) ?? "";
     const tracked = new Set(store?.activeSessions(cohort, since) ?? []);
-    const { sessions: discovered, oversizedSessionIds } = await reader.sessions(config.responseAudit, now, cursor, signal);
+    const { sessions: discovered, oversizedSessionIds } = await reader.sessions(config.responseAudit, now, cursor);
     coverage.sessionsOverBudget = oversizedSessionIds.size;
     const sessions = [...new Set([...discovered.map(s => s.sessionId),
       ...[...tracked].filter(id => id > cursor)])].sort();
@@ -120,7 +124,7 @@ export async function auditResponses(options: ResponseAuditOptions) {
       coverage.sessions++;
       const checkpoint = store?.checkpoint(cohort, session);
       const work = store?.sessionWork(cohort, session, since, now);
-      const snapshot = reader.read(session, config.responseAudit, work?.due ? undefined : checkpoint?.revision);
+      const snapshot = await reader.read(session, config.responseAudit, work?.due ? undefined : checkpoint?.revision);
       if (snapshot === undefined) {
         if (!oversizedSessionIds.has(session)) coverage.sessionsOverBudget++;
         coverage.reconciliationDeferred++;
@@ -175,7 +179,6 @@ export async function auditResponses(options: ResponseAuditOptions) {
     store?.scan(cohort, { ...coverage, interrupted: true }, Date.now());
     return { status: "unavailable" as const, reason: "Response audit failed or was cancelled", cohort, coverage };
   } finally {
-    reader?.close();
     if (lease) store?.release(lease);
     store?.close();
     people?.close();
@@ -184,7 +187,7 @@ export async function auditResponses(options: ResponseAuditOptions) {
 
 type AuditCoverage = Record<"stageAttempts" | "stageCacheHits" | "evaluated" | "failed" | "stale", number>;
 type EpisodeAttempt = {
-  store: CancellableAuditStore; reader: ResponseTranscriptReader; people: ResponsePeople;
+  store: CancellableAuditStore; reader: ResponseTranscriptSource; people: ResponsePeople;
   cohort: string; session: string; revision: string;
   options: ResponseAuditOptions; apiKey: string; signal: AbortSignal; coverage: AuditCoverage;
 };
@@ -223,7 +226,7 @@ async function attemptAdmittedEpisode(run: EpisodeAttempt, e: ResponseEpisode): 
           };
         })();
     signal.throwIfAborted();
-    const fresh = reader.read(session, config.responseAudit, run.revision);
+    const fresh = await reader.read(session, config.responseAudit, run.revision);
     if (!fresh || (!("unchanged" in fresh) && !fresh.episodes.some(candidate => candidate.id === e.id && candidate.inputHash === e.inputHash))) {
       // Counted on detection: a failing cleanup below still also counts as failed, without stopping the session.
       coverage.stale++;

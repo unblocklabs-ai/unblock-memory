@@ -19,7 +19,8 @@ const nonNegativeOption = (value, flag) => {
         throw new Error(`${flag} must be a non-negative integer`);
     return n;
 };
-export function registerResponseAudit(api, config) {
+/** `workers`: the owning runtime's transcript worker tracker, once it exists (scheduled audits only). */
+export function registerResponseAudit(api, config, workers) {
     const options = (cfg, id) => {
         const normalized = normalizeAgentIdStrict(id);
         if (!normalized.ok || !listAgentIds(cfg).includes(normalized.value))
@@ -134,7 +135,7 @@ export function registerResponseAudit(api, config) {
                     }
                     if (!due)
                         continue;
-                    const result = await auditResponses({ ...params, signal: lifetime.signal });
+                    const result = await auditResponses({ ...params, signal: lifetime.signal, workers: workers?.() });
                     if (result.status === "unavailable")
                         api.logger.warn("unblock-memory response audit unavailable; inspect operator report");
                 }

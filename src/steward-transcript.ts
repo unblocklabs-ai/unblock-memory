@@ -44,9 +44,12 @@ type OwedActivity = { latestSeq: number; latestAt: number; earliestAt: number };
  * - **Stale:** a stale or unbuilt active index (`needs_rebuild`, or `indexed_seq` behind the newest hot row) may not list
  *   new events yet, so every hot event past `seen` in the window counts, without the membership filter.
  * - **Cold:** zero such hot rows is not "nothing new" when the host's cold archiver holds the session (the same marker
- *   `AgentTranscriptReader` reads as `cold`). Its archived events all predate `archived_at` and end at `last_seq`; unless
- *   the archive provably holds no unseen sequence in the window, the session is owed from the window start (its event
- *   times are unknown until it is rehydrated). Older marker schemas without those columns may hold anything.
+ *   `AgentTranscriptReader` reads as `cold`). Its archived events end at `last_seq` and predate both `archived_at` and
+ *   the window's own last activity (the newest of `transcript_updated_at`, `ended_at`, `updated_at`; else `created_at`;
+ *   else `archived_at`). A batch archiver stamps `archived_at` today on months-old sessions, so only that activity time
+ *   proves an archive holds nothing in `[from, to]`. Unless the archive provably holds no unseen sequence in the window,
+ *   the session is owed from the window start (its event times are unknown until it is rehydrated). Older marker
+ *   schemas without those columns may hold anything.
  *
  * One primary-key range scan of `transcript_events` past `seen` per session: never a quadratic `json_each` join, and no
  * timestamp shortcut (a higher sequence can carry an earlier timestamp, so only the `[from, to]` predicate decides).
@@ -64,10 +67,18 @@ function owedActivityProbe(db: DatabaseSync): (sessionId: string, seen: number, 
       WHERE NOT EXISTS (SELECT 1 FROM session_transcript_index_state s
         WHERE s.session_id = ? AND s.needs_rebuild = 0 AND s.indexed_seq = m.seq)`) : undefined;
   const unfiltered = unindexed && db.prepare(activitySql);
-  const coldColumns = new Set(db.prepare("PRAGMA table_info(session_transcript_cold_archives)").all().map(row => row.name));
-  const cold = coldColumns.has("session_id") ? db.prepare(`SELECT
-      ${coldColumns.has("last_seq") ? "last_seq" : "NULL"} AS lastSeq, ${coldColumns.has("archived_at") ? "archived_at" : "NULL"} AS archivedAt
-    FROM session_transcript_cold_archives WHERE session_id = ? LIMIT 1`) : undefined;
+  const columns = (table: string) => new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name));
+  const coldColumns = columns("session_transcript_cold_archives"), windowColumns = columns("session_windows");
+  const pick = (has: Set<unknown>, alias: string, column: string) => has.has(column) ? `${alias}.${column}` : "NULL";
+  // Window activity: the newest non-null of these, else `created_at`, else the archive time.
+  const activityColumns = ["transcript_updated_at", "ended_at", "updated_at"].filter(column => windowColumns.has(column));
+  const latestActivity = activityColumns.length
+    ? `(SELECT MAX(t) FROM (${activityColumns.map(column => `SELECT w.${column} AS t`).join(" UNION ALL ")}))` : "NULL";
+  const cold = coldColumns.has("session_id") ? db.prepare(`SELECT ${pick(coldColumns, "c", "last_seq")} AS lastSeq,
+      ${pick(coldColumns, "c", "archived_at")} AS archivedAt,
+      COALESCE(${latestActivity}, ${pick(windowColumns, "w", "created_at")}, ${pick(coldColumns, "c", "archived_at")}) AS activityAt
+    FROM session_transcript_cold_archives c LEFT JOIN session_windows w ON w.session_id = c.session_id
+    WHERE c.session_id = ? LIMIT 1`) : undefined;
   return (sessionId, seen, from, to) => {
     const stale = unindexed?.get(sessionId, sessionId) !== undefined;
     const row = (stale ? unfiltered! : activity).get(sessionId, seen, from, to);
@@ -78,7 +89,9 @@ function owedActivityProbe(db: DatabaseSync): (sessionId: string, seen: number, 
     if (!archive) return undefined;
     const lastSeq = typeof archive.lastSeq === "number" ? archive.lastSeq : undefined;
     const archivedAt = typeof archive.archivedAt === "number" ? archive.archivedAt : undefined;
-    if ((lastSeq !== undefined && lastSeq <= seen) || (archivedAt !== undefined && archivedAt < from)) return undefined;
+    const activityAt = typeof archive.activityAt === "number" ? archive.activityAt : undefined;
+    if ((lastSeq !== undefined && lastSeq <= seen) || (archivedAt !== undefined && archivedAt < from) ||
+      (activityAt !== undefined && activityAt < from)) return undefined;
     return { latestSeq: lastSeq ?? seen + 1, latestAt: Math.min(to, archivedAt ?? to), earliestAt: from };
   };
 }

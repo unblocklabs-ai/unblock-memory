@@ -1,12 +1,18 @@
 import { DEFAULTS } from "./defaults.js";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { AgentTranscriptReader } from "./agent-transcript.js";
 import { responseEpisodeLimits, responseLimitOverrides, responseLookbackStart, type ResponseAuditConfig } from "./response-config.js";
 import { messageText } from "./whisperer-context.js";
 import { responseUserText } from "./response-text.js";
 import { jsonHash } from "./json-hash.js";
-import { record } from "./guards.js";
+import { detachString, record } from "./guards.js";
+import { createWorkerTracker, spawnQuietWorker, type WorkerTracker } from "./worker-threads.js";
+
+// Loaded by `response-episodes-worker` under plain Node: keep this module's import graph free of `openclaw`.
 
 export const RESPONSE_EXTRACTOR_VERSION = 7;
 const DISCOVERY_PAGE_SIZE = 101;
@@ -77,7 +83,7 @@ function classifyEvent(row: Row, session: ResponseSession, config: ResponseAudit
     const visible = raw ? responseUserText(raw, senderId) : undefined;
     if (!visible) return FILTERED;
     const thread = typeof transport.threadId === "string" ? transport.threadId : "";
-    return { kind: "user", senderId, thread, text: visible.text, contextLimited: visible.contextLimited };
+    return { kind: "user", senderId, thread, text: detachString(visible.text), contextLimited: visible.contextLimited };
   }
   if (m.role !== "assistant") return FILTERED;
   if (m.provenance !== undefined || meta?.turnTainted === true) return FILTERED;
@@ -94,7 +100,7 @@ function classifyEvent(row: Row, session: ResponseSession, config: ResponseAudit
   const text = messageText(m)?.text;
   if (!text || text === "NO_REPLY" || text === "HEARTBEAT_OK" || m.channel === "analysis") return { kind: "assistant", memorySearchCalls };
   return { kind: "assistant", memorySearchCalls, reply: {
-    text,
+    text: detachString(text),
     model: typeof m.model === "string" ? m.model : "unknown",
     final: meta?.runTerminal === true || (m.stopReason === "stop" && m.channel !== "commentary"),
   } };
@@ -102,6 +108,13 @@ function classifyEvent(row: Row, session: ResponseSession, config: ResponseAudit
 
 /** Never deduce human identity from text or the user role alone. */
 export function responseEpisodes(session: ResponseSession, rows: readonly Row[], config: ResponseAuditConfig) {
+  const extractor = responseEpisodeExtractor(session, config);
+  for (const row of rows) extractor.add(row);
+  return extractor.finish();
+}
+
+/** {@link responseEpisodes} one row at a time, so a transcript streams through without ever being resident. */
+function responseEpisodeExtractor(session: ResponseSession, config: ResponseAuditConfig) {
   const { maxEpisodeChars, maxFollowupChars, maxFollowupMessages, maxFeedbackMessages } = responseEpisodeLimits(config);
   const coverage: ResponseCoverage = { completedResponses: 0, eligible: 0, noFeedback: 0,
     pendingFeedback: 0, oversized: 0, filteredEvents: 0 };
@@ -178,7 +191,7 @@ export function responseEpisodes(session: ResponseSession, rows: readonly Row[],
     current.timestamp = row.createdAt;
     current.final ||= reply.final;
   };
-  for (const row of rows) {
+  const add = (row: Row) => {
     const event = classifyEvent(row, session, config);
     switch (event.kind) {
       case "ignore": break;
@@ -190,14 +203,44 @@ export function responseEpisodes(session: ResponseSession, rows: readonly Row[],
       case "user": onUser(row, event); break;
       case "assistant": onAssistant(row, event); break;
     }
-  }
-  if (current?.final) closeFollowup(true);
-  finish(false); // No next assistant turn: the feedback block may still grow.
-  for (const episode of episodes) {
-    const { inputHash: _hash, session: s, ...content } = episode;
-    episode.inputHash = jsonHash([RESPONSE_EXTRACTOR_VERSION, s.sessionId, s.accountId, s.chatType, s.conversationId, content]);
-  }
-  return { episodes, coverage };
+  };
+  return {
+    add,
+    finish() {
+      if (current?.final) closeFollowup(true);
+      finish(false); // No next assistant turn: the feedback block may still grow.
+      for (const episode of episodes) {
+        const { inputHash: _hash, session: s, ...content } = episode;
+        episode.inputHash = jsonHash([RESPONSE_EXTRACTOR_VERSION, s.sessionId, s.accountId, s.chatType, s.conversationId, content]);
+      }
+      return { episodes, coverage };
+    },
+  };
+}
+
+/** Whether one row is an approved human sender's message inside the lookback (discovery's admission probe). */
+function approvedSenderRow(row: Row, since: number, config: ResponseAuditConfig): boolean {
+  if (row.createdAt < since) return false;
+  let event: Record<string, unknown> | undefined;
+  try { event = record(JSON.parse(row.eventJson)); } catch { return false; }
+  const message = record(event?.message), meta = record(message?.__openclaw), sender = meta?.senderId;
+  return event?.type === "message" && message?.role === "user" && isHumanSender(meta) &&
+    typeof sender === "string" && isApprovedSender(config.senderIds, sender);
+}
+
+/**
+ * Incremental `jsonHash([...head, rows, ...tail])`: byte-identical to hashing the collected array (`JSON.stringify` of an
+ * array is its elements' own serializations joined by commas), so checkpoint revisions survive the streaming read.
+ */
+function streamingRowsHash(head: readonly unknown[], tail: readonly unknown[]) {
+  const hash = createHash("sha256");
+  const prefix = JSON.stringify(head);
+  hash.update(head.length ? `${prefix.slice(0, -1)},[` : "[[");
+  let rows = 0;
+  return {
+    add(row: Row) { hash.update(`${rows++ ? "," : ""}${JSON.stringify(row)}`); },
+    digest() { return hash.update(`]${tail.map(value => `,${JSON.stringify(value)}`).join("")}]`).digest("hex"); },
+  };
 }
 
 /** Bounded, read-only active transcript snapshot; cold history is deferred, inactive branches excluded. */
@@ -234,18 +277,14 @@ export class ResponseTranscriptReader {
         signal?.throwIfAborted();
         const page = candidates.all(...config.chatTypes, after, since) as ResponseSession[];
         for (const session of page) {
-          const snapshot = this.#transcripts.read(session.sessionId, limits);
+          // Streams the whole budgeted transcript (an over-budget tail still disqualifies), parsing only until approved.
+          let approved = false;
+          const snapshot = this.#transcripts.forEachActiveEvent(session.sessionId, row => {
+            approved ||= approvedSenderRow(row, since, config);
+          }, limits);
           // Saved unavailable sessions are reconciled separately by the caller.
           if (snapshot.kind === "oversized") oversizedSessionIds.add(session.sessionId);
           if (snapshot.kind !== "ready") continue;
-          const approved = snapshot.rows.some(row => {
-            if (row.createdAt < since) return false;
-            let event: Record<string, unknown> | undefined;
-            try { event = record(JSON.parse(row.eventJson)); } catch { return false; }
-            const message = record(event?.message), meta = record(message?.__openclaw), sender = meta?.senderId;
-            return event?.type === "message" && message?.role === "user" && isHumanSender(meta) &&
-              typeof sender === "string" && isApprovedSender(config.senderIds, sender);
-          });
           if (approved) sessions.push(session);
           if (sessions.length > sessionLimit) return { sessions, oversizedSessionIds };
         }
@@ -273,17 +312,108 @@ export class ResponseTranscriptReader {
       const session: ResponseSession = { sessionId, accountId: String(window.accountId),
         conversationId: String(window.conversationId), chatType: String(window.chatType) };
       const limits = responseEpisodeLimits(config);
-      const snapshot = this.#transcripts.read(session.sessionId, { maxEvents: limits.maxSessionEvents || Infinity, maxBytes: limits.maxSessionBytes || Infinity });
-      if (snapshot.kind !== "ready") return undefined;
-      const rows = snapshot.rows;
       // Exact active content catches in-place edits and branch changes even when writer
       // watermarks are absent. Raw text is never retained in the checkpoint database.
       const overrides = responseLimitOverrides(limits);
-      const revision = jsonHash([RESPONSE_EXTRACTOR_VERSION, session, config.historyMessages, [...config.senderIds].sort(), rows,
-        ...(Object.keys(overrides).length ? [overrides] : [])]);
+      const revisionHash = streamingRowsHash([RESPONSE_EXTRACTOR_VERSION, session, config.historyMessages, [...config.senderIds].sort()],
+        Object.keys(overrides).length ? [overrides] : []);
+      // One streaming pass: rows are hashed and extracted as they decode, never collected.
+      const extractor = responseEpisodeExtractor(session, config);
+      const snapshot = this.#transcripts.forEachActiveEvent(session.sessionId, row => {
+        revisionHash.add(row);
+        extractor.add(row);
+      }, { maxEvents: limits.maxSessionEvents || Infinity, maxBytes: limits.maxSessionBytes || Infinity });
+      if (snapshot.kind !== "ready") return undefined;
+      const revision = revisionHash.digest();
       if (revision === previousRevision) return { unchanged: true as const, revision };
-      return { ...responseEpisodes(session, rows, config), revision };
+      return { ...extractor.finish(), revision };
     } finally { this.#db.exec("COMMIT"); }
   }
   close() { this.#db.close(); }
+}
+
+type ResponseSessions = Awaited<ReturnType<ResponseTranscriptReader["sessions"]>>;
+type ResponseRead = ReturnType<ResponseTranscriptReader["read"]>;
+/** One read-only transcript request: candidate discovery, or one session's streamed episode read. */
+export type ResponseTranscriptRequest =
+  | { op: "sessions"; config: ResponseAuditConfig; now: number; after: string }
+  | { op: "read"; input: ResponseSession | string; config: ResponseAuditConfig; previousRevision?: string };
+/** `response-episodes-worker` `workerData`. */
+export type ResponseTranscriptWorkerData = { databasePath: string; agentId: string; request: ResponseTranscriptRequest };
+
+/** Runs one request on its own read-only connection (the worker's body, and the source-checkout inline fallback). */
+export async function runResponseTranscriptRequest({ databasePath, agentId, request }: ResponseTranscriptWorkerData,
+  signal?: AbortSignal): Promise<ResponseSessions | ResponseRead> {
+  const reader = new ResponseTranscriptReader(databasePath, agentId);
+  try {
+    return request.op === "sessions" ? await reader.sessions(request.config, request.now, request.after, signal)
+      : reader.read(request.input, request.config, request.previousRevision);
+  } finally { reader.close(); }
+}
+
+const workerFile = (() => {
+  const compiled = new URL("./response-episodes-worker.js", import.meta.url);
+  return existsSync(fileURLToPath(compiled)) ? compiled : new URL("./response-episodes-worker.ts", import.meta.url);
+})();
+
+/** Tracker for audits run outside a runtime (CLI, tests); each runtime drains its own. */
+const defaultResponseTranscriptWorkers = createWorkerTracker();
+
+/**
+ * Response Audit's transcript access off the gateway event loop: candidate discovery and each session read run on a
+ * short-lived `worker_threads` worker with its own read-only SQLite connection (`query_only`), streaming decoded rows
+ * straight into the extractor. A worker lives only for one request, so runtime drains never wait on inference between
+ * reads. Abort terminates the in-flight worker (tracked by `workers` until it exits) and rejects with the abort reason.
+ * Compiled builds always run off-thread; only a source (`.ts`) checkout whose harness cannot load a worker runs inline.
+ */
+export class ResponseTranscriptSource {
+  readonly #databasePath: string;
+  readonly #agentId: string;
+  readonly #signal?: AbortSignal;
+  readonly #workers: WorkerTracker;
+  constructor(databasePath: string, agentId: string, options: { signal?: AbortSignal; workers?: WorkerTracker } = {}) {
+    this.#databasePath = databasePath;
+    this.#agentId = agentId;
+    this.#signal = options.signal;
+    this.#workers = options.workers ?? defaultResponseTranscriptWorkers;
+  }
+  sessions(config: ResponseAuditConfig, now: number, after = ""): Promise<ResponseSessions> {
+    return this.#run({ op: "sessions", config, now, after }) as Promise<ResponseSessions>;
+  }
+  /** null = confirmed absent/ineligible; undefined = unavailable/over budget, never evidence of deletion. */
+  read(input: ResponseSession | string, config: ResponseAuditConfig, previousRevision?: string): Promise<ResponseRead> {
+    return this.#run({ op: "read", input, config, ...(previousRevision !== undefined ? { previousRevision } : {}) }) as
+      Promise<ResponseRead>;
+  }
+  #run(request: ResponseTranscriptRequest): Promise<ResponseSessions | ResponseRead> {
+    const signal = this.#signal;
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    const workerData: ResponseTranscriptWorkerData = { databasePath: this.#databasePath, agentId: this.#agentId, request };
+    return new Promise((resolve, reject) => {
+      let settled = false, online = false;
+      this.#workers.admit(); // A retired or closed runtime's tracker rejects here, before any thread exists.
+      const worker = spawnQuietWorker(workerFile, { workerData });
+      const exited = new Promise<void>(done => worker.once("exit", () => done()));
+      this.#workers.track(exited);
+      const finish = (settle: () => void) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", abort);
+        worker.removeAllListeners("message");
+        settle();
+        worker.terminate().catch(() => { /* Already exiting; `exited` still settles on the exit event. */ });
+      };
+      const abort = () => finish(() => reject(signal!.reason));
+      signal?.addEventListener("abort", abort, { once: true });
+      worker.once("online", () => { online = true; });
+      worker.once("message", (message: { ok: true; value: ResponseSessions | ResponseRead } | { ok: false; error: string }) =>
+        finish(() => message.ok ? resolve(message.value) : reject(new Error(message.error))));
+      worker.once("messageerror", error => finish(() => reject(error)));
+      worker.once("error", error => finish(() => {
+        if (online || workerFile.pathname.endsWith(".js")) { reject(error); return; }
+        runResponseTranscriptRequest(workerData, signal).then(resolve, reject);
+      }));
+      worker.once("exit", code => finish(() => reject(new Error(`Response transcript worker exited with code ${code}`))));
+    });
+  }
 }

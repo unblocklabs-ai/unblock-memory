@@ -42,6 +42,15 @@ function parseSessionManifest(value, label) {
         else
             delete parsed.failedSessions;
     }
+    if (value.preservedSessionPaths !== undefined) {
+        const valid = record(value.preservedSessionPaths)
+            ? Object.fromEntries(Object.entries(value.preservedSessionPaths).filter(([id, path]) => id.length > 0 && typeof path === "string"))
+            : {};
+        if (Object.keys(valid).length)
+            parsed.preservedSessionPaths = valid;
+        else
+            delete parsed.preservedSessionPaths;
+    }
     if (parsed.generation !== undefined && !Number.isSafeInteger(parsed.generation))
         delete parsed.generation;
     return parsed;
@@ -184,13 +193,13 @@ export function readSessionManifestSnapshot(databasePath, agentId, legacyDir) {
 }
 /**
  * The legacy sidecars may retire once the SQLite manifest certifies a QMD collection generation and every window
- * that still fails (cold, unreadable) has no usable legacy disk projection left to lose.
+ * that still fails (unreadable) or is host-archived (cold) has no usable legacy disk projection left to lose.
  */
 export function legacySessionArtifactsRetirable(stateDir, manifest) {
     if (manifest.generation === undefined)
         return false;
-    return Object.keys(manifest.failedSessions ?? {}).every(sessionId => {
-        const documentPath = manifest.sessions[sessionId]?.documentPath;
+    return [...Object.keys(manifest.failedSessions ?? {}), ...Object.keys(manifest.coldSessions ?? {})].every(sessionId => {
+        const documentPath = manifest.sessions[sessionId]?.documentPath ?? manifest.preservedSessionPaths?.[sessionId];
         return !documentPath ||
             !lstatSync(join(stateDir, LEGACY_PROJECTION_DIR, ...documentPath.split("/")), { throwIfNoEntry: false })?.isFile();
     });

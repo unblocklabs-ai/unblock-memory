@@ -979,6 +979,8 @@ test("a cold-archived session with zero hot rows holds Captain's Log capture tim
   db.exec("CREATE TABLE session_transcript_cold_archives (session_id TEXT PRIMARY KEY, last_seq INTEGER, archived_at INTEGER)");
   insertSession(db, { sessionId: "frozen", chatType: "channel" });
   db.prepare("INSERT INTO session_transcript_cold_archives VALUES ('frozen', 5, ?)").run(START - 30 * MINUTE);
+  // Its own activity is inside the window, so its archive may hold in-window events.
+  db.prepare("UPDATE session_windows SET ended_at = ? WHERE session_id = 'frozen'").run(START - 40 * MINUTE);
   f.seed("live", "Approved the Friday release.");
   const result = await f.run();
   assert.equal(result.status, "appended");

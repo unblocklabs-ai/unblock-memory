@@ -45,11 +45,16 @@ test("refresh retains compressed active history and preserves projections when h
   db.prepare("INSERT INTO session_transcript_cold_archives VALUES ('evolved')").run();
   db.exec("DELETE FROM transcript_events; DELETE FROM session_transcript_active_events;");
   const cold = await syncSessionProjections(params);
-  assert.equal(cold.result.failed, 1);
-  assert.equal(cold.result.removed, 0);
+  assert.deepEqual({ failed: cold.result.failed, unchanged: cold.result.unchanged, removed: cold.result.removed },
+    { failed: 0, unchanged: 1, removed: 0 }, "host archival is lifecycle, not a sync failure");
+  assert.deepEqual(cold.result.diagnostics?.unavailable, { cold: 1 });
   assert.equal(h.fake.content(path), text);
   assert.deepEqual(cold.manifest.sessions.evolved, compressed.manifest.sessions.evolved);
-  assert.equal(typeof cold.manifest.failedSessions?.evolved, "string");
+  assert.equal(cold.manifest.failedSessions, undefined);
+  assert.equal(cold.manifest.coldSessions?.evolved, JSON.stringify(
+    { sessionId: "evolved", chatType: "channel", provider: "slack", accountId: "workspace", conversationId: "native-evolved",
+      label: "label-evolved", startedAt: 2000, sourceGeneration: "generation-evolved", maxSeq: null, activeEventCount: 0,
+      cold: "cold::" }), "fixture archives without generation/last_seq columns still fingerprint as cold");
   db.exec("DELETE FROM session_transcript_cold_archives");
   db.prepare("INSERT INTO transcript_events VALUES ('evolved',1,NULL,3000,?,?)")
     .run(zstdCompressSync(Buffer.from(eventJson)), Buffer.byteLength(eventJson) + 1);
@@ -386,7 +391,7 @@ test("schema and malformed-event failures preserve prior projections", async (t)
   assert.equal(h.fake.content(projectedPath), original);
 });
 
-test("recovered cold window reprojects after a projection config change and partial runs do not advance lastSuccessfulSyncAt", async (t) => {
+test("a cold window keeps its document across a projection config change, stays quiet, and reprojects once restored", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "unblock-memory-partial-config-change-"));
   const indexPath = join(root, "index.sqlite");
   const sqlite = sqliteSessionState(join(root, MEMORY_DATABASE));
@@ -432,33 +437,38 @@ test("recovered cold window reprojects after a projection config change and part
     const coldDocPath = first.manifest.sessions["cold-window"]!.documentPath;
     assert.match(fake.content(coldDocPath)!, /## Assistant — Theo — 2026-08-25 15:00:00 UTC/u);
 
-    // A v1 manifest without per-entry projectionKey before config change + cold failure.
+    // A v1 manifest without per-entry projectionKey before config change + host archival.
     const legacyManifest = structuredClone(first.manifest);
     delete legacyManifest.sessions.stable!.projectionKey;
     delete legacyManifest.sessions["cold-window"]!.projectionKey;
     sqlite.state.writeManifest(legacyManifest);
 
     db.prepare("INSERT INTO session_transcript_cold_archives VALUES ('cold-window')").run();
-    const partial = await syncSessionProjections(nyParams);
-    assert.equal(partial.result.failed, 1);
-    assert.equal(partial.result.updated, 1);
-    assert.equal(partial.manifest.lastSuccessfulSyncAt, first.manifest.lastSuccessfulSyncAt);
-    assert.equal(partial.result.lastSuccessfulSyncAt, first.result.lastSuccessfulSyncAt);
-    assert.equal(partial.manifest.projectionKey, first.manifest.projectionKey);
-    assert.equal(partial.manifest.indexSignature, undefined);
-    assert.equal(typeof partial.manifest.failedSessions?.["cold-window"], "string");
-    assert.equal(partial.manifest.sessions["cold-window"]!.projectionKey, first.manifest.projectionKey);
-    assert.notEqual(partial.manifest.sessions.stable!.projectionKey, first.manifest.projectionKey);
+    const archived = await syncSessionProjections(nyParams);
+    assert.deepEqual({ failed: archived.result.failed, updated: archived.result.updated, unchanged: archived.result.unchanged },
+      { failed: 0, updated: 1, unchanged: 1 });
+    assert.deepEqual(archived.result.diagnostics?.unavailable, { cold: 1 });
+    assert.ok((archived.manifest.lastSuccessfulSyncAt ?? 0) >= (first.manifest.lastSuccessfulSyncAt ?? 0));
+    assert.notEqual(archived.manifest.projectionKey, first.manifest.projectionKey);
+    assert.ok(archived.manifest.indexSignature);
+    assert.equal(archived.manifest.failedSessions, undefined);
+    assert.equal(typeof archived.manifest.coldSessions?.["cold-window"], "string");
+    // The archived document cannot be re-projected: it keeps its original projection key, content and path.
+    assert.equal(archived.manifest.sessions["cold-window"]!.projectionKey, first.manifest.projectionKey);
+    assert.equal(archived.manifest.sessions["cold-window"]!.documentPath, coldDocPath);
+    assert.notEqual(archived.manifest.sessions.stable!.projectionKey, first.manifest.projectionKey);
     assert.match(fake.content(coldDocPath)!, /## Assistant — Theo — 2026-08-25 15:00:00 UTC/u);
+    assert.equal((await unchangedSessionSync(nyParams, indexPath))?.skipReason, "no_changes");
 
     db.exec("DELETE FROM session_transcript_cold_archives");
-    assert.equal(await unchangedSessionSync(nyParams, indexPath), undefined);
+    assert.equal(await unchangedSessionSync(nyParams, indexPath), undefined, "a restore is a change");
 
     const recovered = await syncSessionProjections(nyParams);
     assert.equal(recovered.result.failed, 0);
     assert.equal(recovered.result.updated, 1);
     assert.equal(recovered.result.unchanged, 1);
     assert.equal(recovered.manifest.failedSessions, undefined);
+    assert.equal(recovered.manifest.coldSessions, undefined);
     assert.match(fake.content(coldDocPath)!, /## Assistant — Bill — 2026-08-25 11:00:00 EDT/u);
     assert.notEqual(recovered.manifest.projectionKey, first.manifest.projectionKey);
     assert.ok(recovered.manifest.indexSignature);
@@ -469,7 +479,7 @@ test("recovered cold window reprojects after a projection config change and part
   }
 });
 
-test("records brand-new failed/unavailable windows in failedSessions and clears them once healthy", async (t) => {
+test("a never-projected cold window is skipped (not failed), stays quiet, and projects once the host restores it", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "unblock-memory-failed-sessions-"));
   const indexPath = join(root, "index.sqlite");
   const sqlite = sqliteSessionState(join(root, MEMORY_DATABASE));
@@ -499,22 +509,43 @@ test("records brand-new failed/unavailable windows in failedSessions and clears 
     agentId: "main", agentName: "Theo", timezone: "UTC", chatTypes: ["channel"] as const };
   try {
     const first = await syncSessionProjections(params);
-    assert.equal(first.result.failed, 1);
-    assert.equal(first.result.updated, 1);
+    assert.deepEqual({ failed: first.result.failed, updated: first.result.updated, skipped: first.result.skipped },
+      { failed: 0, updated: 1, skipped: 1 });
+    assert.deepEqual(first.result.diagnostics?.unavailable, { cold: 1 });
+    assert.ok(first.result.lastSuccessfulSyncAt, "archival never freezes lastSuccessfulSyncAt");
     assert.equal(first.manifest.sessions["cold-new"], undefined);
-    assert.equal(typeof first.manifest.failedSessions?.["cold-new"], "string");
-    assert.ok(first.manifest.failedSessions!["cold-new"]!.length > 0);
-    assert.equal(first.manifest.generation, await fake.index.generation(), "a partial reconcile still certifies its generation");
+    assert.equal(first.manifest.failedSessions, undefined);
+    assert.equal(first.manifest.ignoredSessions?.["cold-new"], undefined);
+    assert.equal(typeof first.manifest.coldSessions?.["cold-new"], "string");
+    assert.equal(first.manifest.generation, await fake.index.generation());
 
-    assert.deepEqual(sqlite.state.readManifest().failedSessions, first.manifest.failedSessions);
+    assert.deepEqual(sqlite.state.readManifest().coldSessions, first.manifest.coldSessions);
+    const quiet = await unchangedSessionSync(params, indexPath);
+    assert.equal(quiet?.skipReason, "no_changes");
+    assert.equal(quiet?.failed, 0);
+    // Steady state: a later full sync keeps counting it as cold, never as failed.
+    const again = await syncSessionProjections(params);
+    assert.deepEqual({ failed: again.result.failed, skipped: again.result.skipped, unavailable: again.result.diagnostics?.unavailable },
+      { failed: 0, skipped: 1, unavailable: { cold: 1 } });
+
+    // Re-archived under a new identity: the fingerprint moves, so the quiet check falls through once.
+    db.exec(`ALTER TABLE session_transcript_cold_archives ADD COLUMN generation TEXT;
+      ALTER TABLE session_transcript_cold_archives ADD COLUMN last_seq INTEGER;
+      UPDATE session_transcript_cold_archives SET generation='g2', last_seq=1;`);
     assert.equal(await unchangedSessionSync(params, indexPath), undefined);
+    const rearchived = await syncSessionProjections(params);
+    assert.match(rearchived.manifest.coldSessions?.["cold-new"] ?? "", /"cold":"cold:g2:1"/u);
+    assert.equal((await unchangedSessionSync(params, indexPath))?.skipReason, "no_changes");
 
     db.exec("DELETE FROM session_transcript_cold_archives");
+    assert.equal(await unchangedSessionSync(params, indexPath), undefined, "a restore is a change");
     const recovered = await syncSessionProjections(params);
     assert.equal(recovered.result.failed, 0);
     assert.equal(recovered.result.updated, 1);
     assert.ok(recovered.manifest.sessions["cold-new"]);
+    assert.match(fake.content(recovered.manifest.sessions["cold-new"]!.documentPath)!, /Cold new window/u);
     assert.equal(recovered.manifest.failedSessions, undefined);
+    assert.equal(recovered.manifest.coldSessions, undefined);
     assert.equal(sqlite.state.readManifest().failedSessions, undefined);
     assert.equal((await unchangedSessionSync(params, indexPath))?.skipReason, "no_changes");
   } finally {
@@ -540,39 +571,334 @@ test("a reconcile with a permanently cold window keeps its document, sweeps true
   const databasePath = join(h.root, "agent.sqlite");
   const db = await coldCapableDatabase(databasePath, { healthy: "Healthy window", frozen: "Frozen window" });
   t.after(() => db.close());
-  const params = { databasePath, state: h.store, index: h.fake.index,
+  const indexPath = join(h.root, "index.sqlite");
+  const fake = fakeSessionIndex({ path: indexPath });
+  const params = { databasePath, state: h.store, index: fake.index,
     agentId: "main", agentName: "Theo", timezone: "UTC", chatTypes: ["channel"] as const };
   const first = await syncSessionProjections(params);
   const frozenPath = first.manifest.sessions.frozen!.documentPath;
-  const frozenText = h.fake.content(frozenPath);
+  const frozenText = fake.content(frozenPath);
   assert.ok(frozenText);
   // The window goes permanently cold, and someone else changes the collection (a stray appears): reconcile.
   db.prepare("INSERT INTO session_transcript_cold_archives VALUES ('frozen')").run();
-  await h.fake.index.upsert({ path: "slack/channel/w/stray.md", content: "stale stray", createdAt: "x", modifiedAt: "x" });
-  const replacesBefore = h.fake.stats.replaces;
+  await fake.index.upsert({ path: "slack/channel/w/stray.md", content: "stale stray", createdAt: "x", modifiedAt: "x" });
+  const replacesBefore = fake.stats.replaces;
   const partial = await syncSessionProjections(params);
-  assert.equal(partial.result.failed, 1);
-  assert.equal(h.fake.stats.replaces, replacesBefore, "a partial reconcile never replaces the whole collection");
-  assert.equal(h.fake.content(frozenPath), frozenText, "the failed window keeps its existing document");
-  assert.equal(h.fake.content("slack/channel/w/stray.md"), undefined, "a true stray is retracted");
-  assert.ok(h.fake.content(first.manifest.sessions.healthy!.documentPath));
-  assert.equal(partial.manifest.generation, await h.fake.index.generation(), "the swept generation is certified");
-  assert.equal(typeof partial.manifest.failedSessions?.frozen, "string");
+  assert.deepEqual({ failed: partial.result.failed, unchanged: partial.result.unchanged, removed: partial.result.removed },
+    { failed: 0, unchanged: 2, removed: 0 }, "archival is lifecycle: the stray sweep is not a removal of a session");
+  assert.deepEqual(partial.result.diagnostics?.unavailable, { cold: 1 });
+  assert.equal(fake.stats.replaces, replacesBefore, "a partial reconcile never replaces the whole collection");
+  assert.equal(fake.content(frozenPath), frozenText, "the archived window keeps its existing document");
+  assert.equal(fake.content("slack/channel/w/stray.md"), undefined, "a true stray is retracted");
+  assert.ok(fake.content(first.manifest.sessions.healthy!.documentPath));
+  assert.equal(partial.manifest.generation, await fake.index.generation(), "the swept generation is certified");
+  assert.deepEqual(partial.manifest.sessions.frozen, first.manifest.sessions.frozen, "its entry (and reserved path) stays");
+  assert.equal(partial.manifest.failedSessions, undefined);
+  assert.equal(typeof partial.manifest.coldSessions?.frozen, "string");
+  assert.ok(partial.manifest.indexSignature, "a run with only archived windows certifies the index");
+  const quiet = await unchangedSessionSync(params, indexPath);
+  assert.deepEqual({ skipReason: quiet?.skipReason, failed: quiet?.failed }, { skipReason: "no_changes", failed: 0 });
 
-  // Later syncs are incremental: no full reconcile, no re-upsert of healthy windows, the cold window just retried.
-  h.fake.writes.length = 0;
-  const next = await syncSessionProjections(params);
-  assert.equal(next.result.failed, 1);
-  assert.equal(next.result.unchanged, 1);
-  assert.deepEqual(h.fake.writes, [], "no QMD writes at all");
-  assert.equal(next.manifest.generation, await h.fake.index.generation());
+  // Later syncs are incremental: no full reconcile, no re-upsert of healthy windows, the cold window never re-read.
+  fake.writes.length = 0;
+  const next = await syncSessionProjections({ ...params, force: false });
+  assert.deepEqual({ failed: next.result.failed, unchanged: next.result.unchanged }, { failed: 0, unchanged: 2 });
+  assert.deepEqual(fake.writes, [], "no QMD writes at all");
+  assert.equal(next.manifest.generation, await fake.index.generation());
 
-  // Once the window recovers it reprojects incrementally, still without a full reconcile.
+  // Once the host restores the window it is re-read incrementally, still without a full reconcile.
   db.exec("DELETE FROM session_transcript_cold_archives");
+  assert.equal(await unchangedSessionSync(params, indexPath), undefined, "a restore is a change");
   const recovered = await syncSessionProjections(params);
   assert.equal(recovered.result.failed, 0);
   assert.equal(recovered.manifest.failedSessions, undefined);
-  assert.equal(h.fake.stats.replaces, replacesBefore);
+  assert.equal(recovered.manifest.coldSessions, undefined);
+  assert.equal(recovered.manifest.sessions.frozen!.documentPath, frozenPath);
+  assert.equal(fake.content(frozenPath), frozenText);
+  assert.equal(fake.stats.replaces, replacesBefore);
+});
+
+/** QMD accepts `fresh`'s projection, the manifest write is interrupted, then the host archives the window. */
+async function interruptedColdPreserve(t: { after(fn: () => unknown): void }, prefix: string) {
+  const h = await harness(prefix);
+  t.after(h.close);
+  const databasePath = join(h.root, "agent.sqlite");
+  const db = await coldCapableDatabase(databasePath, { fresh: "Fresh window" });
+  t.after(() => db.close());
+  const indexPath = join(h.root, "index.sqlite");
+  const fake = fakeSessionIndex({ path: indexPath });
+  const params = { databasePath, state: h.store, index: fake.index,
+    agentId: "main", agentName: "Theo", timezone: "UTC", chatTypes: ["channel"] as const };
+  const interrupted = { read: h.store.read, write: () => { throw new Error("interrupted before the manifest write"); } };
+  await assert.rejects(syncSessionProjections({ ...params, state: interrupted }), /interrupted/u);
+  const [path] = await fake.index.activePaths();
+  assert.ok(path && fake.content(path), "QMD holds the projection");
+  assert.equal(h.store.read().sessions.fresh, undefined, "no manifest entry records it");
+  // Archived before the retry: the reconcile cannot re-read it, so it must not sweep its document.
+  db.prepare("INSERT INTO session_transcript_cold_archives VALUES ('fresh')").run();
+  const retried = await syncSessionProjections(params);
+  assert.deepEqual({ failed: retried.result.failed, skipped: retried.result.skipped }, { failed: 0, skipped: 1 });
+  assert.deepEqual(await fake.index.activePaths(), [path], "the archived window's document survives the reconcile");
+  assert.equal(typeof retried.manifest.coldSessions?.fresh, "string");
+  assert.equal(retried.manifest.sessions.fresh, undefined);
+  assert.deepEqual(retried.manifest.preservedSessionPaths, { fresh: path }, "the manifest owns the preserved document");
+  // Cold to cold: the ownership is carried forward and the quiet check stays quiet.
+  const again = await syncSessionProjections(params);
+  assert.deepEqual(again.manifest.preservedSessionPaths, { fresh: path });
+  assert.equal((await unchangedSessionSync(params, indexPath))?.skipReason, "no_changes");
+  return { h, db, fake, params, indexPath, path };
+}
+
+test("a window archived after QMD accepted its projection but before the manifest was written keeps its document", async (t) => {
+  const { fake, path } = await interruptedColdPreserve(t, "unblock-memory-cold-unrecorded-");
+  assert.ok(fake.content(path));
+});
+
+test("deleting a window whose unrecorded document was preserved while cold retracts that document", async (t) => {
+  const { db, fake, params, indexPath } = await interruptedColdPreserve(t, "unblock-memory-cold-unrecorded-delete-");
+  db.exec(`DELETE FROM session_windows WHERE session_id='fresh';
+    DELETE FROM transcript_events WHERE session_id='fresh';
+    DELETE FROM session_transcript_active_events WHERE session_id='fresh';
+    DELETE FROM session_transcript_cold_archives WHERE session_id='fresh';`);
+  assert.equal(await unchangedSessionSync(params, indexPath), undefined, "a deletion is a change");
+  const deleted = await syncSessionProjections(params);
+  assert.deepEqual({ failed: deleted.result.failed, removed: deleted.result.removed }, { failed: 0, removed: 1 });
+  assert.deepEqual(await fake.index.activePaths(), [], "the deleted transcript is retracted from QMD");
+  assert.equal(deleted.manifest.coldSessions, undefined);
+  assert.equal(deleted.manifest.preservedSessionPaths, undefined);
+  assert.equal((await unchangedSessionSync(params, indexPath))?.skipReason, "no_changes");
+  assert.deepEqual(await fake.index.activePaths(), []);
+});
+
+test("restoring empty a window whose unrecorded document was preserved while cold retracts that document", async (t) => {
+  const { db, fake, params, indexPath } = await interruptedColdPreserve(t, "unblock-memory-cold-unrecorded-empty-");
+  db.exec(`DELETE FROM transcript_events WHERE session_id='fresh';
+    DELETE FROM session_transcript_active_events WHERE session_id='fresh';
+    DELETE FROM transcript_rewrite_watermarks WHERE session_id='fresh';
+    DELETE FROM session_transcript_cold_archives WHERE session_id='fresh';`);
+  assert.equal(await unchangedSessionSync(params, indexPath), undefined, "a restore is a change");
+  const emptied = await syncSessionProjections(params);
+  assert.deepEqual({ failed: emptied.result.failed, skipped: emptied.result.skipped, removed: emptied.result.removed },
+    { failed: 0, skipped: 1, removed: 1 });
+  assert.deepEqual(await fake.index.activePaths(), [], "the old transcript is retracted from QMD");
+  assert.equal(typeof emptied.manifest.ignoredSessions?.fresh, "string");
+  assert.equal(emptied.manifest.coldSessions, undefined);
+  assert.equal(emptied.manifest.preservedSessionPaths, undefined);
+  assert.equal((await unchangedSessionSync(params, indexPath))?.skipReason, "no_changes");
+  assert.deepEqual(await fake.index.activePaths(), []);
+});
+
+test("an unrecorded cold window's preserved path stays reserved and is kept when the window is restored hot", async (t) => {
+  const { h, db, fake, params, path } = await interruptedColdPreserve(t, "unblock-memory-cold-unrecorded-reserve-");
+  insertSession(db, { sessionId: "newcomer", chatType: "channel" });
+  db.prepare("INSERT INTO transcript_rewrite_watermarks VALUES ('newcomer', 'generation-newcomer')").run();
+  db.prepare("INSERT INTO transcript_events VALUES ('newcomer', 1, ?, 3000, NULL, NULL)")
+    .run(JSON.stringify({ type: "message", message: { role: "user", content: "Newcomer window" } }));
+  db.exec("INSERT INTO session_transcript_active_events VALUES ('newcomer', 0, 1, 0)");
+  // Simulate a preserved path the newcomer's literal path collides with (e.g. issued under an older path scheme).
+  let literal: string | undefined;
+  readSnapshot({ databasePath: params.databasePath, agentId: "main", chatTypes: ["channel"], force: false,
+    previousManifest: { sessions: {} }, currentProjectionKey: "" }, window => {
+    if (window.row.sessionId === "newcomer") literal = window.documentPath;
+  });
+  assert.ok(literal);
+  const manifest = h.state.readManifest();
+  h.state.writeManifest({ ...manifest, preservedSessionPaths: { fresh: literal } });
+  fake.documents.set(literal, { ...fake.documents.get(path)!, path: literal });
+  fake.documents.delete(path);
+
+  const collided = await syncSessionProjections(params);
+  assert.equal(collided.result.failed, 0);
+  const newcomer = collided.manifest.sessions.newcomer!.documentPath;
+  assert.notEqual(newcomer, literal, "the newcomer never takes the cold window's preserved path");
+  assert.match(fake.content(literal)!, /Fresh window/u, "the preserved document is untouched");
+  assert.match(fake.content(newcomer)!, /Newcomer window/u);
+  assert.deepEqual(collided.manifest.preservedSessionPaths, { fresh: literal });
+
+  // Restored hot: the window keeps its preserved path, now as a recorded entry.
+  db.exec("DELETE FROM session_transcript_cold_archives");
+  const restored = await syncSessionProjections(params);
+  assert.deepEqual({ failed: restored.result.failed, updated: restored.result.updated }, { failed: 0, updated: 1 });
+  assert.equal(restored.manifest.sessions.fresh!.documentPath, literal);
+  assert.equal(restored.manifest.sessions.newcomer!.documentPath, newcomer);
+  assert.equal(restored.manifest.preservedSessionPaths, undefined);
+  assert.deepEqual((await fake.index.activePaths()).toSorted(), [literal, newcomer].toSorted());
+});
+
+test("an unrecorded cold window restored hot at a different path retracts its preserved document", async (t) => {
+  const { h, db, fake, params, indexPath, path } = await interruptedColdPreserve(t, "unblock-memory-cold-unrecorded-move-");
+  // A preserved path the manifest also assigned to another (live, still cold) owner cannot be kept: the window
+  // re-projects elsewhere, and only its own move can retract the old document (no deletion or sweep covers it).
+  insertSession(db, { sessionId: "ghost", chatType: "channel" });
+  db.prepare("INSERT INTO session_transcript_cold_archives VALUES ('ghost')").run();
+  const stale = path.replace(/\.md$/u, "-stale.md");
+  const manifest = h.state.readManifest();
+  h.state.writeManifest({ ...manifest, preservedSessionPaths: { fresh: stale, ghost: stale },
+    coldSessions: { ...manifest.coldSessions, ghost: "{}" } });
+  fake.documents.set(stale, { ...fake.documents.get(path)!, path: stale });
+  fake.documents.delete(path);
+  db.exec("DELETE FROM session_transcript_cold_archives WHERE session_id='fresh'");
+  const restored = await syncSessionProjections(params);
+  assert.equal(restored.result.failed, 0);
+  assert.equal(restored.manifest.generation, manifest.generation! + 2, "incremental: one upsert, one retraction");
+  const moved = restored.manifest.sessions.fresh!.documentPath;
+  assert.notEqual(moved, stale);
+  assert.deepEqual(await fake.index.activePaths(), [moved], "the old preserved document is retracted");
+  assert.match(fake.content(moved)!, /Fresh window/u);
+  assert.equal(restored.manifest.preservedSessionPaths?.fresh, undefined, "its preserved ownership is cleared");
+  assert.notEqual(restored.manifest.preservedSessionPaths?.ghost, stale);
+  assert.equal((await unchangedSessionSync(params, indexPath))?.skipReason, "no_changes");
+});
+
+/**
+ * What 0.23.5 persisted after QMD accepted `fresh`'s projection and the manifest write was interrupted: the retry
+ * recorded the window in `failedSessions` with a matching generation, but recorded no path for its document.
+ */
+async function legacyUnownedFailed(t: { after(fn: () => unknown): void }, prefix: string) {
+  const setup = await interruptedColdPreserve(t, prefix);
+  const { coldSessions, preservedSessionPaths: _owned, indexSignature: _signature, ...manifest } = setup.h.state.readManifest();
+  setup.h.state.writeManifest({ ...manifest, failedSessions: { fresh: coldSessions!.fresh! } });
+  assert.equal(setup.h.state.readManifest().generation, await setup.fake.index.generation(), "the generation matches");
+  assert.deepEqual(await setup.fake.index.activePaths(), [setup.path], "QMD holds the unowned document");
+  return setup;
+}
+
+test("a legacy manifest's unowned failed window reconciles once: deleting it before the upgrade retracts its document", async (t) => {
+  const { h, db, fake, params, indexPath } = await legacyUnownedFailed(t, "unblock-memory-legacy-failed-delete-");
+  db.exec(`DELETE FROM session_windows WHERE session_id='fresh';
+    DELETE FROM transcript_events WHERE session_id='fresh';
+    DELETE FROM session_transcript_active_events WHERE session_id='fresh';
+    DELETE FROM session_transcript_cold_archives WHERE session_id='fresh';`);
+  assert.equal(await unchangedSessionSync(params, indexPath), undefined);
+  const upgraded = await syncSessionProjections(params);
+  assert.equal(upgraded.result.failed, 0);
+  assert.deepEqual(await fake.index.activePaths(), [], "the deleted transcript is retracted from QMD");
+  assert.equal(upgraded.manifest.failedSessions, undefined);
+  assert.equal(upgraded.manifest.generation, await fake.index.generation());
+  assert.equal(h.state.readManifest().preservedSessionPaths, undefined);
+  assert.equal((await unchangedSessionSync(params, indexPath))?.skipReason, "no_changes");
+  assert.deepEqual(await fake.index.activePaths(), []);
+});
+
+test("a legacy manifest's unowned failed window reconciles once: restoring it empty before the upgrade retracts its document", async (t) => {
+  const { db, fake, params, indexPath } = await legacyUnownedFailed(t, "unblock-memory-legacy-failed-empty-");
+  db.exec(`DELETE FROM transcript_events WHERE session_id='fresh';
+    DELETE FROM session_transcript_active_events WHERE session_id='fresh';
+    DELETE FROM transcript_rewrite_watermarks WHERE session_id='fresh';
+    DELETE FROM session_transcript_cold_archives WHERE session_id='fresh';`);
+  assert.equal(await unchangedSessionSync(params, indexPath), undefined);
+  const upgraded = await syncSessionProjections(params);
+  assert.deepEqual({ failed: upgraded.result.failed, skipped: upgraded.result.skipped }, { failed: 0, skipped: 1 });
+  assert.deepEqual(await fake.index.activePaths(), [], "the old transcript is retracted from QMD");
+  assert.equal(typeof upgraded.manifest.ignoredSessions?.fresh, "string");
+  assert.equal(upgraded.manifest.failedSessions, undefined);
+  assert.equal((await unchangedSessionSync(params, indexPath))?.skipReason, "no_changes");
+  assert.deepEqual(await fake.index.activePaths(), []);
+});
+
+test("a legacy manifest's unowned cold window refuses the quiet check and reconciles once to record its document", async (t) => {
+  const { h, fake, params, indexPath, path } = await interruptedColdPreserve(t, "unblock-memory-legacy-cold-unowned-");
+  const { preservedSessionPaths: _owned, ...manifest } = h.state.readManifest();
+  h.state.writeManifest(manifest);
+  assert.equal(await unchangedSessionSync(params, indexPath), undefined, "an unowned cold window is never quiet");
+  const upgraded = await syncSessionProjections(params);
+  assert.equal(upgraded.result.failed, 0);
+  assert.deepEqual(await fake.index.activePaths(), [path], "the archived window keeps its document");
+  assert.deepEqual(upgraded.manifest.preservedSessionPaths, { fresh: path }, "and now owns it");
+  assert.equal((await unchangedSessionSync(params, indexPath))?.skipReason, "no_changes");
+});
+
+test("an unrecorded window keeps its issued document path when its conversation gains a native channel id", async (t) => {
+  const h = await harness("unblock-memory-cold-unrecorded-rechannel-");
+  t.after(h.close);
+  const databasePath = join(h.root, "agent.sqlite");
+  const db = await coldCapableDatabase(databasePath, { fresh: "Fresh window" });
+  t.after(() => db.close());
+  db.exec("UPDATE conversations SET native_channel_id=NULL");
+  const indexPath = join(h.root, "index.sqlite");
+  const fake = fakeSessionIndex({ path: indexPath });
+  const params = { databasePath, state: h.store, index: fake.index,
+    agentId: "main", agentName: "Theo", timezone: "UTC", chatTypes: ["channel"] as const };
+  const interrupted = { read: h.store.read, write: () => { throw new Error("interrupted before the manifest write"); } };
+  await assert.rejects(syncSessionProjections({ ...params, state: interrupted }), /interrupted/u);
+  const [issued] = await fake.index.activePaths();
+  assert.match(issued ?? "", /\/peer-fresh\//u, "issued under the peer id while native_channel_id was null");
+  // Before the retry the host populates the channel id (moving today's path) and archives the window.
+  db.exec("UPDATE conversations SET native_channel_id='canonical-channel'");
+  db.prepare("INSERT INTO session_transcript_cold_archives VALUES ('fresh')").run();
+  const retried = await syncSessionProjections(params);
+  assert.deepEqual({ failed: retried.result.failed, skipped: retried.result.skipped }, { failed: 0, skipped: 1 });
+  assert.deepEqual(await fake.index.activePaths(), [issued], "the issued document is preserved, not swept as a stray");
+  assert.match(fake.content(issued!)!, /Fresh window/u);
+  assert.deepEqual(retried.manifest.preservedSessionPaths, { fresh: issued }, "the manifest owns the issued path");
+  assert.equal((await unchangedSessionSync(params, indexPath))?.skipReason, "no_changes");
+  // Deleting the window later retracts the issued document cleanly.
+  db.exec(`DELETE FROM session_windows WHERE session_id='fresh';
+    DELETE FROM transcript_events WHERE session_id='fresh';
+    DELETE FROM session_transcript_active_events WHERE session_id='fresh';
+    DELETE FROM session_transcript_cold_archives WHERE session_id='fresh';`);
+  const deleted = await syncSessionProjections(params);
+  assert.deepEqual({ failed: deleted.result.failed, removed: deleted.result.removed }, { failed: 0, removed: 1 });
+  assert.deepEqual(await fake.index.activePaths(), []);
+  assert.equal(deleted.manifest.preservedSessionPaths, undefined);
+});
+
+test("a window restored hot after its document was lost while archived re-upserts even with an identical hash", async (t) => {
+  const h = await harness("unblock-memory-cold-lost-doc-");
+  t.after(h.close);
+  const databasePath = join(h.root, "agent.sqlite");
+  const db = await coldCapableDatabase(databasePath, { lost: "Lost window" });
+  t.after(() => db.close());
+  const indexPath = join(h.root, "index.sqlite");
+  const fake = fakeSessionIndex({ path: indexPath });
+  const params = { databasePath, state: h.store, index: fake.index,
+    agentId: "main", agentName: "Theo", timezone: "UTC", chatTypes: ["channel"] as const };
+  const first = await syncSessionProjections(params);
+  const path = first.manifest.sessions.lost!.documentPath;
+  const text = fake.content(path);
+  assert.ok(text);
+  // Archived, then its QMD document is pruned; the reconcile while cold certifies that generation with the old hash.
+  db.prepare("INSERT INTO session_transcript_cold_archives VALUES ('lost')").run();
+  assert.equal(await fake.index.retract(path), true);
+  const cold = await syncSessionProjections(params);
+  assert.equal(cold.result.failed, 0);
+  assert.equal(cold.manifest.generation, await fake.index.generation());
+  assert.equal(cold.manifest.sessions.lost!.projectionHash, first.manifest.sessions.lost!.projectionHash);
+  assert.deepEqual(await fake.index.activePaths(), []);
+  // The host restores the identical transcript: the incremental sync must recreate the document, not trust the hash.
+  db.exec("DELETE FROM session_transcript_cold_archives");
+  const restored = await syncSessionProjections(params);
+  assert.deepEqual({ failed: restored.result.failed, updated: restored.result.updated }, { failed: 0, updated: 1 });
+  assert.deepEqual(await fake.index.activePaths(), [path]);
+  assert.equal(fake.content(path), text);
+  assert.equal(restored.manifest.coldSessions, undefined);
+  assert.equal((await unchangedSessionSync(params, indexPath))?.skipReason, "no_changes");
+  assert.deepEqual(await fake.index.activePaths(), [path], "the quiet check holds with the document present");
+});
+
+test("upgrading from a manifest that recorded archived windows as failed clears them and certifies the quiet check", async (t) => {
+  const h = await harness("unblock-memory-cold-upgrade-");
+  t.after(h.close);
+  const databasePath = join(h.root, "agent.sqlite");
+  const db = await coldCapableDatabase(databasePath, { healthy: "Healthy window", frozen: "Frozen window" });
+  t.after(() => db.close());
+  const indexPath = join(h.root, "index.sqlite");
+  const fake = fakeSessionIndex({ path: indexPath });
+  const params = { databasePath, state: h.store, index: fake.index,
+    agentId: "main", agentName: "Theo", timezone: "UTC", chatTypes: ["channel"] as const };
+  const first = await syncSessionProjections(params);
+  const frozenText = fake.content(first.manifest.sessions.frozen!.documentPath);
+  db.prepare("INSERT INTO session_transcript_cold_archives VALUES ('frozen')").run();
+  // What 0.23.5 persisted on every tick: the archived window as failed, nothing certified.
+  const { indexSignature: _signature, ...stuck } = first.manifest;
+  h.state.writeManifest({ ...stuck, failedSessions: { frozen: "{\"cold\":1}" } });
+  assert.equal(await unchangedSessionSync(params, indexPath), undefined);
+  const upgraded = await syncSessionProjections(params);
+  assert.deepEqual({ failed: upgraded.result.failed, unchanged: upgraded.result.unchanged }, { failed: 0, unchanged: 2 });
+  assert.equal(upgraded.manifest.failedSessions, undefined);
+  assert.ok((upgraded.manifest.lastSuccessfulSyncAt ?? 0) >= (first.manifest.lastSuccessfulSyncAt ?? Infinity), "lastSuccessfulSyncAt advances");
+  assert.equal(fake.content(first.manifest.sessions.frozen!.documentPath), frozenText);
+  assert.equal((await unchangedSessionSync(params, indexPath))?.skipReason, "no_changes");
 });
 
 test("a fenced-out sync never mutates QMD and the reconcile replace receives the abort signal", async (t) => {
@@ -682,10 +1008,10 @@ test("failed windows keep their exact reason in diagnostics; transcripts are unl
   const params = { databasePath, state: h.store, index: h.fake.index,
     agentId: "main", agentName: "Theo", timezone: "UTC", chatTypes: ["channel"] as const };
   const unlimited = await syncSessionProjections(params);
-  assert.equal(unlimited.result.failed, 1);
+  assert.equal(unlimited.result.failed, 0, "an archived window is reported, never failed");
   assert.deepEqual(unlimited.result.diagnostics?.unavailable, { cold: 1 });
   const limited = await syncSessionProjections({ ...params, force: true, limits: { maxBytes: 1024 } });
-  assert.equal(limited.result.failed, 2);
+  assert.equal(limited.result.failed, 1, "only the oversized window fails");
   assert.deepEqual(limited.result.diagnostics?.unavailable, { cold: 1, oversized: 1 });
   assert.ok(limited.manifest.sessions.big, "an oversized window keeps its previous projection");
   db.exec("DELETE FROM session_transcript_cold_archives");
@@ -775,7 +1101,8 @@ test("keeps a pre-upgrade document path (stable qmd:// citations) reserved for i
     message: { type: "message", message: { role: "user", content: "Different session" } } });
   db.exec("UPDATE session_windows SET primary_conversation_id='conversation-a b' WHERE session_id='a-b'");
   const collided = await syncSessionProjections(params);
-  assert.equal(collided.result.failed, 1, "the cold owner fails but keeps its manifest entry");
+  assert.equal(collided.result.failed, 0, "the cold owner never fails and keeps its manifest entry");
+  assert.deepEqual(collided.result.diagnostics?.unavailable, { cold: 1 });
   assert.equal(collided.manifest.sessions["a b"]!.documentPath, legacy);
   const newcomer = collided.manifest.sessions["a-b"]!.documentPath;
   assert.match(newcomer, /--h~session-[0-9a-f]{16}\.md$/u, "the newcomer takes the hashed alternative");

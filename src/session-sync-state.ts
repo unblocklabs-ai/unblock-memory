@@ -51,6 +51,13 @@ export type SessionManifest = {
   generation?: number;
   ignoredSessions?: Record<string, string>;
   failedSessions?: Record<string, string>;
+  /** Host-archived windows by archive fingerprint: never failures, re-read once their archive changes or is restored. */
+  coldSessions?: Record<string, string>;
+  /**
+   * Document paths QMD may hold for cold or failed windows with no `sessions` entry (QMD accepted a projection but the
+   * manifest write was interrupted): reserved for their owner and retracted when it is deleted or restored empty.
+   */
+  preservedSessionPaths?: Record<string, string>;
   sessions: Record<string, IndexedSession>;
 };
 
@@ -79,6 +86,14 @@ function parseSessionManifest(value: unknown, label: string): SessionManifest {
       : {};
     if (Object.keys(valid).length) parsed.failedSessions = valid as Record<string, string>;
     else delete parsed.failedSessions;
+  }
+  if (value.preservedSessionPaths !== undefined) {
+    const valid = record(value.preservedSessionPaths)
+      ? Object.fromEntries(Object.entries(value.preservedSessionPaths).filter(([id, path]) =>
+        id.length > 0 && typeof path === "string"))
+      : {};
+    if (Object.keys(valid).length) parsed.preservedSessionPaths = valid as Record<string, string>;
+    else delete parsed.preservedSessionPaths;
   }
   if (parsed.generation !== undefined && !Number.isSafeInteger(parsed.generation)) delete parsed.generation;
   return parsed;
@@ -212,12 +227,12 @@ export function readSessionManifestSnapshot(databasePath: string, agentId: strin
 
 /**
  * The legacy sidecars may retire once the SQLite manifest certifies a QMD collection generation and every window
- * that still fails (cold, unreadable) has no usable legacy disk projection left to lose.
+ * that still fails (unreadable) or is host-archived (cold) has no usable legacy disk projection left to lose.
  */
 export function legacySessionArtifactsRetirable(stateDir: string, manifest: SessionManifest): boolean {
   if (manifest.generation === undefined) return false;
-  return Object.keys(manifest.failedSessions ?? {}).every(sessionId => {
-    const documentPath = manifest.sessions[sessionId]?.documentPath;
+  return [...Object.keys(manifest.failedSessions ?? {}), ...Object.keys(manifest.coldSessions ?? {})].every(sessionId => {
+    const documentPath = manifest.sessions[sessionId]?.documentPath ?? manifest.preservedSessionPaths?.[sessionId];
     return !documentPath ||
       !lstatSync(join(stateDir, LEGACY_PROJECTION_DIR, ...documentPath.split("/")), { throwIfNoEntry: false })?.isFile();
   });

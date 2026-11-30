@@ -3,7 +3,7 @@ import { setImmediate } from "node:timers/promises";
 import { responseEpisodeLimits, responseLimitOverrides, responseLookbackStart } from "./response-config.js";
 import { abortable } from "./abortable.js";
 import { decisionModelScope, resolveDecisionCredential, DEFAULT_DECISION_MODEL } from "./decision-client.js";
-import { RESPONSE_EXTRACTOR_VERSION, ResponseTranscriptReader } from "./response-episodes.js";
+import { RESPONSE_EXTRACTOR_VERSION, ResponseTranscriptSource } from "./response-episodes.js";
 import { responseRubricVersion, RESPONSE_STAGE_VERSIONS, judgeMemoryOpportunity, runStageAttempt, } from "./response-judge.js";
 import { ResponseAuditStore } from "./response-store.js";
 import { responseMemoryCandidates } from "./response-memory.js";
@@ -73,7 +73,7 @@ export async function auditResponses(options) {
         if (!key)
             return { status: "unavailable", reason: "Decision model API key not configured" };
     }
-    let reader, store, lease;
+    let store, lease;
     let people;
     const now = Date.now();
     const coverage = { sessions: 0, sessionLimitReached: false, sessionsOverBudget: 0, completedResponses: 0,
@@ -92,14 +92,15 @@ export async function auditResponses(options) {
         }
         // The first store open may have imported people into the shared database.
         people = new ResponsePeople(options.peoplePath);
-        reader = new ResponseTranscriptReader(options.databasePath, agentId);
+        // Discovery and every transcript read run off the gateway thread; abort terminates the in-flight read.
+        const reader = new ResponseTranscriptSource(options.databasePath, agentId, { signal, workers: options.workers });
         const since = responseLookbackStart(config.responseAudit.lookbackDays, now);
         const maxEpisodes = config.responseAudit.maxEpisodes || Infinity;
         const maxSessions = config.responseAudit.maxSessionsPerPass || Infinity;
         store?.reviews.refresh(cohort, since);
         const cursor = store?.cursor(cohort) ?? "";
         const tracked = new Set(store?.activeSessions(cohort, since) ?? []);
-        const { sessions: discovered, oversizedSessionIds } = await reader.sessions(config.responseAudit, now, cursor, signal);
+        const { sessions: discovered, oversizedSessionIds } = await reader.sessions(config.responseAudit, now, cursor);
         coverage.sessionsOverBudget = oversizedSessionIds.size;
         const sessions = [...new Set([...discovered.map(s => s.sessionId),
                 ...[...tracked].filter(id => id > cursor)])].sort();
@@ -111,7 +112,7 @@ export async function auditResponses(options) {
             coverage.sessions++;
             const checkpoint = store?.checkpoint(cohort, session);
             const work = store?.sessionWork(cohort, session, since, now);
-            const snapshot = reader.read(session, config.responseAudit, work?.due ? undefined : checkpoint?.revision);
+            const snapshot = await reader.read(session, config.responseAudit, work?.due ? undefined : checkpoint?.revision);
             if (snapshot === undefined) {
                 if (!oversizedSessionIds.has(session))
                     coverage.sessionsOverBudget++;
@@ -183,7 +184,6 @@ export async function auditResponses(options) {
         return { status: "unavailable", reason: "Response audit failed or was cancelled", cohort, coverage };
     }
     finally {
-        reader?.close();
         if (lease)
             store?.release(lease);
         store?.close();
@@ -224,7 +224,7 @@ async function attemptAdmittedEpisode(run, e) {
                 };
             })();
         signal.throwIfAborted();
-        const fresh = reader.read(session, config.responseAudit, run.revision);
+        const fresh = await reader.read(session, config.responseAudit, run.revision);
         if (!fresh || (!("unchanged" in fresh) && !fresh.episodes.some(candidate => candidate.id === e.id && candidate.inputHash === e.inputHash))) {
             // Counted on detection: a failing cleanup below still also counts as failed, without stopping the session.
             coverage.stale++;

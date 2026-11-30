@@ -40,6 +40,15 @@ type FleetCommonsScheduleHooks = {
 };
 export declare class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     #private;
+    /** This runtime's Response Audit transcript threads (handed to its scheduler); shutdown drains them with the rest. */
+    readonly responseTranscriptWorkers: {
+        admit(): void;
+        fence(reason: string): void;
+        unfence(): void;
+        track(exited: Promise<void>): void;
+        readonly size: number;
+        drain(): Promise<void>;
+    };
     /**
      * Periodic Fleet Commons sync (only when `fleetCommons.enabled`): every `syncIntervalMinutes`, each already-open agent
      * manager pulls the feed into its own cache and projected collection; unused agents are never cold-started. A run still

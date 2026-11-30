@@ -329,6 +329,8 @@ test("cold-archived sessions with zero hot rows stay owed while their archive ma
     ["before-window", 5, NOW - 90 * MINUTE]] as const) {
     insertSession(db, { sessionId, chatType: "channel" });
     db.prepare("INSERT INTO session_transcript_cold_archives VALUES (?, ?, ?)").run(sessionId, lastSeq, archivedAt);
+    // Last window activity just before each archival.
+    db.prepare("UPDATE session_windows SET ended_at = ? WHERE session_id = ?").run(archivedAt - MINUTE, sessionId);
   }
   insertSession(db, { sessionId: "hot-only", chatType: "channel" });
   const windows = readActiveSessionWindows({ databasePath, agentId: "main", from: NOW - 60 * MINUTE, to: NOW, cursor: { seen: 5 } }, [],
@@ -340,6 +342,74 @@ test("cold-archived sessions with zero hot rows stay owed while their archive ma
   const expectations = readExpectationExcerpts(input(databasePath, { cursor: { seen: 5 } }));
   assert.equal(expectations.resumeAtMs, NOW - 60 * MINUTE);
   assert.deepEqual(expectations.unread?.map(session => session.audienceKey), ["channel:slack:workspace:native-owed"]);
+});
+
+/** The host's `session_windows` activity columns, plus its batch archiver's marker table. */
+function coldArchiveDatabase(t: TestContext) {
+  const { databasePath, db } = agentDatabase(t);
+  db.exec(`ALTER TABLE session_windows ADD COLUMN updated_at INTEGER;
+    ALTER TABLE session_windows ADD COLUMN transcript_updated_at INTEGER;
+    CREATE TABLE session_transcript_cold_archives (session_id TEXT PRIMARY KEY, generation TEXT, last_seq INTEGER, archived_at INTEGER)`);
+  type Activity = { transcriptUpdatedAt?: number; updatedAt?: number; endedAt?: number; createdAt?: number };
+  const window = (sessionId: string, activity: Activity = {}) => {
+    db.prepare("INSERT INTO conversations VALUES (?, 'slack', 'workspace', 'channel', ?, NULL, ?, NULL, ?)")
+      .run(`conversation-${sessionId}`, `peer-${sessionId}`, `native-${sessionId}`, `label-${sessionId}`);
+    db.prepare(`INSERT INTO session_windows (session_id, session_key, chat_type, channel, account_id, primary_conversation_id,
+        created_at, ended_at, updated_at, transcript_updated_at) VALUES (?, ?, 'channel', 'slack', 'workspace', ?, ?, ?, ?, ?)`)
+      .run(sessionId, `agent:main:${sessionId}`, `conversation-${sessionId}`, activity.createdAt ?? null, activity.endedAt ?? null,
+        activity.updatedAt ?? null, activity.transcriptUpdatedAt ?? null);
+  };
+  const archive = (sessionId: string, activity: Activity, archivedAt = NOW - 10 * MINUTE) => {
+    window(sessionId, activity);
+    // Hot rows deleted: only the archive marker remains.
+    db.prepare("INSERT INTO session_transcript_cold_archives VALUES (?, 'g1', 5, ?)").run(sessionId, archivedAt);
+  };
+  return { databasePath, db, window, archive };
+}
+
+test("a months-old session batch-archived today owes nothing: it never holds resumeAtMs or blocks terminal verdicts", t => {
+  const { databasePath, db, window, archive } = coldArchiveDatabase(t);
+  const august = Date.parse("2026-08-14T12:00:00Z");
+  archive("august", { transcriptUpdatedAt: august, updatedAt: august + MINUTE, endedAt: august, createdAt: august - 60 * MINUTE });
+  // Every timestamp null but `created_at`: that is its activity, not today's archive time.
+  archive("created-only", { createdAt: august });
+  window("live", { createdAt: NOW - 30 * MINUTE });
+  addEvent(db, "live", 1, NOW - 5 * MINUTE, "Approved the Friday release.");
+  const from = NOW - 60 * MINUTE;
+  const owed = readActiveSessionWindows({ databasePath, agentId: "main", from, to: NOW }, [], rows => rows.map(row => row.sessionId));
+  assert.deepEqual(owed, ["live"], "archived_at (today) alone never puts an August session inside the window");
+  const captains = readCaptainsLogExcerpts(input(databasePath));
+  assert.equal(captains.resumeAtMs, undefined, "Captain's Log capture time advances past the archived sessions");
+  assert.deepEqual(captains.excerpts.map(excerpt => excerpt.messages.map(m => m.text)), [["Approved the Friday release."]]);
+  const expectations = readExpectationExcerpts(input(databasePath));
+  assert.equal(expectations.resumeAtMs, undefined, "Expectations capture time advances past the archived sessions");
+  assert.deepEqual(expectations.unread ?? [], []);
+  // The publication-boundary verifier agrees: no archived session blocks a terminal verdict.
+  const changed = verifySweepSnapshotUnchanged({ databasePath, from, to: NOW, generations: new Map(), consumed: { live: 1 },
+    skip: () => false });
+  assert.deepEqual([...changed ?? []], []);
+});
+
+test("a genuinely recent session archived today still holds resumeAtMs and blocks terminal verdicts", t => {
+  const { databasePath, archive } = coldArchiveDatabase(t);
+  const from = NOW - 60 * MINUTE;
+  archive("recent", { transcriptUpdatedAt: NOW - 20 * MINUTE, updatedAt: Date.parse("2026-08-14T12:00:00Z") });
+  // No window activity timestamp at all: the archive time decides, and it is inside the window.
+  archive("unknown", {});
+  // Recent, but its archive ends at a sequence already consumed.
+  archive("consumed", { transcriptUpdatedAt: NOW - 20 * MINUTE });
+  const cursor = { consumed: 5 };
+  const owed = readActiveSessionWindows({ databasePath, agentId: "main", from, to: NOW, cursor }, [],
+    rows => rows.map(({ sessionId, earliestAt }) => ({ sessionId, earliestAt })).sort((a, b) => a.sessionId.localeCompare(b.sessionId)));
+  assert.deepEqual(owed, [{ sessionId: "recent", earliestAt: from }, { sessionId: "unknown", earliestAt: from }]);
+  assert.equal(readCaptainsLogExcerpts(input(databasePath, { cursor })).resumeAtMs, from);
+  const expectations = readExpectationExcerpts(input(databasePath, { cursor }));
+  assert.equal(expectations.resumeAtMs, from);
+  assert.deepEqual(expectations.unread?.map(session => session.audienceKey).sort(),
+    ["channel:slack:workspace:native-recent", "channel:slack:workspace:native-unknown"]);
+  const changed = verifySweepSnapshotUnchanged({ databasePath, from, to: NOW, generations: new Map(), consumed: cursor,
+    skip: () => false });
+  assert.deepEqual([...changed ?? []].sort(), ["recent", "unknown"]);
 });
 
 test("a configured transcript DB that does not exist is reported as source-unavailable, not as an empty read", t => {

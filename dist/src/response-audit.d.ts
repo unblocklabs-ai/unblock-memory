@@ -1,5 +1,6 @@
 import type { UnblockMemoryConfig } from "./config.js";
 import type { ResolvedSource } from "./sources.js";
+import type { WorkerTracker } from "./worker-threads.js";
 export declare function responseCohort(config: UnblockMemoryConfig["responseAudit"], model?: string, endpoint?: string): string;
 export type ResponseAuditOptions = {
     agentId: string;
@@ -11,6 +12,8 @@ export type ResponseAuditOptions = {
     signal?: AbortSignal;
     dryRun?: boolean;
     peoplePath?: string;
+    /** The owning runtime's transcript worker tracker (default: one module-wide tracker for CLI and tests). */
+    workers?: WorkerTracker;
 };
 /** All inference is outside memory's mutation queue and outside transcript DB transactions. */
 export declare function auditResponses(options: ResponseAuditOptions): Promise<{

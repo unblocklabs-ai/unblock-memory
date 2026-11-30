@@ -2,8 +2,9 @@ import { DEFAULTS } from "./defaults.js";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { posix } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Worker } from "node:worker_threads";
+import type { Worker } from "node:worker_threads";
 import { AgentTranscriptReader, agentTranscriptSchemaVersion, assertAgentTranscriptIdentity, hostSessionCatalog,
   inspectTranscriptColumns, type TranscriptReadLimits } from "./agent-transcript.js";
 import type { ChatType } from "./config.js";
@@ -14,6 +15,7 @@ import {
   type SessionProjectionInput,
 } from "./session-projector.js";
 import type { IndexedSession, SessionManifest } from "./session-sync-state.js";
+import { createWorkerTracker, spawnQuietWorker, type WorkerTracker } from "./worker-threads.js";
 
 /** v10: Loggie retry copies are deduplicated before retention, so v9 documents must reproject on upgrade. */
 export const PROJECTOR_VERSION = 10;
@@ -54,10 +56,13 @@ export type SessionSyncResult = {
   diagnostics?: SessionSyncDiagnostics;
 };
 
-/** Why a changed window could not be read this run (`error` = the read threw). */
+/**
+ * Why a window could not be read this run (`error` = the read threw). `cold` counts every host-archived window in the
+ * snapshot: archival is normal lifecycle, so those windows keep their documents (or stay skipped) without failing.
+ */
 type TranscriptUnavailableReason = "cold" | "oversized" | "unreadable" | "stale" | "error";
 type SessionSyncDiagnostics = NonNullable<SessionProjectionInput["diagnostics"]> & {
-  /** Failed windows by exact reason; omitted when every changed window was readable. */
+  /** Unreadable windows by exact reason (all but `cold` failed); omitted when every window was readable. */
   unavailable?: Partial<Record<TranscriptUnavailableReason, number>>;
 };
 
@@ -72,7 +77,8 @@ type WindowRow = {
   sourceGeneration: string | null;
   maxSeq: number | null;
   activeEventCount: number;
-  cold: number;
+  /** `0` while hot, else the archive identity (see {@link AgentTranscriptReader.coldMarkerSql}). */
+  cold: number | string;
 };
 
 function windowMetadata(window: WindowRow): SessionMetadata {
@@ -111,27 +117,50 @@ type SnapshotWindow = {
 };
 
 /**
- * Every path the previous manifest issued stays reserved for its owner, even when that owner is cold, failed or absent
- * from this snapshot, so an issued `qmd://` citation never starts resolving to another session. A window keeps its
- * recorded path (e.g. from an older path scheme) unless the manifest assigned it to several owners; otherwise it takes
- * its current {@link sessionDocumentPath}, or that path's hashed alternative when another owner reserved it. Current
- * and hashed paths are unique per session id by construction (literal components never contain `~`).
+ * Every path the previous manifest issued (or preserved for an unrecorded cold or failed window) stays reserved for
+ * its owner, even when that owner is cold, failed or absent from this snapshot, so an issued `qmd://` citation never
+ * starts resolving to another session. A window keeps its recorded or preserved path (e.g. from an older path scheme)
+ * unless the manifest assigned it to several owners; otherwise it takes its current {@link sessionDocumentPath}, or
+ * that path's hashed alternative when another owner reserved it. Current and hashed paths are unique per session id
+ * by construction (literal components never contain `~`).
  */
 function resolveDocumentPaths(windows: readonly WindowRow[], previous: SnapshotManifest): Map<string, string> {
   const reserved = new Map<string, Set<string>>();
-  for (const [sessionId, session] of Object.entries(previous.sessions)) {
-    let owners = reserved.get(session.documentPath);
-    if (!owners) reserved.set(session.documentPath, owners = new Set());
+  for (const [sessionId, path] of ownedDocumentPaths(previous)) {
+    let owners = reserved.get(path);
+    if (!owners) reserved.set(path, owners = new Set());
     owners.add(sessionId);
   }
   const takenByOther = (path: string, sessionId: string) => [...reserved.get(path) ?? []].some(owner => owner !== sessionId);
   return new Map(windows.map(window => {
-    const legacy = previous.sessions[window.sessionId]?.documentPath;
+    const legacy = recordedDocumentPath(previous, window.sessionId);
     if (legacy !== undefined && !takenByOther(legacy, window.sessionId)) return [window.sessionId, legacy];
     const metadata = windowMetadata(window);
     const fresh = sessionDocumentPath(metadata);
     return [window.sessionId, takenByOther(fresh, window.sessionId) ? sessionDocumentPath(metadata, true) : fresh];
   }));
+}
+
+/** The path a manifest records for a session: its entry's, else the one preserved while it was unrecorded. */
+function recordedDocumentPath(manifest: SnapshotManifest, sessionId: string): string | undefined {
+  return manifest.sessions[sessionId]?.documentPath ?? manifest.preservedSessionPaths?.[sessionId];
+}
+
+/**
+ * A pre-0.23.6 manifest may list a cold or failed window without recording any path for it, although QMD holds its
+ * document (QMD accepted the projection, then the manifest write was interrupted): only a reconcile can account for it.
+ */
+function hasUnownedUnavailableSessions(manifest: SnapshotManifest): boolean {
+  return [...Object.keys(manifest.failedSessions ?? {}), ...Object.keys(manifest.coldSessions ?? {})]
+    .some(id => recordedDocumentPath(manifest, id) === undefined);
+}
+
+/** Every `[sessionId, path]` a manifest owns: entry paths, then preserved paths of sessions without an entry. */
+function ownedDocumentPaths(manifest: SnapshotManifest): [string, string][] {
+  return [
+    ...Object.entries(manifest.sessions).map(([id, session]): [string, string] => [id, session.documentPath]),
+    ...Object.entries(manifest.preservedSessionPaths ?? {}).filter(([id]) => !manifest.sessions[id]),
+  ];
 }
 
 type ProjectionOptions = {
@@ -212,7 +241,8 @@ function assertSchema(db: DatabaseSync, expectedAgentId: string, columns: Return
 }
 
 /** The slice of a manifest a snapshot compares against: cloned to the worker without the bulky message spans. */
-type SnapshotManifest = Pick<SessionManifest, "projectionKey" | "ignoredSessions" | "failedSessions"> & {
+type SnapshotManifest =
+  Pick<SessionManifest, "projectionKey" | "ignoredSessions" | "failedSessions" | "coldSessions" | "preservedSessionPaths"> & {
   sessions: Record<string, Pick<IndexedSession, "documentPath" | "projectionKey" | "sourceFingerprint" | "projectorVersion">>;
 };
 
@@ -221,6 +251,8 @@ function snapshotManifest(manifest: SessionManifest): SnapshotManifest {
     ...(manifest.projectionKey !== undefined ? { projectionKey: manifest.projectionKey } : {}),
     ...(manifest.ignoredSessions ? { ignoredSessions: manifest.ignoredSessions } : {}),
     ...(manifest.failedSessions ? { failedSessions: manifest.failedSessions } : {}),
+    ...(manifest.coldSessions ? { coldSessions: manifest.coldSessions } : {}),
+    ...(manifest.preservedSessionPaths ? { preservedSessionPaths: manifest.preservedSessionPaths } : {}),
     sessions: Object.fromEntries(Object.entries(manifest.sessions).map(([id, session]) => [id, {
       documentPath: session.documentPath, projectorVersion: session.projectorVersion,
       ...(session.projectionKey !== undefined ? { projectionKey: session.projectionKey } : {}),
@@ -268,7 +300,7 @@ export function readSnapshot(params: SnapshotRequest, consume: (window: Snapshot
         rewrite.generation AS sourceGeneration,
         MAX(active.event_seq) AS maxSeq,
         COUNT(active.event_seq) AS activeEventCount,
-        ${transcripts.coldSql("w.session_id")} AS cold
+        ${transcripts.coldMarkerSql("w.session_id")} AS cold
       ${hostSessionCatalog.from}
       LEFT JOIN transcript_rewrite_watermarks AS rewrite
         ON rewrite.session_id = w.session_id
@@ -286,18 +318,21 @@ export function readSnapshot(params: SnapshotRequest, consume: (window: Snapshot
       const sourceFingerprint = JSON.stringify(window);
       const entryProjectionKey = previous?.projectionKey ?? params.previousManifest.projectionKey;
       const previouslyFailed = params.previousManifest.failedSessions?.[window.sessionId] !== undefined;
-      const unchanged = !window.cold && !params.force && !previouslyFailed &&
-        (previous
+      const coldFingerprint = params.previousManifest.coldSessions?.[window.sessionId];
+      // An archived window cannot be re-projected, so only its archive identity matters; a restored one is re-read once.
+      const unchanged = !params.force && !previouslyFailed && (window.cold ? coldFingerprint === sourceFingerprint
+        : coldFingerprint === undefined && (previous
           ? entryProjectionKey === params.currentProjectionKey &&
             previous.sourceFingerprint === sourceFingerprint &&
             previous.projectorVersion === PROJECTOR_VERSION &&
             previous.documentPath === documentPath
           : params.previousManifest.projectionKey === params.currentProjectionKey &&
-            params.previousManifest.ignoredSessions?.[window.sessionId] === sourceFingerprint);
+            params.previousManifest.ignoredSessions?.[window.sessionId] === sourceFingerprint));
       const entry = (transcript: SnapshotWindow["transcript"]): SnapshotWindow =>
         ({ row: window, sourceFingerprint, documentPath, transcript });
       if (unchanged) return entry({ state: "unchanged" });
       if (!options) return entry({ state: "needs-read" });
+      if (window.cold) return entry({ state: "unavailable", reason: "cold" });
       // Without a source generation the window fails regardless; count its rows without projecting them.
       const projectable = !!window.sourceGeneration && window.maxSeq !== null;
       const diagnostics = emptyDiagnostics();
@@ -342,24 +377,8 @@ const workerFile = (() => {
 })();
 
 /** One runtime's session-sync worker threads, each tracked from spawn until its thread has actually exited. */
-export type SessionSyncWorkerTracker = ReturnType<typeof createSessionSyncWorkerTracker>;
-
-export function createSessionSyncWorkerTracker() {
-  const live = new Set<Promise<void>>();
-  return {
-    track(exited: Promise<void>): void {
-      live.add(exited);
-      void exited.then(() => live.delete(exited));
-    },
-    /** Workers spawned and not yet exited (diagnostics and tests). */
-    get size(): number { return live.size; },
-    /**
-     * Resolves once every worker tracked so far, including ones still terminating after an abort, has exited. Runtime
-     * shutdown awaits its own tracker so "stopped" means none of its session-sync threads still holds a database open.
-     */
-    async drain(): Promise<void> { while (live.size) await Promise.allSettled([...live]); },
-  };
-}
+export type SessionSyncWorkerTracker = WorkerTracker;
+export const createSessionSyncWorkerTracker = createWorkerTracker;
 
 /** Tracker for direct callers outside a runtime (each runtime owns its own). */
 export const defaultSessionSyncWorkers = createSessionSyncWorkerTracker();
@@ -395,20 +414,6 @@ export type SnapshotWorkerData = { request: SnapshotRequest; control: SharedArra
 type WorkerMessage = { type: "window"; window: SnapshotWindow } | { type: "done"; count: number } |
   { type: "error"; message: string };
 
-const QUIET_SQLITE = "--disable-warning=ExperimentalWarning";
-
-/** Node 22 warns "SQLite is an experimental feature" in every new thread: silence it when the gateway's flags allow. */
-function spawnWorker(workerData: SnapshotWorkerData): Worker {
-  if (process.execArgv.includes(QUIET_SQLITE)) return new Worker(workerFile, { workerData });
-  try {
-    return new Worker(workerFile, { workerData, execArgv: [...process.execArgv, QUIET_SQLITE] });
-  } catch (error) {
-    // Per-process flags (e.g. `--max-old-space-size`) are invalid in an explicit worker execArgv; inherit them instead.
-    if ((error as NodeJS.ErrnoException).code !== "ERR_WORKER_INVALID_EXEC_ARGV") throw error;
-    return new Worker(workerFile, { workerData });
-  }
-}
-
 /**
  * Runs one {@link readSnapshot} pass (catalog query, `zstd` decompression, Markdown projection) on a single
  * `worker_threads` worker with its own read-only connection, so the gateway event loop never stalls on it. Windows
@@ -427,9 +432,10 @@ async function streamSnapshot(prepare: () => SnapshotRequest | undefined, consum
   let request: SnapshotRequest | undefined, worker: Worker;
   try {
     signal?.throwIfAborted();
+    workers.admit(); // Checked once the slot is held: a fence raised while this pass queued still stops it.
     request = prepare();
     if (!request) { releaseWorkerSlot(); return false; }
-    worker = spawnWorker({ request, control: shared });
+    worker = spawnQuietWorker(workerFile, { workerData: { request, control: shared } satisfies SnapshotWorkerData });
   } catch (error) {
     releaseWorkerSlot();
     throw error;
@@ -489,7 +495,7 @@ export async function unchangedSessionSync(
     if (!manifest.lastSuccessfulSyncAt || manifest.generation === undefined ||
       manifest.projectionKey !== currentProjectionKey || !manifest.indexSignature ||
       manifest.indexSignature !== sessionIndexSignature(indexPath) ||
-      Object.keys(manifest.failedSessions ?? {}).length > 0) return undefined;
+      Object.keys(manifest.failedSessions ?? {}).length > 0 || hasUnownedUnavailableSessions(manifest)) return undefined;
     return {
       databasePath: params.databasePath,
       agentId: params.agentId,
@@ -506,6 +512,8 @@ export async function unchangedSessionSync(
   // Re-prove the index is still the certified one: another writer may have changed it while the worker ran.
   if (changed || Object.keys(manifest.sessions).some(id => !ids.has(id)) ||
     Object.keys(manifest.ignoredSessions ?? {}).some(id => !ids.has(id)) ||
+    Object.keys(manifest.coldSessions ?? {}).some(id => !ids.has(id)) ||
+    Object.keys(manifest.preservedSessionPaths ?? {}).some(id => !ids.has(id)) ||
     manifest.indexSignature !== sessionIndexSignature(indexPath)) return;
   return { scanned: ids.size, unchanged: ids.size, updated: 0, removed: 0,
     skipped: 0, failed: 0, embedded: 0, lastSuccessfulSyncAt: manifest.lastSuccessfulSyncAt,
@@ -529,6 +537,8 @@ export function sessionMetadataByPath(manifest: SessionManifest): Map<string, Se
 
 type WindowSyncOutcome =
   | { kind: "failed"; session?: IndexedSession }
+  /** Host-archived: a projected window keeps its document and entry; one never projected stays skipped. */
+  | { kind: "cold"; session?: IndexedSession }
   | { kind: "unchanged"; session?: IndexedSession; ignoredFingerprint?: string; document?: SessionDocument }
   | { kind: "skipped"; ignoredFingerprint: string; retract?: string }
   | { kind: "updated"; session: IndexedSession; document: SessionDocument; retract?: string };
@@ -547,13 +557,19 @@ function retainPreviousSession(
 function syncWindow(params: {
   window: SnapshotWindow;
   previous?: IndexedSession;
+  /** Path whose document QMD may hold for a window with no entry (see `SessionManifest.preservedSessionPaths`). */
+  preservedPath?: string;
   force: boolean;
+  /** Archived or failed last run: QMD may have lost its document meanwhile, so re-upsert even an identical hash. */
+  restored: boolean;
   currentProjectionKey: string;
   previousManifestProjectionKey?: string;
   diagnostics: SessionSyncDiagnostics;
 }): WindowSyncOutcome {
   const { row: window, sourceFingerprint, transcript } = params.window;
   const { previous } = params;
+  // The document this window may already own in QMD: its entry's, else the one preserved while it was unrecorded.
+  const priorPath = previous?.documentPath ?? params.preservedPath;
   const metadata = windowMetadata(window);
   const documentPath = assertDocumentPath(params.window.documentPath);
   const fail = (): WindowSyncOutcome => ({
@@ -561,6 +577,11 @@ function syncWindow(params: {
     session: retainPreviousSession(previous, params.previousManifestProjectionKey),
   });
 
+  if (window.cold) {
+    const unavailable = params.diagnostics.unavailable ??= {};
+    unavailable.cold = (unavailable.cold ?? 0) + 1;
+    return { kind: "cold", session: retainPreviousSession(previous, params.previousManifestProjectionKey) };
+  }
   if (transcript.state === "unavailable") {
     const unavailable = params.diagnostics.unavailable ??= {};
     unavailable[transcript.reason] = (unavailable[transcript.reason] ?? 0) + 1;
@@ -580,12 +601,12 @@ function syncWindow(params: {
   params.diagnostics.attachmentsCleaned += transcript.diagnostics.attachmentsCleaned;
   params.diagnostics.attachmentBudgetSkipped += transcript.diagnostics.attachmentBudgetSkipped;
   if (!projection) {
-    return { kind: "skipped", ignoredFingerprint: sourceFingerprint, retract: previous?.documentPath };
+    return { kind: "skipped", ignoredFingerprint: sourceFingerprint, retract: priorPath };
   }
 
   const { content, messages } = projection;
   const hash = projectionHash(content);
-  const contentChanged = params.force || previous?.projectorVersion !== PROJECTOR_VERSION ||
+  const contentChanged = params.force || params.restored || previous?.projectorVersion !== PROJECTOR_VERSION ||
     previous.projectionHash !== hash || previous.documentPath !== documentPath;
   // The file-era transport stamped mtime with the session start; QMD keeps the same chronology.
   const startedAt = new Date(metadata.startedAt).toISOString();
@@ -603,7 +624,7 @@ function syncWindow(params: {
     sourceFingerprint,
     messages,
   };
-  const retract = previous?.documentPath && previous.documentPath !== documentPath ? previous.documentPath : undefined;
+  const retract = priorPath && priorPath !== documentPath ? priorPath : undefined;
   return contentChanged ? { kind: "updated", session, document, retract } : { kind: "unchanged", session, document };
 }
 
@@ -621,8 +642,14 @@ async function certifyIndex(index: SessionIndex): Promise<string | undefined> {
  * - Incremental (manifest generation equals QMD's): upsert changed documents, retract removed ones.
  * - Reconcile (force, legacy import, or anyone else changed the collection): re-read every window and, when all
  *   succeed, atomically replace the collection's complete document set (`syncProjectedCollection`). When some windows
- *   fail (cold, unreadable), keep their existing documents, upsert the rest and retract only true strays, then certify
- *   the generation anyway: the failed windows stay in `failedSessions` and are retried incrementally.
+ *   fail (unreadable, stale) or are host-archived, keep their existing documents, upsert the rest and retract only true
+ *   strays, then certify the generation anyway: failed windows stay in `failedSessions` and are retried incrementally.
+ * - Host-archived (cold) windows are normal lifecycle, never failures: a projected one keeps its document, entry and
+ *   reserved path (`unchanged`), one never projected is `skipped`; both keep whatever QMD holds at their path and record
+ *   their archive identity in `coldSessions` so quiet checks stay quiet until the archive changes or the host restores
+ *   the window, which re-reads and re-upserts it (as it does a previously failed one).
+ * - A cold or failed window with no entry records the path it preserves in `preservedSessionPaths`, so that path stays
+ *   reserved and is retracted once the window is deleted, restored empty, or re-projected elsewhere.
  * The manifest is persisted only after QMD accepted the writes; a crash in between reconciles next time.
  * `beforeWrite` runs before every QMD mutation (a fence probe may abort `signal` there), then `signal` is checked.
  */
@@ -648,13 +675,24 @@ export async function syncSessionProjections(params: ProjectionOptions & {
   const sessions: Record<string, IndexedSession> = {};
   const ignoredSessions: Record<string, string> = {};
   const failedSessions: Record<string, string> = {};
+  const coldSessions: Record<string, string> = {};
+  const preservedSessionPaths: Record<string, string> = {};
   const counts = { unchanged: 0, updated: 0, removed: 0, skipped: 0, failed: 0 };
   const diagnostics: SessionSyncDiagnostics = { internalMessagesCleaned: 0, attachmentsCleaned: 0, attachmentBudgetSkipped: 0 };
   const documents: SessionDocument[] = [];
   const upserts: SessionDocument[] = [];
   const retractions = new Set<string>();
-  // A failed window keeps whatever QMD already holds for it, at its previous or current path.
-  const failedPaths = new Set<string>();
+  // A failed or archived window keeps whatever QMD already holds for it, at its previous or current path.
+  const preservedPaths = new Set<string>();
+  // Cold or failed windows the previous manifest records no path for, with the filenames their document may carry.
+  const unrecorded: { sessionId: string; documentPath: string; filenames: Set<string> }[] = [];
+  const unrecordedWindow = (entry: SnapshotWindow) => {
+    preservedSessionPaths[entry.row.sessionId] = entry.documentPath;
+    if (previousManifest.preservedSessionPaths?.[entry.row.sessionId] !== undefined) return;
+    const metadata = windowMetadata(entry.row);
+    unrecorded.push({ sessionId: entry.row.sessionId, documentPath: entry.documentPath,
+      filenames: new Set([false, true].map(hashed => posix.basename(sessionDocumentPath(metadata, hashed)))) });
+  };
 
   const liveIds = new Set<string>();
   // Each window arrives already projected (off-thread), so decoded transcripts never accumulate across sessions.
@@ -665,7 +703,10 @@ export async function syncSessionProjections(params: ProjectionOptions & {
     const outcome = syncWindow({
       window: entry,
       previous: previousManifest.sessions[window.sessionId],
+      preservedPath: previousManifest.preservedSessionPaths?.[window.sessionId],
       force: params.force === true,
+      restored: previousManifest.coldSessions?.[window.sessionId] !== undefined ||
+        previousManifest.failedSessions?.[window.sessionId] !== undefined,
       currentProjectionKey,
       previousManifestProjectionKey: previousManifest.projectionKey,
       diagnostics,
@@ -673,8 +714,21 @@ export async function syncSessionProjections(params: ProjectionOptions & {
     if (outcome.kind === "failed") {
       counts.failed += 1;
       failedSessions[window.sessionId] = entry.sourceFingerprint;
-      failedPaths.add(entry.documentPath);
+      preservedPaths.add(entry.documentPath);
       if (outcome.session) sessions[window.sessionId] = outcome.session;
+      // Even with no manifest entry (a crash between QMD's write and the manifest's), QMD may hold its document:
+      // record that ownership so a later deletion or empty restore retracts it.
+      else unrecordedWindow(entry);
+    } else if (outcome.kind === "cold") {
+      coldSessions[window.sessionId] = entry.sourceFingerprint;
+      preservedPaths.add(outcome.session?.documentPath ?? entry.documentPath);
+      if (outcome.session) {
+        counts.unchanged += 1;
+        sessions[window.sessionId] = outcome.session;
+      } else {
+        counts.skipped += 1;
+        unrecordedWindow(entry);
+      }
     } else if (outcome.kind === "unchanged") {
       counts.unchanged += 1;
       if (outcome.session) sessions[window.sessionId] = outcome.session;
@@ -700,8 +754,9 @@ export async function syncSessionProjections(params: ProjectionOptions & {
   };
   await streamSnapshot(() => {
     previousManifest = params.state.read();
-    for (const session of Object.values(previousManifest.sessions)) assertDocumentPath(session.documentPath);
-    reconcile = params.force === true || previousManifest.generation !== generationBefore;
+    for (const [, path] of ownedDocumentPaths(previousManifest)) assertDocumentPath(path);
+    reconcile = params.force === true || previousManifest.generation !== generationBefore ||
+      hasUnownedUnavailableSessions(previousManifest);
     return {
       databasePath: params.databasePath,
       agentId: params.agentId,
@@ -724,21 +779,42 @@ export async function syncSessionProjections(params: ProjectionOptions & {
   // re-run reconciles every document against the live collection.
   if (!reconcile && expectedGeneration !== generationBefore) return syncSessionProjections(params);
 
-  for (const [sessionId, session] of Object.entries(previousManifest.sessions)) {
+  // Manifest-less crash recovery: QMD may hold an unrecorded window's document at the path it was issued under, which
+  // can differ from today's (e.g. its conversation has since gained a native channel id). The filename depends only on
+  // the session id and start, so preserve the exact path, else the unique unowned active path with its filename.
+  // Unrecorded windows are always preserved, so a reconcile with any is partial and lists QMD's active paths once.
+  const activePaths = reconcile && preservedPaths.size > 0 ? await index.activePaths() : [];
+  if (unrecorded.length > 0 && activePaths.length > 0) {
+    const active = new Set(activePaths);
+    const owned = new Set([...ownedDocumentPaths(previousManifest).map(([, path]) => path),
+      ...Object.values(sessions).map(session => session.documentPath), ...preservedPaths]);
+    for (const { sessionId, documentPath, filenames } of unrecorded) {
+      if (active.has(documentPath)) continue;
+      const issued = activePaths.filter(path => !owned.has(path) && filenames.has(posix.basename(path)));
+      if (issued.length !== 1) continue;
+      preservedPaths.delete(documentPath);
+      preservedPaths.add(issued[0]!);
+      owned.add(issued[0]!);
+      preservedSessionPaths[sessionId] = issued[0]!;
+    }
+  }
+
+  // Deleted windows: retract every path the previous manifest owned for them, recorded or preserved.
+  for (const [sessionId, path] of ownedDocumentPaths(previousManifest)) {
     if (sessions[sessionId] || liveIds.has(sessionId)) continue;
-    retractions.add(session.documentPath);
+    retractions.add(path);
     counts.removed += 1;
   }
-  const kept = new Set([...Object.values(sessions).map(session => session.documentPath), ...failedPaths]);
+  const kept = new Set([...Object.values(sessions).map(session => session.documentPath), ...preservedPaths]);
   for (const path of kept) retractions.delete(path);
 
   signal?.throwIfAborted();
   // Every snapshot window was read, so the desired set is complete: let QMD sweep anything else.
-  const replaceAll = reconcile && counts.failed === 0;
+  const replaceAll = reconcile && preservedPaths.size === 0;
   if (reconcile && !replaceAll) {
-    // Partial reconcile: sweep true strays explicitly, never a document a failed window may still need.
+    // Partial reconcile: sweep true strays explicitly, never a document a failed or archived window may still need.
     for (const document of documents) kept.add(document.path);
-    for (const path of await index.activePaths()) if (!kept.has(path)) retractions.add(path);
+    for (const path of activePaths) if (!kept.has(path)) retractions.add(path);
   }
   const writes = replaceAll || upserts.length > 0 || retractions.size > 0;
   if (writes) params.onIndexing?.();
@@ -787,6 +863,8 @@ export async function syncSessionProjections(params: ProjectionOptions & {
     generation,
     ignoredSessions,
     ...(Object.keys(failedSessions).length ? { failedSessions } : {}),
+    ...(Object.keys(coldSessions).length ? { coldSessions } : {}),
+    ...(Object.keys(preservedSessionPaths).length ? { preservedSessionPaths } : {}),
     sessions,
   };
   params.state.write(manifest);

@@ -14,6 +14,7 @@ import type { ResponseReviewStatus } from "./response-reviews.js";
 import { dateOption } from "./date-option.js";
 import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
 import { afterStartupJitter } from "./startup-jitter.js";
+import type { WorkerTracker } from "./worker-threads.js";
 
 /** Default `memory-responses tasks` page (`--limit 0` = every task). */
 const DEFAULT_TASK_PAGE = 1000;
@@ -23,7 +24,8 @@ const nonNegativeOption = (value: string, flag: string) => {
   return n;
 };
 
-export function registerResponseAudit(api: OpenClawPluginApi, config: UnblockMemoryConfig) {
+/** `workers`: the owning runtime's transcript worker tracker, once it exists (scheduled audits only). */
+export function registerResponseAudit(api: OpenClawPluginApi, config: UnblockMemoryConfig, workers?: () => WorkerTracker | undefined) {
   const options = (cfg: OpenClawConfig, id: string) => {
     const normalized = normalizeAgentIdStrict(id);
     if (!normalized.ok || !listAgentIds(cfg).includes(normalized.value)) throw new Error("Unknown response-audit agent");
@@ -114,7 +116,7 @@ export function registerResponseAudit(api: OpenClawPluginApi, config: UnblockMem
           try { due = store.claimScheduled(Date.now(), config.responseAudit.intervalMinutes * 60_000); }
           finally { store.close(); }
           if (!due) continue;
-          const result = await auditResponses({ ...params, signal: lifetime.signal });
+          const result = await auditResponses({ ...params, signal: lifetime.signal, workers: workers?.() });
           if (result.status === "unavailable") api.logger.warn("unblock-memory response audit unavailable; inspect operator report");
         } catch { api.logger.warn("unblock-memory response audit unavailable"); }
       }

@@ -45,6 +45,7 @@ import { brightnessRecipeHash } from "./memory-brightness.js";
 import { RecallLedgerWriter, type RecallHitRecord, type RecallQueryOutcome } from "./recall-ledger.js";
 import type { MemoryReadResult } from "./contracts.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
+import type { WorkerTracker } from "./worker-threads.js";
 
 function managerUnavailable(error?: string) {
   return jsonResult({ status: "unavailable", error: error ?? "memory unavailable" });
@@ -790,7 +791,9 @@ function stewardRunnerFactory(config: UnblockMemoryConfig): () => StewardRunner 
 export function registerUnblockMemory(api: OpenClawPluginApi): void {
   const config = resolveConfig(api.pluginConfig);
   registerPeopleLearningCli(api, config);
-  registerResponseAudit(api, config);
+  // Scheduled audits hand their transcript threads to the runtime, so its shutdown drains them.
+  let responseTranscriptWorkers: WorkerTracker | undefined;
+  registerResponseAudit(api, config, () => responseTranscriptWorkers);
   registerInsideOut(api, config);
   const stewardRunner = stewardRunnerFactory(config);
   // Set once the QMD runtime exists (never in `cli-metadata` mode); the Crystals/Overnight passes read it lazily.
@@ -816,6 +819,7 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
     recallLedgerEnabled: config.recallLedger.enabled,
     candidatesPerLane: config.retrieval.candidatesPerLane,
   });
+  responseTranscriptWorkers = runtime.responseTranscriptWorkers;
   registerExtraction(api, { ...config, extraction }, runtime);
   const capability = {
     deterministicRecallToolName: "memory_search",

@@ -9,8 +9,9 @@ Its primary purpose is tracking delivery quality over time: visible fulfillment,
 deliverable fit, clear underdelivery and its observable reason. Memory gaps are only
 an optional diagnostic lead, not a proxy for performance.
 
-This reads the host transcript database directly: it does not require a `sessions`
-corpus, People Primer, whisperers or clustering. Configure [shared decision model
+This reads the host transcript database directly (read-only, on short-lived worker
+threads that stream each transcript, so discovery never blocks the Gateway): it does
+not require a `sessions` corpus, People Primer, whisperers or clustering. Configure [shared decision model
 credentials](configuration.md#shared-decision-model-credentials) separately. Begin with
 the dry-run command below before requesting inference.
 Only approved Slack sender IDs (or `senderIds: ["*"]` for all verified Slack humans) with trusted `senderKind: human` or owner metadata

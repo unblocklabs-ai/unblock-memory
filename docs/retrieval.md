@@ -205,7 +205,11 @@ agent identity and the storage capabilities it needs, rather than rejecting ever
 new schema number. It reads both text and bounded Zstd payloads (schema 23+),
 counts decoded UTF-8 bytes for budgets, and preserves previous projections when
 history is cold, oversized, or unreadable. Cold history is deferred until restored
-by OpenClaw; the plugin never restores or migrates the source database. The public
+by OpenClaw; the plugin never restores or migrates the source database. Host cold
+archival is normal lifecycle, not a sync failure: an archived window keeps its
+existing document and `qmd://` path (or stays skipped if it was never projected),
+is reported under `diagnostics.unavailable.cold`, and never counts as `failed`, so
+quiet checks keep returning `no_changes` until OpenClaw re-archives or restores it. The public
 full-transcript SDK reader currently permits restoration, while its read-only
 catalog redacts and truncates text, so neither supplies this full-fidelity read-only
 contract. Extraction retains its supported host cursor API. Projections are private derived Markdown documents

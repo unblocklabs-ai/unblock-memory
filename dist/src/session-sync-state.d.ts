@@ -23,6 +23,13 @@ export type SessionManifest = {
     generation?: number;
     ignoredSessions?: Record<string, string>;
     failedSessions?: Record<string, string>;
+    /** Host-archived windows by archive fingerprint: never failures, re-read once their archive changes or is restored. */
+    coldSessions?: Record<string, string>;
+    /**
+     * Document paths QMD may hold for cold or failed windows with no `sessions` entry (QMD accepted a projection but the
+     * manifest write was interrupted): reserved for their owner and retracted when it is deleted or restored empty.
+     */
+    preservedSessionPaths?: Record<string, string>;
     sessions: Record<string, IndexedSession>;
 };
 export type SessionSyncReceipt = {
@@ -60,7 +67,7 @@ export declare class SessionSyncState {
 export declare function readSessionManifestSnapshot(databasePath: string, agentId: string, legacyDir?: string): SessionManifest;
 /**
  * The legacy sidecars may retire once the SQLite manifest certifies a QMD collection generation and every window
- * that still fails (cold, unreadable) has no usable legacy disk projection left to lose.
+ * that still fails (unreadable) or is host-archived (cold) has no usable legacy disk projection left to lose.
  */
 export declare function legacySessionArtifactsRetirable(stateDir: string, manifest: SessionManifest): boolean;
 /**
