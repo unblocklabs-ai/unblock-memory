@@ -1,7 +1,7 @@
 import { type TranscriptReadLimits } from "./agent-transcript.js";
 import type { ChatType } from "./config.js";
-import { type SessionMetadata, type SessionProjectionInput } from "./session-projector.js";
-import type { SessionManifest } from "./session-sync-state.js";
+import { createSessionProjector, type SessionMetadata, type SessionProjectionInput } from "./session-projector.js";
+import type { IndexedSession, SessionManifest } from "./session-sync-state.js";
 /** v10: Loggie retry copies are deduplicated before retention, so v9 documents must reproject on upgrade. */
 export declare const PROJECTOR_VERSION = 10;
 export type SessionSyncResult = {
@@ -24,6 +24,49 @@ type SessionSyncDiagnostics = NonNullable<SessionProjectionInput["diagnostics"]>
     /** Failed windows by exact reason; omitted when every changed window was readable. */
     unavailable?: Partial<Record<TranscriptUnavailableReason, number>>;
 };
+type WindowRow = {
+    sessionId: string;
+    chatType: ChatType;
+    provider: string | null;
+    accountId: string | null;
+    conversationId: string | null;
+    label: string | null;
+    startedAt: number;
+    sourceGeneration: string | null;
+    maxSeq: number | null;
+    activeEventCount: number;
+    cold: number;
+};
+type Projector = ReturnType<typeof createSessionProjector>;
+type Projection = ReturnType<Projector["finish"]>;
+type ProjectionDiagnostics = NonNullable<SessionProjectionInput["diagnostics"]>;
+/**
+ * One snapshot window and what the snapshot learned about its transcript:
+ * - `unchanged`: provably identical to the previous manifest entry, so never read;
+ * - `needs-read`: changed, but a metadata-only snapshot did not read it;
+ * - `ready`: changed and streamed straight through the projector (raw rows are never retained): `events` counts the
+ *   rows, `projection` is the compact document (`undefined` = nothing indexable, `"error"` = the projector rejected a
+ *   row), and `diagnostics` are this window's counters (merged only when the projection succeeds);
+ * - `unavailable`: changed, but cold, stale, unreadable or oversized (`reason`).
+ * `documentPath` is the resolved path: the window's previously indexed path when it is still collision-free (so issued
+ * `qmd://` citations survive path-scheme upgrades), else the current {@link sessionDocumentPath}.
+ */
+type SnapshotWindow = {
+    row: WindowRow;
+    sourceFingerprint: string;
+    documentPath: string;
+    transcript: {
+        state: "unchanged" | "needs-read";
+    } | {
+        state: "unavailable";
+        reason: TranscriptUnavailableReason;
+    } | {
+        state: "ready";
+        events: number;
+        projection: Projection | "error";
+        diagnostics: ProjectionDiagnostics;
+    };
+};
 type ProjectionOptions = {
     databasePath: string;
     agentId: string;
@@ -45,8 +88,14 @@ export type SessionIndex = {
     generation(): Promise<number>;
     upsert(document: SessionDocument): Promise<boolean>;
     retract(path: string): Promise<boolean>;
-    /** Reconcile the complete desired set atomically; returns the number of changed documents. */
-    replace(documents: readonly SessionDocument[], signal?: AbortSignal): Promise<number>;
+    /**
+     * Reconcile the complete desired set atomically; returns the number of changed documents and the generation it
+     * committed (its transactional receipt: cleanup may bump the generation even when no document changed).
+     */
+    replace(documents: readonly SessionDocument[], signal?: AbortSignal): Promise<{
+        changed: number;
+        generation: number;
+    }>;
     /** Paths of every active document in the collection (for a partial reconcile's explicit stray sweep). */
     activePaths(): Promise<readonly string[]>;
     /**
@@ -66,12 +115,65 @@ export type SessionManifestStore = {
     read(): SessionManifest;
     write(manifest: SessionManifest): void;
 };
+/** The slice of a manifest a snapshot compares against: cloned to the worker without the bulky message spans. */
+type SnapshotManifest = Pick<SessionManifest, "projectionKey" | "ignoredSessions" | "failedSessions"> & {
+    sessions: Record<string, Pick<IndexedSession, "documentPath" | "projectionKey" | "sourceFingerprint" | "projectorVersion">>;
+};
+/** Plain, structured-cloneable inputs of one snapshot pass (the `session-sync-worker` `workerData`). */
+export type SnapshotRequest = {
+    databasePath: string;
+    agentId: string;
+    chatTypes: readonly ChatType[];
+    force: boolean;
+    previousManifest: SnapshotManifest;
+    currentProjectionKey: string;
+    /** Per-session read limits (`0` = unlimited, the default). */
+    limits?: TranscriptReadLimits;
+    /** Streams changed windows through the projector; omitted = metadata-only (changed windows are `needs-read`). */
+    projection?: Pick<ProjectionOptions, "agentName" | "timezone" | "syntheticInput">;
+};
+/**
+ * Hands every snapshot window to `consume` inside one read-only snapshot transaction. Rows stream one at a time into
+ * the window's projector and are discarded at once, so even a ~100 MB transcript needs only its compact projection
+ * resident. Runs on the `session-sync-worker` thread (see {@link streamSnapshot}).
+ */
+export declare function readSnapshot(params: SnapshotRequest, consume: (window: SnapshotWindow) => void): void;
+/** One runtime's session-sync worker threads, each tracked from spawn until its thread has actually exited. */
+export type SessionSyncWorkerTracker = ReturnType<typeof createSessionSyncWorkerTracker>;
+export declare function createSessionSyncWorkerTracker(): {
+    track(exited: Promise<void>): void;
+    /** Workers spawned and not yet exited (diagnostics and tests). */
+    readonly size: number;
+    /**
+     * Resolves once every worker tracked so far, including ones still terminating after an abort, has exited. Runtime
+     * shutdown awaits its own tracker so "stopped" means none of its session-sync threads still holds a database open.
+     */
+    drain(): Promise<void>;
+};
+/** Tracker for direct callers outside a runtime (each runtime owns its own). */
+export declare const defaultSessionSyncWorkers: {
+    track(exited: Promise<void>): void;
+    /** Workers spawned and not yet exited (diagnostics and tests). */
+    readonly size: number;
+    /**
+     * Resolves once every worker tracked so far, including ones still terminating after an abort, has exited. Runtime
+     * shutdown awaits its own tracker so "stopped" means none of its session-sync threads still holds a database open.
+     */
+    drain(): Promise<void>;
+};
+/** `session-sync-worker` `workerData`: the pass, plus a 4-byte ack slot the parent advances per consumed window. */
+export type SnapshotWorkerData = {
+    request: SnapshotRequest;
+    control: SharedArrayBuffer;
+};
 /**
  * Quiet check without opening QMD: proves nothing changed since the last certified sync. Requires a manifest
  * produced by the projected-collection pipeline (a legacy import always reconciles first).
  */
 export declare function unchangedSessionSync(params: ProjectionOptions & {
     state: Pick<SessionManifestStore, "read">;
+    signal?: AbortSignal;
+    workers?: SessionSyncWorkerTracker;
 }, indexPath: string): Promise<SessionSyncResult | undefined>;
 export declare function projectionHash(content: string): string;
 export declare function sessionMetadataByPath(manifest: SessionManifest): Map<string, SessionMetadata>;
@@ -95,6 +197,8 @@ export declare function syncSessionProjections(params: ProjectionOptions & {
     onIndexing?: () => void;
     /** Per-session transcript read limits (`0` = unlimited, the default): over-limit windows fail as `oversized`. */
     limits?: TranscriptReadLimits;
+    /** The owning runtime's worker tracker (default: {@link defaultSessionSyncWorkers}). */
+    workers?: SessionSyncWorkerTracker;
 }): Promise<{
     result: SessionSyncResult;
     manifest: SessionManifest;

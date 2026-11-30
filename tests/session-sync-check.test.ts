@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { syncSessionProjections, unchangedSessionSync } from "../src/session-sync.js";
+import { createSessionSyncWorkerTracker, syncSessionProjections, unchangedSessionSync } from "../src/session-sync.js";
 import { MEMORY_DATABASE } from "../src/memory-database.js";
 import { QmdMemoryRuntime } from "../src/runtime.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
@@ -218,4 +219,154 @@ test("initial sync with failures records failedSessions, leaves lastSuccessfulSy
   tampered.failedSessions = { conversation: "stale-failed-fingerprint" };
   f.sqlite.state.writeManifest(tampered);
   assert.equal(await unchangedSessionSync(f.params, f.indexPath), undefined);
+});
+
+test("an incremental pass whose collection changed while its worker projected reconciles instead of certifying a stale plan",
+  async (t) => {
+    const f = await fixture(t);
+    const db = new DatabaseSync(f.params.databasePath);
+    insertSession(db, { sessionId: "other", chatType: "channel",
+      message: { type: "message", message: { role: "user", content: "Second thread." } } });
+    db.close();
+    const first = await f.run();
+    const unchangedA = first.manifest.sessions.conversation!.documentPath;
+    f.append("user", "A new decision for B.", "other");
+    // Another writer deletes unchanged document A right after the pass captured the generation, while its worker
+    // projects changed B: the incremental plan ("A is unchanged, skip it") is now stale.
+    const live = f.fake.index.generation;
+    let calls = 0;
+    f.fake.index.generation = async () => {
+      const generation = await live();
+      if (++calls === 1) { f.fake.documents.delete(unchangedA); f.fake.externalChange(); }
+      return generation;
+    };
+    const replacesBefore = f.fake.stats.replaces;
+    const synced = await f.run();
+    assert.equal(f.fake.stats.replaces, replacesBefore + 1, "the stale incremental plan re-ran as a full reconcile");
+    assert.match(f.fake.content(unchangedA)!, /Keep this decision/u, "A is recovered, not certified as present while missing");
+    assert.match(f.fake.content(synced.manifest.sessions.other!.documentPath)!, /new decision for B/u);
+    assert.equal(synced.manifest.generation, await live());
+    // The certified manifest now matches the collection, so the quiet check's `no_changes` is truthful.
+    assert.equal((await unchangedSessionSync(f.params, f.indexPath))?.skipReason, "no_changes");
+  });
+
+test("the quiet check re-proves the index signature after its worker returns, never certifying a mid-check mutation",
+  async (t) => {
+    const f = await fixture(t);
+    await f.run();
+    assert.equal((await unchangedSessionSync(f.params, f.indexPath))?.skipReason, "no_changes");
+    const workers = createSessionSyncWorkerTracker();
+    let liveWorkers!: (count: number) => void;
+    const mutated = new Promise<number>(resolve => { liveWorkers = resolve; });
+    const state = { read: () => {
+      // Runs inside the slot-held builder: the signature pre-check follows synchronously, then the worker spawns.
+      // Mutate only once the builder returned, so the pre-check passed and the quiet worker is already reading.
+      queueMicrotask(() => {
+        writeFileSync(f.indexPath, "external index mutation during the quiet worker");
+        liveWorkers(workers.size);
+      });
+      return f.sqlite.store.read();
+    } };
+    const pending = unchangedSessionSync({ ...f.params, state, workers }, f.indexPath);
+    assert.equal(await mutated, 1, "the index changed only after the pre-check passed and the quiet worker spawned");
+    assert.equal(await pending, undefined, "a changed signature refuses `no_changes` so a real sync runs");
+  });
+
+test("a document retracted by another writer during embed() is never certified: no quiet no_changes, and the next sync restores it", async (t) => {
+  const f = await fixture(t);
+  const db = new DatabaseSync(f.params.databasePath);
+  for (let i = 0; i < 23; i++) {
+    insertSession(db, { sessionId: `s${i}`, chatType: "channel",
+      message: { type: "message", message: { role: "user", content: `Decision ${i}` } } });
+  }
+  db.close();
+  const first = await f.run();
+  assert.equal(f.fake.documents.size, 24);
+  const victim = first.manifest.sessions.s7!.documentPath;
+  // An incremental run upserts one changed session; while it embeds, another writer retracts an unchanged one.
+  f.append("user", "One more turn.");
+  f.fake.hooks.embed = async () => {
+    delete f.fake.hooks.embed;
+    assert.ok(await f.fake.index.retract(victim));
+    return 1;
+  };
+  const raced = await f.run();
+  assert.equal(raced.result.updated, 1);
+  assert.equal(f.fake.documents.size, 23, "the foreign retraction landed during embed()");
+  assert.equal(Object.keys(raced.manifest.sessions).length, 24);
+  assert.notEqual(raced.manifest.generation, await f.fake.index.generation(), "the foreign generation is not adopted");
+  assert.equal(raced.manifest.indexSignature, undefined, "the foreign-mutated index file is not certified");
+  assert.equal(await unchangedSessionSync(f.params, f.indexPath), undefined, "the quiet check cannot hide the gap");
+  const repaired = await f.run();
+  assert.equal(f.fake.documents.size, 24, "the next sync reconciles QMD back to every session");
+  assert.ok(f.fake.content(victim)?.includes("Decision 7"));
+  assert.equal(repaired.manifest.generation, await f.fake.index.generation());
+  assert.equal((await unchangedSessionSync(f.params, f.indexPath))?.skipReason, "no_changes");
+});
+
+/** 24 certified sessions (`conversation` plus s0..s22) in QMD and the manifest. */
+async function twentyFourSessions(t: test.TestContext) {
+  const f = await fixture(t);
+  const db = new DatabaseSync(f.params.databasePath);
+  for (let i = 0; i < 23; i++) {
+    insertSession(db, { sessionId: `s${i}`, chatType: "channel",
+      message: { type: "message", message: { role: "user", content: `Decision ${i}` } } });
+  }
+  db.close();
+  const first = await f.run();
+  assert.equal(f.fake.documents.size, 24);
+  return { f, victim: first.manifest.sessions.s7!.documentPath };
+}
+
+async function assertRaceNotCertified(f: Awaited<ReturnType<typeof fixture>>, victim: string,
+  raced: Awaited<ReturnType<typeof syncSessionProjections>>) {
+  assert.equal(f.fake.documents.size, 23, "the foreign retraction landed");
+  assert.equal(Object.keys(raced.manifest.sessions).length, 24);
+  assert.notEqual(raced.manifest.generation, await f.fake.index.generation(), "the foreign generation is not adopted");
+  assert.equal(await unchangedSessionSync(f.params, f.indexPath), undefined, "the quiet check cannot hide the gap");
+  const repaired = await f.run();
+  assert.equal(f.fake.documents.size, 24, "the next sync reconciles QMD back to every session");
+  assert.ok(f.fake.content(victim)?.includes("Decision 7"));
+  assert.equal(repaired.manifest.generation, await f.fake.index.generation());
+  assert.equal((await unchangedSessionSync(f.params, f.indexPath))?.skipReason, "no_changes");
+}
+
+test("a document retracted by another writer between this run's own upserts is never adopted as its own write",
+  async (t) => {
+    const { f, victim } = await twentyFourSessions(t);
+    // Two changed sessions: another writer retracts unchanged s7 after the first upsert, before the second.
+    f.append("user", "One more turn.");
+    f.append("user", "Another turn.", "s0");
+    const upsert = f.fake.index.upsert;
+    let upserts = 0;
+    f.fake.index.upsert = async document => {
+      const changed = await upsert(document);
+      if (++upserts === 1) assert.ok(await f.fake.index.retract(victim));
+      return changed;
+    };
+    const raced = await f.run();
+    f.fake.index.upsert = upsert;
+    assert.equal(raced.result.updated, 2);
+    assert.equal(raced.manifest.indexSignature, undefined, "the foreign-mutated index file is not certified");
+    await assertRaceNotCertified(f, victim, raced);
+  });
+
+test("a document retracted by another writer after the post-embed generation read is never certified", async (t) => {
+  const { f, victim } = await twentyFourSessions(t);
+  f.append("user", "One more turn.");
+  // Another writer retracts unchanged s7 right after the first generation read that follows embed() returns, i.e.
+  // before the index file signature is captured (or, once the check moved past the capture, right after it).
+  let embedded = false;
+  f.fake.hooks.embed = () => { embedded = true; return 1; };
+  const live = f.fake.index.generation;
+  f.fake.index.generation = async () => {
+    const generation = await live();
+    if (embedded) { embedded = false; void f.fake.index.retract(victim); }
+    return generation;
+  };
+  const raced = await f.run();
+  delete f.fake.hooks.embed;
+  f.fake.index.generation = live;
+  assert.equal(raced.result.updated, 1);
+  await assertRaceNotCertified(f, victim, raced);
 });

@@ -249,7 +249,9 @@ explicit intervals remain unchanged on upgrade; set them to `5` for five-minute 
 Each agent's syncs are serialized across processes by one fenced WorkStore lease in
 `unblock-memory.sqlite`; a fenced-out attempt can never publish its manifest. A Gateway
 stop releases the lease immediately (no strike); a crashed owner's lease lapses after
-`sessionSync.leaseMs`. Upgrading from 0.17 or earlier imports `sessions-manifest.json`
+`sessionSync.leaseMs`. Transcript reading and projection run on worker threads; at most
+`sessionSync.maxConcurrentWorkers` (default `2`, `0` = unlimited) run at once per process, and further
+agents' checks queue for a slot. Upgrading from 0.17 or earlier imports `sessions-manifest.json`
 once and reconciles the collection; after the first successful sync the retired
 `sessions/**/*.md`, `sessions-manifest.json`, `session-sync-status.json` and
 `session-sync.lock*` files are deleted.

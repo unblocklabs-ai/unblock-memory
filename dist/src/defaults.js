@@ -49,7 +49,7 @@ const unlimited = new Set([
     "people.defaultWhispererMaxChars", "people.defaultTodosMaxOpen", "people.dossierMaxBytes",
     "recallLedger.maxQueueSize",
     "transcripts.maxEvents", "transcripts.maxBytes", "transcripts.maxCompressedEventBytes",
-    "syntheticInput.headerScanChars", "loggie.maxSpeakerLabelChars",
+    "syntheticInput.headerScanChars", "loggie.maxSpeakerLabelChars", "sessionSync.maxConcurrentWorkers",
 ]);
 const unlimitedSections = ["steward.peopleShadow."];
 const ranges = {

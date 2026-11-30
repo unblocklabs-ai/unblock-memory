@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { zstdCompressSync } from "node:zlib";
-import { PROJECTOR_VERSION, syncSessionProjections, unchangedSessionSync } from "../src/session-sync.js";
+import { PROJECTOR_VERSION, readSnapshot, syncSessionProjections, unchangedSessionSync } from "../src/session-sync.js";
 import { MEMORY_DATABASE, openMemoryDatabase } from "../src/memory-database.js";
 import { SessionSyncState } from "../src/session-sync-state.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
@@ -724,6 +724,15 @@ test("streams a ~96 MB transcript through the projector without the collecting r
   const content = h.fake.content(synced.manifest.sessions.huge!.documentPath)!;
   assert.match(content, /Kick off the big job[\s\S]*All 24 shards done\./u);
   assert.ok(content.length < 1024, "only the compact projection is kept, never the raw payloads");
+  // The pass above ran on the session-sync worker, which cannot see this thread's patch: the shared read path streams.
+  const projected: string[] = [];
+  readSnapshot({ databasePath, agentId: "main", chatTypes: ["channel"], force: true, previousManifest: { sessions: {} },
+    currentProjectionKey: "", projection: { agentName: "Theo", timezone: "UTC" } }, window => {
+    if (window.transcript.state === "ready" && typeof window.transcript.projection === "object") {
+      projected.push(window.transcript.projection.content);
+    }
+  });
+  assert.deepEqual(projected, [content]);
 });
 
 test("keeps a pre-upgrade document path (stable qmd:// citations) reserved for its owner, even while it is cold", async (t) => {

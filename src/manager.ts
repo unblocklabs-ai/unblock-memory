@@ -59,6 +59,7 @@ import {
   PROJECTOR_VERSION,
   type SessionIndex,
   type SessionSyncResult,
+  type SessionSyncWorkerTracker,
 } from "./session-sync.js";
 import { SessionSyncState, type SessionManifest } from "./session-sync-state.js";
 import { openMemoryDatabase } from "./memory-database.js";
@@ -1066,7 +1067,8 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   syncSessions(
     force = false,
     onPhase?: (phase: "projecting" | "indexing") => void,
-    options: { persist?: (manifest: SessionManifest) => void; signal?: AbortSignal; beforeWrite?: () => void } = {},
+    options: { persist?: (manifest: SessionManifest) => void; signal?: AbortSignal; beforeWrite?: () => void;
+      workers?: SessionSyncWorkerTracker } = {},
   ): Promise<SessionSyncResult> {
     return this.#enqueue(async () => {
       const sessions = this.#sessions;
@@ -1086,6 +1088,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         force,
         signal: options.signal,
         ...(options.beforeWrite ? { beforeWrite: options.beforeWrite } : {}),
+        ...(options.workers ? { workers: options.workers } : {}),
         state: { read: () => state.readManifest(), write: options.persist ?? (manifest => state.writeManifest(manifest)) },
         index,
         onIndexing: () => onPhase?.("indexing"),
@@ -1156,7 +1159,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         const result = await owing("removed",
           () => store.syncProjectedCollection(collection, documents, { cleanup: true, ...(signal ? { signal } : {}) }), () => true);
         removed += result.retracted;
-        return changed(result.upserted + result.retracted);
+        return { changed: changed(result.upserted + result.retracted), generation: result.generation };
       },
       activePaths: async () => {
         if (!analysis.internal) throw new Error("memory session reconcile requires QMD's internal store");

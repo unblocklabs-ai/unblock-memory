@@ -253,7 +253,8 @@
   },
   "sessionSync": {
     "leaseMs": 120000,
-    "heartbeatMs": 20000
+    "heartbeatMs": 20000,
+    "maxConcurrentWorkers": 2
   },
   "startup": {
     "jitterMaxMs": 15000

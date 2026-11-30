@@ -7,7 +7,7 @@ import { resolveAgentWorkspaceDir, resolveStateDir, } from "openclaw/plugin-sdk/
 import { listAgentIds, resolveAgentIdentity } from "openclaw/plugin-sdk/agent-runtime";
 import { QmdMemoryManager } from "./manager.js";
 import { resolveTimezone } from "./session-projector.js";
-import { unchangedSessionSync } from "./session-sync.js";
+import { createSessionSyncWorkerTracker, unchangedSessionSync } from "./session-sync.js";
 import { SessionSyncState, legacySessionArtifactsRetirable, removeLegacySessionSyncArtifacts, } from "./session-sync-state.js";
 import { resolveConfiguredSkillPath, resolveSessionSource, resolveSources } from "./sources.js";
 import { classifyWorkspaceMemoryPaths } from "./workspace-path-classifier.js";
@@ -51,6 +51,8 @@ export class QmdMemoryRuntime {
     /** Lease owner for this runtime's session syncs; `close()` (gateway_stop) releases it with 0 strikes. */
     #workOwner = `session-sync:${process.pid}:${randomUUID()}`;
     #runningSyncs = new Set();
+    /** This runtime's session-sync threads: shutdown drains only these, never another runtime's. */
+    #sessionSyncWorkers = createSessionSyncWorkerTracker();
     #shutdownStarted = false;
     #reloadFences = 0;
     #closeAllFences = 0;
@@ -369,7 +371,8 @@ export class QmdMemoryRuntime {
         try {
             const sessions = this.#sessionConfig(params.cfg, params.agentId);
             let result = !force && sessions
-                ? await unchangedSessionSync({ ...sessions, state: { read: () => state.readManifest() } }, qmdDatabasePath(run.directory))
+                ? await unchangedSessionSync({ ...sessions, state: { read: () => state.readManifest() }, signal: abort.signal,
+                    workers: this.#sessionSyncWorkers }, qmdDatabasePath(run.directory))
                 : undefined;
             if (!result) {
                 abort.signal.throwIfAborted();
@@ -379,6 +382,7 @@ export class QmdMemoryRuntime {
                 result = await manager.syncSessions(force, writePhase, {
                     signal: abort.signal,
                     beforeWrite,
+                    workers: this.#sessionSyncWorkers,
                     // A fenced-out (reclaimed or interrupted) attempt can never publish its manifest.
                     persist: (manifest) => work.withFence(claim, () => state.writeManifest(manifest)),
                 });
@@ -496,6 +500,9 @@ export class QmdMemoryRuntime {
                                 }
                             }
                         } while (!resumed && this.#hasWorkToDrain());
+                        // A settled sync's snapshot thread may still be terminating: retired means none of them is still live.
+                        if (!resumed)
+                            await this.#sessionSyncWorkers.drain();
                         return { errors };
                     })();
                 }
@@ -574,6 +581,8 @@ export class QmdMemoryRuntime {
                 const settled = await batch;
                 failure ??= settled.find(outcome => outcome.status === "rejected");
             }
+            // An aborted sync settles at once but its snapshot thread is still terminating: stop only once it exited.
+            await this.#sessionSyncWorkers.drain();
         }
         finally {
             this.#closeAllFences = Math.max(0, this.#closeAllFences - 1);

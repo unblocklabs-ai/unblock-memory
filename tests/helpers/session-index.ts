@@ -43,7 +43,7 @@ export function fakeSessionIndex(options: { path?: string } = {}) {
         documents.set(document.path, document); changed++;
       }
       if (changed) { generation++; touch(); }
-      return changed;
+      return { changed, generation };
     },
     async activePaths() { return [...documents.keys()]; },
     async embed() {

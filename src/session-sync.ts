@@ -2,6 +2,8 @@ import { DEFAULTS } from "./defaults.js";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 import { AgentTranscriptReader, agentTranscriptSchemaVersion, assertAgentTranscriptIdentity, hostSessionCatalog,
   inspectTranscriptColumns, type TranscriptReadLimits } from "./agent-transcript.js";
 import type { ChatType } from "./config.js";
@@ -115,7 +117,7 @@ type SnapshotWindow = {
  * its current {@link sessionDocumentPath}, or that path's hashed alternative when another owner reserved it. Current
  * and hashed paths are unique per session id by construction (literal components never contain `~`).
  */
-function resolveDocumentPaths(windows: readonly WindowRow[], previous: SessionManifest): Map<string, string> {
+function resolveDocumentPaths(windows: readonly WindowRow[], previous: SnapshotManifest): Map<string, string> {
   const reserved = new Map<string, Set<string>>();
   for (const [sessionId, session] of Object.entries(previous.sessions)) {
     let owners = reserved.get(session.documentPath);
@@ -150,8 +152,11 @@ export type SessionIndex = {
   generation(): Promise<number>;
   upsert(document: SessionDocument): Promise<boolean>;
   retract(path: string): Promise<boolean>;
-  /** Reconcile the complete desired set atomically; returns the number of changed documents. */
-  replace(documents: readonly SessionDocument[], signal?: AbortSignal): Promise<number>;
+  /**
+   * Reconcile the complete desired set atomically; returns the number of changed documents and the generation it
+   * committed (its transactional receipt: cleanup may bump the generation even when no document changed).
+   */
+  replace(documents: readonly SessionDocument[], signal?: AbortSignal): Promise<{ changed: number; generation: number }>;
   /** Paths of every active document in the collection (for a partial reconcile's explicit stray sweep). */
   activePaths(): Promise<readonly string[]>;
   /**
@@ -206,24 +211,44 @@ function assertSchema(db: DatabaseSync, expectedAgentId: string, columns: Return
   assertAgentTranscriptIdentity(db, expectedAgentId, version);
 }
 
-function readSnapshot(params: {
+/** The slice of a manifest a snapshot compares against: cloned to the worker without the bulky message spans. */
+type SnapshotManifest = Pick<SessionManifest, "projectionKey" | "ignoredSessions" | "failedSessions"> & {
+  sessions: Record<string, Pick<IndexedSession, "documentPath" | "projectionKey" | "sourceFingerprint" | "projectorVersion">>;
+};
+
+function snapshotManifest(manifest: SessionManifest): SnapshotManifest {
+  return {
+    ...(manifest.projectionKey !== undefined ? { projectionKey: manifest.projectionKey } : {}),
+    ...(manifest.ignoredSessions ? { ignoredSessions: manifest.ignoredSessions } : {}),
+    ...(manifest.failedSessions ? { failedSessions: manifest.failedSessions } : {}),
+    sessions: Object.fromEntries(Object.entries(manifest.sessions).map(([id, session]) => [id, {
+      documentPath: session.documentPath, projectorVersion: session.projectorVersion,
+      ...(session.projectionKey !== undefined ? { projectionKey: session.projectionKey } : {}),
+      ...(session.sourceFingerprint !== undefined ? { sourceFingerprint: session.sourceFingerprint } : {}),
+    }])),
+  };
+}
+
+/** Plain, structured-cloneable inputs of one snapshot pass (the `session-sync-worker` `workerData`). */
+export type SnapshotRequest = {
   databasePath: string;
   agentId: string;
   chatTypes: readonly ChatType[];
   force: boolean;
-  previousManifest: SessionManifest;
+  previousManifest: SnapshotManifest;
   currentProjectionKey: string;
-  metadataOnly?: boolean;
   /** Per-session read limits (`0` = unlimited, the default). */
   limits?: TranscriptReadLimits;
-  /** Builds a window's streaming projector; required unless `metadataOnly`. */
-  project?: (window: WindowRow, diagnostics: ProjectionDiagnostics) => Projector;
-  /**
-   * Consumes each window inside the snapshot transaction. Rows stream one at a time into the window's projector and
-   * are discarded at once, so even a ~100 MB transcript needs only its compact projection resident.
-   */
-  consume?: (window: SnapshotWindow) => void;
-}): Pick<SnapshotWindow, "row" | "sourceFingerprint">[] {
+  /** Streams changed windows through the projector; omitted = metadata-only (changed windows are `needs-read`). */
+  projection?: Pick<ProjectionOptions, "agentName" | "timezone" | "syntheticInput">;
+};
+
+/**
+ * Hands every snapshot window to `consume` inside one read-only snapshot transaction. Rows stream one at a time into
+ * the window's projector and are discarded at once, so even a ~100 MB transcript needs only its compact projection
+ * resident. Runs on the `session-sync-worker` thread (see {@link streamSnapshot}).
+ */
+export function readSnapshot(params: SnapshotRequest, consume: (window: SnapshotWindow) => void): void {
   const db = new DatabaseSync(params.databasePath, { readOnly: true });
   try {
     db.exec(`PRAGMA query_only = ON; PRAGMA busy_timeout = ${DEFAULTS.sqlite.mainBusyTimeoutMs}; BEGIN`);
@@ -254,6 +279,7 @@ function readSnapshot(params: {
       ORDER BY w.created_at, w.session_id
     `).all(...params.chatTypes) as WindowRow[];
     const documentPaths = resolveDocumentPaths(windows, params.previousManifest);
+    const { projection: options } = params;
     const read = (window: WindowRow): SnapshotWindow => {
       const previous = params.previousManifest.sessions[window.sessionId];
       const documentPath = documentPaths.get(window.sessionId)!;
@@ -271,11 +297,18 @@ function readSnapshot(params: {
       const entry = (transcript: SnapshotWindow["transcript"]): SnapshotWindow =>
         ({ row: window, sourceFingerprint, documentPath, transcript });
       if (unchanged) return entry({ state: "unchanged" });
-      if (params.metadataOnly || !params.project) return entry({ state: "needs-read" });
+      if (!options) return entry({ state: "needs-read" });
       // Without a source generation the window fails regardless; count its rows without projecting them.
       const projectable = !!window.sourceGeneration && window.maxSeq !== null;
       const diagnostics = emptyDiagnostics();
-      const projector = projectable ? params.project(window, diagnostics) : undefined;
+      const projector = projectable ? createSessionProjector({
+        ...windowMetadata(window),
+        label: window.label ?? undefined,
+        agentName: options.agentName,
+        timezone: options.timezone,
+        syntheticInput: options.syntheticInput,
+        diagnostics,
+      }) : undefined;
       let events = 0, rejected = false;
       try {
         const read = transcripts.forEachActiveEvent(window.sessionId, row => {
@@ -293,13 +326,8 @@ function readSnapshot(params: {
       }
       return entry({ state: "ready", events, projection, diagnostics });
     };
-    const snapshot = windows.map(window => {
-      const entry = read(window);
-      params.consume?.(entry);
-      return { row: entry.row, sourceFingerprint: entry.sourceFingerprint };
-    });
+    for (const window of windows) consume(read(window));
     db.exec("COMMIT");
-    return snapshot;
   } catch (error) {
     try { db.exec("ROLLBACK"); } catch { /* transaction may not have started */ }
     throw error;
@@ -308,31 +336,177 @@ function readSnapshot(params: {
   }
 }
 
+const workerFile = (() => {
+  const compiled = new URL("./session-sync-worker.js", import.meta.url);
+  return existsSync(fileURLToPath(compiled)) ? compiled : new URL("./session-sync-worker.ts", import.meta.url);
+})();
+
+/** One runtime's session-sync worker threads, each tracked from spawn until its thread has actually exited. */
+export type SessionSyncWorkerTracker = ReturnType<typeof createSessionSyncWorkerTracker>;
+
+export function createSessionSyncWorkerTracker() {
+  const live = new Set<Promise<void>>();
+  return {
+    track(exited: Promise<void>): void {
+      live.add(exited);
+      void exited.then(() => live.delete(exited));
+    },
+    /** Workers spawned and not yet exited (diagnostics and tests). */
+    get size(): number { return live.size; },
+    /**
+     * Resolves once every worker tracked so far, including ones still terminating after an abort, has exited. Runtime
+     * shutdown awaits its own tracker so "stopped" means none of its session-sync threads still holds a database open.
+     */
+    async drain(): Promise<void> { while (live.size) await Promise.allSettled([...live]); },
+  };
+}
+
+/** Tracker for direct callers outside a runtime (each runtime owns its own). */
+export const defaultSessionSyncWorkers = createSessionSyncWorkerTracker();
+
+/** Process-wide cap on live session-sync threads: `sessionSync.maxConcurrentWorkers` (`0` = unlimited). */
+const workerSlots = { active: 0, waiting: new Set<() => void>() };
+
+function acquireWorkerSlot(signal: AbortSignal | undefined): Promise<void> {
+  const limit = DEFAULTS.sessionSync.maxConcurrentWorkers;
+  if (limit === 0 || workerSlots.active < limit) {
+    workerSlots.active += 1;
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve, reject) => {
+    const grant = () => { signal?.removeEventListener("abort", abort); resolve(); };
+    const abort = () => { workerSlots.waiting.delete(grant); reject(signal!.reason); };
+    signal?.addEventListener("abort", abort, { once: true });
+    workerSlots.waiting.add(grant);
+  });
+}
+
+/** Frees a slot (only once its worker exited, or was never spawned), handing it to the oldest waiter if any. */
+function releaseWorkerSlot(): void {
+  const [next] = workerSlots.waiting;
+  if (!next) { workerSlots.active -= 1; return; }
+  workerSlots.waiting.delete(next);
+  next();
+}
+
+/** `session-sync-worker` `workerData`: the pass, plus a 4-byte ack slot the parent advances per consumed window. */
+export type SnapshotWorkerData = { request: SnapshotRequest; control: SharedArrayBuffer };
+
+type WorkerMessage = { type: "window"; window: SnapshotWindow } | { type: "done"; count: number } |
+  { type: "error"; message: string };
+
+const QUIET_SQLITE = "--disable-warning=ExperimentalWarning";
+
+/** Node 22 warns "SQLite is an experimental feature" in every new thread: silence it when the gateway's flags allow. */
+function spawnWorker(workerData: SnapshotWorkerData): Worker {
+  if (process.execArgv.includes(QUIET_SQLITE)) return new Worker(workerFile, { workerData });
+  try {
+    return new Worker(workerFile, { workerData, execArgv: [...process.execArgv, QUIET_SQLITE] });
+  } catch (error) {
+    // Per-process flags (e.g. `--max-old-space-size`) are invalid in an explicit worker execArgv; inherit them instead.
+    if ((error as NodeJS.ErrnoException).code !== "ERR_WORKER_INVALID_EXEC_ARGV") throw error;
+    return new Worker(workerFile, { workerData });
+  }
+}
+
+/**
+ * Runs one {@link readSnapshot} pass (catalog query, `zstd` decompression, Markdown projection) on a single
+ * `worker_threads` worker with its own read-only connection, so the gateway event loop never stalls on it. Windows
+ * stream back one message each, in snapshot order, and `consume` runs on this thread as each arrives; the worker
+ * blocks until each window is acknowledged, so at most one is in flight. Spawning waits for a process-wide worker slot
+ * (abortable while queued); `prepare` builds the request only once a slot is held, so a queued pass retains nothing
+ * bulky, and returning `undefined` skips the pass (resolving `false`). Abort, or a throwing `consume`, wakes and
+ * terminates the worker, which `workers` tracks until it exits. Compiled builds always run off-thread; only a source
+ * (`.ts`) checkout whose harness cannot load a worker falls back inline.
+ */
+async function streamSnapshot(prepare: () => SnapshotRequest | undefined, consume: (window: SnapshotWindow) => void,
+  signal: AbortSignal | undefined, workers: SessionSyncWorkerTracker): Promise<boolean> {
+  signal?.throwIfAborted();
+  await acquireWorkerSlot(signal);
+  const shared = new SharedArrayBuffer(4), control = new Int32Array(shared);
+  let request: SnapshotRequest | undefined, worker: Worker;
+  try {
+    signal?.throwIfAborted();
+    request = prepare();
+    if (!request) { releaseWorkerSlot(); return false; }
+    worker = spawnWorker({ request, control: shared });
+  } catch (error) {
+    releaseWorkerSlot();
+    throw error;
+  }
+  const spawnedRequest = request;
+  const exited = new Promise<void>(done => worker.once("exit", () => done()));
+  workers.track(exited); // Untracked before its slot passes on, so no tracker ever overcounts the cap.
+  void exited.then(releaseWorkerSlot);
+  const acknowledge = (value: number) => { Atomics.store(control, 0, value); Atomics.notify(control, 0); };
+  return new Promise<boolean>((resolve, reject) => {
+    let settled = false, online = false, received = 0;
+    const finish = (settle: () => void) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", abort);
+      worker.removeAllListeners("message");
+      acknowledge(-1); // Wake a worker blocked on its next acknowledgement so termination takes effect at once.
+      settle();
+      worker.terminate().catch(() => { /* Already exiting; `exited` still settles on the exit event. */ });
+    };
+    const abort = () => finish(() => reject(signal!.reason));
+    signal?.addEventListener("abort", abort, { once: true });
+    worker.once("online", () => { online = true; });
+    worker.on("message", (message: WorkerMessage) => {
+      if (message.type === "window") {
+        try { consume(message.window); } catch (error) { finish(() => reject(error)); return; }
+        acknowledge(received += 1);
+      } else if (message.type === "done") {
+        if (message.count === received) finish(() => resolve(true));
+        else finish(() => reject(new Error(`Session sync worker posted ${message.count} windows; ${received} arrived`)));
+      } else finish(() => reject(new Error(message.message)));
+    });
+    worker.once("messageerror", error => finish(() => reject(error)));
+    worker.once("error", error => finish(() => {
+      if (online || workerFile.pathname.endsWith(".js")) { reject(error); return; }
+      try { readSnapshot(spawnedRequest, consume); resolve(true); } catch (inlineError) { reject(inlineError); }
+    }));
+    worker.once("exit", code => finish(() => reject(new Error(`Session sync worker exited with code ${code}`))));
+  });
+}
+
 /**
  * Quiet check without opening QMD: proves nothing changed since the last certified sync. Requires a manifest
  * produced by the projected-collection pipeline (a legacy import always reconciles first).
  */
 export async function unchangedSessionSync(
-  params: ProjectionOptions & { state: Pick<SessionManifestStore, "read"> },
+  params: ProjectionOptions & { state: Pick<SessionManifestStore, "read">; signal?: AbortSignal;
+    workers?: SessionSyncWorkerTracker },
   indexPath: string,
 ): Promise<SessionSyncResult | undefined> {
-  const manifest = params.state.read();
   const currentProjectionKey = projectionKey(params);
-  if (!manifest.lastSuccessfulSyncAt || manifest.generation === undefined || manifest.projectionKey !== currentProjectionKey ||
-    !manifest.indexSignature || manifest.indexSignature !== sessionIndexSignature(indexPath) ||
-    Object.keys(manifest.failedSessions ?? {}).length > 0) return;
-  let changed = false;
-  const snapshot = readSnapshot({
-    ...params,
-    previousManifest: manifest,
-    currentProjectionKey,
-    force: false,
-    metadataOnly: true,
-    consume: window => { if (window.transcript.state !== "unchanged") changed = true; },
-  });
-  const ids = new Set(snapshot.map(window => window.row.sessionId));
+  let manifest = undefined as SessionManifest | undefined, changed = false;
+  const ids = new Set<string>();
+  // Read (and parse) the manifest only once a worker slot is held: queued checks must not each retain one.
+  const streamed = await streamSnapshot(() => {
+    manifest = params.state.read();
+    if (!manifest.lastSuccessfulSyncAt || manifest.generation === undefined ||
+      manifest.projectionKey !== currentProjectionKey || !manifest.indexSignature ||
+      manifest.indexSignature !== sessionIndexSignature(indexPath) ||
+      Object.keys(manifest.failedSessions ?? {}).length > 0) return undefined;
+    return {
+      databasePath: params.databasePath,
+      agentId: params.agentId,
+      chatTypes: params.chatTypes,
+      previousManifest: snapshotManifest(manifest),
+      currentProjectionKey,
+      force: false,
+    };
+  }, window => {
+    ids.add(window.row.sessionId);
+    if (window.transcript.state !== "unchanged") changed = true;
+  }, params.signal, params.workers ?? defaultSessionSyncWorkers);
+  if (!streamed || !manifest?.lastSuccessfulSyncAt) return;
+  // Re-prove the index is still the certified one: another writer may have changed it while the worker ran.
   if (changed || Object.keys(manifest.sessions).some(id => !ids.has(id)) ||
-    Object.keys(manifest.ignoredSessions ?? {}).some(id => !ids.has(id))) return;
+    Object.keys(manifest.ignoredSessions ?? {}).some(id => !ids.has(id)) ||
+    manifest.indexSignature !== sessionIndexSignature(indexPath)) return;
   return { scanned: ids.size, unchanged: ids.size, updated: 0, removed: 0,
     skipped: 0, failed: 0, embedded: 0, lastSuccessfulSyncAt: manifest.lastSuccessfulSyncAt,
     lastCheckedAt: Date.now(), lastIndexedAt: manifest.lastIndexedAt, skipReason: "no_changes" };
@@ -461,15 +635,16 @@ export async function syncSessionProjections(params: ProjectionOptions & {
   onIndexing?: () => void;
   /** Per-session transcript read limits (`0` = unlimited, the default): over-limit windows fail as `oversized`. */
   limits?: TranscriptReadLimits;
+  /** The owning runtime's worker tracker (default: {@link defaultSessionSyncWorkers}). */
+  workers?: SessionSyncWorkerTracker;
 }): Promise<{ result: SessionSyncResult; manifest: SessionManifest }> {
   const { index, signal } = params;
   const guardWrite = () => { params.beforeWrite?.(); signal?.throwIfAborted(); };
   signal?.throwIfAborted();
-  const previousManifest = params.state.read();
-  for (const session of Object.values(previousManifest.sessions)) assertDocumentPath(session.documentPath);
   const currentProjectionKey = projectionKey(params);
   const generationBefore = await index.generation();
-  const reconcile = params.force === true || previousManifest.generation !== generationBefore;
+  // Read (and validate) the manifest only once a worker slot is held: queued syncs must not each retain one.
+  let previousManifest!: SessionManifest, reconcile = false;
   const sessions: Record<string, IndexedSession> = {};
   const ignoredSessions: Record<string, string> = {};
   const failedSessions: Record<string, string> = {};
@@ -481,10 +656,12 @@ export async function syncSessionProjections(params: ProjectionOptions & {
   // A failed window keeps whatever QMD already holds for it, at its previous or current path.
   const failedPaths = new Set<string>();
 
-  // Project each window as the snapshot reads it, so decoded transcripts never accumulate across sessions.
+  const liveIds = new Set<string>();
+  // Each window arrives already projected (off-thread), so decoded transcripts never accumulate across sessions.
   const consume = (entry: SnapshotWindow) => {
     const window = entry.row;
     signal?.throwIfAborted();
+    liveIds.add(window.sessionId);
     const outcome = syncWindow({
       window: entry,
       previous: previousManifest.sessions[window.sessionId],
@@ -521,23 +698,32 @@ export async function syncSessionProjections(params: ProjectionOptions & {
       if (outcome.retract) retractions.add(outcome.retract);
     }
   };
-  const snapshot = readSnapshot({
-    ...params,
-    force: reconcile,
-    previousManifest,
-    currentProjectionKey,
-    project: (window, windowDiagnostics) => createSessionProjector({
-      ...windowMetadata(window),
-      label: window.label ?? undefined,
-      agentName: params.agentName,
-      timezone: params.timezone,
-      syntheticInput: params.syntheticInput,
-      diagnostics: windowDiagnostics,
-    }),
-    consume,
-  });
+  await streamSnapshot(() => {
+    previousManifest = params.state.read();
+    for (const session of Object.values(previousManifest.sessions)) assertDocumentPath(session.documentPath);
+    reconcile = params.force === true || previousManifest.generation !== generationBefore;
+    return {
+      databasePath: params.databasePath,
+      agentId: params.agentId,
+      chatTypes: params.chatTypes,
+      force: reconcile,
+      previousManifest: snapshotManifest(previousManifest),
+      currentProjectionKey,
+      ...(params.limits ? { limits: params.limits } : {}),
+      projection: {
+        agentName: params.agentName,
+        timezone: params.timezone,
+        ...(params.syntheticInput ? { syntheticInput: params.syntheticInput } : {}),
+      },
+    };
+  }, consume, signal, params.workers ?? defaultSessionSyncWorkers);
+  // The generation every later check is measured against: QMD bumps it by exactly one per mutating upsert/retract.
+  let expectedGeneration = await index.generation();
+  // Another writer changed the collection while the worker projected, so this incremental plan (which skips
+  // "unchanged" documents) may be stale: discard it. The manifest still records the old generation, so the
+  // re-run reconciles every document against the live collection.
+  if (!reconcile && expectedGeneration !== generationBefore) return syncSessionProjections(params);
 
-  const liveIds = new Set(snapshot.map(window => window.row.sessionId));
   for (const [sessionId, session] of Object.entries(previousManifest.sessions)) {
     if (sessions[sessionId] || liveIds.has(sessionId)) continue;
     retractions.add(session.documentPath);
@@ -559,15 +745,16 @@ export async function syncSessionProjections(params: ProjectionOptions & {
   let changedDocuments = 0;
   if (replaceAll) {
     guardWrite();
-    changedDocuments = await index.replace(documents, signal);
+    // Replacing the complete set absorbs any earlier foreign write; its receipt is the generation it committed.
+    ({ changed: changedDocuments, generation: expectedGeneration } = await index.replace(documents, signal));
   } else {
     for (const document of upserts) {
       guardWrite();
-      if (await index.upsert(document)) changedDocuments += 1;
+      if (await index.upsert(document)) { changedDocuments += 1; expectedGeneration += 1; }
     }
     for (const path of retractions) {
       guardWrite();
-      if (await index.retract(path)) changedDocuments += 1;
+      if (await index.retract(path)) { changedDocuments += 1; expectedGeneration += 1; }
     }
   }
   // The index changed since the last certification (or never was): embedding is incremental, so re-check it.
@@ -577,17 +764,20 @@ export async function syncSessionProjections(params: ProjectionOptions & {
   if (needsIndex && !writes) params.onIndexing?.();
   if (needsIndex) guardWrite(); else signal?.throwIfAborted();
   const embedded = needsIndex ? await index.embed({ ...(signal ? { signal } : {}), fence: guardWrite }) : 0;
-  const generationAfter = await index.generation();
   const checkedAt = Date.now();
   // Never certify an index mutation that happened during a failed run or a readiness check.
-  const indexSignature = counts.failed > 0 ? undefined : await certifyIndex(index);
+  let indexSignature = counts.failed > 0 ? undefined : await certifyIndex(index);
+  // Checked only after the signature is captured: a generation past our own writes (embedding never bumps it) means
+  // another writer changed the collection mid-batch, mid-embed or before the capture. Certify neither its generation
+  // nor the index file, so the quiet check falls through and the next sync (generation mismatch) reconciles it.
+  if (await index.generation() !== expectedGeneration) indexSignature = undefined;
   const lastSuccessfulSyncAt = counts.failed === 0 ? checkedAt : previousManifest.lastSuccessfulSyncAt;
   const lastIndexedAt = needsIndex ? checkedAt : previousManifest.lastIndexedAt;
   const manifestProjectionKey = counts.failed === 0
     ? currentProjectionKey
     : previousManifest.projectionKey;
   // Even a partial reconcile swept its strays, so its generation is certified and the next run stays incremental.
-  const generation = generationAfter;
+  const generation = expectedGeneration;
   const manifest: SessionManifest = {
     version: previousManifest.version,
     lastSuccessfulSyncAt,
@@ -602,7 +792,7 @@ export async function syncSessionProjections(params: ProjectionOptions & {
   params.state.write(manifest);
   return {
     result: {
-      scanned: snapshot.length,
+      scanned: liveIds.size,
       ...counts,
       embedded,
       ...(lastSuccessfulSyncAt !== undefined ? { lastSuccessfulSyncAt } : {}),

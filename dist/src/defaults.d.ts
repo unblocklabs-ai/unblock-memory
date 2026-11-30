@@ -263,6 +263,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
     sessionSync: {
         leaseMs: number;
         heartbeatMs: number;
+        maxConcurrentWorkers: number;
     };
     startup: {
         jitterMaxMs: number;

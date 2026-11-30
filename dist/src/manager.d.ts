@@ -5,7 +5,7 @@ import { type AnalysisRunner, type MemoryAnalysisSummary, type MemoryClusterDeta
 import type { CorpusMemorySearchResult, CorpusSearchOptions, MemoryEmbeddingProbeResult, MemoryProviderStatus, MemoryReadCursor, MemoryReadResult, MemoryRequestContext, MemorySearchManagerContract, MemorySyncParams } from "./contracts.js";
 import type { ChatType } from "./config.js";
 import { type MaintenanceStatus, type MaintenanceTask, type TemporalBasis } from "./curation.js";
-import { type SessionSyncResult } from "./session-sync.js";
+import { type SessionSyncResult, type SessionSyncWorkerTracker } from "./session-sync.js";
 import { type SessionManifest } from "./session-sync-state.js";
 import { type ResolvedSource } from "./sources.js";
 import { type QualityCursor } from "./quality-audit.js";
@@ -184,6 +184,7 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
         persist?: (manifest: SessionManifest) => void;
         signal?: AbortSignal;
         beforeWrite?: () => void;
+        workers?: SessionSyncWorkerTracker;
     }): Promise<SessionSyncResult>;
     /** Trusted corpus name behind a native QMD collection id (`source-…`); skills and unknown ids are `undefined`. */
     corpusForCollection(collection: string): string | undefined;

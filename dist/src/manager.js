@@ -916,6 +916,7 @@ export class QmdMemoryManager {
                 force,
                 signal: options.signal,
                 ...(options.beforeWrite ? { beforeWrite: options.beforeWrite } : {}),
+                ...(options.workers ? { workers: options.workers } : {}),
                 state: { read: () => state.readManifest(), write: options.persist ?? (manifest => state.writeManifest(manifest)) },
                 index,
                 onIndexing: () => onPhase?.("indexing"),
@@ -988,7 +989,7 @@ export class QmdMemoryManager {
                 // `cleanup: true` may retract (and hard-delete) anything outside `documents`: owe the full purge first.
                 const result = await owing("removed", () => store.syncProjectedCollection(collection, documents, { cleanup: true, ...(signal ? { signal } : {}) }), () => true);
                 removed += result.retracted;
-                return changed(result.upserted + result.retracted);
+                return { changed: changed(result.upserted + result.retracted), generation: result.generation };
             },
             activePaths: async () => {
                 if (!analysis.internal)
