@@ -2,6 +2,12 @@ import type { UnblockMemoryConfig } from "./config.js";
 import type { Person, PersonDossier } from "./people-store.js";
 import type { QmdMemoryRuntime } from "./runtime.js";
 import type { getContext } from "./tool-context.js";
+/** `maxCitations: 0` = unlimited distinct evidence ranges per assertion (shared with `evidence-review.ts`). */
+type CitationLimits = {
+    maxCitationLines: number;
+    maxCitations: number;
+};
+export declare function peopleCitationLimits(options?: Partial<CitationLimits>): CitationLimits;
 /** Review every saved assertion against its own evidence, including interaction lessons. */
 export declare function reviewPersonDossier(params: {
     config: UnblockMemoryConfig;
@@ -11,6 +17,7 @@ export declare function reviewPersonDossier(params: {
     dossier: PersonDossier;
     agentName?: string;
     signal?: AbortSignal;
+    limits?: Partial<CitationLimits>;
 }): Promise<{
     evidence: {
         path: string;
@@ -55,3 +62,4 @@ export declare function reviewPersonDossier(params: {
     needsReview: boolean;
     assertionsReviewed: number;
 }>;
+export {};

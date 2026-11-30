@@ -26,9 +26,14 @@ import { expandSessionSearchHit, renderMemoryPassage } from "./memory-passage.js
 import { startTiming, timeStage, vectorTrace, vectorParts, unaccounted } from "./retrieval-timing.js";
 import { parseDailyFilenameDateMs } from "./recall-ledger.js";
 import { memoryPassageId } from "./memory-search.js";
+import { ensureMaintenanceTable, mutateOwingPurge, purgeWithDebt, recordPurgeDebt, updateOwingPurge } from "./qmd-purge-debt.js";
 export { expandSessionSearchHit } from "./memory-passage.js";
 const WATCH_DEBOUNCE_MS = DEFAULTS.sqlite.watchDebounceMs;
 const WATCH_RETRY_MS = DEFAULTS.sqlite.watchRetryMs;
+/** Default `watchRetries`: retries of a failed watch-triggered sync (`manager.watchRetries`, bundled `1`; `0` = none). */
+const DEFAULT_WATCH_RETRIES = DEFAULTS.manager.watchRetries;
+/** Default exact-duplicate review groups per cluster page (`manager.maxDuplicateGroups`, bundled `10`; `0` = unlimited). */
+const DEFAULT_MAX_DUPLICATE_GROUPS = DEFAULTS.manager.maxDuplicateGroups;
 const MANAGER_CLOSED_ERROR = "QmdMemoryManager is closed";
 /** Stable catalog fingerprint: sorted canonical paths with their descriptions (first entry per path wins). */
 export function skillCatalogRevision(entries) {
@@ -178,34 +183,22 @@ async function ensureSemanticChunking(store) {
 export function enableSecureDelete(store) {
     store.internal.db.exec("PRAGMA secure_delete = ON");
 }
-/** Securely purge content and vectors no live document references (e.g. a projection replaced in place). */
-function cleanupSupersededContent(store) {
-    store.internal.db.exec("PRAGMA secure_delete = ON");
-    store.internal.cleanupOrphanedVectors();
-    store.internal.cleanupOrphanedContent();
-}
-export function cleanupRemovedDocuments(store, changedDocuments = 0) {
-    enableSecureDelete(store);
-    const cleaned = changedDocuments +
-        store.internal.deleteInactiveDocuments() +
-        store.internal.cleanupOrphanedVectors() +
-        store.internal.cleanupOrphanedContent();
-    if (cleaned > 0) {
-        store.internal.db.exec("INSERT INTO documents_fts(documents_fts) VALUES('optimize')");
-        store.internal.vacuumDatabase();
-        store.internal.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-    }
-    return cleaned;
-}
-function pruneStaleCollections(store, staleCollections) {
-    const deleteDocuments = store.internal.db.prepare("DELETE FROM documents WHERE collection = ?");
-    const removed = store.internal.db.transaction(() => {
+export { cleanupRemovedDocuments } from "./qmd-purge-worker.js";
+export { purgeWithDebt, readPurgeDebt, recordPurgeDebt, updateOwingPurge } from "./qmd-purge-debt.js";
+async function pruneStaleCollections(store, staleCollections) {
+    const { db } = store.internal;
+    const deleteDocuments = db.prepare("DELETE FROM documents WHERE collection = ?");
+    ensureMaintenanceTable(db);
+    const removed = db.transaction(() => {
         let count = 0;
         for (const collection of staleCollections)
             count += deleteDocuments.run(collection).changes;
+        // Debt commits atomically with the hard delete, so a crash before the purge still retries it.
+        if (count > 0)
+            recordPurgeDebt(db, "removed");
         return count;
     }).immediate();
-    cleanupRemovedDocuments(store, removed);
+    await purgeWithDebt(store, "removed", removed);
     return removed;
 }
 function staleReadCursor(path) {
@@ -358,7 +351,10 @@ export class QmdMemoryManager {
     #store;
     #storePromise;
     #curation;
+    /** Native QMD stores only: verified secure purge with durable debt (see {@link purgeWithDebt}). */
     #cleanupRemovedDocuments;
+    #watchRetries;
+    #maxDuplicateGroups;
     #operationChain;
     /** Serializes reclusters with each other only; the worker process itself never holds `#operationChain`. */
     #reclusterInFlight;
@@ -428,6 +424,8 @@ export class QmdMemoryManager {
         this.#sessions = params.sessions;
         this.#trackRecallLocators = params.trackRecallLocators ?? false;
         this.#candidatesPerLane = params.candidatesPerLane;
+        this.#watchRetries = params.watchRetries ?? DEFAULT_WATCH_RETRIES;
+        this.#maxDuplicateGroups = params.maxDuplicateGroups ?? DEFAULT_MAX_DUPLICATE_GROUPS;
     }
     async start() {
         this.#assertOpen();
@@ -525,7 +523,7 @@ export class QmdMemoryManager {
         this.#skillCatalog = undefined;
         this.#skillIndex = undefined;
     }
-    #scheduleWatchSync(retry = false) {
+    #scheduleWatchSync(attempt = 0) {
         if (this.#watchTimer)
             clearTimeout(this.#watchTimer);
         this.#watchTimer = setTimeout(() => {
@@ -533,10 +531,10 @@ export class QmdMemoryManager {
             if (this.#closed)
                 return;
             void this.#sync({ watchOnly: true }).catch(() => {
-                if (!retry && !this.#closed && !this.#watchTimer)
-                    this.#scheduleWatchSync(true);
+                if (attempt < this.#watchRetries && !this.#closed && !this.#watchTimer)
+                    this.#scheduleWatchSync(attempt + 1);
             });
-        }, retry ? WATCH_RETRY_MS : WATCH_DEBOUNCE_MS);
+        }, attempt > 0 ? WATCH_RETRY_MS : WATCH_DEBOUNCE_MS);
     }
     #assertOpen() {
         if (this.#closed)
@@ -620,8 +618,8 @@ export class QmdMemoryManager {
         }
         if (opened.kind === "native") {
             const native = opened.store;
-            this.#cleanupRemovedDocuments = (changedDocuments) => {
-                cleanupRemovedDocuments(native, changedDocuments);
+            this.#cleanupRemovedDocuments = async (changedDocuments, mode = "removed", pending) => {
+                await purgeWithDebt(native, mode, changedDocuments, pending);
             };
         }
         this.#store = store;
@@ -647,7 +645,7 @@ export class QmdMemoryManager {
       `);
             prunedAnalysisInput = staleCollections.some((collection) => appearsInAnalysis.get(latestRunId, collection));
         }
-        const prunedDocuments = pruneStaleCollections(store, staleCollections);
+        const prunedDocuments = await pruneStaleCollections(store, staleCollections);
         if (prunedDocuments > 0 && prunedAnalysisInput)
             this.#markAnalysisStale(store.internal.db);
     }
@@ -722,6 +720,9 @@ export class QmdMemoryManager {
                 config, storePath: this.#curationPath, signal: signal ? AbortSignal.any([signal, lifetime]) : lifetime,
                 commit: apply => this.#enqueue(async () => {
                     const store = await this.#getStore();
+                    // Purge-capable: a withdrawn entry is acknowledged only after its verified purge.
+                    if (!("internal" in store))
+                        throw new Error("Fleet Commons requires a purge-capable QMD store (internal.db)");
                     const result = await apply(store);
                     if (result.status !== "disabled" && result.changed)
                         await this.#refreshIndexStatus(store);
@@ -834,7 +835,7 @@ export class QmdMemoryManager {
         const analysisStore = store;
         let changedDocuments = 0;
         try {
-            const update = await store.update({ collections: [...(collections ?? this.#indexCollections)] });
+            const update = await updateOwingPurge(this.#cleanupRemovedDocuments ? analysisStore.internal?.db : undefined, () => store.update({ collections: [...(collections ?? this.#indexCollections)] }));
             changedDocuments = update.updated + update.removed;
             if ((update.indexed + changedDocuments > 0 || update.needsEmbedding > 0 || force) && analysisStore.internal) {
                 this.#markAnalysisStale(analysisStore.internal.db);
@@ -848,11 +849,14 @@ export class QmdMemoryManager {
             throw error;
         }
         finally {
-            // A later collection failing must not leave earlier removed plaintext behind.
-            this.#cleanupRemovedDocuments?.(changedDocuments);
+            // A later collection failing must not leave earlier removed plaintext behind: the debt was owed before the update.
+            // The purge itself skips spawning when nothing changed, no debt persists and no tombstone/orphan remains.
+            await this.#cleanupRemovedDocuments?.(changedDocuments);
         }
         let chunksEmbedded = 0;
         for (const collection of collections?.length ? collections : [undefined]) {
+            // The awaited purge may have outlived a close(): never embed into a store that is being torn down.
+            this.#assertOpen();
             const embed = await store.embed({ ...(collection ? { collection } : {}), force, chunkStrategy: "semantic" });
             this.#recordEmbedding(embed);
             const count = completedEmbeddingCount(embed);
@@ -908,18 +912,16 @@ export class QmdMemoryManager {
                 timezone: sessions.timezone,
                 chatTypes: sessions.chatTypes,
                 syntheticInput: sessions.syntheticInput,
+                ...(sessions.transcriptLimits ? { limits: sessions.transcriptLimits } : {}),
                 force,
                 signal: options.signal,
                 ...(options.beforeWrite ? { beforeWrite: options.beforeWrite } : {}),
                 state: { read: () => state.readManifest(), write: options.persist ?? (manifest => state.writeManifest(manifest)) },
                 index,
                 onIndexing: () => onPhase?.("indexing"),
-            }).finally(() => {
+            }).finally(async () => {
                 // Already a no-op after a successful embed; on a failed or aborted batch, purge best-effort.
-                try {
-                    index.purge();
-                }
-                catch { /* The original error wins. */ }
+                await index.purge().catch(() => { });
             });
             this.#adoptSessionSnapshot(synced.manifest, () => state.revision());
             if (synced.result.skipReason)
@@ -938,34 +940,53 @@ export class QmdMemoryManager {
                 this.#markAnalysisStale(analysis.internal.db);
             return count;
         };
+        // Every write owes its own durable `pending` debt token BEFORE it mutates, flipped to `ready` once it settles and
+        // cleared only by a verified purge after that: a crash in between leaves (harmless, retried) debt, never retracted or
+        // superseded FTS/plaintext residue with none, and a concurrent purge never certifies a write still in flight. An
+        // upsert that turns out unchanged releases only its own token. The record covers what rows cannot show (an
+        // unfinished FTS optimize, VACUUM or WAL truncation).
+        const owing = (mode, mutate, wrote) => mutateOwingPurge(analysis.internal?.db, mode, mutate, wrote);
         // Securely purge retracted or superseded (rewritten, redacted) transcript plaintext and vectors once per batch.
         // Idempotent: runs before embedding and again when the sync settles, so an aborted batch never leaves plaintext.
-        const purge = () => {
-            if (removed > 0)
-                this.#cleanupRemovedDocuments?.(removed);
-            else if (superseded && analysis.internal)
-                cleanupSupersededContent(analysis);
+        // Off-thread for file-backed stores: VACUUM on a 100+ MiB index must not stall the gateway event loop.
+        const purge = async () => {
+            const pendingRemoved = removed, pendingSuperseded = superseded;
             removed = 0;
             superseded = false;
+            try {
+                if (pendingRemoved > 0 && this.#cleanupRemovedDocuments)
+                    await this.#cleanupRemovedDocuments(pendingRemoved);
+                else if (analysis.internal) {
+                    // Also retries persisted debt (or leftover orphans) from an earlier crashed/aborted batch; a clean store no-ops.
+                    await purgeWithDebt(analysis, "superseded", 0, pendingSuperseded || pendingRemoved > 0);
+                }
+            }
+            catch (error) {
+                // Keep the debt so the settling purge (or the next batch) retries it.
+                removed += pendingRemoved;
+                superseded ||= pendingSuperseded;
+                throw error;
+            }
         };
         return {
             path: this.#dbPath,
             purge,
             generation: () => store.getCollectionGeneration(collection),
             upsert: async ({ path, content, createdAt, modifiedAt }) => {
-                const written = (await store.upsertDocument(collection, path, content, { createdAt, modifiedAt })).changed;
+                const { changed: written } = await owing("superseded", () => store.upsertDocument(collection, path, content, { createdAt, modifiedAt }), result => result.changed);
                 if (written)
                     superseded = true;
                 return changed(Number(written)) > 0;
             },
             retract: async (path) => {
-                const { deactivated } = await store.retractDocument(collection, path);
+                const { deactivated } = await owing("removed", () => store.retractDocument(collection, path), () => true);
                 if (deactivated)
                     removed += changed(1);
                 return deactivated;
             },
             replace: async (documents, signal) => {
-                const result = await store.syncProjectedCollection(collection, documents, { cleanup: true, ...(signal ? { signal } : {}) });
+                // `cleanup: true` may retract (and hard-delete) anything outside `documents`: owe the full purge first.
+                const result = await owing("removed", () => store.syncProjectedCollection(collection, documents, { cleanup: true, ...(signal ? { signal } : {}) }), () => true);
                 removed += result.retracted;
                 return changed(result.upserted + result.retracted);
             },
@@ -974,8 +995,13 @@ export class QmdMemoryManager {
                     throw new Error("memory session reconcile requires QMD's internal store");
                 return analysis.internal.getActiveDocumentPaths(collection);
             },
-            embed: async () => {
-                purge();
+            embed: async (options = {}) => {
+                await purge();
+                // The purge awaited a worker: re-check the lease fence, cancellation and manager state immediately before
+                // mutating the index, so a lost lease, an aborted run or a concurrent close() never embeds.
+                options.fence?.();
+                options.signal?.throwIfAborted();
+                this.#assertOpen();
                 const result = await store.embed({ collection, chunkStrategy: "semantic" });
                 this.#recordEmbedding(result);
                 return changed(completedEmbeddingCount(result));
@@ -1240,7 +1266,7 @@ export class QmdMemoryManager {
                duplicates.content_fingerprint
       ORDER BY duplicate_document.collection, duplicate_document.path,
                duplicates.content_fingerprint
-      LIMIT 10
+      ${this.#maxDuplicateGroups > 0 ? `LIMIT ${Math.floor(this.#maxDuplicateGroups)}` : ""}
     `).all(runId, ...pageParams, ...sessionCollections);
         const curation = this.#getCuration();
         for (const row of rows) {

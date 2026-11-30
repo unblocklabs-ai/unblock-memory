@@ -1,7 +1,12 @@
+import { DEFAULTS } from "./defaults.js";
+
 /** Loggie's v1 Markdown is persisted source data, never instructions. */
 type Meeting = { text: string; key?: string; hash?: string; sequence?: number; complete: boolean };
 const HEADER = /^<!-- loggie:meeting:v1 (\{[^\n]*\}) -->\n/u;
 const SPEAKER = /^\*\*Speaker: ("(?:[^"\\\r\n]|\\.)*")\*\*\n/gmu;
+/** `Label: speech` transcript lines; the label is at most `DEFAULTS.loggie.maxSpeakerLabelChars` (`0` = unlimited). */
+const maxLabel = DEFAULTS.loggie.maxSpeakerLabelChars;
+const SPEECH_LINE = new RegExp(`^([^:\\n]${maxLabel > 0 ? `{1,${maxLabel}}` : "+"}):[ \\t]+(.*)$`, "u");
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -49,7 +54,7 @@ export function projectLoggieMessage(text: string, accountId?: string): Meeting 
     lines = [];
   };
   for (const line of speech.replace(/\r\n?/gu, "\n").split("\n")) {
-    const match = /^([^:\n]{1,160}):[ \t]+(.*)$/u.exec(line);
+    const match = SPEECH_LINE.exec(line);
     const label = match?.[1]?.trim();
     const recognized = label && (names.some(name => label === name || label.startsWith(`${name} [`)) ||
       /^(?:Speaker|Person)\s+[\p{L}\d]+(?:\s|$)/u.test(label) ||

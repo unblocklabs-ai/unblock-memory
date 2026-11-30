@@ -53,10 +53,32 @@ export function safeReport(stdout) {
     restart: ["not_needed", "required", "pending", "restarted"].includes(value.restart) ? value.restart : "unknown" };
 }
 
+/**
+ * Operator limits from the environment (`0` = unlimited): CSV size, SSH alias resolution and per-host deploy timeouts,
+ * and per-host output buffers, plus the remote `openclaw` command timeout/buffer forwarded to each host.
+ */
+export function fleetLimits(env = process.env) {
+  const read = (name, fallback) => {
+    const raw = env[name];
+    if (raw === undefined || raw === "") return fallback;
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || value < 0) throw new Error(`${name} must be a non-negative integer`);
+    return value;
+  };
+  return {
+    maxCsvBytes: read("DECISION_FLEET_MAX_CSV_BYTES", 1_000_000),
+    resolveTimeoutMs: read("DECISION_FLEET_RESOLVE_TIMEOUT_MS", 10_000),
+    sshTimeoutMs: read("DECISION_FLEET_SSH_TIMEOUT_MS", 600_000),
+    sshMaxBufferBytes: read("DECISION_FLEET_SSH_MAX_BUFFER_BYTES", 2_000_000),
+    remoteCommandTimeoutMs: read("DECISION_FLEET_REMOTE_COMMAND_TIMEOUT_MS", 60_000),
+    remoteMaxBufferBytes: read("DECISION_FLEET_REMOTE_MAX_BUFFER_BYTES", 2_000_000),
+  };
+}
+
 export function main(args) {
   const [path, ...flags] = args;
   if (!path || path === "--help") {
-    console.log("Usage: node scripts/decision-fleet.mjs KEYS.csv [--apply] [--restart]\nDefault: read-only dry-run for Codex LB (https://codex.unblocklabs.ai/v1/decisions). Blank keys are skipped. --restart requires --apply.");
+    console.log("Usage: node scripts/decision-fleet.mjs KEYS.csv [--apply] [--restart]\nDefault: read-only dry-run for Codex LB (https://codex.unblocklabs.ai/v1/decisions). Blank keys are skipped. --restart requires --apply.\nLimits (0 = unlimited): DECISION_FLEET_MAX_CSV_BYTES, DECISION_FLEET_RESOLVE_TIMEOUT_MS, DECISION_FLEET_SSH_TIMEOUT_MS, DECISION_FLEET_SSH_MAX_BUFFER_BYTES, DECISION_FLEET_REMOTE_COMMAND_TIMEOUT_MS, DECISION_FLEET_REMOTE_MAX_BUFFER_BYTES.");
     return 0;
   }
   let apply = false;
@@ -67,14 +89,17 @@ export function main(args) {
     else throw new Error("Invalid flags");
   }
   if (restart && !apply) throw new Error("Invalid flags");
+  const limits = fleetLimits();
   const stat = statSync(path);
-  if (!stat.isFile() || stat.size > 1_000_000 || (stat.mode & 0o077) || stat.uid !== process.getuid()) throw new Error("CSV must be your private regular file (chmod 600), at most 1 MB");
+  if (!stat.isFile() || (limits.maxCsvBytes > 0 && stat.size > limits.maxCsvBytes) || (stat.mode & 0o077) || stat.uid !== process.getuid()) {
+    throw new Error("CSV must be your private regular file (chmod 600), within DECISION_FLEET_MAX_CSV_BYTES");
+  }
   const rows = readRows(readFileSync(path, "utf8"));
   const source = readFileSync(new URL("./decision-fleet-remote.mjs", import.meta.url)).toString("base64");
   // Resolve every endpoint before writes, catching aliases mapping to the same SSH user/host/port.
   const endpoints = new Set();
   for (const row of rows.filter(row => row.apiKey)) {
-    const resolved = spawnSync("ssh", ["-G", row.host], { encoding: "utf8", timeout: 10_000 });
+    const resolved = spawnSync("ssh", ["-G", row.host], { encoding: "utf8", timeout: limits.resolveTimeoutMs || undefined });
     if (resolved.status !== 0) throw new Error("Unable to resolve an SSH alias");
     const fields = Object.fromEntries(resolved.stdout.split("\n").map(line => { const at = line.indexOf(" "); return [line.slice(0, at), line.slice(at + 1)]; }));
     const endpoint = JSON.stringify([fields.hostname?.toLowerCase(), fields.user, fields.port]);
@@ -88,8 +113,10 @@ export function main(args) {
     if (row.apiKey) {
       const child = spawnSync("ssh", ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
         "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", row.host, remoteCommand], {
-        input: JSON.stringify({ source, options: { apiKey: row.apiKey, apply, restart } }),
-        encoding: "utf8", timeout: 600_000, maxBuffer: 2_000_000, stdio: ["pipe", "pipe", "pipe"],
+        input: JSON.stringify({ source, options: { apiKey: row.apiKey, apply, restart,
+          commandTimeoutMs: limits.remoteCommandTimeoutMs, maxBufferBytes: limits.remoteMaxBufferBytes } }),
+        encoding: "utf8", timeout: limits.sshTimeoutMs || undefined, maxBuffer: limits.sshMaxBufferBytes || Infinity,
+        stdio: ["pipe", "pipe", "pipe"],
       });
       if (child.status !== 0 || child.error) result = { status: "failed", stage: "ssh_or_timeout" };
       else { try { result = safeReport(child.stdout); } catch { result = { status: "failed", stage: "host_response" }; } }

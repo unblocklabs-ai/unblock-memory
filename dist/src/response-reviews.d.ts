@@ -14,7 +14,10 @@ export declare class ResponseReviews {
     sync(cohort: string, episodeId: string, inputHash: string, result: ResponseResult, now: number): void;
     refresh(cohort: string, since: number): number;
     reconcile(cohort: string, sessionId: string): void;
-    list(cohort: string, id?: string): {
+    list(cohort: string, id?: string, { limit, offset }?: {
+        limit?: number;
+        offset?: number;
+    }): {
         id: string;
         episodeId: string;
         family: string;

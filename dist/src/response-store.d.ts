@@ -30,6 +30,7 @@ export type ResponseReportOptions = {
     personId?: string;
     taskType?: string;
     agentModel?: string;
+    maxRows?: number;
 };
 /** Operator-only tables: not a memory corpus and never injected into agent prompts. */
 export declare class ResponseAuditStore {

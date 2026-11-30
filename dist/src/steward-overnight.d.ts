@@ -26,6 +26,8 @@ import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
  * nothing and supersedes nothing.
  */
 export declare const OVERNIGHT_KIND = "overnight_thinking";
+/** Distinct citation sources per daily-log note (`0` = unlimited). */
+export declare const DEFAULT_DAILY_LOG_MAX_SOURCES = 3;
 /** Idempotent; safe both standalone and inside an open transaction (it never nests `BEGIN`). */
 export declare function ensureOvernightThinkingSchema(db: DatabaseSync): void;
 export type OvernightConfidence = "high" | "medium" | "low";
@@ -171,6 +173,8 @@ export type OvernightThinkingPassOptions = {
     dailyLogCorpora?: readonly string[];
     /** Append-only workspace daily-log directory (`<dir>/YYYY-MM-DD.md`); `dailyLogChatTypes` + `dailyLogCorpora` only. */
     dailyLogDir?: string;
+    /** Distinct citation sources listed per daily-log note (default 3; `0` = unlimited). */
+    dailyLogMaxSources?: number;
     appendDailyLogNote?: (note: VoltaireDailyLogNote) => void | Promise<void>;
     /** Operator run (`memory-steward overnight`): start before the schedule (never steals a live lease). */
     ignoreDueAt?: boolean;
@@ -242,6 +246,7 @@ export declare function overnightLocalParts(ms: number, timezone: string): {
 };
 /** `true` when no quiet window is configured, or `hour` falls in `[start, end)` (wrapping midnight; `start === end` = all day). */
 export declare function withinQuietHours(hour: number, start: number | undefined, end: number | undefined): boolean;
+export declare function upcomingSlots(nowMs: number, lookaheadMinutes: number, timezone: string): Map<string, number>;
 type ReadSource = string | DatabaseSync;
 /** Newest first. `limit` `0` (default) = unlimited. `[]` for a missing database or table. */
 export declare function listVoltaireShifts(source: ReadSource, options?: {
@@ -274,7 +279,7 @@ export declare function summarizeOvernightThinking(source: ReadSource, options?:
     sinceMs?: number;
 }): OvernightThinkingSummary;
 /** Append-only daily-log markdown: the prior conclusion stays visible (❔), the new one is marked current (✅). */
-export declare function formatVoltaireDailyLogNote(shift: VoltaireShift, priorDateIso: string): string;
+export declare function formatVoltaireDailyLogNote(shift: VoltaireShift, priorDateIso: string, maxSources?: number): string;
 /** Scheduled Overnight Thinking pass. Only a live WorkStore attempt may publish shifts, post-mortems or observations. */
 export declare function runOvernightThinkingPass(options: OvernightThinkingPassOptions): Promise<OvernightThinkingPassResult>;
 export {};

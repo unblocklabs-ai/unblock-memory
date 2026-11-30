@@ -137,12 +137,13 @@ test("validates the session sync interval and manual-only opt-out", () => {
   const resolve = (syncIntervalMinutes: unknown) => resolveConfig({
     corpora: [...DEFAULT_CORPORA, { name: "sessions", kind: "sessions", syncIntervalMinutes }],
   }).corpora[1];
-  for (const minutes of [0, 1, 5, 15, 60, 1440, 35_791]) {
+  // The sync timer chunks periods past Node's 32-bit limit, so a 30+ day interval is honored, not clamped.
+  for (const minutes of [0, 1, 5, 15, 60, 1440, 35_791, 35_792, 525_600]) {
     const corpus = resolve(minutes);
     assert.ok(corpus?.kind === "sessions");
     assert.equal(corpus.syncIntervalMinutes, minutes);
   }
-  for (const invalid of [-1, 0.5, 35_792, Infinity, "15", true]) {
+  for (const invalid of [-1, 0.5, Math.floor(Number.MAX_SAFE_INTEGER / 60_000) + 1, Infinity, "15", true]) {
     assert.throws(() => resolve(invalid), /syncIntervalMinutes/);
   }
 });
@@ -183,9 +184,13 @@ test("keeps PeopleSQL off by default and validates its bounded controls", () => 
   );
   assert.throws(
     () => resolveConfig({ people: { whisperer: { maxChars: 1.5 } } }),
-    /positive integer/,
+    /non-negative integer/,
   );
-  assert.throws(() => resolveConfig({ people: { todos: { maxOpen: 0 } } }), /positive integer/);
+  assert.throws(() => resolveConfig({ people: { todos: { maxOpen: -1 } } }), /non-negative integer/);
+  // `0` = unlimited is preserved; consumers treat it natively rather than via a MAX_SAFE_INTEGER stand-in.
+  const unlimitedPeople = resolveConfig({ people: { whisperer: { maxChars: 0 }, todos: { maxOpen: 0 } } }).people;
+  assert.equal(unlimitedPeople.whisperer.maxChars, 0);
+  assert.equal(unlimitedPeople.todos.maxOpen, 0);
   assert.throws(() => resolveConfig({ people: { extra: true } }), /unknown property/);
 });
 
@@ -348,11 +353,28 @@ test("host schema and runtime preserve large budgets and explicit zero sentinels
   const large = validate(aboveOldCaps);
   assert.equal(large.ok, true, JSON.stringify(large.errors));
   assert.partialDeepStrictEqual(resolveConfig(large.value), aboveOldCaps);
+  // Cross-wave limits: every `0 = unlimited` key resolvers accept is also declared in the host manifest.
+  const zeroLimits = {
+    extraction: { maxEntryBytes: 0, maxProposals: 0, maxFactChars: 0, maxQuoteChars: 0, maxEvidencePerProposal: 0 },
+    responseAudit: { maxSessionEvents: 0, maxSessionBytes: 0, maxEpisodeChars: 0, maxFollowupChars: 0, maxFollowupMessages: 0,
+      maxFeedbackMessages: 0, memoryCandidateMaxDocChars: 0, memoryCandidateLimit: 0 },
+    peoplePrimer: { minUsefulness: 0, maxEvidencePerQuestion: 0, maxUncertainPerQuestion: 0 },
+    recallLedger: { maxQueueSize: 0, shutdownTimeoutMs: 0 },
+    insideOut: { intervalMinutes: 525_600, baselineMinInteractions: 50_000, leaseMs: 600_000, heartbeatMs: 60_000 },
+  };
+  const zeroHost = validate(zeroLimits);
+  assert.equal(zeroHost.ok, true, JSON.stringify(zeroHost.errors));
+  assert.partialDeepStrictEqual(resolveConfig(zeroHost.value), zeroLimits);
+  const ledgerDefaults = resolveConfig({}).recallLedger;
+  assert.deepEqual([ledgerDefaults.maxQueueSize, ledgerDefaults.shutdownTimeoutMs], [256, 3500]);
   for (const bad of [
     { retrieval: { defaultResults: 0 } }, { retrieval: { candidatesPerLane: -1 } },
     { memoryWhisperer: { planningTurnShare: 1.1 } }, { skillWhisperer: { maxCandidates: 1.5 } },
     { responseAudit: { maxSessionsPerPass: -1 } }, { recallLedger: { retentionDays: -1 } },
     { steward: { work: { maxStrikes: -1 } } }, { steward: { provider: { maxSchemaRetries: 1.5 } } },
+    { extraction: { maxEntryBytes: -1 } }, { responseAudit: { memoryCandidateLimit: 1.5 } },
+    { peoplePrimer: { maxUncertainPerQuestion: -1 } }, { recallLedger: { maxQueueSize: -1 } },
+    { recallLedger: { shutdownTimeoutMs: 2_147_483_648 } }, { insideOut: { heartbeatMs: 0 } },
   ]) {
     assert.equal(validate(bad).ok, false);
     assert.throws(() => resolveConfig(bad));
@@ -546,6 +568,12 @@ test("steward is optional and enabled by default; host manifest and runtime reso
   assert.deepEqual(steward.captainsLog, enabled.steward.captainsLog);
   assert.deepEqual(steward.outcomeLedger, enabled.steward.outcomeLedger, "an explicit 0 rescan (= full lookback) is preserved");
   assert.deepEqual(steward.expectations, enabled.steward.expectations);
+  // `0` = all history on every steward lookback, in the manifest and the resolver alike.
+  const allHistory = { steward: { captainsLog: { lookbackMinutes: 0 }, expectations: { lookbackMinutes: 0 }, outcomeLedger: { lookbackMs: 0 } } };
+  assert.equal(validate(allHistory).ok, true);
+  const resolvedAllHistory = resolveConfig(allHistory).steward;
+  assert.deepEqual([resolvedAllHistory.captainsLog.lookbackMinutes, resolvedAllHistory.expectations.lookbackMinutes,
+    resolvedAllHistory.outcomeLedger.lookbackMs], [0, 0, 0]);
   for (const invalid of [
     { steward: { outcomeLedger: { lateEvidenceRescanMs: -1 } } },
     { steward: { outcomeLedger: { lateEvidenceRescanMs: 1.5 } } },
@@ -553,7 +581,7 @@ test("steward is optional and enabled by default; host manifest and runtime reso
     { steward: { expectations: { extra: true } } },
     { steward: { expectations: { enabled: "true" } } },
     { steward: { expectations: { intervalMinutes: 0 } } },
-    { steward: { expectations: { lookbackMinutes: 0 } } },
+    { steward: { expectations: { lookbackMinutes: -1 } } },
     { steward: { expectations: { dueLeadMinutes: -1 } } },
     { steward: { expectations: { sweepAfterMinutes: -1 } } },
     { steward: { expectations: { maxSessionsPerRun: -1 } } },
@@ -598,7 +626,7 @@ test("steward is optional and enabled by default; host manifest and runtime reso
     { steward: { outcomeLedger: { extra: true } } },
     { steward: { outcomeLedger: { enabled: "true" } } },
     { steward: { outcomeLedger: { intervalMinutes: 0 } } },
-    { steward: { outcomeLedger: { lookbackMs: 0 } } },
+    { steward: { outcomeLedger: { lookbackMs: -1 } } },
     { steward: { outcomeLedger: { maxRowsPerPass: -1 } } },
     { steward: { outcomeLedger: { matchWindowMs: 0 } } },
     { steward: { outcomeLedger: { retentionDays: -1 } } },
@@ -701,6 +729,11 @@ test("memoryWhisperer.brightness is off by default; a one-line recipe flip stamp
     emotionDecayStretch: 0, emotionMaxBonus: 0.2 },
     crystalsEnabled: false, crystalMaxHints: 0, crystalMinTokenOverlap: 1, crystalMinSharedTokens: 5, crystalLtmRankBoost: 0 } };
   assert.equal(validate(tuned).ok, true);
+  // The former 3 / 0.35 ceilings were artificial: larger nonnegative values validate in both layers.
+  const wide = { memoryWhisperer: { brightness: { recipe: "emotion_v1", emotionDecayStretch: 12, emotionMaxBonus: 0.9 } } };
+  assert.equal(validate(wide).ok, true);
+  assert.deepEqual([resolveConfig(wide).memoryWhisperer.brightness?.emotionDecayStretch,
+    resolveConfig(wide).memoryWhisperer.brightness?.emotionMaxBonus], [12, 0.9]);
   const resolved = resolveConfig(tuned).memoryWhisperer;
   assert.deepEqual(resolved.brightness, tuned.memoryWhisperer.brightness, "weight 0 and lookbackDays 0 (= unlimited) are preserved");
   assert.deepEqual([resolved.crystalsEnabled, resolved.crystalMaxHints, resolved.crystalMinTokenOverlap, resolved.crystalMinSharedTokens,
@@ -710,8 +743,8 @@ test("memoryWhisperer.brightness is off by default; a one-line recipe flip stamp
     { brightness: { recipe: "actr_v2" } }, { brightness: { recipe: "" } }, { brightness: { extra: 1 } }, { brightness: [] },
     { brightness: { weight: -0.1 } }, { brightness: { decayRate: 0 } }, { brightness: { decayRate: -1 } },
     { brightness: { lookbackDays: -1 } }, { brightness: { lookbackDays: 1.5 } }, { brightness: { maxBoost: -1 } },
-    { brightness: { emotionDecayStretch: -1 } }, { brightness: { emotionDecayStretch: 4 } },
-    { brightness: { emotionMaxBonus: -0.1 } }, { brightness: { emotionMaxBonus: 0.4 } },
+    { brightness: { emotionDecayStretch: -1 } }, { brightness: { emotionDecayStretch: "4" } },
+    { brightness: { emotionMaxBonus: -0.1 } }, { brightness: { emotionMaxBonus: "0.4" } },
     // Only `undefined` takes a default; `null` is rejected by both the manifest and the resolver.
     { brightness: { emotionDecayStretch: null } }, { brightness: { emotionMaxBonus: null } }, { brightness: { weight: null } },
     { crystalsEnabled: "yes" }, { crystalMaxHints: -1 }, { crystalMaxHints: 1.5 }, { crystalMinTokenOverlap: 1.1 },
@@ -737,7 +770,7 @@ test("steward.crystals and steward.overnight are on by default; host manifest an
     enabled: true, intervalMinutes: 720, voltaireEnabled: true, postmortemsEnabled: true, preAnswerEnabled: true, lookbackDays: 30,
     minRecurrence: 2, lookaheadMinutes: 720, maxVoltairePerRun: 5, maxPostmortemsPerRun: 5, maxPreAnswersPerRun: 3,
     minConfidence: "medium", recallChatTypes: ["channel", "group"], saveDerivedObservations: true, writeDailyLogNotes: true,
-    dailyLogChatTypes: ["workspace", "channel"], dailyLogCorpora: ["memory", "knowledge"], timeoutMs: 0,
+    dailyLogChatTypes: ["workspace", "channel"], dailyLogCorpora: ["memory", "knowledge"], dailyLogMaxSources: 3, timeoutMs: 0,
   });
   const tuned = { steward: {
     crystals: { enabled: false, intervalMinutes: 30, reclusterMinIntervalMinutes: 0, autoRecluster: false, minClusterSize: 1,
@@ -749,7 +782,7 @@ test("steward.crystals and steward.overnight are on by default; host manifest an
       maxPostmortemsPerRun: 0, maxPreAnswersPerRun: 0, minConfidence: "high", recallChatTypes: ["channel", "group", "direct"],
       saveDerivedObservations: false, writeDailyLogNotes: false,
       dailyLogChatTypes: ["workspace", "channel", "group", "direct"], dailyLogCorpora: ["memory", "knowledge", "sessions", "extracted"],
-      timeoutMs: 1 },
+      dailyLogMaxSources: 0, timeoutMs: 1 },
   } };
   const hosted = validate(tuned);
   assert.equal(hosted.ok, true, JSON.stringify(hosted.errors));
@@ -786,6 +819,7 @@ test("steward.crystals and steward.overnight are on by default; host manifest an
     { steward: { overnight: { dailyLogCorpora: [""] } } },
     { steward: { overnight: { dailyLogCorpora: "memory" } } },
     { steward: { overnight: { timeoutMs: -1 } } },
+    { steward: { overnight: { dailyLogMaxSources: -1 } } },
   ]) {
     assert.equal(validate(invalid).ok, false, JSON.stringify(invalid));
     assert.throws(() => resolveConfig(invalid), /steward/, JSON.stringify(invalid));
@@ -868,5 +902,16 @@ test("fleetCommons is off by default; enabling it admits \"fleet\" in memoryWhis
     const config = { fleetCommons: { enabled: true, endpoint } };
     assert.equal(validate(config).ok, true, endpoint);
     assert.equal(resolveConfig(config).fleetCommons.endpoint, endpoint);
+  }
+});
+
+test("insideOut, extraction and responseAudit reject an explicit null for every field instead of defaulting", () => {
+  const defaults = resolveConfig({});
+  for (const section of ["insideOut", "extraction", "responseAudit"] as const) {
+    const keys = Object.keys(defaults[section]);
+    assert.ok(keys.includes("enabled"), section);
+    for (const key of keys) {
+      assert.throws(() => resolveConfig({ [section]: { [key]: null } }), new RegExp(section, "u"), `${section}.${key}: null`);
+    }
   }
 });

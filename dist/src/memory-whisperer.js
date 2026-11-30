@@ -20,8 +20,9 @@ import { findMatchingCrystalsReadOnly, recordCrystalHitsAtPath } from "./memory-
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { FLEET_COMMONS_PREFIX, filterActiveFleetCitations } from "./fleet-commons.js";
 const MAX_GENERATION_TIMEOUT_MS = DEFAULTS.memoryWhisperer.maxQueryGenMs;
-const MAX_SESSIONS = DEFAULTS.memoryWhisperer.maxTrackedSessions;
-const MAX_SEEN_RUNS = DEFAULTS.memoryWhisperer.maxRunsPerSession;
+// Tracker sizes; `0` = unlimited.
+const MAX_SESSIONS = DEFAULTS.memoryWhisperer.maxTrackedSessions || Number.POSITIVE_INFINITY;
+const MAX_SEEN_RUNS = DEFAULTS.memoryWhisperer.maxRunsPerSession || Number.POSITIVE_INFINITY;
 /** Rendered `[a,b,...]` length of already-encoded hints. */
 const arrayLength = (encoded) => 2 + encoded.reduce((sum, json) => sum + json.length, 0) + Math.max(0, encoded.length - 1);
 /**

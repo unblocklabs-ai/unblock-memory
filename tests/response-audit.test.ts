@@ -69,7 +69,7 @@ test("response audit config is separately opted in and explicitly scopes humans 
   assert.equal(resolveConfig({}).responseAudit.sentimentEnabled, true);
   for (const responseAudit of [true, { enabled: true }, { senderIds: [" "] }, { chatTypes: [] }, { chatTypes: ["all"] },
     { historyMessages: -1 }, { maxEpisodes: 1.5 }, { intervalMinutes: -1 }, { sentimentEnabled: "true" },
-    { sentimentEnabled: null }, { memoryCorpora: ["sessions"] }, { invented: true }]) {
+    { sentimentEnabled: null }, { maxSessionBytes: null }, { memoryCorpora: ["sessions"] }, { invented: true }]) {
     assert.throws(() => resolveConfig({ responseAudit }), /responseAudit/);
   }
   assert.notEqual(responseCohort(config.responseAudit), responseCohort({ ...config.responseAudit, historyMessages: 3 }));
@@ -77,6 +77,16 @@ test("response audit config is separately opted in and explicitly scopes humans 
   assert.notEqual(responseCohort(config.responseAudit, "liquid/d1.2-ultra", "https://codex.unblocklabs.ai/v1/decisions"),
     responseCohort(config.responseAudit, "liquid/d1.2-ultra", "https://openrouter.ai/api/alpha/decisions"));
   assert.equal(responseCohort(config.responseAudit), responseCohort({ ...config.responseAudit, intervalMinutes: 15 }));
+});
+
+test("unchanged v0.23.3 response limits preserve the cohort; each limit override changes it", () => {
+  const cohort = responseCohort(config.responseAudit);
+  assert.equal(cohort.split(":").at(-1), "858f812f9977e88e");
+  for (const key of ["maxSessionEvents", "maxSessionBytes", "maxEpisodeChars", "maxFollowupChars", "maxFollowupMessages",
+    "maxFeedbackMessages", "memoryCandidateMaxDocChars", "memoryCandidateLimit"] as const) {
+    assert.equal(responseCohort({ ...config.responseAudit, [key]: undefined }), cohort, key);
+    assert.notEqual(responseCohort({ ...config.responseAudit, [key]: 0 }), cohort, key);
+  }
 });
 
 test("recognized envelopes expose only current human text and preserve ordinary Markdown/JSON", () => {
@@ -293,6 +303,16 @@ test("audit persists deduplicated results, skips retired active branches and rep
   const report = store.report(responseCohort(config.responseAudit), 0);
   assert.equal(report.stored, 1); assert.equal(report.groups[0]!.assessable, 1); assert.equal(report.groups[0]!.fulfillmentMean, 3);
   assert.equal(report.groups[0]!.smallSample, true);
+  const cohort = responseCohort(config.responseAudit);
+  const assessed = responseEpisodes(session, basic(), config.responseAudit).episodes[0]!;
+  store.observe(cohort, "pending", [{ ...assessed, id: "pending", timestamp: 1 }]);
+  const capped = store.report(cohort, 0, undefined, { maxRows: 1 });
+  assert.equal(capped.reportCapped, true);
+  assert.equal(capped.stored, 2);
+  assert.equal(capped.failedOrPending, 1);
+  assert.equal(capped.groups[0]?.assessable, 1);
+  assert.equal(store.report(cohort, 0).reportCapped, false);
+  store.observe(cohort, "pending", []);
   assert.equal(JSON.stringify(report).includes("Give me a brief"), false);
   assert.equal((await stat(options.storePath)).mode & 0o777, 0o600);
   db.prepare("DELETE FROM session_transcript_active_events WHERE active_position>=2").run();
@@ -353,6 +373,37 @@ test("reconciliation verifies saved sessions beyond the inference cap without re
   db.prepare("DELETE FROM session_transcript_active_events WHERE session_id='s'").run();
   await auditResponses(options);
   assert.equal(store.report(responseCohort(config.responseAudit), 0).stored, 0);
+});
+
+test("oversized unseen sessions are reported and can be admitted after raising the budget", async t => {
+  const { db, options } = await fixture(); t.after(() => db.close());
+  const small = { ...options.config.responseAudit, maxSessionBytes: 1, maxSessionEvents: 1 };
+  const result = await auditResponses({ ...options, dryRun: true, config: { ...options.config, responseAudit: small } });
+  assert.equal(result.coverage?.sessionsOverBudget, 1);
+  assert.equal(result.coverage?.eligible, 0);
+  const unlimited = { ...small, maxSessionBytes: 0, maxSessionEvents: 0 };
+  const admitted = await auditResponses({ ...options, dryRun: true, config: { ...options.config, responseAudit: unlimited } });
+  assert.notEqual(admitted.cohort, result.cohort);
+  assert.equal(admitted.coverage?.sessionsOverBudget, 0);
+  assert.equal(admitted.coverage?.eligible, 1);
+});
+
+test("raising episode and follow-up limits reopens previously extracted checkpoints", async t => {
+  const { db, options } = await fixture(); t.after(() => db.close());
+  const reader = new ResponseTranscriptReader(options.databasePath, "main"); t.after(() => reader.close());
+  const legacyRows = db.prepare("SELECT seq, event_json AS eventJson, created_at AS createdAt FROM transcript_events ORDER BY seq").all();
+  const legacyRevision = jsonHash([RESPONSE_EXTRACTOR_VERSION, session, config.responseAudit.historyMessages, ["owner"], legacyRows]);
+  assert.deepEqual(reader.read(session, options.config.responseAudit, legacyRevision), { unchanged: true, revision: legacyRevision });
+  const limited = { ...options.config.responseAudit, maxEpisodeChars: 1, maxFollowupChars: 1 };
+  const skipped = reader.read(session, limited)!;
+  assert.equal(skipped.coverage.oversized, 1);
+  const followupLimited = reader.read(session, { ...limited, maxEpisodeChars: 0 }, skipped.revision);
+  assert.ok(followupLimited && "episodes" in followupLimited);
+  assert.equal(followupLimited.episodes[0]!.followup.status, "oversized");
+  const unlimited = { ...limited, maxEpisodeChars: 0, maxFollowupChars: 0, maxFollowupMessages: 0, maxFeedbackMessages: 0 };
+  const reevaluated = reader.read(session, unlimited, followupLimited.revision);
+  assert.ok(reevaluated && "episodes" in reevaluated);
+  assert.equal(reevaluated.episodes[0]!.followup.status, "complete");
 });
 
 test("oversized saved sessions defer reconciliation instead of masquerading as deleted", async t => {
@@ -506,7 +557,7 @@ test("reader discovers compressed human events, defers cold history and enforces
   compressAgentTranscripts(db);
   const reader = new ResponseTranscriptReader(options.databasePath, "main"); t.after(() => reader.close());
   assert.deepEqual(reader.read(session, config.responseAudit), before);
-  assert.ok((await reader.sessions(config.responseAudit, 0)).some(s => s.sessionId === session.sessionId));
+  assert.ok((await reader.sessions(config.responseAudit, 0)).sessions.some(s => s.sessionId === session.sessionId));
   db.prepare("INSERT INTO session_transcript_cold_archives VALUES (?)").run(session.sessionId);
   db.exec("DELETE FROM session_transcript_active_events");
   assert.equal(reader.read(session, config.responseAudit), undefined);
@@ -1028,6 +1079,8 @@ test("review tasks are idempotent, preserve decisions and become stale after sou
   const store = new ResponseAuditStore(options.storePath); t.after(() => store.close());
   const cohort = responseCohort(config.responseAudit), tasks = store.reviews.list(cohort);
   assert.equal(tasks.length, 2); assert.ok(tasks.every(x => x.evidenceStatus === "current"));
+  assert.deepEqual(store.reviews.list(cohort, undefined, { limit: 1, offset: 1 }), tasks.slice(1));
+  assert.deepEqual(store.reviews.list(cohort, undefined, { limit: 0 }), tasks);
   store.reviews.decide(cohort, tasks[0]!.id, "dismissed", "human", "Reviewed evidence; no preference change warranted.");
   await auditResponses(options);
   assert.equal(store.reviews.list(cohort).length, 2);
@@ -1152,14 +1205,16 @@ test("ok episodes with unavailable memory automatically retry only memory after 
   indexDb.exec(`CREATE TABLE documents(id INTEGER PRIMARY KEY,collection TEXT,path TEXT,hash TEXT,active INTEGER);
     CREATE TABLE content(hash TEXT PRIMARY KEY,doc TEXT);
     CREATE VIRTUAL TABLE documents_fts USING fts5(body);`);
-  for (const [id, doc] of [[1, "Brief explanation guidelines for Atlas."], [2, "Elaborate explanation notes for Atlas."]] as const) {
+  const longDoc = "Elaborate explanation notes for Atlas.".padEnd(DEFAULTS.responseAudit.memoryCandidateMaxDocChars + 1, "x");
+  for (const [id, doc] of [[1, "Brief explanation guidelines for Atlas."], [2, longDoc]] as const) {
     indexDb.prepare("INSERT INTO documents VALUES(?,?,?,?,1)").run(id, source.collection, `${id}.md`, `h${id}`);
     indexDb.prepare("INSERT INTO content VALUES(?,?)").run(`h${id}`, doc);
     indexDb.prepare("INSERT INTO documents_fts(rowid,body) VALUES(?,?)").run(id, doc);
   }
   const memConfig = resolveConfig({
     decisionModel: { apiKey: "fake-secret", timeoutMs: 1000 },
-    responseAudit: { enabled: true, senderIds: ["owner"], intervalMinutes: 0, memoryCorpora: [source.corpus] },
+    responseAudit: { enabled: true, senderIds: ["owner"], intervalMinutes: 0, memoryCorpora: [source.corpus],
+      memoryCandidateLimit: 0, memoryCandidateMaxDocChars: 0 },
   });
   const memOptions = { ...options, config: memConfig, sources: [source] };
   const cohort = responseCohort(memConfig.responseAudit);
@@ -1299,23 +1354,29 @@ test("memory failures before stage-key creation respect retry bounds and retryFa
   assert.equal(cleaned.result, null);
 });
 
-test("judgeMemoryOpportunity aborts sibling candidate requests cleanly on transient failure", { timeout: 2000 }, async t => {
+test("memory judgments cap provider concurrency and let healthy siblings finish after a failure", { timeout: 2000 }, async t => {
   const e = responseEpisodes(session, basic(), config.responseAudit).episodes[0]!;
-  const signals: AbortSignal[] = [];
-  let calls = 0;
+  const candidates = Array.from({ length: 33 }, (_, i) => ({ text: String(i), path: `qmd://memory/${i}.md`, hash: String(i) }));
+  let inFlight = 0, peak = 0;
+  const completed = new Set<string>();
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
-    calls++;
-    if (init.signal) signals.push(init.signal);
-    if (calls === 1) return new Promise<Response>(() => {});
-    throw new Error("transient candidate failure");
+    const body = JSON.parse(String(init.body));
+    const text: string = body.state[0].candidates[0].text;
+    peak = Math.max(peak, ++inFlight);
+    try {
+      if (text === "0") throw new Error("transient candidate failure");
+      await nextTurn();
+      init.signal?.throwIfAborted();
+      completed.add(text);
+      return Response.json(payload(body));
+    } finally { inFlight--; }
   });
-  const candidates = ["first", "second"].map(text => ({ text, path: `qmd://memory/${text}.md`, hash: text }));
   await assert.rejects(
     judgeMemoryOpportunity(e, candidates, { apiKey: "fake", timeoutMs: 1000, signal: new AbortController().signal }),
     { code: "network_error" },
   );
-  assert.equal(calls, 2);
-  assert.equal(signals[0]?.aborted, true, "sibling request must be aborted when another candidate fails");
+  assert.ok(peak > 1 && peak <= 8, `peak provider concurrency: ${peak}`);
+  assert.deepEqual(completed, new Set(candidates.slice(1).map(candidate => candidate.text)));
 });
 
 test("cached stage hydration rejects corrupted probability distributions and inconsistent score means", async t => {
@@ -2144,6 +2205,14 @@ test("memory-responses review CLI requires --evidence-hash and rejects stale evi
     capped: boolean;
   };
   assert.equal(tasks1.tasks.length, 1);
+  assert.equal(tasks1.capped, false);
+  // `--limit`/`--offset` page natively in SQL; `--limit 0` lists every task.
+  assert.deepEqual(await runCli(["tasks", "--agent", "main", "--limit", "0"]), tasks1);
+  assert.deepEqual(await runCli(["tasks", "--agent", "main", "--offset", "1"]), { tasks: [], capped: false });
+  await assert.rejects(runCli(["tasks", "--agent", "main", "--limit", "-1"]), /--limit must be a non-negative integer/u);
+  const report = await runCli(["report", "--agent", "main", "--max-rows", "1"]) as { reportCapped?: boolean };
+  assert.equal(report.reportCapped, false);
+  await assert.rejects(runCli(["report", "--agent", "main", "--max-rows", "1.5"]), /--max-rows must be a non-negative integer/u);
   const oldTask = tasks1.tasks[0]!;
   assert.equal(oldTask.evidenceStatus, "current");
   assert.equal(oldTask.status, "pending");

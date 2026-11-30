@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { DEFAULTS } from "./defaults.js";
+import { setPeriodicTimer } from "./long-timer.js";
 import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase, withBusyTimeout } from "./memory-database.js";
 
 // Loaded by plain-Node workers and offline tools: keep this module (and its imports) free of `openclaw`.
@@ -118,6 +119,21 @@ function requireJson(value: string | null | undefined, field: string): void {
   try { JSON.parse(value); } catch { throw new Error(`WorkStore ${field} must be valid JSON`); }
 }
 
+/**
+ * Persisted timestamps must stay JS-safe integers: `node:sqlite` throws `ERR_OUT_OF_RANGE` reading an INTEGER past
+ * `Number.MAX_SAFE_INTEGER`, which would brick every later `get()`/`list()` of the row. Huge ("effectively never")
+ * values clamp to the safe range; `NaN` is a caller bug and throws.
+ */
+function safeTimestamp(value: number, field = "timestamp"): number {
+  if (typeof value !== "number" || Number.isNaN(value)) throw new RangeError(`WorkStore ${field} must be a number`);
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.max(-Number.MAX_SAFE_INTEGER, value));
+}
+
+/** `at + ms` clamped to the safe integer range (a lease or delay near `MAX_SAFE_INTEGER` means "effectively never"). */
+export function safeDeadline(at: number, ms: number, field = "deadline"): number {
+  return safeTimestamp(at + ms, field);
+}
+
 function requireDuration(value: number, field: string): void {
   if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`WorkStore ${field} must be a positive integer`);
 }
@@ -164,7 +180,8 @@ export class WorkStore {
    */
   enqueue(options: { kind: string; scope: string; mode: WorkMode; dueAt?: number; inputRevision?: string | null;
     recipeHash?: string | null; now?: number }): boolean {
-    const now = options.now ?? Date.now();
+    const now = safeTimestamp(options.now ?? Date.now(), "now");
+    const dueAt = safeTimestamp(options.dueAt ?? 0, "dueAt");
     const revision = options.inputRevision ?? null, recipe = options.recipeHash ?? null;
     return Number(this.db.prepare(`INSERT INTO work_items
         (kind,scope,mode,status,due_at,input_revision,recipe_hash,updated_at) VALUES (?,?,?,'pending',?,?,?,?)
@@ -173,7 +190,7 @@ export class WorkStore {
         input_revision=excluded.input_revision, recipe_hash=excluded.recipe_hash,
         stage=NULL, artifact_json=NULL, strikes=0, last_error=NULL, updated_at=excluded.updated_at
       WHERE work_items.input_revision IS NOT excluded.input_revision OR work_items.recipe_hash IS NOT excluded.recipe_hash`)
-      .run(options.kind, options.scope, options.mode, options.dueAt ?? 0, revision, recipe, now).changes) > 0;
+      .run(options.kind, options.scope, options.mode, dueAt, revision, recipe, now).changes) > 0;
   }
 
   /**
@@ -185,7 +202,8 @@ export class WorkStore {
     maxStrikes?: number; ignoreDueAt?: boolean; expectedInputRevision?: string; expectedRecipeHash?: string }): WorkClaim | undefined {
     requireDuration(options.leaseMs, "leaseMs");
     if (!options.owner) throw new Error("WorkStore owner is required");
-    const now = options.now ?? Date.now(), maxStrikes = strikeLimit(options.maxStrikes);
+    const now = safeTimestamp(options.now ?? Date.now(), "now"), maxStrikes = strikeLimit(options.maxStrikes);
+    const leaseUntil = safeDeadline(now, options.leaseMs, "leaseUntil");
     const scope = options.scope ?? null, mode = options.mode ?? null;
     return immediateTransaction(this.db, () => {
       // A strike means the expired attempt saved no progress of its own (a resumed crash counts too).
@@ -210,7 +228,7 @@ export class WorkStore {
       const current = item(row);
       const changed = this.db.prepare(`UPDATE work_items SET attempt=attempt+1, owner=?, lease_until=?, status='running',
           updated_at=? WHERE kind=? AND scope=? AND attempt=? AND status IN ('pending','staged')`)
-        .run(options.owner, now + options.leaseMs, now, current.kind, current.scope, current.attempt).changes;
+        .run(options.owner, leaseUntil, now, current.kind, current.scope, current.attempt).changes;
       if (!Number(changed)) return undefined;
       return {
         kind: current.kind, scope: current.scope, mode: current.mode, attempt: current.attempt + 1, owner: options.owner,
@@ -222,10 +240,10 @@ export class WorkStore {
   /** Extend a live lease. Fenced by `attempt` only: a clock jump past `lease_until` never fails a healthy renew. */
   renew(claim: WorkClaim, leaseMs: number, now?: number, options: { busyTimeoutMs?: number } = {}): void {
     requireDuration(leaseMs, "leaseMs");
-    const at = now ?? Date.now();
+    const at = safeTimestamp(now ?? Date.now(), "now"), leaseUntil = safeDeadline(at, leaseMs, "leaseUntil");
     const run = () => this.db.prepare(`UPDATE work_items SET lease_until=?, updated_at=?
       WHERE kind=? AND scope=? AND status='running' AND attempt=?`)
-      .run(at + leaseMs, at, claim.kind, claim.scope, claim.attempt).changes;
+      .run(leaseUntil, at, claim.kind, claim.scope, claim.attempt).changes;
     const changed = options.busyTimeoutMs === undefined ? run() : withBusyTimeout(this.db, options.busyTimeoutMs, run);
     if (!Number(changed)) throw new WorkFenceLostError(claim, "renew");
   }
@@ -234,7 +252,7 @@ export class WorkStore {
   stageArtifact(claim: WorkClaim, options: { stage: string; artifactJson: string; usageJson?: string | null; now?: number }): WorkClaim {
     requireJson(options.artifactJson, "artifactJson");
     requireJson(options.usageJson, "usageJson");
-    const now = options.now ?? Date.now();
+    const now = safeTimestamp(options.now ?? Date.now(), "now");
     const changed = this.db.prepare(`UPDATE work_items SET stage=?, artifact_json=?, usage_json=COALESCE(?, usage_json),
         strikes=0, progressed_attempt=attempt, updated_at=? WHERE kind=? AND scope=? AND status='running' AND attempt=?`)
       .run(options.stage, options.artifactJson, options.usageJson ?? null, now, claim.kind, claim.scope, claim.attempt).changes;
@@ -257,7 +275,8 @@ export class WorkStore {
   commitWithDomain<T>(claim: WorkClaim, options: { nextDueAt?: number; preserveDueAt?: boolean; usageJson?: string | null;
     keepArtifact?: boolean; now?: number }, domainFn: (db: DatabaseSync) => T): T {
     requireJson(options.usageJson, "usageJson");
-    const now = options.now ?? Date.now(), keep = Number(options.keepArtifact ?? false);
+    const now = safeTimestamp(options.now ?? Date.now(), "now"), keep = Number(options.keepArtifact ?? false);
+    const nextDueAt = options.nextDueAt === undefined ? undefined : safeTimestamp(options.nextDueAt, "nextDueAt");
     // `preserveDueAt` re-arms at the row's due time as read inside this transaction (manual runs keep the schedule).
     const preserve = Number(options.preserveDueAt ?? false);
     return immediateTransaction(this.db, () => {
@@ -267,7 +286,7 @@ export class WorkStore {
           lease_until=0, strikes=0, last_error=NULL, usage_json=COALESCE(?, usage_json),
           stage=CASE WHEN ? THEN stage ELSE NULL END, artifact_json=CASE WHEN ? THEN artifact_json ELSE NULL END,
           updated_at=? WHERE kind=? AND scope=? AND attempt=? AND status='running'`)
-        .run(options.nextDueAt !== undefined || preserve ? "pending" : "completed", preserve, options.nextDueAt ?? 0, options.usageJson ?? null,
+        .run(nextDueAt !== undefined || preserve ? "pending" : "completed", preserve, nextDueAt ?? 0, options.usageJson ?? null,
           keep, keep, now, claim.kind, claim.scope, claim.attempt).changes;
       if (!Number(changed)) throw new WorkFenceLostError(claim, "commit");
       return result;
@@ -281,7 +300,8 @@ export class WorkStore {
   fail(claim: WorkClaim, options: { error: string; retryAt?: number; preserveDueAt?: boolean; addStrike?: boolean; maxStrikes?: number;
     usageJson?: string | null; now?: number }): WorkStatus {
     requireJson(options.usageJson, "usageJson");
-    const now = options.now ?? Date.now(), strike = Number(options.addStrike ?? false), preserve = Number(options.preserveDueAt ?? false);
+    const now = safeTimestamp(options.now ?? Date.now(), "now"), strike = Number(options.addStrike ?? false), preserve = Number(options.preserveDueAt ?? false);
+    const retryAt = safeTimestamp(options.retryAt ?? now, "retryAt");
     return immediateTransaction(this.db, () => {
       const changed = this.db.prepare(`UPDATE work_items SET
           strikes=CASE WHEN ? THEN strikes+1 ELSE 0 END,
@@ -289,7 +309,7 @@ export class WorkStore {
             WHEN artifact_json IS NOT NULL THEN 'staged' ELSE 'pending' END,
           due_at=CASE WHEN ? THEN due_at ELSE ? END, owner=NULL, lease_until=0, last_error=?, usage_json=COALESCE(?, usage_json), updated_at=?
         WHERE kind=? AND scope=? AND attempt=? AND status='running'`)
-        .run(strike, strike, strikeLimit(options.maxStrikes), preserve, options.retryAt ?? now, options.error.slice(0, 2000),
+        .run(strike, strike, strikeLimit(options.maxStrikes), preserve, retryAt, options.error.slice(0, 2000),
           options.usageJson ?? null, now, claim.kind, claim.scope, claim.attempt).changes;
       if (!Number(changed)) throw new WorkFenceLostError(claim, "fail");
       return this.get(claim.kind, claim.scope)!.status;
@@ -305,17 +325,17 @@ export class WorkStore {
     return withBusyTimeout(this.db, INTERRUPT_BUSY_TIMEOUT_MS, () => Number(this.db.prepare(`UPDATE work_items SET
         status=CASE WHEN artifact_json IS NOT NULL THEN 'staged' ELSE 'pending' END,
         attempt=attempt+1, owner=NULL, lease_until=0, updated_at=? WHERE owner=? AND status='running'`)
-      .run(now ?? Date.now(), owner).changes));
+      .run(safeTimestamp(now ?? Date.now(), "now"), owner).changes));
   }
 
   /** Operator re-drive (including quarantined rows). Never steals a live lease. */
   requeue(kind: string, scope: string, dueAt?: number, now?: number): boolean {
-    const at = now ?? Date.now();
+    const at = safeTimestamp(now ?? Date.now(), "now"), due = safeTimestamp(dueAt ?? at, "dueAt");
     return Number(this.db.prepare(`UPDATE work_items SET
         status=CASE WHEN artifact_json IS NOT NULL THEN 'staged' ELSE 'pending' END,
         attempt=attempt+1, due_at=?, strikes=0, owner=NULL, lease_until=0, last_error=NULL, updated_at=?
       WHERE kind=? AND scope=? AND NOT (status='running' AND lease_until>?)`)
-      .run(dueAt ?? at, at, kind, scope, at).changes) > 0;
+      .run(due, at, kind, scope, at).changes) > 0;
   }
 
   get(kind: string, scope: string): WorkItem | undefined {
@@ -346,7 +366,8 @@ export function startWorkHeartbeat(store: WorkStore, claim: WorkClaim, options: 
   requireDuration(options.intervalMs, "intervalMs");
   requireDuration(options.leaseMs, "leaseMs");
   let stopped = false;
-  const timer = setInterval(() => {
+  // Long-period chunking keeps a renewal interval past Node's 32-bit timer ceiling from overflowing to 1 ms.
+  const timer = setPeriodicTimer(() => {
     if (stopped) return;
     try { store.renew(claim, options.leaseMs, options.now?.(), { busyTimeoutMs: HEARTBEAT_BUSY_TIMEOUT_MS }); }
     catch (error) {
@@ -354,8 +375,7 @@ export function startWorkHeartbeat(store: WorkStore, claim: WorkClaim, options: 
       if (isSqliteBusy(error)) return;
       options.onError?.(error);
     }
-  }, options.intervalMs);
-  timer.unref?.();
-  const stop = () => { if (!stopped) { stopped = true; clearInterval(timer); } };
+  }, options.intervalMs, { unref: true });
+  const stop = () => { if (!stopped) { stopped = true; timer.clear(); } };
   return { stop };
 }

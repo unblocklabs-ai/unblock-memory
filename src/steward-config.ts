@@ -5,6 +5,7 @@ import { isAbsolute } from "node:path";
 import { DEFAULT_EMOTIONAL_SALIENCE_OPTIONS } from "./emotional-salience.js";
 import { isRecord } from "./guards.js";
 import { CRYSTALS_DEFAULTS } from "./steward-crystals.js";
+import { DEFAULT_DAILY_LOG_MAX_SOURCES } from "./steward-overnight.js";
 import { SKILLS_DEFAULTS } from "./steward-skills.js";
 import { DEFAULTS } from "./defaults.js";
 
@@ -81,6 +82,7 @@ type StewardPeopleShadowConfig = {
 type StewardCaptainsLogConfig = {
   enabled: boolean;
   intervalMinutes: number;
+  /** Session window per run (`0` = all history). */
   lookbackMinutes: number;
   /** Maximum eligible sessions distilled per run (`0` = unlimited). */
   maxSessionsPerRun: number;
@@ -105,7 +107,7 @@ type StewardCaptainsLogConfig = {
 type StewardOutcomeLedgerConfig = {
   enabled: boolean;
   intervalMinutes: number;
-  /** First-sweep history and Inside Out personal-baseline window in ms; later sweeps resume from the watermark. */
+  /** First-sweep history and Inside Out personal-baseline window in ms (`0` = all history); later sweeps resume from the watermark. */
   lookbackMs: number;
   /** Exposures scored per pass; a capped pass resumes from its cursor next pass (`0` = unlimited). */
   maxRowsPerPass: number;
@@ -123,6 +125,7 @@ type StewardOutcomeLedgerConfig = {
 type StewardExpectationsConfig = {
   enabled: boolean;
   intervalMinutes: number;
+  /** Session window per run (`0` = all history). */
   lookbackMinutes: number;
   /** Sweep open expectations due within this many minutes (overdue ones always qualify). */
   dueLeadMinutes: number;
@@ -172,7 +175,7 @@ type StewardCrystalsConfig = {
   minClusterSize: number;
   /** Synthesis model calls per pass (`0` = unlimited); unchanged, private or ineligible clusters never count. */
   maxClustersPerRun: number;
-  /** Evidence members sent per cluster (`0` = the analysis page limit). */
+  /** Evidence members sent per cluster, gathered across analysis pages (`0` = every member). */
   maxMembersPerCluster: number;
   /** STM crystals retire after this many minutes without re-verification (`0` = never). */
   stmStaleAfterMinutes: number;
@@ -229,6 +232,8 @@ type StewardOvernightConfig = {
    * (default: `["memory", "knowledge"]`; add `"sessions"` / `"extracted"` to opt in).
    */
   dailyLogCorpora: string[];
+  /** Distinct citation sources listed per daily-log note (`0` = unlimited). */
+  dailyLogMaxSources: number;
   /** Per model call and per investigation timeout in ms (`0` = unlimited). */
   timeoutMs: number;
 };
@@ -353,6 +358,7 @@ const DEFAULT_STEWARD_CONFIG: StewardConfig = {
     writeDailyLogNotes: true,
     dailyLogChatTypes: ["workspace", "channel"],
     dailyLogCorpora: ["memory", "knowledge"],
+    dailyLogMaxSources: DEFAULT_DAILY_LOG_MAX_SOURCES,
     timeoutMs: 0,
   },
   // Default-on is safe: proposals are review-only and nothing touches a live skill without an operator apply.
@@ -525,7 +531,7 @@ export function resolveStewardConfig(value: unknown): StewardConfig {
     captainsLog: {
       enabled: enabled(cl.enabled, "steward.captainsLog"),
       intervalMinutes: integer(cl.intervalMinutes, 1, "captainsLog.intervalMinutes"),
-      lookbackMinutes: integer(cl.lookbackMinutes, 1, "captainsLog.lookbackMinutes"),
+      lookbackMinutes: integer(cl.lookbackMinutes, 0, "captainsLog.lookbackMinutes"),
       maxSessionsPerRun: integer(cl.maxSessionsPerRun, 0, "captainsLog.maxSessionsPerRun"),
       maxCharsPerSession: integer(cl.maxCharsPerSession, 0, "captainsLog.maxCharsPerSession"),
       maxExistingLogChars: integer(cl.maxExistingLogChars, 0, "captainsLog.maxExistingLogChars"),
@@ -539,7 +545,7 @@ export function resolveStewardConfig(value: unknown): StewardConfig {
     outcomeLedger: {
       enabled: enabled(o.enabled, "steward.outcomeLedger"),
       intervalMinutes: integer(o.intervalMinutes, 1, "outcomeLedger.intervalMinutes"),
-      lookbackMs: integer(o.lookbackMs, 1, "outcomeLedger.lookbackMs"),
+      lookbackMs: integer(o.lookbackMs, 0, "outcomeLedger.lookbackMs"),
       maxRowsPerPass: integer(o.maxRowsPerPass, 0, "outcomeLedger.maxRowsPerPass"),
       matchWindowMs: integer(o.matchWindowMs, 1, "outcomeLedger.matchWindowMs"),
       retentionDays: integer(o.retentionDays, 0, "outcomeLedger.retentionDays"),
@@ -549,7 +555,7 @@ export function resolveStewardConfig(value: unknown): StewardConfig {
     expectations: {
       enabled: enabled(e.enabled, "steward.expectations"),
       intervalMinutes: integer(e.intervalMinutes, 1, "expectations.intervalMinutes"),
-      lookbackMinutes: integer(e.lookbackMinutes, 1, "expectations.lookbackMinutes"),
+      lookbackMinutes: integer(e.lookbackMinutes, 0, "expectations.lookbackMinutes"),
       dueLeadMinutes: integer(e.dueLeadMinutes, 0, "expectations.dueLeadMinutes"),
       sweepAfterMinutes: integer(e.sweepAfterMinutes, 0, "expectations.sweepAfterMinutes"),
       maxSessionsPerRun: integer(e.maxSessionsPerRun, 0, "expectations.maxSessionsPerRun"),
@@ -603,6 +609,7 @@ export function resolveStewardConfig(value: unknown): StewardConfig {
       writeDailyLogNotes: boolean(on.writeDailyLogNotes, "steward.overnight.writeDailyLogNotes"),
       dailyLogChatTypes: expectationChatTypeList(on.dailyLogChatTypes, "overnight.dailyLogChatTypes"),
       dailyLogCorpora: corpusList(on.dailyLogCorpora, "overnight.dailyLogCorpora"),
+      dailyLogMaxSources: integer(on.dailyLogMaxSources, 0, "overnight.dailyLogMaxSources"),
       timeoutMs: integer(on.timeoutMs, 0, "overnight.timeoutMs"),
     },
     skills: {

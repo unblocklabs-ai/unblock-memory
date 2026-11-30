@@ -52,7 +52,10 @@ export declare function responseEpisodes(session: ResponseSession, rows: readonl
 export declare class ResponseTranscriptReader {
     #private;
     constructor(path: string, agentId: string);
-    sessions(config: ResponseAuditConfig, now: number, after?: string, signal?: AbortSignal): Promise<ResponseSession[]>;
+    sessions(config: ResponseAuditConfig, now: number, after?: string, signal?: AbortSignal): Promise<{
+        sessions: ResponseSession[];
+        oversizedSessionIds: Set<string>;
+    }>;
     /** null = confirmed absent/ineligible; undefined = unavailable/over budget, never evidence of deletion. */
     read(input: ResponseSession | string, config: ResponseAuditConfig): (ReturnType<typeof responseEpisodes> & {
         revision: string;

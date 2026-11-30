@@ -15,13 +15,15 @@ export async function reviewClusterIngestion(params) {
     const sources = new Map(params.sources.filter(source => source.kind !== "skills").map(source => [source.collection, source]));
     const read = params.read ?? (async (run) => run());
     const snapshot = await read(() => {
-        const center = readCluster(params.db, params.clusterId, DEFAULTS.review.clusterCenterSamples, 0, "representative");
+        // Authorize against every active alias, never the display-capped `sourcePaths`: an approved alias #6 still counts.
+        const options = { includeAllSourcePaths: true };
+        const center = readCluster(params.db, params.clusterId, DEFAULTS.review.clusterCenterSamples, 0, "representative", options);
         if (center.status !== "ok" || center.stale)
             return { status: "unavailable", reason: "Cluster missing or stale; refresh analysis first" };
-        const edge = readCluster(params.db, params.clusterId, DEFAULTS.review.clusterEdgeSamples, 0, "score_asc");
+        const edge = readCluster(params.db, params.clusterId, DEFAULTS.review.clusterEdgeSamples, 0, "score_asc", options);
         const candidates = [...new Map([...(center.members ?? []), ...(edge.members ?? [])].map(member => [`${member.hash}:${member.seq}`, member])).values()];
         const sample = candidates.flatMap(member => {
-            const path = member.sourcePaths.find(path => parseSafeVirtualPath(path, sources));
+            const path = (member.allSourcePaths ?? member.sourcePaths).find(path => parseSafeVirtualPath(path, sources));
             if (!path)
                 return [];
             const safe = parseSafeVirtualPath(path, sources);

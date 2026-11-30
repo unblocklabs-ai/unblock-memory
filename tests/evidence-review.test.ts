@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { DEFAULTS } from "../src/defaults.js";
 import test from "node:test";
 import { reviewIndexedClaim } from "../src/evidence-review.js";
 import { resolveConfig } from "../src/config.js";
@@ -63,6 +64,20 @@ test("missing, oversized or unapproved evidence never reaches the provider", asy
     { path: note.uri.replace(note.path, "missing.md"), from: 1, lines: 1 },
     { path: note.uri, from: 99, lines: 1 }, { path: huge.uri, from: 1, lines: 1 },
   ]) assert.equal((await reviewIndexedClaim({ ...f.params, claim: "x", citations: [citation] })).status, "unavailable");
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("citation count and path length follow DEFAULTS.review limits before any evidence is read", async t => {
+  const f = await reviewFixture(); t.after(f.close);
+  const note = await f.insert("Useful evidence");
+  const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("must not call"); });
+  const cite = { path: note.uri, from: 1, lines: 1 };
+  for (const citations of [Array(DEFAULTS.review.maxCitations + 1).fill(cite),
+    [{ ...cite, path: `${note.uri}${"/x".repeat(DEFAULTS.review.maxCitationPathChars)}` }]]) {
+    const result = await reviewIndexedClaim({ ...f.params, claim: "x", citations });
+    assert.equal(result.status, "unavailable");
+    assert.equal(result.status === "unavailable" && result.reason, "Invalid review bounds");
+  }
   assert.equal(fetch.mock.callCount(), 0);
 });
 

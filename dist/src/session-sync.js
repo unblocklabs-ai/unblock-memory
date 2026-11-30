@@ -3,8 +3,9 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { AgentTranscriptReader, agentTranscriptSchemaVersion, assertAgentTranscriptIdentity, hostSessionCatalog, inspectTranscriptColumns } from "./agent-transcript.js";
-import { projectSessionDocument, sessionDocumentPath, } from "./session-projector.js";
-export const PROJECTOR_VERSION = 9;
+import { createSessionProjector, sessionDocumentPath, } from "./session-projector.js";
+/** v10: Loggie retry copies are deduplicated before retention, so v9 documents must reproject on upgrade. */
+export const PROJECTOR_VERSION = 10;
 // Source lives in src/, published code in dist/src/. Read our own pinned dependency
 // metadata, not QMD internals (which may also be substituted by runtime inspectors).
 const sourcePackage = new URL("../package.json", import.meta.url);
@@ -34,6 +35,32 @@ function windowMetadata(window) {
         conversationId: window.conversationId ?? undefined,
         startedAt: window.startedAt,
     };
+}
+const emptyDiagnostics = () => ({ internalMessagesCleaned: 0, attachmentsCleaned: 0, attachmentBudgetSkipped: 0 });
+/**
+ * Every path the previous manifest issued stays reserved for its owner, even when that owner is cold, failed or absent
+ * from this snapshot, so an issued `qmd://` citation never starts resolving to another session. A window keeps its
+ * recorded path (e.g. from an older path scheme) unless the manifest assigned it to several owners; otherwise it takes
+ * its current {@link sessionDocumentPath}, or that path's hashed alternative when another owner reserved it. Current
+ * and hashed paths are unique per session id by construction (literal components never contain `~`).
+ */
+function resolveDocumentPaths(windows, previous) {
+    const reserved = new Map();
+    for (const [sessionId, session] of Object.entries(previous.sessions)) {
+        let owners = reserved.get(session.documentPath);
+        if (!owners)
+            reserved.set(session.documentPath, owners = new Set());
+        owners.add(sessionId);
+    }
+    const takenByOther = (path, sessionId) => [...reserved.get(path) ?? []].some(owner => owner !== sessionId);
+    return new Map(windows.map(window => {
+        const legacy = previous.sessions[window.sessionId]?.documentPath;
+        if (legacy !== undefined && !takenByOther(legacy, window.sessionId))
+            return [window.sessionId, legacy];
+        const metadata = windowMetadata(window);
+        const fresh = sessionDocumentPath(metadata);
+        return [window.sessionId, takenByOther(fresh, window.sessionId) ? sessionDocumentPath(metadata, true) : fresh];
+    }));
 }
 function projectionKey(params) {
     return JSON.stringify([PROJECTOR_VERSION, params.databasePath, params.agentId,
@@ -109,10 +136,10 @@ function readSnapshot(params) {
       GROUP BY w.session_id
       ORDER BY w.created_at, w.session_id
     `).all(...params.chatTypes);
-        const snapshot = windows.map((window) => {
-            const metadata = windowMetadata(window);
+        const documentPaths = resolveDocumentPaths(windows, params.previousManifest);
+        const read = (window) => {
             const previous = params.previousManifest.sessions[window.sessionId];
-            const documentPath = sessionDocumentPath(metadata);
+            const documentPath = documentPaths.get(window.sessionId);
             const sourceFingerprint = JSON.stringify(window);
             const entryProjectionKey = previous?.projectionKey ?? params.previousManifest.projectionKey;
             const previouslyFailed = params.previousManifest.failedSessions?.[window.sessionId] !== undefined;
@@ -124,18 +151,51 @@ function readSnapshot(params) {
                         previous.documentPath === documentPath
                     : params.previousManifest.projectionKey === params.currentProjectionKey &&
                         params.previousManifest.ignoredSessions?.[window.sessionId] === sourceFingerprint);
-            const entry = (transcript) => ({ row: window, sourceFingerprint, transcript });
+            const entry = (transcript) => ({ row: window, sourceFingerprint, documentPath, transcript });
             if (unchanged)
                 return entry({ state: "unchanged" });
-            if (params.metadataOnly)
+            if (params.metadataOnly || !params.project)
                 return entry({ state: "needs-read" });
+            // Without a source generation the window fails regardless; count its rows without projecting them.
+            const projectable = !!window.sourceGeneration && window.maxSeq !== null;
+            const diagnostics = emptyDiagnostics();
+            const projector = projectable ? params.project(window, diagnostics) : undefined;
+            let events = 0, rejected = false;
             try {
-                const read = transcripts.read(window.sessionId);
-                return entry(read.kind === "ready" ? { state: "ready", events: read.rows } : { state: "unavailable" });
+                const read = transcripts.forEachActiveEvent(window.sessionId, row => {
+                    events += 1;
+                    if (!projector)
+                        return;
+                    try {
+                        projector.add(row);
+                    }
+                    catch {
+                        rejected = true;
+                        return false;
+                    }
+                }, params.limits);
+                if (read.kind !== "ready")
+                    return entry({ state: "unavailable", reason: read.kind });
             }
             catch {
-                return entry({ state: "unavailable" });
+                return entry({ state: "unavailable", reason: "error" });
             }
+            // No projector = no source generation: zero rows is ready-empty, any rows fail on the generation check.
+            let projection = rejected ? "error" : undefined;
+            if (!rejected && projector) {
+                try {
+                    projection = projector.finish();
+                }
+                catch {
+                    projection = "error";
+                }
+            }
+            return entry({ state: "ready", events, projection, diagnostics });
+        };
+        const snapshot = windows.map(window => {
+            const entry = read(window);
+            params.consume?.(entry);
+            return { row: entry.row, sourceFingerprint: entry.sourceFingerprint };
         });
         db.exec("COMMIT");
         return snapshot;
@@ -162,15 +222,18 @@ export async function unchangedSessionSync(params, indexPath) {
         !manifest.indexSignature || manifest.indexSignature !== sessionIndexSignature(indexPath) ||
         Object.keys(manifest.failedSessions ?? {}).length > 0)
         return;
+    let changed = false;
     const snapshot = readSnapshot({
         ...params,
         previousManifest: manifest,
         currentProjectionKey,
         force: false,
         metadataOnly: true,
+        consume: window => { if (window.transcript.state !== "unchanged")
+            changed = true; },
     });
     const ids = new Set(snapshot.map(window => window.row.sessionId));
-    if (snapshot.some(window => window.transcript.state !== "unchanged") || Object.keys(manifest.sessions).some(id => !ids.has(id)) ||
+    if (changed || Object.keys(manifest.sessions).some(id => !ids.has(id)) ||
         Object.keys(manifest.ignoredSessions ?? {}).some(id => !ids.has(id)))
         return;
     return { scanned: ids.size, unchanged: ids.size, updated: 0, removed: 0,
@@ -202,38 +265,30 @@ function syncWindow(params) {
     const { row: window, sourceFingerprint, transcript } = params.window;
     const { previous } = params;
     const metadata = windowMetadata(window);
-    const documentPath = assertDocumentPath(sessionDocumentPath(metadata));
+    const documentPath = assertDocumentPath(params.window.documentPath);
     const fail = () => ({
         kind: "failed",
         session: retainPreviousSession(previous, params.previousManifestProjectionKey),
     });
-    if (transcript.state === "unavailable")
+    if (transcript.state === "unavailable") {
+        const unavailable = params.diagnostics.unavailable ??= {};
+        unavailable[transcript.reason] = (unavailable[transcript.reason] ?? 0) + 1;
         return fail();
+    }
     if (transcript.state !== "ready") {
         return previous
             ? { kind: "unchanged", session: previous }
             : { kind: "unchanged", ignoredFingerprint: sourceFingerprint };
     }
-    const { events } = transcript;
-    if (events.length > 0 && (!window.sourceGeneration || window.maxSeq === null)) {
+    if (transcript.events > 0 && (!window.sourceGeneration || window.maxSeq === null)) {
         return fail();
     }
-    let projection;
-    try {
-        const input = {
-            ...metadata,
-            label: window.label ?? undefined,
-            agentName: params.agentName,
-            timezone: params.timezone,
-            events,
-            syntheticInput: params.syntheticInput,
-            diagnostics: params.diagnostics,
-        };
-        projection = projectSessionDocument(input);
-    }
-    catch {
+    const { projection } = transcript;
+    if (projection === "error")
         return fail();
-    }
+    params.diagnostics.internalMessagesCleaned += transcript.diagnostics.internalMessagesCleaned;
+    params.diagnostics.attachmentsCleaned += transcript.diagnostics.attachmentsCleaned;
+    params.diagnostics.attachmentBudgetSkipped += transcript.diagnostics.attachmentBudgetSkipped;
     if (!projection) {
         return { kind: "skipped", ignoredFingerprint: sourceFingerprint, retract: previous?.documentPath };
     }
@@ -290,12 +345,6 @@ export async function syncSessionProjections(params) {
     const currentProjectionKey = projectionKey(params);
     const generationBefore = await index.generation();
     const reconcile = params.force === true || previousManifest.generation !== generationBefore;
-    const snapshot = readSnapshot({
-        ...params,
-        force: reconcile,
-        previousManifest,
-        currentProjectionKey,
-    });
     const sessions = {};
     const ignoredSessions = {};
     const failedSessions = {};
@@ -306,16 +355,14 @@ export async function syncSessionProjections(params) {
     const retractions = new Set();
     // A failed window keeps whatever QMD already holds for it, at its previous or current path.
     const failedPaths = new Set();
-    for (const entry of snapshot) {
+    // Project each window as the snapshot reads it, so decoded transcripts never accumulate across sessions.
+    const consume = (entry) => {
         const window = entry.row;
         signal?.throwIfAborted();
         const outcome = syncWindow({
             window: entry,
             previous: previousManifest.sessions[window.sessionId],
             force: params.force === true,
-            agentName: params.agentName,
-            timezone: params.timezone,
-            syntheticInput: params.syntheticInput,
             currentProjectionKey,
             previousManifestProjectionKey: previousManifest.projectionKey,
             diagnostics,
@@ -323,7 +370,7 @@ export async function syncSessionProjections(params) {
         if (outcome.kind === "failed") {
             counts.failed += 1;
             failedSessions[window.sessionId] = entry.sourceFingerprint;
-            failedPaths.add(sessionDocumentPath(windowMetadata(window)));
+            failedPaths.add(entry.documentPath);
             if (outcome.session)
                 sessions[window.sessionId] = outcome.session;
         }
@@ -357,7 +404,22 @@ export async function syncSessionProjections(params) {
             if (outcome.retract)
                 retractions.add(outcome.retract);
         }
-    }
+    };
+    const snapshot = readSnapshot({
+        ...params,
+        force: reconcile,
+        previousManifest,
+        currentProjectionKey,
+        project: (window, windowDiagnostics) => createSessionProjector({
+            ...windowMetadata(window),
+            label: window.label ?? undefined,
+            agentName: params.agentName,
+            timezone: params.timezone,
+            syntheticInput: params.syntheticInput,
+            diagnostics: windowDiagnostics,
+        }),
+        consume,
+    });
     const liveIds = new Set(snapshot.map(window => window.row.sessionId));
     for (const [sessionId, session] of Object.entries(previousManifest.sessions)) {
         if (sessions[sessionId] || liveIds.has(sessionId))
@@ -409,7 +471,7 @@ export async function syncSessionProjections(params) {
         guardWrite();
     else
         signal?.throwIfAborted();
-    const embedded = needsIndex ? await index.embed() : 0;
+    const embedded = needsIndex ? await index.embed({ ...(signal ? { signal } : {}), fence: guardWrite }) : 0;
     const generationAfter = await index.generation();
     const checkedAt = Date.now();
     // Never certify an index mutation that happened during a failed run or a readiness check.

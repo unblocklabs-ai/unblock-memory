@@ -28,6 +28,30 @@ const retiredKeys = {
 };
 const COUNT = Number.MAX_SAFE_INTEGER;
 const TIMER = 2_147_483_647; // Node timer overflow otherwise schedules at 1 ms.
+const DAYS = Math.floor(Number.MAX_SAFE_INTEGER / 86_400_000); // Day counts stay safe once converted to ms.
+/**
+ * Capacity/budget leaves whose consumers treat `0` as unlimited (`[0, COUNT]`). Every other count/size leaf keeps `>= 1`
+ * until its consumer is wired: many still read `0` literally (empty slices, rejected payloads, zero-step loops).
+ */
+const unlimited = new Set([
+    "queryContract.conversationBytes", "queryContract.conversationTokens",
+    "memoryWhisperer.maxTrackedSessions", "memoryWhisperer.maxRunsPerSession",
+    "skillWhisperer.maxTrackedSessions", "skillWhisperer.maxRunsPerSession", "skillWhisperer.maxEndedSessions",
+    "skillWhisperer.maxRedactionChars", "myTurn.maxTrackedSessions", "myTurn.maxRunsPerSession",
+    "safetyWhisperer.maxTrackedSessions", "safetyWhisperer.maxRunsPerSession",
+    "review.maxCitations", "review.maxCitationPathChars",
+    "steward.skillApply.lockWaitMs", "steward.skillApply.lockStaleMs",
+    "manager.watchRetries", "manager.maxDuplicateGroups",
+    "extraction.maxProposals", "extraction.maxFactChars", "extraction.maxQuoteChars", "extraction.maxEvidencePerProposal",
+    "responseAudit.maxSessionEvents", "responseAudit.maxSessionBytes", "responseAudit.maxEpisodeChars",
+    "responseAudit.maxFollowupChars", "responseAudit.maxFollowupMessages", "responseAudit.maxFeedbackMessages",
+    "responseAudit.memoryCandidateMaxDocChars", "responseAudit.memoryCandidateLimit",
+    "people.defaultWhispererMaxChars", "people.defaultTodosMaxOpen", "people.dossierMaxBytes",
+    "recallLedger.maxQueueSize",
+    "transcripts.maxEvents", "transcripts.maxBytes", "transcripts.maxCompressedEventBytes",
+    "syntheticInput.headerScanChars", "loggie.maxSpeakerLabelChars",
+]);
+const unlimitedSections = ["steward.peopleShadow."];
 const ranges = {
     "decisionModel.timeoutMs": [1, 60_000],
     "decisionModel.unboundedTimeoutMs": [1, 60_000],
@@ -36,9 +60,6 @@ const ranges = {
     "extraction.intervalMinutes": [0, COUNT],
     "extraction.historyMessages": [0, COUNT],
     "extraction.maxBatches": [0, COUNT],
-    "extraction.inputLimitTokens": [1, 32_000],
-    "extraction.validatorBatchSize": [1, 4],
-    "extraction.validatorBatchMaxStateBytes": [1, 240_000],
     "retrieval.maxResults": [0, COUNT],
     "retrieval.candidatesPerLane": [0, COUNT],
     "memoryWhisperer.maxJudgeCandidates": [0, COUNT],
@@ -60,33 +81,25 @@ const ranges = {
     "skillWhisperer.timeoutMs": [0, TIMER],
     "skillWhisperer.defaultHistoryMessages": [0, Number.MAX_SAFE_INTEGER],
     "skillWhisperer.defaultCooldownTurns": [0, Number.MAX_SAFE_INTEGER],
-    "skillWhisperer.catalogBatchSize": [1, 80],
-    "skillWhisperer.maxActiveSkillsPerSession": [1, 100],
-    "skillWhisperer.maxDescriptionChars": [1, 12_000],
-    "skillWhisperer.sessionRetentionDays": [1, 3650],
+    "skillWhisperer.sessionRetentionDays": [1, DAYS],
     "safetyWhisperer.defaultHistoryMessages": [0, COUNT],
     "safetyWhisperer.defaultTimeoutMs": [0, TIMER],
-    "review.maxRedundancyPairs": [1, 6],
-    "review.maxRedundancyStateBytes": [1, 24_000],
-    "quality.judgeBatchSize": [1, 6],
-    "quality.judgeBatchMaxStateBytes": [1, 18_000],
     "people.slackMaxEntriesPerRun": [0, COUNT],
-    "people.primerBatchSize": [1, 4],
-    "people.primerBatchMaxStateBytes": [1, 16_000],
     "people.primerRequestTimeoutMs": [1, 60_000],
     "responseAudit.defaultHistoryMessages": [0, COUNT],
     "responseAudit.defaultLookbackDays": [0, COUNT],
     "responseAudit.defaultMaxEpisodes": [0, COUNT],
     "responseAudit.defaultIntervalMinutes": [0, COUNT],
     "responseAudit.maxSessionsPerPass": [0, COUNT],
-    "insideOut.defaultIntervalMinutes": [0, 10080],
-    "insideOut.defaultMaxInteractions": [0, 10000],
-    "insideOut.defaultMaxContextTokens": [256, 30_000],
-    "insideOut.defaultBaselineMinInteractions": [1, 10000],
+    // Mirrors `resolveInsideOut` (`inside-out.ts`): long pass periods are chunked, so only the ms conversion bounds them.
+    "insideOut.defaultIntervalMinutes": [0, Math.floor(Number.MAX_SAFE_INTEGER / 60_000)],
+    "insideOut.defaultMaxInteractions": [0, COUNT],
+    "insideOut.defaultMaxContextTokens": [256, COUNT],
+    "insideOut.defaultBaselineMinInteractions": [1, COUNT],
     "recallLedger.defaultRetentionDays": [0, COUNT],
-    "recallLedger.maxQueueSize": [1, 10000],
-    "recallLedger.shutdownTimeoutMs": [100, 10000],
-    "steward.leaseMs": [30_000, 3_600_000],
+    // `0` drains every accepted event before shutdown; 1..99 ms is raised to the writer's 100 ms floor.
+    "recallLedger.shutdownTimeoutMs": [0, TIMER],
+    "steward.leaseMs": [30_000, TIMER],
     "steward.shutdownGraceMs": [0, TIMER],
     "steward.work.maxStrikes": [0, COUNT],
     "steward.provider.maxTransientRetries": [0, COUNT],
@@ -94,8 +107,9 @@ const ranges = {
     "steward.provider.maxSchemaRetries": [0, COUNT],
     "steward.provider.maxResponseBytes": [0, COUNT],
     "fleetOrganism.maxAliasLength": [0, COUNT],
-    "sessionSync.leaseMs": [30_000, 3_600_000],
+    "sessionSync.leaseMs": [30_000, TIMER],
     "startup.jitterMaxMs": [0, TIMER],
+    "sqlite.hotPathBusyTimeoutMs": [0, TIMER],
 };
 function record(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -124,7 +138,8 @@ function validLeaf(base, value, path, key) {
     if (typeof base === "number" && typeof value === "number") {
         if (probabilities.has(key))
             return Number.isFinite(value) && value >= 0 && value <= 1;
-        const [min, max] = ranges[path] ?? [1, key.endsWith("Ms") ? 2_147_483_647 : Number.MAX_SAFE_INTEGER];
+        const [min, max] = ranges[path] ?? (unlimited.has(path) || unlimitedSections.some(prefix => path.startsWith(prefix))
+            ? [0, COUNT] : [1, key.endsWith("Ms") ? TIMER : COUNT]);
         return Number.isSafeInteger(value) && value >= min && value <= max;
     }
     if (typeof base !== "string" || typeof value !== "string")

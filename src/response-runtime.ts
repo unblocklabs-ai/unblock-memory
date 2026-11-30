@@ -15,6 +15,14 @@ import { dateOption } from "./date-option.js";
 import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
 import { afterStartupJitter } from "./startup-jitter.js";
 
+/** Default `memory-responses tasks` page (`--limit 0` = every task). */
+const DEFAULT_TASK_PAGE = 1000;
+const nonNegativeOption = (value: string, flag: string) => {
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n < 0) throw new Error(`${flag} must be a non-negative integer`);
+  return n;
+};
+
 export function registerResponseAudit(api: OpenClawPluginApi, config: UnblockMemoryConfig) {
   const options = (cfg: OpenClawConfig, id: string) => {
     const normalized = normalizeAgentIdStrict(id);
@@ -41,8 +49,10 @@ export function registerResponseAudit(api: OpenClawPluginApi, config: UnblockMem
       .option("--bucket <period>", "day or week", "week").option("--sender <id>", "Human sender ID; requires --account")
       .option("--account <scope>", "Provider account scope; requires --sender").option("--person <id>", "Linked people-store person ID")
       .option("--task-type <type>", "Task classification").option("--model <id>", "Agent model")
-      .action((opts: { agent: string; episode?: string; since?: string; until?: string; bucket: string; sender?: string; account?: string; person?: string; taskType?: string; model?: string }) => {
+      .option("--max-rows <n>", "Newest episodes aggregated (0 = unlimited)", "0")
+      .action((opts: { agent: string; episode?: string; since?: string; until?: string; bucket: string; sender?: string; account?: string; person?: string; taskType?: string; model?: string; maxRows: string }) => {
         if (opts.bucket !== "day" && opts.bucket !== "week") throw new Error("Bucket must be day or week");
+        const maxRows = nonNegativeOption(opts.maxRows, "--max-rows");
         if (!config.responseAudit.enabled) { console.log(JSON.stringify({ status: "disabled" })); return; }
         const { storePath } = options(cfg, opts.agent);
         if (!hasMemoryTable(storePath, "response_results")) { console.log(JSON.stringify({ status: "not_run" })); return; }
@@ -50,7 +60,7 @@ export function registerResponseAudit(api: OpenClawPluginApi, config: UnblockMem
         try { console.log(JSON.stringify(store.report(cohort(), dateOption(opts.since,
           responseLookbackStart(config.responseAudit.lookbackDays, Date.now())), opts.episode,
           { until: dateOption(opts.until, Number.MAX_SAFE_INTEGER), bucket: opts.bucket, senderId: opts.sender,
-            accountScope: opts.account, personId: opts.person, taskType: opts.taskType, agentModel: opts.model }), null, 2)); }
+            accountScope: opts.account, personId: opts.person, taskType: opts.taskType, agentModel: opts.model, maxRows }), null, 2)); }
         finally { store.close(); }
       });
     const withStore = (agent: string, fn: (store: ResponseAuditStore, cohort: string) => unknown) => {
@@ -63,10 +73,15 @@ export function registerResponseAudit(api: OpenClawPluginApi, config: UnblockMem
     };
     root.command("tasks").description("Operator-only response reviews; never automatically writes memories or preferences")
       .option("--agent <id>", "Agent id", "main").option("--id <id>", "One task with evidence")
-      .action((opts: { agent: string; id?: string }) => withStore(opts.agent, (store, cohort) => {
-        const tasks = store.reviews.list(cohort, opts.id);
-        return { tasks: tasks.slice(0, 1000), capped: tasks.length > 1000 };
-      }));
+      .option("--limit <n>", "Maximum tasks (0 = all)", String(DEFAULT_TASK_PAGE)).option("--offset <n>", "Skip this many newest tasks", "0")
+      .action((opts: { agent: string; id?: string; limit: string; offset: string }) => {
+        const limit = nonNegativeOption(opts.limit, "--limit"), offset = nonNegativeOption(opts.offset, "--offset");
+        return withStore(opts.agent, (store, cohort) => {
+          // Page natively in SQL; one look-ahead row reports whether more tasks follow.
+          const tasks = store.reviews.list(cohort, opts.id, { limit: limit && Math.min(Number.MAX_SAFE_INTEGER, limit + 1), offset });
+          return { tasks: limit ? tasks.slice(0, limit) : tasks, capped: limit > 0 && tasks.length > limit };
+        });
+      });
     root.command("review").requiredOption("--id <id>", "Task ID").requiredOption("--status <status>", "pending, resolved, dismissed or deferred")
       .requiredOption("--reviewer <kind>", "human or agent: provenance, not an authorization grant")
       .requiredOption("--note <text>", "Evidence-based decision; no automatic whisperer write")

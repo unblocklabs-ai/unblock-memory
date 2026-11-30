@@ -47,7 +47,9 @@ test("operational override files reject malformed JSON, unknown keys and invalid
     ['{"extraction":{"leaseMs":9000}}', /heartbeat must be shorter/u],
     ['{"memoryWhisperer":{"defaultApiEndpoint":"file:///tmp/query"}}', /memoryWhisperer.defaultApiEndpoint/u],
     ['{"skillWhisperer":{"maxDirectCatalogSkills":-1}}', /skillWhisperer.maxDirectCatalogSkills/u],
-    ['{"skillWhisperer":{"catalogBatchSize":81}}', /skillWhisperer.catalogBatchSize/u],
+    ['{"skillWhisperer":{"catalogBatchSize":0}}', /skillWhisperer.catalogBatchSize/u],
+    ['{"insideOut":{"batchSize":0}}', /insideOut.batchSize/u],
+    ['{"steward":{"peopleShadow":{"maxClaimChars":-1}}}', /steward.peopleShadow.maxClaimChars/u],
     ['{"skillWhisperer":{"maxMatchesPerTurn":1.5}}', /skillWhisperer.maxMatchesPerTurn/u],
     ['{"skillWhisperer":{"maxActiveSkillsPerSession":0}}', /skillWhisperer.maxActiveSkillsPerSession/u],
     ['{"skillWhisperer":{"maxInjectedChars":-1}}', /skillWhisperer.maxInjectedChars/u],
@@ -63,28 +65,54 @@ test("operational zero sentinels survive importing defaults with an override fil
   const { file, write } = overrideFixture(t);
   const overrides = {
     startup: { jitterMaxMs: 0 },
-    extraction: { intervalMinutes: 0, historyMessages: 0, maxBatches: 0 },
+    extraction: { intervalMinutes: 0, historyMessages: 0, maxBatches: 0,
+      maxProposals: 0, maxFactChars: 0, maxQuoteChars: 0, maxEvidencePerProposal: 0 },
+    manager: { watchRetries: 0, maxDuplicateGroups: 0 },
     retrieval: { maxResults: 0, candidatesPerLane: 0 },
     skillWhisperer: { timeoutMs: 0, maxCandidates: 0, maxDirectCatalogSkills: 0, maxMatchesPerTurn: 0, maxInjectedChars: 0,
       defaultHistoryMessages: 0, defaultCooldownTurns: 0 },
     memoryWhisperer: { maxFinalists: 0, maxJudgeCandidates: 0, maxInjectedChars: 0, maxTopics: 0,
+      maxTrackedSessions: 0, maxRunsPerSession: 0,
       planningTimeoutMs: 0, gateTimeoutMs: 0, extractTimeoutMs: 0, planningTurnShare: 0,
       defaultMaxHints: 0, defaultCooldownTurns: 0, defaultTimeoutMs: 0 },
     safetyWhisperer: { defaultHistoryMessages: 0, defaultTimeoutMs: 0 },
-    people: { slackMaxEntriesPerRun: 0 },
+    people: { slackMaxEntriesPerRun: 0, defaultWhispererMaxChars: 0, defaultTodosMaxOpen: 0, dossierMaxBytes: 0 },
     insideOut: { defaultIntervalMinutes: 0, defaultMaxInteractions: 0 },
-    responseAudit: { defaultHistoryMessages: 0, defaultLookbackDays: 0, defaultMaxEpisodes: 0, maxSessionsPerPass: 0, defaultIntervalMinutes: 0 },
-    recallLedger: { defaultRetentionDays: 0 },
+    responseAudit: { defaultHistoryMessages: 0, defaultLookbackDays: 0, defaultMaxEpisodes: 0, maxSessionsPerPass: 0, defaultIntervalMinutes: 0,
+      maxSessionEvents: 0, maxSessionBytes: 0, maxEpisodeChars: 0, maxFollowupChars: 0, maxFollowupMessages: 0, maxFeedbackMessages: 0,
+      memoryCandidateMaxDocChars: 0, memoryCandidateLimit: 0 },
+    recallLedger: { defaultRetentionDays: 0, maxQueueSize: 0, shutdownTimeoutMs: 0 },
+    sqlite: { hotPathBusyTimeoutMs: 0 },
     steward: { shutdownGraceMs: 0, work: { maxStrikes: 0 },
       provider: { maxTransientRetries: 0, retryBaseMs: 0, maxSchemaRetries: 0, maxResponseBytes: 0 } },
     fleetOrganism: { maxAliasLength: 0 },
+    queryContract: { conversationBytes: 0, conversationTokens: 0 },
+    myTurn: { maxTrackedSessions: 0, maxRunsPerSession: 0 },
+    review: { maxCitations: 0, maxCitationPathChars: 0 },
+    transcripts: { maxEvents: 0, maxBytes: 0, maxCompressedEventBytes: 0 },
+    syntheticInput: { headerScanChars: 0 },
+    loggie: { maxSpeakerLabelChars: 0 },
   };
+  Object.assign(overrides.skillWhisperer, { maxTrackedSessions: 0, maxRunsPerSession: 0, maxEndedSessions: 0, maxRedactionChars: 0 });
+  Object.assign(overrides.safetyWhisperer, { maxTrackedSessions: 0, maxRunsPerSession: 0 });
+  Object.assign(overrides.steward, { skillApply: { lockWaitMs: 0, lockStaleMs: 0 }, peopleShadow: { maxClaimChars: 0, maxReasonChars: 0,
+    maxScopeChars: 0, maxHandleChars: 0, maxSummaryChars: 0, maxClaimEvidenceRefs: 0, maxDossierReasonChars: 0 } });
   write(JSON.stringify(overrides));
   const run = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
     `import { DEFAULTS } from "./src/defaults.ts"; console.log(JSON.stringify(DEFAULTS));`],
   { env: { ...process.env, UNBLOCK_MEMORY_DEFAULTS_FILE: file }, encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
   assert.partialDeepStrictEqual(JSON.parse(run.stdout), overrides);
+});
+
+test("inside-out interval and baseline defaults accept values above the former 10080 / 10000 ceilings", t => {
+  const { file, write } = overrideFixture(t);
+  write(JSON.stringify({ insideOut: { defaultIntervalMinutes: 525_600, defaultBaselineMinInteractions: 50_000 } }));
+  const loaded = loadOperationalDefaults(file);
+  assert.equal(loaded.insideOut.defaultIntervalMinutes, 525_600);
+  assert.equal(loaded.insideOut.defaultBaselineMinInteractions, 50_000);
+  write(JSON.stringify({ insideOut: { defaultBaselineMinInteractions: 0 } }));
+  assert.throws(() => loadOperationalDefaults(file), /insideOut.defaultBaselineMinInteractions/u);
 });
 
 test("a retired top-level training section in an override file is ignored, not rejected", t => {
@@ -100,7 +128,7 @@ test("a retired top-level training section in an override file is ignored, not r
   assert.throws(() => loadOperationalDefaults(file), /memoryWhisperer.planningTimeoutMs/u);
 });
 
-test("decision pack limits are bounded startup overrides", t => {
+test("decision pack limits are positive startup overrides without artificial ceilings", t => {
   const { file, write } = overrideFixture(t);
   const limits = {
     extraction: {
@@ -119,10 +147,10 @@ test("decision pack limits are bounded startup overrides", t => {
       const writeLimit = (value: number) => write(JSON.stringify({ [section]: { [key]: value } }));
       writeLimit(max - 1);
       assert.equal(Object.entries(loadOperationalDefaults(file)[section]).find(([name]) => name === key)?.[1], max - 1);
-      for (const invalid of [0, max + 1]) {
-        writeLimit(invalid);
-        assert.throws(() => loadOperationalDefaults(file), { message: `Invalid operational default ${section}.${key}: wrong type or out of range` });
-      }
+      writeLimit(max * 1000);
+      assert.equal(Object.entries(loadOperationalDefaults(file)[section]).find(([name]) => name === key)?.[1], max * 1000);
+      writeLimit(0);
+      assert.throws(() => loadOperationalDefaults(file), { message: `Invalid operational default ${section}.${key}: wrong type or out of range` });
     }
   }
 });

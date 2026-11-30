@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { Tiktoken } from "js-tiktoken/lite";
 import o200kBase from "js-tiktoken/ranks/o200k_base";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { o200kTokenCount } from "../src/o200k.js";
 import { queryConversation } from "../src/query-generator.js";
@@ -116,4 +120,22 @@ test("an oversized historical request does not bridge earlier context", () => {
     { role: "user", content: "Now" },
   ];
   assert.deepEqual(queryConversation("Now", messages).history, [{ role: "assistant", content: "Answer after oversized request" }]);
+});
+
+test("the query contract budget comes from DEFAULTS.queryContract", () => {
+  assert.equal(QUERY_CONTRACT.conversationBytes, 24_000);
+  assert.equal(QUERY_CONTRACT.conversationTokens, 8192);
+});
+
+test("a 0 query contract budget keeps the whole conversation (0 = unlimited)", () => {
+  const file = join(mkdtempSync(join(tmpdir(), "query-contract-")), "defaults.json");
+  writeFileSync(file, JSON.stringify({ queryContract: { conversationBytes: 0, conversationTokens: 0 } }));
+  const run = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    import { prepareQueryConversation } from "./src/query-contract.ts";
+    const history = Array.from({ length: 400 }, (_, i) => ({ role: "user", content: "word ".repeat(200) + i }));
+    const { conversation, contextLimited } = prepareQueryConversation(history, "x".repeat(100_000));
+    console.log(JSON.stringify([conversation.history.length, contextLimited]));
+  `], { env: { ...process.env, UNBLOCK_MEMORY_DEFAULTS_FILE: file }, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), [400, false]);
 });

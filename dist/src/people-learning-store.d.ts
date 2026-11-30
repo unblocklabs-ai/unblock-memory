@@ -77,16 +77,16 @@ export declare class PeopleLearningStore {
         receipt: {
             manifestRevision?: string | undefined;
             analysis: {
-                status: "complete" | "unresolved" | "not_approved";
                 reason: string;
+                status: "complete" | "unresolved" | "not_approved";
             };
             changes: {
                 personId: string;
                 changeId: string;
             }[];
             peopleReviews: {
-                status: "reviewed" | "no_interactions" | "unresolved";
                 reason: string;
+                status: "reviewed" | "no_interactions" | "unresolved";
                 personId: string;
                 reviewedAt: string;
                 sessionIds: string[];
@@ -94,15 +94,15 @@ export declare class PeopleLearningStore {
             }[];
             assertionReviews: {
                 correctionsCheckedAt?: string | undefined;
-                disposition: "retired" | "unresolved" | "revalidated" | "corrected";
                 reason: string;
+                disposition: "retired" | "unresolved" | "revalidated" | "corrected";
                 reviewedAt: string;
                 sourceRefs: string[];
                 assertionId: string;
             }[];
             sourceGapReviews: {
-                status: "resolved" | "unresolved";
                 reason: string;
+                status: "resolved" | "unresolved";
                 reviewedAt: string;
                 sourceRefs: string[];
                 sourceGapId: string;
@@ -119,16 +119,16 @@ export declare class PeopleLearningStore {
         receipt: {
             manifestRevision?: string | undefined;
             analysis: {
-                status: "complete" | "unresolved" | "not_approved";
                 reason: string;
+                status: "complete" | "unresolved" | "not_approved";
             };
             changes: {
                 personId: string;
                 changeId: string;
             }[];
             peopleReviews: {
-                status: "reviewed" | "no_interactions" | "unresolved";
                 reason: string;
+                status: "reviewed" | "no_interactions" | "unresolved";
                 personId: string;
                 reviewedAt: string;
                 sessionIds: string[];
@@ -136,15 +136,15 @@ export declare class PeopleLearningStore {
             }[];
             assertionReviews: {
                 correctionsCheckedAt?: string | undefined;
-                disposition: "retired" | "unresolved" | "revalidated" | "corrected";
                 reason: string;
+                disposition: "retired" | "unresolved" | "revalidated" | "corrected";
                 reviewedAt: string;
                 sourceRefs: string[];
                 assertionId: string;
             }[];
             sourceGapReviews: {
-                status: "resolved" | "unresolved";
                 reason: string;
+                status: "resolved" | "unresolved";
                 reviewedAt: string;
                 sourceRefs: string[];
                 sourceGapId: string;

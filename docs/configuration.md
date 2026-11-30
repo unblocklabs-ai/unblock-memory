@@ -476,8 +476,8 @@ contract; these tables explain their effects.
 | `memoryWhisperer.brightness.decayRate` | `0.5` | `> 0` `actr_v1` decay exponent per hour since each read or hit |
 | `memoryWhisperer.brightness.lookbackDays` | `90` | `>= 0` evidence window in days (`0` = unlimited) |
 | `memoryWhisperer.brightness.maxBoost` | `0.15` | `>= 0` absolute cap on the brightness adjustment |
-| `memoryWhisperer.brightness.emotionDecayStretch` | `3` | `0..3`; `emotion_v1` multiplies the outcome decay constant by `1 + salience × emotionDecayStretch` |
-| `memoryWhisperer.brightness.emotionMaxBonus` | `0.35` | `0..0.35` additive `emotion_v1` bonus at peak salience |
+| `memoryWhisperer.brightness.emotionDecayStretch` | `3` | `>= 0`; `emotion_v1` multiplies the outcome decay constant by `1 + salience × emotionDecayStretch` |
+| `memoryWhisperer.brightness.emotionMaxBonus` | `0.35` | `>= 0` additive `emotion_v1` bonus at peak salience |
 | `memoryWhisperer.crystalsEnabled` | `true` | Within an enabled Memory Whisperer, also whisper active Memory Crystals whose title and summary match the turn (`{ source: "memory_crystal:<id>", tier, title, summary, revision }` entries, after verified syntheses and before raw chunks). Local and read-only (no model call, never creates the database). Only `workspace` crystals or crystals of the turn's own audience qualify, and every corpus a crystal draws on must be in `memoryWhisperer.corpora`; stale STM crystals never match. Each whispered crystal is suppressed for `cooldownTurns` in that session, and its `hit_count` (STM → LTM promotion evidence) is bumped best-effort after the turn |
 | `memoryWhisperer.crystalMaxHints` | `2` | `>= 0` crystals whispered per turn (`0` = unlimited) |
 | `memoryWhisperer.crystalMinTokenOverlap` | `0.35` | `0..1` minimum overlap coefficient between the turn and a crystal's title + summary tokens |
@@ -520,8 +520,9 @@ contract; these tables explain their effects.
 | `peoplePrimer.corpora` | `[]` | Explicit configured non-skill evidence approvals; sessions means all indexed sessions |
 | `peoplePrimer.hitsPerQuestion` | `30` | Positive vector result budget per question, before provider grading |
 | `peoplePrimer.minScore` | `0.35` | 0–1 vector admission threshold |
-| `peoplePrimer.minUsefulness` | `0.8` | 0.5–1; all background eligibility dimensions must pass |
-| `peoplePrimer.maxEvidencePerQuestion` | `3` | Positive budget for selected evidence references per question |
+| `peoplePrimer.minUsefulness` | `0.8` | 0–1; all background eligibility dimensions must pass |
+| `peoplePrimer.maxEvidencePerQuestion` | `3` | Selected evidence references per question; `0` = unlimited |
+| `peoplePrimer.maxUncertainPerQuestion` | `2` | Below-floor evidence kept for review per question; `0` = unlimited |
 | `peoplePrimer.timeoutMs` | `30000` | 1–60,000 per provider request, also used for draft/save review; tool's overall limit is 120 seconds |
 
 Pass the `revision` from `memory_people_inspect` as `expectedRevision` to
@@ -545,8 +546,16 @@ Pass the `revision` from `memory_people_inspect` as `expectedRevision` to
 | `responseAudit.maxEpisodes` / `maxSessionsPerPass` | `20` / `100` | Episode judgments and sessions visited per pass; `0` removes the corresponding limit. |
 | `responseAudit.intervalMinutes` | `60` | `0` = manual-only; persisted per-agent due time |
 | `responseAudit.memoryCorpora` | `[]` | Optional file-only corpus approvals for current-index memory-gap investigation; separate from response transcript approval |
+| `responseAudit.maxSessionEvents` / `maxSessionBytes` | `2000` / `2000000` | Transcript events and bytes read per audited session; `0` = unlimited |
+| `responseAudit.maxEpisodeChars` / `maxFollowupChars` | `24000` / `12000` | Characters per episode and per follow-up; `0` = unlimited |
+| `responseAudit.maxFollowupMessages` / `maxFeedbackMessages` | `6` / `6` | Follow-up and feedback messages per episode; `0` = unlimited |
+| `responseAudit.memoryCandidateMaxDocChars` / `memoryCandidateLimit` | `2000` / `3` | Memory-gap candidate size and count; `0` = unlimited |
 | `extraction.intervalMinutes` / `historyMessages` / `maxBatches` | `60` / `6` / `5` | Schedule cadence, prior messages and batches per run. `0` batches = unlimited within the run deadline. |
+| `extraction.maxEntryBytes` | `0` | Largest single transcript entry read per page; `0` = unlimited |
+| `extraction.maxProposals` / `maxFactChars` / `maxQuoteChars` / `maxEvidencePerProposal` | `20` / `600` / `512` / `4` | Proposal count, fact and quote length, and quotes per proposal; `0` = unlimited |
 | `recallLedger.retentionDays` | `90` | `0` = never auto-prune |
+| `recallLedger.maxQueueSize` | `256` | Buffered events before new ones are dropped; `0` = unbounded |
+| `recallLedger.shutdownTimeoutMs` | `3500` | Shutdown flush wait; `0` = drain every accepted event (values under 100 ms are raised to 100) |
 
 
 ## Host controls
@@ -904,7 +913,9 @@ Defaults: disabled; daily cadence; at most 100 attempted reviews per run (`0` = 
 30,000-token context budget (raise it for larger decision-model windows), leaving room for questions under a 32k
 state-plus-longest-question limit. `intervalMinutes: 0` makes inference manual-only;
 local baselines still refresh daily and on Gateway startup when Inside Out is enabled.
-`baselineMinInteractions` defaults to 20 (1–10,000) for each comparison population.
+`baselineMinInteractions` defaults to 20 (`>= 1`, no upper bound) for each comparison population. `intervalMinutes`
+has no upper bound either; long periods are scheduled in chunks. `leaseMs` (default `120000`) is the per-pass work lease and
+`heartbeatMs` its renewal period, which must be shorter (unset: `min(20000, leaseMs / 6)`).
 The shared `decisionModel` settings supply the decision endpoint, model, credentials, and request timeout.
 
 **Enabling this approves sending visible human/assistant conversation text across
@@ -1479,7 +1490,7 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 | `steward.crystals.autoRecluster` | `true` | Recluster missing or stale analysis before synthesis (only with `analysis.executable` and a Steward credential) |
 | `steward.crystals.minClusterSize` | `3` | `>= 1` minimum available chunks in a cluster |
 | `steward.crystals.maxClustersPerRun` | `0` | `>= 0` synthesis model calls per pass (`0` = unlimited); unchanged, private or ineligible clusters never count |
-| `steward.crystals.maxMembersPerCluster` | `12` | `>= 0` evidence excerpts sent per synthesis (`0` = the 50-member analysis page) |
+| `steward.crystals.maxMembersPerCluster` | `12` | `>= 0` evidence excerpts sent per synthesis, gathered across 50-row analysis pages (`0` = every member) |
 | `steward.crystals.stmStaleAfterMinutes` | `20160` | `>= 0` minutes an `stm` crystal survives without re-verification (`0` = never retire) |
 | `steward.crystals.ltmPromoteMinHelped` | `3` | `>= 0` `helped` outcomes on member sources that promote `stm` to `ltm` |
 | `steward.crystals.ltmPromoteMinHits` | `5` | `>= 0` whispered hits that promote `stm` to `ltm` |

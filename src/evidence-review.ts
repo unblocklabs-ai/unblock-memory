@@ -19,8 +19,10 @@ export async function reviewIndexedClaim(params: {
   personBackground?: { name: string; agentName: string; kind?: "interaction"; inferred?: boolean };
   read?: <T>(run: () => T) => Promise<T>;
 }) {
+  const { maxCitations, maxCitationPathChars: maxPathChars } = DEFAULTS.review;
   const unavailable = (reason: string) => ({ status: "unavailable" as const, verdict: "insufficient_evidence" as const, needsReview: true, reason });
-  if (!params.claim.trim() || params.claim.length > DEFAULTS.review.maxClaimChars || !params.citations.length || params.citations.length > 3) return unavailable("Invalid review bounds");
+  if (!params.claim.trim() || params.claim.length > DEFAULTS.review.maxClaimChars || !params.citations.length || (maxCitations > 0 && params.citations.length > maxCitations) ||
+    (maxPathChars > 0 && params.citations.some(citation => citation.path.length > maxPathChars))) return unavailable("Invalid review bounds");
   params.signal.throwIfAborted();
   const sources = new Map(params.sources.filter(source => source.kind !== "skills").map(source => [source.collection, source]));
   const read = params.read ?? (async <T>(run: () => T) => run());

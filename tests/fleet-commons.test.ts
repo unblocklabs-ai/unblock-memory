@@ -9,6 +9,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { createStore, type QMDStore } from "@unblocklabs/qmd";
 import manifest from "../openclaw.plugin.json" with { type: "json" };
+import { purgeCapable } from "./helpers/purge-capable.js";
 import {
   FleetCommonsReader, feedOrigin, fleetCitationsActive, fleetCommonsDocument, fleetCommonsHit, fleetCommonsPath, fleetCommonsUri,
   getFleetCommonsEntry, readFleetCommonsEntries,
@@ -172,7 +173,7 @@ test("HTTP sync uses bearer credentials and ETag, and prunes expired entries on 
     return Response.json({ entries: [{ ...permanent, expiresAt: null }, temporary, { ...entry, id: "fixture-secret" }] },
       { headers: { ETag: '"commons-v1"' } });
   });
-  const store = { syncProjectedCollection: t.mock.fn<QMDStore["syncProjectedCollection"]>(async () => projectionResult) };
+  const store = await purgeCapable({ syncProjectedCollection: t.mock.fn<QMDStore["syncProjectedCollection"]>(async () => projectionResult) });
   const options = { storePath, store, config, fetchImpl };
   assert.deepEqual(await syncFleetCommons(options), {
     status: "synced", changed: true, count: 2, rejected: [{ id: "#3", reasons: ["id: forbidden term"] }],
@@ -192,7 +193,7 @@ test("local feed projects only clean entries into QMD, skips unchanged sets, and
   const qmd = await createStore({ dbPath: join(dir.path, "index.sqlite"), config: { collections: { "unblock-fleet": { projected: true } } } });
   try {
     // Use the real projected collection without downloading an embedding model.
-    const store = { syncProjectedCollection: t.mock.fn<QMDStore["syncProjectedCollection"]>((name, docs, options) =>
+    const store = { internal: qmd.internal, syncProjectedCollection: t.mock.fn<QMDStore["syncProjectedCollection"]>((name, docs, options) =>
       qmd.syncProjectedCollection(name, docs, { ...options, embed: false })) };
     const config = resolveFleetCommonsConfig({ enabled: true, endpoint, feedPath });
     const fetchImpl: typeof fetch = async () => assert.fail("offline feed should not fetch");
@@ -228,7 +229,7 @@ test("local feed projects only clean entries into QMD, skips unchanged sets, and
 test("maxEntries limits eligible entries only; zero is unlimited and allowExpired opts out of pruning", async () => {
   await using dir = await fixture();
   const storePath = join(dir.path, "cache.sqlite"), feedPath = join(dir.path, "feed.json");
-  const store = { syncProjectedCollection: async () => projectionResult };
+  const store = await purgeCapable({ syncProjectedCollection: async () => projectionResult });
   const expired = { ...outage, expiresAt: 0 };
   await writeFile(feedPath, JSON.stringify([expired, entry, { ...workaround, revision: 0 }, workaround]));
   const config = resolveFleetCommonsConfig({ enabled: true, feedPath });
@@ -247,7 +248,7 @@ test("a failed QMD projection is retried on a 304 for the same feed", async t =>
   const config = resolveFleetCommonsConfig({ enabled: true, endpoint });
   const fetchImpl: typeof fetch = async (_url, init) => new Headers(init?.headers).has("if-none-match") ?
     new Response(null, { status: 304 }) : Response.json([entry], { headers: { ETag: '"commons-v1"' } });
-  const store = { syncProjectedCollection: t.mock.fn<QMDStore["syncProjectedCollection"]>(async () => projectionResult) };
+  const store = await purgeCapable({ syncProjectedCollection: t.mock.fn<QMDStore["syncProjectedCollection"]>(async () => projectionResult) });
   store.syncProjectedCollection.mock.mockImplementationOnce(async () => { throw new Error("Projection unavailable"); });
   const options = { storePath, store, config, fetchImpl };
   await assert.rejects(syncFleetCommons(options), /Projection unavailable/);
@@ -261,7 +262,7 @@ test("a failed QMD projection is retried on a 304 for the same feed", async t =>
 test("an HTTP deadline cancels a stalled response body without replacing the last good snapshot", async () => {
   await using dir = await fixture();
   const storePath = join(dir.path, "cache.sqlite");
-  const store = { syncProjectedCollection: async () => projectionResult };
+  const store = await purgeCapable({ syncProjectedCollection: async () => projectionResult });
   const config = resolveFleetCommonsConfig({ enabled: true, endpoint, timeoutMs: 10 });
   await syncFleetCommons({ storePath, store, config, fetchImpl: async () => Response.json([entry]) });
   // AbortSignal.timeout uses an unref'ed timer. A ref'ed guard keeps this isolated test alive.
@@ -325,7 +326,7 @@ test("entry limits reject oversized fields, can be disabled, and long text still
 test("maxFeedBytes rejects an oversized HTTP or file feed while streaming and keeps the last good cache; 0 is unlimited", async t => {
   await using dir = await fixture();
   const storePath = join(dir.path, "cache.sqlite"), feedPath = join(dir.path, "feed.json");
-  const store = { syncProjectedCollection: async () => projectionResult };
+  const store = await purgeCapable({ syncProjectedCollection: async () => projectionResult });
   await writeFile(feedPath, JSON.stringify([entry]));
   await syncFleetCommons({ storePath, store, config: resolveFleetCommonsConfig({ enabled: true, feedPath }) });
   await writeFile(feedPath, JSON.stringify([entry, workaround]));
@@ -357,7 +358,7 @@ test("maxFeedBytes rejects an oversized HTTP or file feed while streaming and ke
 test("maxEntries keeps the most severe, then newest entries regardless of feed order", async () => {
   await using dir = await fixture();
   const feedPath = join(dir.path, "feed.json");
-  const store = { syncProjectedCollection: async () => projectionResult };
+  const store = await purgeCapable({ syncProjectedCollection: async () => projectionResult });
   const info = { ...entry, id: "a-info", severity: "info" as const, updatedAt: entry.updatedAt + 10 };
   const older = { ...entry, id: "z-old-warn", updatedAt: entry.updatedAt - 10 };
   const feed = [info, older, entry, outage];
@@ -383,7 +384,8 @@ test("a missing or emptied unblock-fleet projection is re-projected on 304 and o
       if (failEmbedding) throw new Error("embedding failed after documents committed");
       return projected;
     });
-    const store = { syncProjectedCollection: sync, listCollections: () => qmd.listCollections(),
+    // `qmd` is rebuilt below: the purge always targets the current index.
+    const store = { get internal() { return qmd.internal; }, syncProjectedCollection: sync, listCollections: () => qmd.listCollections(),
       addCollection: (name: string, opts: Parameters<QMDStore["addCollection"]>[1]) => qmd.addCollection(name, opts) };
     await writeFile(feedPath, JSON.stringify([entry, workaround]));
     const options = { storePath, store, config: resolveFleetCommonsConfig({ enabled: true, feedPath }) };
@@ -412,8 +414,8 @@ test("a missing or emptied unblock-fleet projection is re-projected on 304 and o
     active = [...docs].length;
     return projectionResult;
   });
-  const fake = { syncProjectedCollection: projected,
-    listCollections: async () => [{ name: "unblock-fleet", active_count: active }] as Awaited<ReturnType<QMDStore["listCollections"]>> };
+  const fake = await purgeCapable({ syncProjectedCollection: projected,
+    listCollections: async () => [{ name: "unblock-fleet", active_count: active }] as Awaited<ReturnType<QMDStore["listCollections"]>>  });
   const fetchImpl: typeof fetch = async (_url, init) => new Headers(init?.headers).has("if-none-match") ?
     new Response(null, { status: 304 }) : Response.json([entry], { headers: { ETag: '"v1"' } });
   const http = { storePath: httpPath, store: fake, fetchImpl, config: resolveFleetCommonsConfig({ enabled: true, endpoint }) };
@@ -434,7 +436,7 @@ test("a stale in-flight fetch cannot overwrite a newer sync committed by another
     const requested = deferred<void>(), fetched = deferred<Response>();
     const syncing = syncFleetCommons({ storePath, config: resolveFleetCommonsConfig({ enabled: true, endpoint }),
       fetchImpl: () => { requested.resolve(); return fetched.promise; },
-      store: { syncProjectedCollection: (name, docs, options) => qmd.syncProjectedCollection(name, docs, { ...options, embed: false }) },
+      store: { internal: qmd.internal, syncProjectedCollection: (name, docs, options) => qmd.syncProjectedCollection(name, docs, { ...options, embed: false }) },
     });
     try {
       await requested.promise;
@@ -445,7 +447,7 @@ test("a stale in-flight fetch cannot overwrite a newer sync committed by another
         const qmd = await createStore({ dbPath: indexPath, config: { collections: { "unblock-fleet": { projected: true } } } });
         try {
           await syncFleetCommons({ storePath, config: resolveFleetCommonsConfig({ enabled: true, feedPath }),
-            store: { syncProjectedCollection: (name, docs, options) => qmd.syncProjectedCollection(name, docs, { ...options, embed: false }) } });
+            store: { internal: qmd.internal, syncProjectedCollection: (name, docs, options) => qmd.syncProjectedCollection(name, docs, { ...options, embed: false }) } });
         } finally { await qmd.close(); }
       `, storePath, indexPath, feedPath], { cwd: join(import.meta.dirname, ".."), timeout: 8000 });
     } finally {
@@ -466,7 +468,7 @@ test("commit runs only after the feed is fetched and validated", async () => {
   const fetchImpl: typeof fetch = async () => { events.push("fetch"); await gate; events.push("fetched"); return Response.json([entry]); };
   const pending = syncFleetCommons({
     storePath: join(dir.path, "cache.sqlite"), fetchImpl, config: resolveFleetCommonsConfig({ enabled: true, endpoint }),
-    commit: async apply => { events.push("commit"); return apply({ syncProjectedCollection: async () => projectionResult }); },
+    commit: async apply => { events.push("commit"); return apply(await purgeCapable({ syncProjectedCollection: async () => projectionResult })); },
   });
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.deepEqual(events, ["fetch"]);
@@ -496,7 +498,7 @@ test("a long entry yields its matched passage bounded to the budget, with lines 
 test("FleetCommonsReader re-reads rows only after a commit and checks expiry in memory", async t => {
   await using dir = await fixture();
   const storePath = join(dir.path, "cache.sqlite"), feedPath = join(dir.path, "feed.json");
-  const store = { syncProjectedCollection: async () => projectionResult };
+  const store = await purgeCapable({ syncProjectedCollection: async () => projectionResult });
   const reader = new FleetCommonsReader(storePath);
   t.after(() => reader.close());
   assert.deepEqual(reader.current(false), []);
@@ -520,7 +522,7 @@ test("FleetCommonsReader re-reads rows only after a commit and checks expiry in 
 test("the consumer treats cached revisions as immutable: rollbacks and same-revision rewrites are rejected", async () => {
   await using dir = await fixture();
   const storePath = join(dir.path, "cache.sqlite"), feedPath = join(dir.path, "feed.json");
-  const store = { syncProjectedCollection: async () => projectionResult };
+  const store = await purgeCapable({ syncProjectedCollection: async () => projectionResult });
   const options = { storePath, store, config: resolveFleetCommonsConfig({ enabled: true, feedPath }) };
   const second = { ...entry, revision: 2, body: "Use jitter in the retry delay." };
   await writeFile(feedPath, JSON.stringify([second, workaround]));
@@ -543,7 +545,7 @@ test("the consumer treats cached revisions as immutable: rollbacks and same-revi
 test("revision identity survives capacity eviction, expiry and omission, but is scoped to the original feed", async () => {
   await using dir = await fixture();
   const storePath = join(dir.path, "cache.sqlite"), feedPath = join(dir.path, "feed.json"), otherPath = join(dir.path, "other.json");
-  const store = { syncProjectedCollection: async () => projectionResult };
+  const store = await purgeCapable({ syncProjectedCollection: async () => projectionResult });
   const sync = async (items: FleetCommonsEntry[], path = feedPath, maxEntries = 0) => {
     await writeFile(path, JSON.stringify(items));
     return syncFleetCommons({ storePath, store, config: resolveFleetCommonsConfig({ enabled: true, feedPath: path, maxEntries }) });
@@ -566,7 +568,7 @@ test("revision identity survives capacity eviction, expiry and omission, but is 
 test("tightening hygiene hides cached entries before the fetch completes and cannot retain them on revision conflict", async t => {
   await using dir = await fixture();
   const storePath = join(dir.path, "cache.sqlite");
-  const store = { syncProjectedCollection: async () => projectionResult };
+  const store = await purgeCapable({ syncProjectedCollection: async () => projectionResult });
   const config = resolveFleetCommonsConfig({ enabled: true, endpoint });
   const reader = new FleetCommonsReader(storePath);
   t.after(() => reader.close());
@@ -589,7 +591,7 @@ test("tightening hygiene hides cached entries before the fetch completes and can
 test("FleetCommonsReader ignores People writes but revokes entries deleted by a legacy writer", async t => {
   await using dir = await fixture();
   const storePath = join(dir.path, "cache.sqlite"), feedPath = join(dir.path, "feed.json");
-  const store = { syncProjectedCollection: async () => projectionResult };
+  const store = await purgeCapable({ syncProjectedCollection: async () => projectionResult });
   await writeFile(feedPath, JSON.stringify([entry]));
   await syncFleetCommons({ storePath, store, config: resolveFleetCommonsConfig({ enabled: true, feedPath }) });
   const reader = new FleetCommonsReader(storePath);
@@ -608,7 +610,7 @@ test("FleetCommonsReader ignores People writes but revokes entries deleted by a 
 test("fleetCitationsActive invalidates citations of expired or retired entries", async () => {
   await using dir = await fixture();
   const storePath = join(dir.path, "cache.sqlite"), feedPath = join(dir.path, "feed.json");
-  const store = { syncProjectedCollection: async () => projectionResult };
+  const store = await purgeCapable({ syncProjectedCollection: async () => projectionResult });
   const now = Date.now();
   const temporary = { ...outage, expiresAt: now + 60_000 };
   await writeFile(feedPath, JSON.stringify([entry, temporary]));
@@ -626,7 +628,7 @@ test("fleetCitationsActive invalidates citations of expired or retired entries",
 test("FleetCommonsReader refuses entries synced from another configured feed origin, and legacy upgrade never poisons a new feed", async t => {
   await using dir = await fixture();
   const storePath = join(dir.path, "cache.sqlite"), feedA = join(dir.path, "feed-a.json"), feedB = join(dir.path, "feed-b.json");
-  const store = { syncProjectedCollection: async () => projectionResult };
+  const store = await purgeCapable({ syncProjectedCollection: async () => projectionResult });
   const cfgA = resolveFleetCommonsConfig({ enabled: true, feedPath: feedA });
   const cfgB = resolveFleetCommonsConfig({ enabled: true, feedPath: feedB });
   const bodyB = { ...entry, body: "Completely separate feed B guidance for r1." };
@@ -652,4 +654,27 @@ test("FleetCommonsReader refuses entries synced from another configured feed ori
   assert.deepEqual(upgraded.status === "synced" && upgraded.rejected, []);
   assert.equal(getFleetCommonsEntry(storePath, entry.id)?.body, bodyB.body);
   assert.deepEqual(readerB.current(false), [bodyB]);
+});
+
+test("a withdrawn Fleet Commons entry owes and runs the removed purge before feed_digest acknowledges it: no FTS block residue", async () => {
+  await using dir = await fixture();
+  const storePath = join(dir.path, "cache.sqlite"), feedPath = join(dir.path, "feed.json");
+  const qmd = await createStore({ dbPath: join(dir.path, "index.sqlite"), config: { collections: { "unblock-fleet": { projected: true } } } });
+  const { db } = qmd.internal;
+  const residue = () => Number((db.prepare("SELECT COUNT(*) n FROM documents_fts_data WHERE instr(block, CAST('zqxwithdrawnfleetplaintext' AS BLOB)) > 0")
+    .get() as { n: number }).n);
+  try {
+    const store = { internal: qmd.internal, syncProjectedCollection: ((name, docs, options) =>
+      qmd.syncProjectedCollection(name, docs, { ...options, embed: false })) as QMDStore["syncProjectedCollection"] };
+    const options = { storePath, store, config: resolveFleetCommonsConfig({ enabled: true, feedPath }),
+      fetchImpl: (async () => assert.fail("offline feed should not fetch")) as typeof fetch };
+    await writeFile(feedPath, JSON.stringify([{ ...entry, body: "zqxwithdrawnfleetplaintext retry with backoff" }]));
+    assert.equal((await syncFleetCommons(options)).status, "synced");
+    assert.ok(residue() > 0, "the entry's plaintext is indexed");
+    await writeFile(feedPath, JSON.stringify([]));
+    assert.deepEqual(await syncFleetCommons(options), { status: "synced", changed: true, count: 0, rejected: [] });
+    assert.equal(Number((db.prepare("SELECT COUNT(*) n FROM documents").get() as { n: number }).n), 0);
+    assert.equal(Number((db.prepare("SELECT COUNT(*) n FROM unblock_memory_purge_debt").get() as { n: number }).n), 0);
+    assert.equal(residue(), 0, "no withdrawn plaintext survives in FTS blocks");
+  } finally { await qmd.close(); }
 });

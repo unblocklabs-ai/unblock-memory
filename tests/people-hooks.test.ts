@@ -330,6 +330,31 @@ test("People receipt keeps raw text but escapes closing tags on first output and
   }
 });
 
+test("People whispers and receipts omit an over-budget scoped claim rather than stripping its scope", async t => {
+  const blurb = "Mira leads ExampleCo.";
+  const statement = "Send the report to the team.";
+  const scope = "only after the customer approves";
+  const prefix = `${blurb}\n\nInteraction preferences and lessons:\n- ${statement}`;
+  const whole = `${prefix} [Scope: ${scope}]`;
+  for (const [budget, expected] of [[prefix.length, blurb], [whole.length, whole]] as const) {
+    await t.test(`budget ${budget}`, async () => {
+      const h = await harness({ ...peopleConfig, whisperer: { enabled: true, maxChars: budget } });
+      try {
+        const store = h.stores.get("bill");
+        const { person } = store.upsertIdentity({ provider: "slack", accountScope: "workspace-a", externalId: "U123" });
+        saveVerified(store, person.id, "Verified customer approval condition", { schemaVersion: 1, blurb,
+          sections: [{ category: "preferences", claims: [{ statement, scope, epistemicType: "reported",
+            reviewedAt: new Date().toISOString(), evidence: [{ source: "manual", locator: "Verified Slack message" }] }] }] });
+        h.received({ from: "slack:C123", content: "root", messageId: "100.0" }, slackContext);
+        const build = () => h.before?.({ prompt: "Send the report", messages: [] }, promptContext("U123", "run-1"));
+        assert.equal(build()?.appendContext, `<people>${expected}</people>`);
+        assert.equal(store.getWhisperReceipt(JSON.stringify(["slack:workspace-a:C123:100.0", "run-1"]), person.id)?.contribution, expected);
+        assert.equal(build()?.appendContext, `<people>${expected}</people>`, "replayed receipt retains the same scope");
+      } finally { h.stores.closeAll(); }
+    });
+  }
+});
+
 test("injects three different people once each in one Slack thread", async () => {
   const testHarness = await harness();
   try {

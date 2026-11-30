@@ -12,6 +12,7 @@ import { SessionSyncState, legacySessionArtifactsRetirable, removeLegacySessionS
 import { resolveConfiguredSkillPath, resolveSessionSource, resolveSources } from "./sources.js";
 import { classifyWorkspaceMemoryPaths } from "./workspace-path-classifier.js";
 import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
+import { setLongInterval } from "./long-timer.js";
 import { WorkFenceLostError, WorkStore, startWorkHeartbeat } from "./work-store.js";
 /** One fenced `mode='run'` WorkStore row per agent (`scope = agentId`) serializes syncs across processes. */
 const SESSION_SYNC_WORK_KIND = "session_sync";
@@ -80,8 +81,8 @@ export class QmdMemoryRuntime {
             return;
         }
         options.signal?.addEventListener("abort", () => this.stopFleetCommonsSchedule(), { once: true, signal: scheduleController.signal });
-        const intervalMs = Math.min(2 ** 31 - 1, Math.max(1, Math.round(fleetCommons.syncIntervalMinutes * 60_000)));
-        this.#fleetCommonsTimer = setInterval(() => {
+        const intervalMs = Math.max(1, Math.round(fleetCommons.syncIntervalMinutes * 60_000));
+        this.#fleetCommonsTimer = setLongInterval(() => {
             if (scheduleController.signal.aborted || this.#shutdownStarted || this.#fleetCommonsRun)
                 return;
             this.#fleetCommonsRun = (async () => {
@@ -93,12 +94,10 @@ export class QmdMemoryRuntime {
                     }
                 }
             })().catch(onError).finally(() => { this.#fleetCommonsRun = undefined; });
-        }, intervalMs);
-        this.#fleetCommonsTimer.unref();
+        }, intervalMs, { unref: true });
     }
     stopFleetCommonsSchedule() {
-        if (this.#fleetCommonsTimer)
-            clearInterval(this.#fleetCommonsTimer);
+        this.#fleetCommonsTimer?.clear();
         this.#fleetCommonsTimer = undefined;
         this.#fleetCommonsSchedule?.controller.abort();
     }
@@ -157,8 +156,7 @@ export class QmdMemoryRuntime {
         this.#pauseSessionSyncSchedule();
     }
     #pauseSessionSyncSchedule() {
-        if (this.#sessionSyncTimer)
-            clearInterval(this.#sessionSyncTimer);
+        this.#sessionSyncTimer?.clear();
         this.#sessionSyncTimer = undefined;
     }
     #maybeResumeSessionSyncSchedule() {
@@ -175,12 +173,11 @@ export class QmdMemoryRuntime {
         this.#startSessionSyncTimer(sessions.syncIntervalMinutes, this.#schedule.cfg, this.#schedule.onError);
     }
     #startSessionSyncTimer(syncIntervalMinutes, cfg, onError) {
-        this.#sessionSyncTimer = setInterval(() => {
+        this.#sessionSyncTimer = setLongInterval(() => {
             for (const agentId of listAgentIds(cfg)) {
                 void this.startSessionSync({ cfg, agentId }).catch(onError);
             }
-        }, syncIntervalMinutes * 60_000);
-        this.#sessionSyncTimer.unref();
+        }, syncIntervalMinutes * 60_000, { unref: true });
     }
     #admissionBlockedReason() {
         if (this.#shutdownStarted)

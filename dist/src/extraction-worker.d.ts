@@ -1,7 +1,13 @@
 import type { UnblockMemoryConfig } from "./config.js";
+import { type ExtractionProposalLimits } from "./extraction-config.js";
 import { extractWithDecisionModel, validateExtractedMemories } from "./extraction-model.js";
 import { type ExtractionSession } from "./extraction-store.js";
 import { readExtractionPage } from "./extraction-source.js";
+/**
+ * Extends the legacy fingerprint only with settings that differ from their legacy values, so an unchanged node keeps
+ * its cursor while a changed proposal limit or validator state budget reopens previously judged deltas.
+ */
+export declare function extractionRunFingerprint(legacyFingerprint: string, config: ExtractionProposalLimits, validatorBatchMaxStateBytes?: number): string;
 export declare function runExtraction(params: {
     config: UnblockMemoryConfig;
     storePath: string;

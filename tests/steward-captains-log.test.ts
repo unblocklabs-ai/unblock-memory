@@ -80,6 +80,8 @@ test("missing DB and empty active window re-arm without a model call, file or st
   assert.equal(existsSync(f.databasePath), false);
   assert.equal(f.item()?.dueAt, START + INTERVAL);
   assert.equal(f.item()?.strikes, 0);
+  assert.deepEqual(f.artifact(), { schemaVersion: 1, lastCapturedAtMs: 0, sessionMaxSeq: {}, resumeAtMs: START - 190 * MINUTE },
+    "the missing source holds the window it could not read, without moving capture time");
 
   f.seed("too-old", "Approved Monday's release", "channel", START - 191 * MINUTE);
   f.seed("inactive-only", "Active message is too old", "channel", START - 191 * MINUTE);
@@ -90,7 +92,38 @@ test("missing DB and empty active window re-arm without a model call, file or st
   assert.equal(existsSync(f.memoryDir), false);
   assert.equal(f.item()?.dueAt, START + 2 * INTERVAL);
   assert.equal(f.item()?.strikes, 0);
-  assert.equal(f.artifact(), null);
+  assert.deepEqual(f.artifact(), { schemaVersion: 1, lastCapturedAtMs: 0, sessionMaxSeq: {} }, "a complete empty read releases the hold");
+});
+
+test("a missing transcript DB persists its first missed window: restored at T+60m, a message from T-60m is still captured", async t => {
+  const f = fixture(t);
+  const lookbackMinutes = 70, intervalMinutes = 30;
+  assert.equal((await f.run({ lookbackMinutes, intervalMinutes })).status, "empty");
+  assert.equal(existsSync(f.databasePath), false);
+  assert.equal(f.artifact()?.lastCapturedAtMs, 0, "capture time is unchanged");
+  assert.equal(f.artifact()?.resumeAtMs, START - 70 * MINUTE);
+  // A second missing pass keeps the earliest hold.
+  f.advance(30 * MINUTE);
+  assert.equal((await f.run({ lookbackMinutes, intervalMinutes })).status, "empty");
+  assert.equal(f.artifact()?.resumeAtMs, START - 70 * MINUTE);
+  // The DB is restored at T+60m holding a message from T-60m, before a fresh 70-minute lookback (T-10m).
+  f.seed("restored", "Approved the Friday release.", "channel", START - 60 * MINUTE);
+  f.advance(30 * MINUTE);
+  const restored = provider(() => append);
+  const result = await f.run({ lookbackMinutes, intervalMinutes, runner: restored.runner });
+  assert.equal(result.status, "appended");
+  assert.deepEqual(restored.prompts[0]!.sessions[0]!.messages, [{ role: "user", text: "Approved the Friday release." }]);
+  assert.equal(f.artifact()?.resumeAtMs, undefined, "the completed read spends the hold");
+  assert.equal(f.artifact()?.lastCapturedAtMs, START + 60 * MINUTE);
+});
+
+test("lookbackMinutes 0 reads all history natively; negative lookbacks are still rejected", async t => {
+  const f = fixture(t);
+  f.seed("ancient", "Approved the 2024 release plan", "channel", START - 400 * 24 * 60 * MINUTE);
+  const result = await f.run({ lookbackMinutes: 0 });
+  assert.notEqual(result.status, "empty", "a 0 lookback opens the window at the epoch");
+  assert.ok(f.prompts.length > 0);
+  await assert.rejects(f.run({ lookbackMinutes: -1 }), /lookbackMinutes must be an integer >= 0/u);
 });
 
 test("filters DMs and automation before the provider, including automation outside the window", async t => {
@@ -264,7 +297,20 @@ test("redacts transcript, existing notes and generated markdown; configured budg
   assert.ok(prompts[0]!.existingDailyLog.length <= 20);
   assert.match(prompts[0]!.existingDailyLog, /\[redacted\]/u);
   assert.doesNotMatch(JSON.stringify(prompts), /fixture-(?:note|transcript)-credential|OLD_PREFIX|SESSION_LIMIT_MARKER/u);
+  // The clipped first message is owed its suffix: the watermark stays below it and capture time stays in the window.
+  assert.deepEqual(f.artifact()?.sessionMaxSeq, { first: 0 });
+  const { contentHash, ...firstPartial } = f.artifact()!.sessionPartial!.first!;
+  assert.deepEqual(firstPartial, { seq: 1, offset: 25 });
+  assert.match(contentHash ?? "", /^[a-f0-9]{16}$/u, "the resume offset is pinned to the message text it slices");
+  // Held exactly at the earliest owed message (the window's `from` is inclusive), never past it.
+  assert.equal(f.artifact()!.lastCapturedAtMs, START - 2 * MINUTE, "undrained sessions hold capture time back");
+  // The next pass resumes the suffix (never re-emitting the head), then advances past the message.
+  f.advance(INTERVAL);
+  assert.equal((await f.run({ runner, maxSessionsPerRun: 1, maxCharsPerSession: 25, maxExistingLogChars: 20 })).status, "appended");
+  assert.deepEqual(prompts[1]?.sessions[0]?.messages.map(message => message.text), [" with a long follow-up."]);
   assert.deepEqual(f.artifact()?.sessionMaxSeq, { first: 1 });
+  assert.equal(f.artifact()?.sessionPartial, undefined);
+  assert.equal(f.artifact()!.lastCapturedAtMs, START - 2 * MINUTE, "the unread continuation and session still hold capture time");
 });
 
 test("rejects a symlinked memory directory and a daily file swapped during inference", async t => {
@@ -883,4 +929,59 @@ test("ID-less transcript events join Inside Out grades by the same identity Insi
   const { runner, prompts } = provider(() => noAppend);
   assert.equal((await f.run({ dryRun: true, runner })).status, "no_append");
   assert.equal(asSalient(prompts[0]).sessions[0]!.messages[0]!.salience, "high — joy/milestone");
+});
+
+test("a negative capture time is never persisted, and one already on disk is recovered as the epoch", async t => {
+  const f = fixture(t);
+  f.seed("work", "Approved the Friday release.");
+  const lookbackMinutes = Math.ceil(START / MINUTE) + 60 * 24 * 365;
+  assert.equal((await f.run({ lookbackMinutes })).status, "appended");
+  assert.ok(f.artifact()!.lastCapturedAtMs >= 0);
+  f.store.db.prepare("UPDATE work_items SET artifact_json=? WHERE kind=?")
+    .run(JSON.stringify({ ...f.artifact(), lastCapturedAtMs: -42 }), CAPTAINS_LOG_KIND);
+  f.advance(INTERVAL);
+  f.seed("next", "Merged the billing hotfix.", "channel", START + INTERVAL - MINUTE);
+  const recovered = await f.run({ lookbackMinutes });
+  assert.equal(recovered.status, "appended", "a pre-epoch watermark on disk no longer fails the pass");
+  assert.ok(f.artifact()!.lastCapturedAtMs >= 0);
+});
+
+test("an empty read that still owes a stale session persists its capture-time hold until the index is repaired", async t => {
+  const f = fixture(t);
+  const db = f.database();
+  db.exec("CREATE TABLE session_transcript_index_state (session_id TEXT PRIMARY KEY, indexed_seq INTEGER, needs_rebuild INTEGER)");
+  f.seed("ready", "Approved the Friday release.", "channel", START - 30 * MINUTE);
+  db.exec("INSERT INTO session_transcript_index_state VALUES ('ready',1,0)");
+  assert.equal((await f.run()).status, "appended");
+  const captured = f.artifact()!.lastCapturedAtMs;
+  assert.equal(captured, START);
+
+  f.advance(INTERVAL);
+  insertSession(db, { sessionId: "lagging", chatType: "channel" });
+  addEvent(db, "lagging", 1, START + INTERVAL - 20 * MINUTE, "user", "Shipped the invoice fix.", false);
+  db.exec("INSERT INTO session_transcript_index_state VALUES ('lagging',0,1)");
+  assert.equal((await f.run()).status, "empty");
+  assert.equal(f.prompts.length, 1, "nothing was readable");
+  assert.equal(f.artifact()!.lastCapturedAtMs, START + INTERVAL - 20 * MINUTE, "the hold survives the empty pass");
+  assert.equal(f.artifact()!.sessionMaxSeq.ready, 1, "already-captured sequences are kept");
+
+  // Long after the lookback would have moved past it, the repaired session is still read.
+  f.advance(4 * INTERVAL);
+  db.prepare("INSERT INTO session_transcript_active_events VALUES (?, ?, ?, ?)").run("lagging", 0, 1, 0);
+  db.exec("UPDATE session_transcript_index_state SET indexed_seq = 1, needs_rebuild = 0 WHERE session_id = 'lagging'");
+  assert.equal((await f.run()).status, "appended");
+  assert.match(JSON.stringify(f.prompts.at(-1)), /Shipped the invoice fix/u);
+});
+
+test("a cold-archived session with zero hot rows holds Captain's Log capture time (resumeAtMs)", async t => {
+  const f = fixture(t);
+  const db = f.database();
+  db.exec("CREATE TABLE session_transcript_cold_archives (session_id TEXT PRIMARY KEY, last_seq INTEGER, archived_at INTEGER)");
+  insertSession(db, { sessionId: "frozen", chatType: "channel" });
+  db.prepare("INSERT INTO session_transcript_cold_archives VALUES ('frozen', 5, ?)").run(START - 30 * MINUTE);
+  f.seed("live", "Approved the Friday release.");
+  const result = await f.run();
+  assert.equal(result.status, "appended");
+  assert.equal(f.artifact()!.lastCapturedAtMs, START - 190 * MINUTE, "the unread archive holds capture time at the window start");
+  assert.equal(Object.hasOwn(f.artifact()!.sessionMaxSeq, "frozen"), false, "the archived session is not marked consumed");
 });

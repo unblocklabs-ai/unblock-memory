@@ -803,3 +803,30 @@ test("descriptions and crystal summaries are redacted and bounded before any mod
   assert.match(proposal!.proposedContent, /## Sources\n\n- `qmd:\/\/memory\/c-proc-0\.md`\n$/u, "the cited handle resolves locally");
   assert.deepEqual(proposal!.evidence.citedSources, ["qmd://memory/c-proc-0.md"]);
 });
+
+test("maxDescriptionChars 0 leaves existing catalog descriptions unbounded for the new-skill drafter", async t => {
+  const f = fixture(t);
+  const longDescription = `Deploy services to staging ${"and verify every canary carefully ".repeat(10)}`.trim();
+  const catalog = [{ ...f.catalog[0]!, description: longDescription }];
+  f.crystal("c-proc", { title: "Invoice reconciliation", corpora: ["memory"], summary: "Month-end reconcile invoices." });
+  const { runner, calls } = fakeRunner({ new_skill: RELEASE_DRAFT });
+  const result = await runStewardSkillsPass(f.options({ runner, catalog, enableDescriptionOptimizer: false,
+    enablePitfallPatches: false, enableNewSkills: true, maxDescriptionChars: 0, maxEvidenceChars: 40 }));
+  assert.equal(result.status, "ok", JSON.stringify(result));
+  const mined = calls.find(call => call.purpose.endsWith(":new_skill"))!;
+  const payload = JSON.parse(mined.userPrompt) as { existingSkills: Array<{ description: string }> };
+  assert.equal(payload.existingSkills[0]?.description, longDescription, "0 = unlimited, not maxEvidenceChars");
+});
+
+test("a replay timeout above the decisions SDK ceiling is clamped to 60 s instead of failing every judgment", async t => {
+  const f = fixture(t);
+  seedMissedActivations(f);
+  const timeouts: number[] = [];
+  const scorer: SkillCatalogScorer = async params => { timeouts.push(params.timeoutMs); return keywordScorer(params); };
+  const { runner } = fakeRunner({ description: shipDraft });
+  const result = await runStewardSkillsPass(f.options({ runner, scoreCatalog: scorer, enableDescriptionOptimizer: true,
+    replayTimeoutMs: 600_000 }));
+  assert.equal(result.status, "ok", JSON.stringify(result));
+  assert.ok(timeouts.length > 0, "the replay ran");
+  assert.ok(timeouts.every(ms => ms === 60_000), JSON.stringify([...new Set(timeouts)]));
+});

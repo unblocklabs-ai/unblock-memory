@@ -15,10 +15,9 @@ export type BrightnessConfig = {
   emotionMaxBonus?: number;
 };
 
-export const EMOTION_BRIGHTNESS_LIMITS = { emotionDecayStretch: 3, emotionMaxBonus: 0.35 } as const;
 export const DEFAULT_BRIGHTNESS_CONFIG: Required<BrightnessConfig> = {
   recipe: "off", weight: 0.08, decayRate: 0.5, lookbackDays: 90, maxBoost: 0.15,
-  ...EMOTION_BRIGHTNESS_LIMITS,
+  emotionDecayStretch: 3, emotionMaxBonus: 0.35,
 };
 
 export type BrightnessScore = {
@@ -120,8 +119,9 @@ export function computeBrightnessMap(dbOrPath: DatabaseSync | string, options: P
         const hasCore = hasColumns("core_memories", "agent_id", "source_path");
         const hasExpectations = hasColumns("expectations", "evidence_json", "surprise_score", "agent_id", "status", "resolved_at_ms");
         if (!hasOutcomes && !hasCore && !hasExpectations && !emotionalEvidence.size) return result;
-        const stretch = Math.max(0, Math.min(EMOTION_BRIGHTNESS_LIMITS.emotionDecayStretch, emotionDecayStretch));
-        const maxBonus = Math.max(0, Math.min(EMOTION_BRIGHTNESS_LIMITS.emotionMaxBonus, emotionMaxBonus));
+        // Operator-tunable without a ceiling; only negative or non-finite values fall back to "no emotional effect".
+        const stretch = Number.isFinite(emotionDecayStretch) ? Math.max(0, emotionDecayStretch) : 0;
+        const maxBonus = Number.isFinite(emotionMaxBonus) ? Math.max(0, emotionMaxBonus) : 0;
         if (hasOutcomes) {
           for (const row of db.prepare(`SELECT subject_id, verdict, confidence, measured_at FROM memory_outcomes
             WHERE agent_id=:agent AND subject_kind='memory_hit' AND measured_at BETWEEN :since AND :now

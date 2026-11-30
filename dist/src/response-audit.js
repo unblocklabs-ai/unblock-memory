@@ -1,6 +1,6 @@
 import { DEFAULTS } from "./defaults.js";
 import { setImmediate } from "node:timers/promises";
-import { responseLookbackStart } from "./response-config.js";
+import { responseEpisodeLimits, responseLimitOverrides, responseLookbackStart } from "./response-config.js";
 import { abortable } from "./abortable.js";
 import { decisionModelScope, resolveDecisionCredential, DEFAULT_DECISION_MODEL } from "./decision-client.js";
 import { RESPONSE_EXTRACTOR_VERSION, ResponseTranscriptReader } from "./response-episodes.js";
@@ -16,6 +16,11 @@ export function responseCohort(config, model = DEFAULT_DECISION_MODEL, endpoint)
         stages: RESPONSE_STAGE_VERSIONS,
         sentimentEnabled: config.sentimentEnabled,
         senderIds: [...config.senderIds].sort(), chatTypes: [...config.chatTypes].sort(), memoryCorpora: [...config.memoryCorpora].sort(),
+        ...responseLimitOverrides({
+            ...responseEpisodeLimits(config),
+            memoryCandidateMaxDocChars: config.memoryCandidateMaxDocChars ?? DEFAULTS.responseAudit.memoryCandidateMaxDocChars,
+            memoryCandidateLimit: config.memoryCandidateLimit ?? DEFAULTS.responseAudit.memoryCandidateLimit,
+        }),
     }).slice(0, 16);
 }
 /**
@@ -94,7 +99,8 @@ export async function auditResponses(options) {
         store?.reviews.refresh(cohort, since);
         const cursor = store?.cursor(cohort) ?? "";
         const tracked = new Set(store?.activeSessions(cohort, since) ?? []);
-        const discovered = await reader.sessions(config.responseAudit, now, cursor, signal);
+        const { sessions: discovered, oversizedSessionIds } = await reader.sessions(config.responseAudit, now, cursor, signal);
+        coverage.sessionsOverBudget = oversizedSessionIds.size;
         const sessions = [...new Set([...discovered.map(s => s.sessionId),
                 ...[...tracked].filter(id => id > cursor)])].sort();
         coverage.sessionLimitReached = sessions.length > maxSessions;
@@ -107,7 +113,8 @@ export async function auditResponses(options) {
             const work = store?.sessionWork(cohort, session, since, now);
             const snapshot = reader.read(session, config.responseAudit, work?.due ? undefined : checkpoint?.revision);
             if (snapshot === undefined) {
-                coverage.sessionsOverBudget++;
+                if (!oversizedSessionIds.has(session))
+                    coverage.sessionsOverBudget++;
                 coverage.reconciliationDeferred++;
                 store?.advance(cohort, session);
                 continue;
@@ -252,7 +259,7 @@ async function assessMemoryOpportunity(store, cohort, e, feedback, options, para
     }
     try {
         const approved = options.sources.filter(s => options.config.responseAudit.memoryCorpora.includes(s.corpus));
-        const candidates = responseMemoryCandidates(options.indexPath, approved, e);
+        const candidates = responseMemoryCandidates(options.indexPath, approved, e, options.config.responseAudit);
         const memoryKey = jsonHash([
             decisionModelScope(options.config.decisionModel.model, options.config.decisionModel.endpoint),
             RESPONSE_STAGE_VERSIONS.memory,

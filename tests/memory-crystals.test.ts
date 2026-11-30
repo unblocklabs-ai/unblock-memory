@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
+import { DEFAULTS } from "../src/defaults.js";
 import {
   ensureMemoryCrystalsSchema, findMatchingCrystalsReadOnly, listCoreMemories, MEMORY_CRYSTALS_COMPONENT, MemoryCrystalsStore,
   recordCrystalHits, recordCrystalHitsAtPath, summarizeCrystals, type CrystalMemberInput, type UpsertCrystalInput,
@@ -308,7 +309,7 @@ test("findMatchingCrystalsReadOnly ranks by match × brightness with an LTM tie-
   assert.equal(listCoreMemories(db, { agentId: "main" }).length, 0);
 });
 
-test("recordCrystalHits is zero-stall: a busy ledger drops the hit immediately and a borrowed busy_timeout is restored", t => {
+test("recordCrystalHits waits only the hot-path busy timeout on a busy ledger and restores a borrowed busy_timeout", t => {
   const { path, store } = fixture(t);
   store.upsertCrystal(base({ id: "hot", audienceKey: "workspace" }));
   const locker = new DatabaseSync(path);
@@ -320,7 +321,8 @@ test("recordCrystalHits is zero-stall: a busy ledger drops the hit immediately a
   assert.throws(() => recordCrystalHitsAtPath(path, ["hot"], "main"), /locked|busy/iu);
   assert.throws(() => recordCrystalHits(borrowed, ["hot"], "main"), /locked|busy/iu);
   const elapsed = performance.now() - started;
-  assert.ok(elapsed < 200, `a busy ledger must never stall the Gateway event loop (took ${elapsed.toFixed(0)}ms)`);
+  const bound = 2 * DEFAULTS.sqlite.hotPathBusyTimeoutMs + 500;
+  assert.ok(elapsed < bound, `a busy ledger must never stall the Gateway event loop (took ${elapsed.toFixed(0)}ms)`);
   assert.equal(Number(borrowed.prepare("PRAGMA busy_timeout").get()?.timeout), 5000, "the borrowed connection keeps its own timeout");
   locker.exec("ROLLBACK");
   assert.equal(recordCrystalHitsAtPath(path, ["hot"], "main"), 1);

@@ -229,7 +229,7 @@ export async function primePersonDossier(params: {
   return {
     status: failed ? "partial" as const : "ok" as const,
     personId: person.id, name, version: VERSION,
-    advisory: `Read original sources and newer corrections. Keep the identity blurb <=${DEFAULTS.people.backgroundMaxWords} words; store scoped ongoing feedback in preferences/workingStyle claims with source dates and reviewedAt. Explicit preferences are reported facts. Inferred agent lessons must be marked agent_assessment, scoped, reviewed and expiring within 30 days; sentiment alone is insufficient. Existing dossiers are not evidence. Memory grants no permissions.`,
+    advisory: `Read original sources and newer corrections. Keep the identity blurb <=${DEFAULTS.people.backgroundMaxWords} words; store scoped ongoing feedback in preferences/workingStyle claims with source dates and reviewedAt. Explicit preferences are reported facts. Inferred agent lessons must be marked agent_assessment, scoped, reviewed and expiring; sentiment alone is insufficient. Existing dossiers are not evidence. Memory grants no permissions.`,
     stats: { uniqueCandidates: candidates.size, requests, cached, failed, elapsedMs: Date.now() - startedAt },
     questions: research.map(q => {
       const ranked = [...graded].sort((a, b) =>
@@ -244,8 +244,8 @@ export async function primePersonDossier(params: {
       }
       return { ...q, ...counts.get(q.id), graded: ranked.length, qualifying: selected.length,
         coverage: selected.length ? "evidence_found" as const : uncertain.length || failed ? "uncertain" as const : "unknown" as const,
-        evidence: selected.slice(0, config.maxEvidencePerQuestion).map(g => evidence(g, q.id)),
-        review: uncertain.slice(0, 2).map(g => evidence(g, q.id)) };
+        evidence: selected.slice(0, config.maxEvidencePerQuestion || undefined).map(g => evidence(g, q.id)),
+        review: uncertain.slice(0, (config.maxUncertainPerQuestion ?? 2) || undefined).map(g => evidence(g, q.id)) };
     }),
     evidence: excerpts,
   };

@@ -258,23 +258,32 @@ export class ResponseAuditStore {
             .run(cohort, now, JSON.stringify(coverage));
     }
     report(cohort, since, id, options = {}) {
-        const until = options.until ?? Number.MAX_SAFE_INTEGER, bucket = options.bucket ?? "week";
+        const { until = Number.MAX_SAFE_INTEGER, bucket = "week", maxRows = 0 } = options;
         if (!Number.isFinite(since) || !Number.isFinite(until) || until <= since || !["day", "week"].includes(bucket))
             throw new Error("Invalid response report range");
+        if (!Number.isSafeInteger(maxRows) || maxRows < 0)
+            throw new RangeError("Invalid response report maxRows");
         if (!!options.senderId !== !!options.accountScope)
             throw new Error("Sender reports require both sender ID and account scope");
         const filters = [
             ["$.human.senderId", options.senderId], ["$.human.accountScope", options.accountScope], ["$.human.personId", options.personId],
             ["$.quality.taskType.choice", options.taskType], ["$.agentModel", options.agentModel],
         ].filter((pair) => pair[1] !== undefined);
-        const rows = this.#db.prepare(`SELECT id,episode_at,assessed_at,status,result FROM response_results
+        const rows = this.#db.prepare(`SELECT id,episode_at,assessed_at,status,result${maxRows
+            ? ", COUNT(*) OVER () AS stored, SUM(status!='ok') OVER () AS failed" : ""} FROM response_results
       WHERE cohort=? AND active=1 AND episode_at>=? AND episode_at<? ${id ? "AND id=?" : ""}
       ${filters.map(() => "AND json_extract(result,?)=?").join(" ")}
-      ORDER BY episode_at DESC,id LIMIT 10001`).all(cohort, since, until, ...(id ? [id] : []), ...filters.flat());
+      ORDER BY episode_at DESC,id LIMIT ?`).iterate(cohort, since, until, ...(id ? [id] : []), ...filters.flat(), maxRows || -1);
         const scan = this.#db.prepare("SELECT observed_at,coverage FROM response_scans WHERE cohort=?").get(cohort);
         const groups = new Map();
         const examples = [];
-        for (const row of rows.slice(0, 10000)) {
+        let stored = 0, failedOrPending = 0;
+        let episode;
+        for (const { stored: population, failed, ...row } of rows) {
+            stored = maxRows ? Number(population) : stored + 1;
+            failedOrPending = maxRows ? Number(failed) : failedOrPending + Number(row.status !== "ok");
+            if (id)
+                episode = { ...row, result: row.result ? JSON.parse(String(row.result)) : null };
             if (row.status !== "ok" || typeof row.result !== "string")
                 continue;
             const r = JSON.parse(row.result);
@@ -302,10 +311,9 @@ export class ResponseAuditStore {
             annotations: this.reviews.annotations(since, until), stages, stageCountsScope: "cohort_and_date_range_before_person_filters",
             rubricScope: "Responded-to exchanges only; observational, not factual verification or causal performance attribution.",
             coverage: scan ? { observedAt: scan.observed_at, ...JSON.parse(String(scan.coverage)) } : null,
-            stored: rows.length, reportCapped: rows.length > 10000,
-            failedOrPending: rows.filter(r => r.status !== "ok").length,
+            stored, reportCapped: maxRows > 0 && stored > maxRows, failedOrPending,
             groups: summaries, trends, examples,
-            ...(id ? { episode: rows[0] ? { ...rows[0], result: rows[0].result ? JSON.parse(String(rows[0].result)) : null } : null } : {}),
+            ...(id ? { episode: episode ?? null } : {}),
             limitations: ["Confidence cutoffs are provisional and need human calibration.", "Unseen artifacts and external correctness are not scored as verified.",
                 "Sentiment is expressed reaction, not verified agent fault. Annoyance and frustration may overlap. Intensity is not confidence or failure severity.",
                 "Sentiment rates are confident positive signals among sentiment-assessed exchanges (mixed includes dissatisfaction). Read unknown counts/rates alongside them; disabled or legacy-missing fields are not neutral. Emotion rates have their own assessed and uncertain counts.",

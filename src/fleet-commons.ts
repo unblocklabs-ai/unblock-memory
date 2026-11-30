@@ -10,6 +10,7 @@ import { abortable } from "./abortable.js";
 import type { CorpusMemorySearchResult } from "./contracts.js";
 import { isRecord, nonBlank } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
+import { syncProjectedOwingPurge } from "./qmd-purge-debt.js";
 import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase, tableExists } from "./memory-database.js";
 
 export const FLEET_COMMONS_COLLECTION = "unblock-fleet";
@@ -453,7 +454,8 @@ export function filterActiveFleetCitations<T>(path: string, items: readonly T[],
   }
 }
 
-type FleetCommonsProjectionStore = Pick<QMDStore, "syncProjectedCollection"> & Partial<Pick<QMDStore, "listCollections" | "addCollection">>;
+/** Purge-capable (`internal`): a withdrawn entry is acknowledged only after its verified purge. */
+type FleetCommonsProjectionStore = Pick<QMDStore, "syncProjectedCollection" | "internal"> & Partial<Pick<QMDStore, "listCollections" | "addCollection">>;
 
 export type FleetCommonsSyncOptions = Pick<FleetCommonsHygieneOptions, "forbiddenTerms"> & {
   config: FleetCommonsConfig;
@@ -756,7 +758,8 @@ async function commitSync(options: FleetCommonsSyncOptions, db: DatabaseSync, pr
       const date = new Date(entry.updatedAt).toISOString();
       return { path: fleetCommonsPath(entry), title: entry.title, content: entry.body, createdAt: date, modifiedAt: date };
     });
-    await store.syncProjectedCollection(FLEET_COMMONS_COLLECTION, documents, {
+    // Owes and runs the verified `removed` purge BEFORE `feed_digest` acknowledges the withdrawal below.
+    await syncProjectedOwingPurge(store, FLEET_COMMONS_COLLECTION, documents, {
       embed: true, chunkStrategy: "semantic", cleanup: true, ...(options.signal ? { signal: options.signal } : {}),
     });
     options.signal?.throwIfAborted();

@@ -2452,3 +2452,50 @@ test("cluster fetches and reviews enforce the current sessions.chatTypes policy 
     await manager.close();
   }
 });
+
+test("maxDuplicateGroups bounds exact-duplicate review tasks per page; 0 is unlimited", async () => {
+  const count = async (maxDuplicateGroups: number | undefined) => {
+    const root = await mkdtemp(join(tmpdir(), "unblock-memory-duplicate-groups-"));
+    const source = resolveSource(root, root);
+    const backing = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
+    const curationPath = join(root, "curation.sqlite");
+    const manager = new QmdMemoryManager({
+      dbPath: backing.dbPath, curationPath, workspaceDir: root, sources: [source],
+      ...(maxDuplicateGroups !== undefined ? { maxDuplicateGroups } : {}),
+      storeFactory: async () => createManagerStore({ internal: backing.internal, async close() { await backing.close(); } }),
+    });
+    try {
+      await manager.start();
+      const db = backing.internal.db;
+      const insertContent = db.prepare("INSERT INTO content(hash, doc, created_at) VALUES (?, ?, 'now')");
+      const insertDocument = db.prepare(`INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active)
+        VALUES (?, ?, 'Memory', ?, 'now', '2026-08-20T00:00:00Z', 1)`);
+      db.prepare(`INSERT INTO memory_analysis_runs
+        (id, created_at, completed_at, input_digest, model, embedding_fingerprint, dimensions, params_json, stale_at)
+        VALUES ('run', 'now', 'done', 'digest', 'model', 'fingerprint', 768, '{}', NULL)`).run();
+      db.prepare("INSERT INTO memory_analysis_clusters VALUES ('run', 1, 1, 0.9)").run();
+      db.prepare("INSERT INTO memory_analysis_memberships VALUES ('run', 'canonical', 0, 1, 0.9, 0.1, 0, 0, 1)").run();
+      db.prepare(`INSERT INTO content_vectors (hash, seq, pos, chunk_len, model, embed_fingerprint, total_chunks, embedded_at)
+        VALUES ('canonical', 0, 0, 17, 'model', 'fingerprint', 1, 'now')`).run();
+      insertContent.run("canonical", "canonical content");
+      insertDocument.run(source.collection, "canonical.md", "canonical");
+      const insertDuplicate = db.prepare(`INSERT INTO memory_analysis_duplicate_occurrences
+        (run_id, content_fingerprint, canonical_hash, canonical_seq, duplicate_hash, duplicate_seq) VALUES ('run', ?, 'canonical', 0, ?, 0)`);
+      for (let index = 0; index < 14; index += 1) {
+        insertContent.run(`duplicate-${index}`, `duplicate ${index}`);
+        insertDocument.run(source.collection, `duplicate-${String(index).padStart(2, "0")}.md`, `duplicate-${index}`);
+        insertDuplicate.run(`fingerprint-${index}`, `duplicate-${index}`);
+      }
+      await manager.fetchCluster({ clusterId: clusterReference("run", 1), sort: "representative" });
+    } finally {
+      await manager.close();
+    }
+    const curation = new DatabaseSync(curationPath, { readOnly: true });
+    try {
+      return Number(curation.prepare("SELECT COUNT(*) AS n FROM maintenance_tasks WHERE type = 'exact_duplicate'").get()!.n);
+    } finally { curation.close(); }
+  };
+  assert.equal(await count(undefined), 10);
+  assert.equal(await count(3), 3);
+  assert.equal(await count(0), 14);
+});

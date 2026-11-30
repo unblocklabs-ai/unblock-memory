@@ -8,12 +8,10 @@ import { DEFAULTS } from "./defaults.js";
 import { purgedMessageReader } from "./emotion-baselines.js";
 import { readSessionMessageSalience, resolveEmotionalSalienceOptions, salienceKey } from "./emotional-salience.js";
 import { redactSecrets } from "./expectations-store.js";
-import { liveTranscriptMessageId } from "./inside-out-sources.js";
 import { immediateTransaction, tableExists } from "./memory-database.js";
 import { resolveTimezone } from "./session-projector.js";
 import { claimMissStatus, createStewardFence, releaseFencedClaim } from "./steward-pass.js";
-import { budgetSequencePrefix, humanChannelLabel, isCronSessionKey, readActiveSessionWindows, unattendedTurnTracker, visibleTranscriptMessage, } from "./steward-transcript.js";
-import { isSyntheticEvidence } from "./synthetic-input.js";
+import { budgetSequencePrefix, earliestOwed, humanChannelLabel, isCronSessionKey, outstandingAt, readActiveSessionWindows, readSessionCandidates, runStewardExcerptRead, visibleTranscriptMessage, } from "./steward-transcript.js";
 export const CAPTAINS_LOG_KIND = "captains_log";
 export const CAPTAINS_LOG_SCHEMA = Type.Object({
     shouldAppend: Type.Boolean(),
@@ -29,9 +27,17 @@ export const CAPTAINS_LOG_SCHEMA = Type.Object({
 }, { additionalProperties: false });
 const SEQUENCES = Type.Record(Type.String(), Type.Integer({ minimum: 0 }));
 const HASH = Type.String({ pattern: "^[a-f0-9]{64}$" });
+/** Messages larger than a whole character budget, emitted in slices: resume `seq` at redacted-text `offset`. */
+const PARTIALS = Type.Record(Type.String(), Type.Object({
+    seq: Type.Integer({ minimum: 1 }), offset: Type.Integer({ minimum: 1 }),
+    /** 16-hex SHA-256 prefix of the redacted text `offset` applies to (older watermarks omit it). */
+    contentHash: Type.Optional(Type.String({ pattern: "^[a-f0-9]{16}$" })),
+}, { additionalProperties: false }));
 const WATERMARK = {
     schemaVersion: Type.Literal(1), lastCapturedAtMs: Type.Integer({ minimum: 0 }),
-    sessionMaxSeq: SEQUENCES, lastEntryHash: Type.Optional(HASH),
+    sessionMaxSeq: SEQUENCES, sessionPartial: Type.Optional(PARTIALS), lastEntryHash: Type.Optional(HASH),
+    /** The earliest window start a source-unavailable pass could not read: the next window opens no later than this. */
+    resumeAtMs: Type.Optional(Type.Integer({ minimum: 0 })),
 };
 const NULLABLE_NUMBER = Type.Union([Type.Number(), Type.Null()]);
 const SALIENCE_SIGNALS = Type.Object({
@@ -60,7 +66,9 @@ const CAPTURED_ENTRY = Type.Object({
 const PENDING_APPEND = Type.Object({
     day: Type.String({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" }),
     hash: HASH, sectionChars: Type.Integer({ minimum: 1 }), priorMatches: Type.Integer({ minimum: 0 }),
-    capturedAtMs: WATERMARK.lastCapturedAtMs, sessionMaxSeq: SEQUENCES,
+    capturedAtMs: WATERMARK.lastCapturedAtMs, sessionMaxSeq: SEQUENCES, sessionPartial: Type.Optional(PARTIALS),
+    /** Capture time held back for messages a budget still owes (older receipts advance to `capturedAtMs`). */
+    resumeAtMs: Type.Optional(WATERMARK.lastCapturedAtMs),
     entries: Type.Optional(Type.Array(CAPTURED_ENTRY)), // Older receipts only carry the watermark delta.
 });
 const ARTIFACT = Type.Object({ ...WATERMARK, pendingAppend: Type.Optional(PENDING_APPEND) });
@@ -195,59 +203,55 @@ function transcriptMessage(eventJson, syntheticInput) {
     }
     return visibleTranscriptMessage(parsed, INJECTED_CONTEXT, syntheticInput);
 }
-function readExcerpts(options, from, to, cursor, signal) {
-    const { databasePath, agentId, excludeChatTypes } = options;
-    return readActiveSessionWindows({ databasePath, agentId, excludeChatTypes, from, to }, [], (windows, reader) => {
+/** Pure, structured-cloneable excerpt read: runs on the steward transcript worker (see `runStewardExcerptRead`). */
+export function readCaptainsLogExcerpts(input) {
+    const { databasePath, agentId, excludeChatTypes, from, to, cursor } = input;
+    return readActiveSessionWindows({ databasePath, agentId, excludeChatTypes, from, to, cursor }, { excerpts: [] }, (windows, reader) => {
         const excerpts = [];
-        let handle = 0;
-        const maxSessions = options.maxSessionsPerRun ?? 0, maxChars = options.maxCharsPerSession ?? 0;
-        for (const { sessionId, sessionKey, chatType, conversationLabel, conversationKind, latestSeq, nativeChannelId } of windows) {
-            signal?.throwIfAborted();
-            const seenSeq = Object.hasOwn(cursor, sessionId) ? cursor[sessionId] : 0;
-            if (latestSeq <= seenSeq || AUTOMATION.test(sessionKey) || isCronSessionKey(sessionKey, options.syntheticInput))
-                continue;
-            // The shared reader handles active branches, cold storage, index readiness, and compression.
-            const snapshot = reader.read(sessionId, { maxEvents: Infinity, maxBytes: Infinity });
-            if (snapshot.kind !== "ready")
-                continue;
-            const candidates = [];
-            const unattendedTurn = unattendedTurnTracker();
-            let automated = false;
-            for (const row of snapshot.rows) {
-                const eligible = row.seq > seenSeq && row.createdAt >= from && row.createdAt <= to;
-                const classified = transcriptMessage(row.eventJson, options.syntheticInput);
-                if (!classified)
-                    continue;
-                const { role, input } = classified;
-                if (unattendedTurn(role, input) || isSyntheticEvidence(input)) {
-                    if (role === "user" && AUTOMATION.test(input.text)) {
-                        automated = true;
-                        break;
-                    }
-                    continue;
-                }
-                if (eligible && !ROUTINE_PING.test(input.text)) {
-                    candidates.push({ role, text: input.text, seq: row.seq, eventJson: row.eventJson, createdAt: row.createdAt });
-                }
+        let handle = 0, resumeAtMs = Infinity;
+        const { maxSessions, maxCharsPerSession: maxChars } = input;
+        const skipped = ({ sessionId, sessionKey, latestSeq }) => latestSeq <= (Object.hasOwn(cursor, sessionId) ? cursor[sessionId] : 0) || AUTOMATION.test(sessionKey) ||
+            isCronSessionKey(sessionKey, input.syntheticInput);
+        for (const [index, window] of windows.entries()) {
+            const { sessionId, chatType, conversationLabel, conversationKind, nativeChannelId } = window;
+            // Other in-window sessions remain unread: capture time must not pass the earliest message they still owe.
+            if (maxSessions > 0 && excerpts.length >= maxSessions) {
+                resumeAtMs = Math.min(resumeAtMs, earliestOwed(windows.slice(index), skipped));
+                break;
             }
-            if (automated)
+            const seenSeq = Object.hasOwn(cursor, sessionId) ? cursor[sessionId] : 0;
+            if (skipped(window))
                 continue;
-            const { emitted, maxSeq } = budgetSequencePrefix(candidates, maxChars, seenSeq);
+            const resume = input.partial?.[sessionId];
+            // The shared reader handles active branches, cold storage, index readiness, and compression.
+            const read = readSessionCandidates(reader, sessionId, { seenSeq, from, to, maxChars, resume,
+                classify: eventJson => transcriptMessage(eventJson, input.syntheticInput), automation: AUTOMATION, routinePing: ROUTINE_PING,
+                messageIds: true });
+            if (read.kind === "automated")
+                continue;
+            // Unreadable now (stale index, cold, …) but owed: hold capture time at its earliest in-window message.
+            if (read.kind === "unavailable") {
+                resumeAtMs = Math.min(resumeAtMs, window.earliestAt);
+                continue;
+            }
+            const { emitted, maxSeq, partial, drained } = budgetSequencePrefix(read.candidates, maxChars, seenSeq, resume);
+            const owed = outstandingAt(read, maxSeq);
+            if (!drained || owed !== undefined)
+                resumeAtMs = Math.min(resumeAtMs, owed ?? from);
             // Handles go to emitted messages only; the id is the one Inside Out grades by, so ID-less events join their grades too.
-            const messages = emitted.map(({ role, text, seq, eventJson, createdAt }) => ({ role, text, ref: `m${++handle}`, messageId: liveTranscriptMessageId({ eventJson, seq, createdAt }) }));
+            const messages = emitted.map(({ role, text, messageId }) => ({ role, text, ref: `m${++handle}`, messageId: messageId }));
             const effective = conversationKind === "direct" ? "direct" : chatType;
             const channel = humanChannelLabel(effective, conversationLabel);
             // A DM's native id is a person's, never a channel trigger.
             const native = effective !== "direct" && typeof nativeChannelId === "string" && nativeChannelId.trim()
                 ? nativeChannelId.trim().split(/:(?:thread|topic):/iu, 1)[0] : undefined;
             if (messages.length) {
-                excerpts.push({ sessionId, chatType, ...(channel ? { channel } : {}), ...(native ? { nativeChannelId: native } : {}), messages, maxSeq });
+                excerpts.push({ sessionId, chatType, ...(channel ? { channel } : {}), ...(native ? { nativeChannelId: native } : {}), messages, maxSeq,
+                    ...(partial ? { partial } : {}) });
             }
-            if (maxSessions > 0 && excerpts.length >= maxSessions)
-                break;
         }
-        return excerpts;
-    });
+        return { excerpts, ...(Number.isFinite(resumeAtMs) ? { resumeAtMs } : {}) };
+    }, { excerpts: [], sourceUnavailable: true });
 }
 function dailyStamp(time, timezone) {
     const parts = new Intl.DateTimeFormat("en-US", {
@@ -463,7 +467,7 @@ function sectionMatches(log, digest, chars) {
 function recoverWatermark(workspaceDir, artifactJson) {
     if (artifactJson === null)
         return { watermark: { schemaVersion: 1, lastCapturedAtMs: 0, sessionMaxSeq: {} }, pending: false };
-    const data = JSON.parse(artifactJson);
+    const data = clampNegativeTimes(JSON.parse(artifactJson));
     if (!Value.Check(ARTIFACT, data))
         throw new Error("Invalid Captain's Log watermark");
     const { pendingAppend, ...watermark } = data;
@@ -471,21 +475,54 @@ function recoverWatermark(workspaceDir, artifactJson) {
         const log = readDaily(dailyPath(workspaceDir, pendingAppend.day));
         if (sectionMatches(log, pendingAppend.hash, pendingAppend.sectionChars) > pendingAppend.priorMatches) {
             return { pending: true, recovered: pendingAppend,
-                watermark: applyCapture(watermark, pendingAppend.capturedAtMs, pendingAppend.sessionMaxSeq, pendingAppend.hash) };
+                watermark: applyCapture(watermark, pendingAppend, pendingAppend.hash) };
         }
     }
     return { watermark, pending: Boolean(pendingAppend) };
 }
-function applyCapture(watermark, at, sequences, lastEntryHash = watermark.lastEntryHash) {
-    return { ...watermark, lastCapturedAtMs: Math.max(at, watermark.lastCapturedAtMs),
-        sessionMaxSeq: { ...watermark.sessionMaxSeq, ...sequences }, ...(lastEntryHash ? { lastEntryHash } : {}) };
+/** Older builds could persist a negative (pre-epoch) capture time; recover it as `0` (= the epoch) instead of failing. */
+function clampNegativeTimes(data) {
+    const clamp = (value, keys) => {
+        for (const key of keys)
+            if (typeof value?.[key] === "number" && value[key] < 0)
+                value[key] = 0;
+    };
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+        const artifact = data;
+        clamp(artifact, ["lastCapturedAtMs"]);
+        const pending = artifact.pendingAppend;
+        if (pending && typeof pending === "object" && !Array.isArray(pending)) {
+            clamp(pending, ["capturedAtMs", "resumeAtMs"]);
+        }
+    }
+    return data;
+}
+/**
+ * The capture a read earns: per-session sequences and partial-message offsets. Capture time never passes a message a
+ * budget still owes (`resumeAtMs`, which may hold it back) and otherwise never moves backwards.
+ */
+function captureOf(watermark, read, startedAt) {
+    const sessionMaxSeq = Object.fromEntries(read.excerpts.map(({ sessionId, maxSeq }) => [sessionId, maxSeq]));
+    const sessionPartial = Object.fromEntries(read.excerpts.flatMap(({ sessionId, partial }) => partial ? [[sessionId, partial]] : []));
+    return { capturedAtMs: startedAt, ...(read.resumeAtMs !== undefined ? { resumeAtMs: read.resumeAtMs } : {}), sessionMaxSeq,
+        ...(Object.keys(sessionPartial).length ? { sessionPartial } : {}) };
+}
+function applyCapture(watermark, capture, lastEntryHash = watermark.lastEntryHash) {
+    const sessionMaxSeq = { ...watermark.sessionMaxSeq, ...capture.sessionMaxSeq };
+    // A session read this pass replaces its partial; a partial its sequence has passed is spent.
+    const partials = Object.entries({ ...watermark.sessionPartial }).filter(([id, partial]) => !Object.hasOwn(capture.sessionMaxSeq, id) && partial.seq > (sessionMaxSeq[id] ?? 0));
+    partials.push(...Object.entries(capture.sessionPartial ?? {}));
+    // A completed read covered any window a missing source held (`resumeAtMs`), so the hold is spent.
+    const { sessionPartial: _previous, resumeAtMs: _held, ...rest } = watermark;
+    return { ...rest, lastCapturedAtMs: capture.resumeAtMs ?? Math.max(capture.capturedAtMs, watermark.lastCapturedAtMs), sessionMaxSeq,
+        ...(partials.length ? { sessionPartial: Object.fromEntries(partials) } : {}), ...(lastEntryHash ? { lastEntryHash } : {}) };
 }
 /** Scheduled pass (or read-only preview). Only a live WorkStore attempt may append or move the watermark. */
 export async function runCaptainsLogPass(options) {
     const { agentId, workStore, dryRun, workspaceDir, now = Date.now } = options;
     const startedAt = now();
     const interval = options.intervalMinutes ?? 180, lookback = options.lookbackMinutes ?? 190;
-    for (const [name, value, min] of [["intervalMinutes", interval, 1], ["lookbackMinutes", lookback, 1],
+    for (const [name, value, min] of [["intervalMinutes", interval, 1], ["lookbackMinutes", lookback, 0],
         ["maxSessionsPerRun", options.maxSessionsPerRun ?? 0, 0], ["maxCharsPerSession", options.maxCharsPerSession ?? 0, 0],
         ["maxExistingLogChars", options.maxExistingLogChars ?? 0, 0], ["timeoutMs", options.timeoutMs ?? 0, 0]]) {
         if (!Number.isSafeInteger(value) || value < min)
@@ -555,14 +592,28 @@ export async function runCaptainsLogPass(options) {
         }
         const { watermark, pending } = snapshot;
         // Catch up from the last capture after a failed pass or downtime instead of dropping that activity.
-        const windowStart = watermark.lastCapturedAtMs > 0
-            ? Math.min(startedAt - lookback * 60_000, watermark.lastCapturedAtMs) : startedAt - lookback * 60_000;
-        const excerpts = readExcerpts(options, windowStart, startedAt, watermark.sessionMaxSeq, signal);
+        // `lookbackMinutes: 0` = all history: the window opens at the epoch.
+        const lookbackStart = lookback > 0 ? startedAt - lookback * 60_000 : 0;
+        // Never negative: a huge lookback would otherwise persist a pre-epoch capture time the schema then rejects.
+        // A window a missing source could not read (`resumeAtMs`) still opens the next one, even before any capture.
+        const windowStart = Math.max(0, Math.min(lookbackStart, watermark.lastCapturedAtMs > 0 ? watermark.lastCapturedAtMs : Infinity, watermark.resumeAtMs ?? Infinity));
+        const input = { databasePath: options.databasePath, agentId, excludeChatTypes: options.excludeChatTypes,
+            syntheticInput: options.syntheticInput, from: windowStart, to: startedAt, cursor: watermark.sessionMaxSeq,
+            partial: watermark.sessionPartial, maxSessions: options.maxSessionsPerRun ?? 0, maxCharsPerSession: options.maxCharsPerSession ?? 0 };
+        // Off the gateway thread: window queries and full-history decompression would otherwise stall it for seconds.
+        const read = await runStewardExcerptRead("captains-log", input, signal, () => readCaptainsLogExcerpts(input));
+        const { excerpts } = read;
         sessions = excerpts.length;
         if (includeSalience && sessions)
             annotateSalience(workStore.db, excerpts, salience);
         if (!sessions) {
-            finish(pending ? watermark : undefined);
+            // An empty but incomplete read (a stale index, a cap) still holds capture time at what it owes until repair; a
+            // missing transcript source captures nothing, but persists the first window it missed (capture time unchanged).
+            // A complete empty read covered the held window, so it releases the hold.
+            const { resumeAtMs: held, ...released } = watermark;
+            finish(read.sourceUnavailable ? { ...watermark, resumeAtMs: Math.min(held ?? windowStart, windowStart) }
+                : read.resumeAtMs !== undefined ? applyCapture(watermark, captureOf(watermark, read, startedAt))
+                    : pending || held !== undefined ? released : undefined);
             return result({ status: "empty" });
         }
         const stamp = dailyStamp(startedAt, resolveTimezone(options.timezone?.trim()));
@@ -589,10 +640,10 @@ export async function runCaptainsLogPass(options) {
                 return release("aborted");
             return release("failed", completion.code);
         }
-        const sequences = Object.fromEntries(excerpts.map(({ sessionId, maxSeq }) => [sessionId, maxSeq]));
+        const capture = captureOf(watermark, read, startedAt);
         const entries = completion.data.shouldAppend ? captureEntries(completion.data.entries, excerpts) : [];
         if (!entries.length) {
-            finish(applyCapture(watermark, startedAt, sequences));
+            finish(applyCapture(watermark, capture));
             return result({ status: "no_append", ...(completion.data.skipReason ? { skipReason: oneLine(completion.data.skipReason) } : {}) });
         }
         const bullets = entries.map(({ topic, summary, blocked }) => `- **${blocked ? "[BLOCKED] " : ""}${topic}:** ${summary}`);
@@ -605,7 +656,7 @@ export async function runCaptainsLogPass(options) {
         const digest = hash(section);
         const receipt = { day: stamp.day, hash: digest, sectionChars: section.length,
             priorMatches: sectionMatches(rawExisting, digest, section.length),
-            capturedAtMs: startedAt, sessionMaxSeq: sequences, entries };
+            ...capture, entries };
         signal.throwIfAborted();
         workStore.stageArtifact(claim, { stage: "pending_append", artifactJson: JSON.stringify({ ...watermark, pendingAppend: receipt }), now: now() });
         const held = claim;
@@ -615,7 +666,7 @@ export async function runCaptainsLogPass(options) {
             write();
         }));
         let published = [];
-        finish(applyCapture(watermark, startedAt, sequences, receipt.hash), db => { published = persistEntries(db, agentId, receipt); });
+        finish(applyCapture(watermark, receipt, receipt.hash), db => { published = persistEntries(db, agentId, receipt); });
         return result({ status: "appended", filePath, markdown, sectionHash: digest, capturedAtMs: startedAt,
             // Grade payloads stay in the private ledger; the CLI result carries only the scalar scores.
             entries: published.map(({ salienceSignals: _signals, ...entry }, ordinal) => ({ ...entry, id: entryId(agentId, receipt, ordinal) })) });

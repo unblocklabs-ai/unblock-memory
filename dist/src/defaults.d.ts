@@ -78,6 +78,10 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         planningTimeoutMs: number;
         planningTurnShare: number;
     };
+    queryContract: {
+        conversationBytes: number;
+        conversationTokens: number;
+    };
     skillWhisperer: {
         maxCandidates: number;
         maxDirectCatalogSkills: number;
@@ -93,12 +97,18 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         defaultHistoryMessages: number;
         defaultMinScore: number;
         defaultCooldownTurns: number;
+        maxTrackedSessions: number;
+        maxRunsPerSession: number;
+        maxEndedSessions: number;
+        maxRedactionChars: number;
     };
     myTurn: {
         timeoutMs: number;
         nudgeMaxProbability: number;
         stateMaxTokens: number;
         defaultHistoryMessages: number;
+        maxTrackedSessions: number;
+        maxRunsPerSession: number;
     };
     safetyWhisperer: {
         stateMaxTokens: number;
@@ -122,6 +132,8 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         maxClaimChars: number;
         maxCombinedCitationChars: number;
         maxCitationLines: number;
+        maxCitations: number;
+        maxCitationPathChars: number;
     };
     quality: {
         defaultMinNoise: number;
@@ -204,6 +216,10 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         watchRetryMs: number;
         flushReserveTokensFloor: number;
     };
+    manager: {
+        watchRetries: number;
+        maxDuplicateGroups: number;
+    };
     analysis: {
         memberExcerptMaxBytes: number;
         totalExcerptMaxBytes: number;
@@ -227,6 +243,19 @@ export declare const DEFAULTS: ReadonlyDefaults<{
             maxSchemaRetries: number;
             maxResponseBytes: number;
         };
+        skillApply: {
+            lockWaitMs: number;
+            lockStaleMs: number;
+        };
+        peopleShadow: {
+            maxClaimChars: number;
+            maxReasonChars: number;
+            maxScopeChars: number;
+            maxHandleChars: number;
+            maxSummaryChars: number;
+            maxClaimEvidenceRefs: number;
+            maxDossierReasonChars: number;
+        };
     };
     fleetOrganism: {
         maxAliasLength: number;
@@ -237,6 +266,17 @@ export declare const DEFAULTS: ReadonlyDefaults<{
     };
     startup: {
         jitterMaxMs: number;
+    };
+    transcripts: {
+        maxEvents: number;
+        maxBytes: number;
+        maxCompressedEventBytes: number;
+    };
+    syntheticInput: {
+        headerScanChars: number;
+    };
+    loggie: {
+        maxSpeakerLabelChars: number;
     };
 }>;
 export {};

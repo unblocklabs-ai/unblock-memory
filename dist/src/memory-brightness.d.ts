@@ -10,10 +10,6 @@ export type BrightnessConfig = {
     emotionDecayStretch?: number;
     emotionMaxBonus?: number;
 };
-export declare const EMOTION_BRIGHTNESS_LIMITS: {
-    readonly emotionDecayStretch: 3;
-    readonly emotionMaxBonus: 0.35;
-};
 export declare const DEFAULT_BRIGHTNESS_CONFIG: Required<BrightnessConfig>;
 export type BrightnessScore = {
     score: number;

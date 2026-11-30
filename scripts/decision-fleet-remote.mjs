@@ -9,6 +9,10 @@ const KEY_FILENAME = "unblock-memory-decisions.env";
 const ENDPOINT = "https://codex.unblocklabs.ai/v1/decisions";
 const LEGACY_CONFIG_KEY = "typesafe";
 const CONFIG_SECTION = "plugins.entries.unblock-memory.config";
+/** `decisionModel.timeoutMs` accepts 1..60000 ms (the decisions SDK ceiling). */
+const MAX_DECISION_TIMEOUT_MS = 60_000;
+/** Per `openclaw` command; overridable through `deploy` options (`0` = no timeout / unlimited output). */
+const limits = { commandTimeoutMs: 60_000, maxBufferBytes: 2_000_000 };
 
 function cliJson(output) {
   // Some plugins log a registration line before the CLI's JSON result.
@@ -20,7 +24,8 @@ function cliJson(output) {
 }
 
 function command(args, input = "", env = {}) {
-  const child = spawnSync("openclaw", args, { input, encoding: "utf8", timeout: 60_000, maxBuffer: 2_000_000,
+  const child = spawnSync("openclaw", args, { input, encoding: "utf8", timeout: limits.commandTimeoutMs || undefined,
+    maxBuffer: limits.maxBufferBytes || Infinity,
     env: { ...process.env, ...env, NO_COLOR: "1" }, stdio: ["pipe", "pipe", "pipe"] });
   // CLI diagnostics can contain config secrets. Never return them to the caller.
   if (child.error || child.status !== 0) {
@@ -69,9 +74,14 @@ function usesDefaultEndpoint(endpoint) {
   catch { return false; }
 }
 
-export async function deploy({ apiKey, apply, restart }, cli = command) {
+export async function deploy({ apiKey, apply, restart, commandTimeoutMs, maxBufferBytes }, cli = command) {
   const report = { status: "failed", stage: "inspect", configChanged: false, keyChanged: false, restart: "not_needed" };
   try {
+    for (const [name, value] of Object.entries({ commandTimeoutMs, maxBufferBytes })) {
+      if (value === undefined) continue;
+      if (!Number.isSafeInteger(value) || value < 0) throw new Error("invalid_limit");
+      limits[name] = value;
+    }
     if (typeof apiKey !== "string" || !/^[\x21-\x7e]{8,4096}$/.test(apiKey) || /["'`\\]/.test(apiKey)) throw new Error("invalid_key");
     const configPath = cliJson(cli(["config", "file", "--json"])).path;
     safePath(configPath);
@@ -85,7 +95,8 @@ export async function deploy({ apiKey, apply, restart }, cli = command) {
     const oldConfig = Object.hasOwn(entry.config ?? {}, LEGACY_CONFIG_KEY);
     // Transfer only a provider-independent setting, never the old route, model, or credentials.
     const oldTimeout = entry.config?.[LEGACY_CONFIG_KEY]?.timeoutMs;
-    const migrateTimeout = current.timeoutMs === undefined && Number.isInteger(oldTimeout) && oldTimeout >= 1 && oldTimeout <= 10_000;
+    const migrateTimeout = current.timeoutMs === undefined && Number.isInteger(oldTimeout) && oldTimeout >= 1 &&
+      oldTimeout <= MAX_DECISION_TIMEOUT_MS;
     const secrets = join(dirname(configPath), "secrets");
     const keyFile = join(secrets, KEY_FILENAME);
     safePath(secrets, true); safePath(keyFile);

@@ -1,7 +1,16 @@
 import type { QMDStore } from "@unblocklabs/qmd";
 type AnalysisDatabase = QMDStore["internal"]["db"];
-export type TemporalReadOptions = {
+/** Display alias caps (`0` = unlimited). Aliases are display-only; never use them for access control. */
+export type AliasDisplayOptions = {
+    /** Default 5. */
+    maxAliasesPerMember?: number;
+    /** Shared across one page. Default 50. */
+    maxTotalAliases?: number;
+};
+export type TemporalReadOptions = AliasDisplayOptions & {
     sessionCollection?: string;
+    /** Also return every active `qmd://` alias per member (`allSourcePaths`, uncapped) for path-scoped authorization. */
+    includeAllSourcePaths?: boolean;
 };
 export type MemoryReclusterOptions = {
     space?: {
@@ -42,6 +51,8 @@ type MemoryAnalysisMember = {
     text: string;
     /** Display aliases, capped per member and per page. Never use for access control. */
     sourcePaths: string[];
+    /** EVERY active alias (uncapped), only when `includeAllSourcePaths` is requested: the path-scoped ACL input. */
+    allSourcePaths?: string[];
     /** UTF-16 offset/length of this chunk inside the indexed document (`content.doc`). */
     chunkPos: number;
     chunkLen: number;
@@ -112,6 +123,8 @@ export declare function runAnalysisWorker(params: {
 export declare function latestAnalysisRunId(db: AnalysisDatabase): string | undefined;
 export declare function latestAnalysisCollections(db: AnalysisDatabase): readonly string[] | undefined;
 export declare function readAnalysisSummary(db: AnalysisDatabase): MemoryAnalysisSummary | undefined;
-export declare function readClusters(db: AnalysisDatabase, requestedLimit?: number, requestedOffset?: number): MemoryClusterList;
+/** Binds `(keysJson, runId, clusterId, sessionCollection)`. Exported for query-plan regression tests. */
+export declare const MEMBER_HYDRATION_SQL: string;
+export declare function readClusters(db: AnalysisDatabase, requestedLimit?: number, requestedOffset?: number, display?: AliasDisplayOptions): MemoryClusterList;
 export declare function readCluster(db: AnalysisDatabase, clusterReferenceId: string, requestedLimit?: number, requestedOffset?: number, sort?: MemoryClusterSort, temporal?: TemporalReadOptions): MemoryClusterDetail;
 export {};

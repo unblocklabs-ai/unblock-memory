@@ -7,7 +7,14 @@ import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { AgentTranscriptReader } from "./agent-transcript.js";
+import { detachString, record } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
+import { messageText } from "./whisperer-context.js";
+/**
+ * Marks a streamed live user turn whose `message.content` is already grading's visible text (a {@link UserTurnDecision}
+ * `keep`). A symbol, never a JSON field: raw file/archive JSONL can never carry it, so those turns are always classified.
+ */
+export const INSIDE_OUT_PRECLASSIFIED = Symbol("insideOutPreclassified");
 /** A live transcript row as Inside Out grades it: parsed, sequenced, and timestamped from the row when the event has none. */
 function liveTranscriptEvent(row) {
     const event = JSON.parse(row.eventJson);
@@ -22,6 +29,89 @@ function liveTranscriptEvent(row) {
 export function liveTranscriptMessageId(row) {
     const event = liveTranscriptEvent(row);
     return event.id ?? jsonHash(event);
+}
+/** Copies only primitive leaves named by `keys`, detaching strings so no decoded row stays pinned. */
+function pick(value, keys) {
+    const source = record(value);
+    if (!source)
+        return undefined;
+    const out = {};
+    for (const key of keys) {
+        const v = source[key];
+        if (typeof v === "string")
+            out[key] = detachString(v);
+        else if (typeof v === "number" || typeof v === "boolean" || v === null)
+            out[key] = v;
+    }
+    return out;
+}
+/**
+ * The exclusions where grading skips an event without touching history, so dropping it while streaming is exact.
+ * `provenance: false` leaves out the host-provenance carrier check: a user turn is first decided by grading's
+ * {@link UserTurnClassifier} (which reads `message.provenance` too, so a cron carrier resets history exactly as it does
+ * via `inputProvenance`), and only a turn it keeps is then dropped as a provenance carrier.
+ */
+export function ungraded(m, provenance = true) {
+    const identity = m.__openclaw?.senderIdentity;
+    return (provenance && ["inter_session", "internal_system"].includes(m.provenance?.kind ?? "")) ||
+        identity?.senderKind === "bot" || identity?.type === "agent" || m.channel === "analysis" ||
+        !!m.openclawDeliveryMirror || !!m.openclawMessageToolMirror ||
+        (m.provider === "openclaw" && ["delivery-mirror", "gateway-injected"].includes(m.model ?? ""));
+}
+/** Untimed events keep a payload-free stub so they still veto chronological sorting; timed ones are dropped outright. */
+function dropped(m, event, base) {
+    const at = m.role === "user" && typeof m.timestamp === "number" ? m.timestamp : Date.parse(event.timestamp ?? "");
+    return Number.isFinite(at) ? undefined : base;
+}
+/**
+ * Only what Inside Out grades, so a streamed live transcript keeps text turns, not raw tool/image payloads or metadata
+ * blobs (e.g. `__openclaw.upstreamUserText`). Every user turn is decided by grading's own classifier as it is visited:
+ * `skip` retains nothing, `reset` only a timestamped reset marker, `keep` only its visible text (marked
+ * {@link INSIDE_OUT_PRECLASSIFIED}, so grading never re-classifies it). The stored `id` is computed from the full event first, so ID-less events keep their
+ * {@link liveTranscriptMessageId}. Everything retained is detached from the decoded row.
+ */
+function compactLiveEvent(event, classify) {
+    const id = event.id ?? jsonHash(event);
+    const base = { type: event.type, seq: event.seq, id: typeof id === "string" ? detachString(id) : id,
+        ...(event.timestamp !== undefined ? { timestamp: typeof event.timestamp === "string" ? detachString(event.timestamp) : event.timestamp } : {}) };
+    if (event.type === "reset")
+        return base;
+    if (event.type !== "message")
+        return undefined;
+    const parsed = messageText(event.message);
+    if (!parsed)
+        return undefined;
+    const m = event.message;
+    if (ungraded(m, parsed.role !== "user"))
+        return dropped(m, event, base);
+    const meta = record(m.__openclaw);
+    const transport = pick(meta?.transport, ["channel", "threadId"]);
+    let content = parsed.text;
+    if (parsed.role === "user") {
+        const turn = classify(m, event, parsed.text);
+        if (turn.action === "skip")
+            return dropped(m, event, base);
+        if (turn.action === "reset") {
+            // Sorts exactly where the user turn would (`message.timestamp` wins over the event timestamp) and carries the
+            // transport thread when grading tracks it before resetting.
+            const thread = turn.threaded && transport?.threadId !== undefined ? { __openclaw: { transport: { threadId: transport.threadId } } } : {};
+            const timestamp = typeof m.timestamp === "number" ? { timestamp: m.timestamp } : {};
+            return { ...base, type: "reset", ...(Object.keys({ ...timestamp, ...thread }).length
+                    ? { message: { role: "user", ...timestamp, ...thread } } : {}) };
+        }
+        if (ungraded(m))
+            return dropped(m, event, base);
+        content = turn.text;
+    }
+    const message = { ...pick(m, ["role", "timestamp", "channel", "provider", "model", "sourceChannel", "senderId"]),
+        content: detachString(content) };
+    if (meta) {
+        const identity = pick(meta.senderIdentity, ["id", "senderKind", "type", "pluginId", "accountId"]);
+        message.__openclaw = { ...pick(meta, ["senderId", "senderIsOwner"]), ...(identity ? { senderIdentity: identity } : {}),
+            ...(transport ? { transport } : {}) };
+    }
+    return { ...base, ...(parsed.role === "user" ? { [INSIDE_OUT_PRECLASSIFIED]: true } : {}),
+        message: message };
 }
 /** Files contain branch trees; keep the selected leaf, not abandoned sibling conversations. */
 function selectedBranch(events) {
@@ -104,11 +194,19 @@ export async function* readInsideOutSources(paths, errors) {
                 yield { source, sessionId, revision: String(s.revision), signature: JSON.stringify([s.revision, s.tail, s.cold]), read: () => {
                         db.exec("BEGIN");
                         try {
-                            const snapshot = transcripts.read(sessionId, { maxSeq: Number(s.tail) });
+                            // Stream: each row is parsed, reduced to its gradeable text turn (or dropped), and discarded at once,
+                            // so a ~100 MB transcript of tool payloads never becomes resident.
+                            const events = [];
+                            let lastSeq = 0;
+                            const snapshot = transcripts.forEachActiveEvent(sessionId, row => {
+                                lastSeq = Math.max(lastSeq, row.seq);
+                                const event = compactLiveEvent(liveTranscriptEvent(row), paths.classifyUserTurn);
+                                if (event)
+                                    events.push(event);
+                            }, { ...paths.limits, maxSeq: Number(s.tail) });
                             if (snapshot.kind !== "ready")
                                 throw new Error(`Transcript unavailable: ${snapshot.kind}`);
-                            const events = snapshot.rows.map(liveTranscriptEvent);
-                            return { sessionId, source, events, ...metadata.get(sessionId) };
+                            return { sessionId, source, events, lastSeq, ...metadata.get(sessionId) };
                         }
                         finally {
                             db.exec("COMMIT");

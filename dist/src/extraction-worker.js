@@ -1,10 +1,12 @@
 import { DEFAULTS } from "./defaults.js";
 import { abortable } from "./abortable.js";
+import { extractionProposalLimits, LEGACY_EXTRACTION_PROPOSAL_LIMITS } from "./extraction-config.js";
 import { extractWithDecisionModel, validateExtractedMemories, EXTRACTION_VERSION, } from "./extraction-model.js";
 import { buildCompleteRevision, ExtractionLeaseLostError, extractionPolicyFingerprint, ExtractionStore, } from "./extraction-store.js";
-import { bindExtractionPageReader, readExtractionPage } from "./extraction-source.js";
+import { bindExtractionPageReader, ExtractionHostCapacityError, readExtractionPage } from "./extraction-source.js";
 import { checkpointFence, extractionHistory, readExtractionChunk } from "./extraction-chunk.js";
 import { resolveDecisionCredential } from "./decision-client.js";
+import { jsonHash } from "./json-hash.js";
 function handleResetOrMissing(store, sessionId, page, owner, policyFingerprint) {
     if (page.kind !== "reset" && page.kind !== "missing")
         return false;
@@ -59,21 +61,24 @@ async function processSession(params) {
     if (rewindFrom !== null) {
         const fence = checkpointFence(rewindFrom);
         let kind = "reset"; // A malformed bookmark is a reset.
+        let readError = "source_unavailable";
         if (fence !== undefined) {
             try {
                 const page = await fetchPage(fence);
                 signal.throwIfAborted();
                 kind = page.kind;
             }
-            catch {
+            catch (error) {
                 signal.throwIfAborted();
+                if (error instanceof ExtractionHostCapacityError)
+                    readError = error.message;
                 kind = "unavailable";
             }
             signal.throwIfAborted();
         }
         if (kind === "unavailable") {
             // Keep the stored cursor so the next run verifies it again before rewinding.
-            store.error(session.sessionId, "source_unavailable", owner);
+            store.error(session.sessionId, readError, owner);
             return { processed: 1, accepted: 0, rejected: 0, unchanged: 0, failed: 1 };
         }
         // Withdraw first; the rewind below then replays the rewritten source from its start.
@@ -119,6 +124,7 @@ async function processSession(params) {
         const newIds = messages.filter(m => freshIds.has(m.id) && m.timestamp >= checkpoint.since).map(m => m.id);
         stage = "propose";
         const proposals = newIds.length ? await extract({ messages, newIds, apiKey, signal,
+            ...extractionProposalLimits(extractionConfig),
             endpoint: config.decisionModel.endpoint, model: config.decisionModel.model }) : [];
         stage = "validate";
         const { accepted, rejected } = await validateProposals({
@@ -151,7 +157,7 @@ async function processSession(params) {
             completeRevision: page.exhausted ? expectedCompleteRevision : undefined,
             policyFingerprint,
         });
-        return { processed: 1, accepted: written, rejected, unchanged: 0, failed: 0 };
+        return { processed: 1, accepted: written, rejected, unchanged: 0, failed: 0, more: !page.exhausted };
     }
     catch (error) {
         if (error instanceof ExtractionLeaseLostError) {
@@ -159,9 +165,24 @@ async function processSession(params) {
             throw error;
         }
         signal.throwIfAborted();
-        store.error(session.sessionId, `${stage}_failed`, owner);
+        store.error(session.sessionId, error instanceof ExtractionHostCapacityError ? error.message : `${stage}_failed`, owner);
         return { processed: 1, accepted: 0, rejected: 0, unchanged: 0, failed: 1 };
     }
+}
+/** Legacy validator state budget; only a raised/lowered budget changes the fingerprint (legacy parity). */
+const LEGACY_VALIDATOR_BATCH_MAX_STATE_BYTES = 240_000;
+/**
+ * Extends the legacy fingerprint only with settings that differ from their legacy values, so an unchanged node keeps
+ * its cursor while a changed proposal limit or validator state budget reopens previously judged deltas.
+ */
+export function extractionRunFingerprint(legacyFingerprint, config, validatorBatchMaxStateBytes = DEFAULTS.extraction.validatorBatchMaxStateBytes) {
+    const proposalLimits = extractionProposalLimits(config);
+    const limitOverrides = Object.fromEntries(Object.entries(proposalLimits).filter(([key, value]) => value !== LEGACY_EXTRACTION_PROPOSAL_LIMITS[key]));
+    const overrides = {
+        ...(Object.keys(limitOverrides).length ? { proposalLimits: limitOverrides } : {}),
+        ...(validatorBatchMaxStateBytes !== LEGACY_VALIDATOR_BATCH_MAX_STATE_BYTES ? { validatorBatchMaxStateBytes } : {}),
+    };
+    return Object.keys(overrides).length ? jsonHash({ legacyFingerprint, ...overrides }) : legacyFingerprint;
 }
 export async function runExtraction(params) {
     const config = params.config.extraction;
@@ -188,11 +209,11 @@ export async function runExtraction(params) {
     } }, DEFAULTS.extraction.heartbeatMs);
     heartbeat.unref();
     let processed = 0, acceptedCount = 0, rejectedCount = 0, unchanged = 0, failed = 0;
-    const readPage = params.readPage ?? ((agentId, agentName, session, cursor, read, signal) => readExtractionPage(agentId, agentName, session, cursor, read, signal, params.config.syntheticInput));
+    const readPage = params.readPage ?? ((agentId, agentName, session, cursor, read, signal) => readExtractionPage(agentId, agentName, session, cursor, read, signal, params.config.syntheticInput, { maxEntryBytes: config.maxEntryBytes }));
     const extract = params.extract ?? extractWithDecisionModel;
     const validate = params.validate ?? validateExtractedMemories;
     const version = params.version ?? EXTRACTION_VERSION;
-    const policyFingerprint = extractionPolicyFingerprint({
+    const legacyFingerprint = extractionPolicyFingerprint({
         version,
         historyMessages: config.historyMessages,
         minSupport: config.minSupport,
@@ -201,6 +222,7 @@ export async function runExtraction(params) {
         extractorModel: params.config.decisionModel.model,
         validatorModel: params.config.decisionModel.model,
     });
+    const policyFingerprint = extractionRunFingerprint(legacyFingerprint, config);
     try {
         const sessions = params.sessions();
         const visible = new Set(sessions.map(s => s.sessionId));
@@ -214,36 +236,43 @@ export async function runExtraction(params) {
         const checked = new Map(store.db.prepare("SELECT session_id,updated_at FROM extraction_sessions").all()
             .map(r => [String(r.session_id), Number(r.updated_at)]));
         sessions.sort((a, b) => (checked.get(a.sessionId) ?? 0) - (checked.get(b.sessionId) ?? 0));
-        for (const session of sessions) {
-            signal.throwIfAborted();
-            if (params.sessionId && params.sessionId !== session.sessionId)
-                continue;
-            if (!checked.has(session.sessionId) && (session.changedAt ?? Infinity) < (params.since ?? store.liveSince()))
-                continue;
-            if (processed >= config.maxBatches)
-                break;
-            const outcome = await processSession({
-                session,
-                store,
-                owner,
-                config: params.config,
-                agentId: params.agentId,
-                agentName: params.agentName,
-                since: params.since,
-                version,
-                policyFingerprint,
-                apiKey,
-                signal,
-                leaseAbort,
-                readPage,
-                extract,
-                validate,
-            });
-            processed += outcome.processed;
-            acceptedCount += outcome.accepted;
-            rejectedCount += outcome.rejected;
-            unchanged += outcome.unchanged;
-            failed += outcome.failed;
+        // Keep a bounded pass fair; an unlimited pass revisits only sessions that committed a partial chunk.
+        for (let pending = sessions; pending.length;) {
+            const next = [];
+            for (const session of pending) {
+                signal.throwIfAborted();
+                if (params.sessionId && params.sessionId !== session.sessionId)
+                    continue;
+                if (!checked.has(session.sessionId) && (session.changedAt ?? Infinity) < (params.since ?? store.liveSince()))
+                    continue;
+                if (config.maxBatches > 0 && processed >= config.maxBatches)
+                    break;
+                const outcome = await processSession({
+                    session,
+                    store,
+                    owner,
+                    config: params.config,
+                    agentId: params.agentId,
+                    agentName: params.agentName,
+                    since: params.since,
+                    version,
+                    policyFingerprint,
+                    apiKey,
+                    signal,
+                    leaseAbort,
+                    readPage,
+                    extract,
+                    validate,
+                });
+                processed += outcome.processed;
+                acceptedCount += outcome.accepted;
+                rejectedCount += outcome.rejected;
+                unchanged += outcome.unchanged;
+                failed += outcome.failed;
+                if (config.maxBatches === 0 && outcome.more)
+                    next.push(session);
+            }
+            pending = next;
         }
         return { status: "completed", processed, accepted: acceptedCount, rejected: rejectedCount, unchanged, failed };
     }

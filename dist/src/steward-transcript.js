@@ -1,46 +1,235 @@
-import { statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 import { AgentTranscriptReader } from "./agent-transcript.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
-import { record } from "./guards.js";
+import { detachString, record } from "./guards.js";
+import { liveTranscriptMessageId } from "./inside-out-sources.js";
 import { classifySyntheticInput, isSyntheticEvidence, syntheticFamilyEnabled } from "./synthetic-input.js";
 /**
- * Opens the live agent database read-only inside one snapshot transaction and iterates every session with active-branch
- * events in `[from, to]` whose chat type is not in `excludeChatTypes` (default `["direct"]`), oldest activity first.
- * Returns `empty` when no chat type remains or the database does not exist.
+ * The page reader's exact rule for what a session still owes in `[from, to]` past its consumed sequence `seen`, shared
+ * with the publication-boundary verifier so both agree:
+ *
+ * - **Hot, indexed:** active-branch events past `seen` in the window (active membership is an existence probe).
+ * - **Stale:** a stale or unbuilt active index (`needs_rebuild`, or `indexed_seq` behind the newest hot row) may not list
+ *   new events yet, so every hot event past `seen` in the window counts, without the membership filter.
+ * - **Cold:** zero such hot rows is not "nothing new" when the host's cold archiver holds the session (the same marker
+ *   `AgentTranscriptReader` reads as `cold`). Its archived events all predate `archived_at` and end at `last_seq`; unless
+ *   the archive provably holds no unseen sequence in the window, the session is owed from the window start (its event
+ *   times are unknown until it is rehydrated). Older marker schemas without those columns may hold anything.
+ *
+ * One primary-key range scan of `transcript_events` past `seen` per session: never a quadratic `json_each` join, and no
+ * timestamp shortcut (a higher sequence can carry an earlier timestamp, so only the `[from, to]` predicate decides).
  */
-export function readActiveSessionWindows(options, empty, read) {
+function owedActivityProbe(db) {
+    const activitySql = `SELECT MAX(e.seq) AS latestSeq, MAX(e.created_at) AS latestAt, MIN(e.created_at) AS earliestAt
+    FROM transcript_events e
+    WHERE e.session_id = ? AND e.seq > ? AND e.created_at BETWEEN ? AND ?`;
+    const activity = db.prepare(`${activitySql}
+      AND EXISTS (SELECT 1 FROM session_transcript_active_events a WHERE a.session_id = e.session_id AND a.event_seq = e.seq)`);
+    // O(1) per session: the newest hot sequence (one primary-key seek) against the session's index-state row. A session
+    // with hot rows is stale unless its index is built and current; no full-session walk, even with no unread events.
+    const unindexed = db.prepare("SELECT 1 FROM pragma_table_info('session_transcript_index_state') WHERE name = 'needs_rebuild'").get()
+        ? db.prepare(`SELECT 1 FROM (SELECT seq FROM transcript_events WHERE session_id = ? ORDER BY seq DESC LIMIT 1) m
+      WHERE NOT EXISTS (SELECT 1 FROM session_transcript_index_state s
+        WHERE s.session_id = ? AND s.needs_rebuild = 0 AND s.indexed_seq = m.seq)`) : undefined;
+    const unfiltered = unindexed && db.prepare(activitySql);
+    const coldColumns = new Set(db.prepare("PRAGMA table_info(session_transcript_cold_archives)").all().map(row => row.name));
+    const cold = coldColumns.has("session_id") ? db.prepare(`SELECT
+      ${coldColumns.has("last_seq") ? "last_seq" : "NULL"} AS lastSeq, ${coldColumns.has("archived_at") ? "archived_at" : "NULL"} AS archivedAt
+    FROM session_transcript_cold_archives WHERE session_id = ? LIMIT 1`) : undefined;
+    return (sessionId, seen, from, to) => {
+        const stale = unindexed?.get(sessionId, sessionId) !== undefined;
+        const row = (stale ? unfiltered : activity).get(sessionId, seen, from, to);
+        if (row?.latestSeq !== null && row?.latestSeq !== undefined) {
+            return { latestSeq: Number(row.latestSeq), latestAt: Number(row.latestAt), earliestAt: Number(row.earliestAt) };
+        }
+        const archive = cold?.get(sessionId);
+        if (!archive)
+            return undefined;
+        const lastSeq = typeof archive.lastSeq === "number" ? archive.lastSeq : undefined;
+        const archivedAt = typeof archive.archivedAt === "number" ? archive.archivedAt : undefined;
+        if ((lastSeq !== undefined && lastSeq <= seen) || (archivedAt !== undefined && archivedAt < from))
+            return undefined;
+        return { latestSeq: lastSeq ?? seen + 1, latestAt: Math.min(to, archivedAt ?? to), earliestAt: from };
+    };
+}
+/**
+ * Opens the live agent database read-only inside one snapshot transaction and lists every session with active-branch
+ * events in `[from, to]` newer than its `cursor` sequence, whose chat type is not in `excludeChatTypes` (default
+ * `["direct"]`), oldest activity first. Returns `empty` when no chat type remains or the database does not exist.
+ *
+ * The cursor is a keyed `Map` probed in JS, and each session's activity is one primary-key range scan of
+ * `transcript_events` past its cursor sequence (active membership is an existence probe), so thousands of
+ * already-consumed sessions cost one empty range probe each, never a quadratic `json_each` join. No timestamp shortcut:
+ * a higher sequence can carry an earlier timestamp, so only the `[from, to]` predicate on each event decides.
+ *
+ * A configured database that does not exist returns `missing` (a pass's `sourceUnavailable` read), never a
+ * certified-empty read: callers must not advance capture or sweep marks on it. A cold-archived session whose hot rows were deleted is still listed (its read
+ * is `unavailable`) whenever its archive may hold unseen sequences in `[from, to]`, so it holds capture time.
+ */
+export function readActiveSessionWindows(options, empty, read, missing = empty) {
     const excluded = options.excludeChatTypes ?? ["direct"];
     const chatTypes = ["channel", "group", "direct"].filter(type => !excluded.includes(type));
     if (!chatTypes.length)
         return empty;
     if (!statSync(options.databasePath, { throwIfNoEntry: false }))
-        return empty;
+        return missing;
     const db = new DatabaseSync(options.databasePath, { readOnly: true });
     try {
         db.exec(`PRAGMA query_only = ON; PRAGMA busy_timeout = ${DEFAULTS.sqlite.mainBusyTimeoutMs}; BEGIN`);
         const reader = new AgentTranscriptReader(db, options.agentId);
         const placeholders = chatTypes.map(() => "?").join(",");
-        const identity = options.identity ? `
+        const identity = options.identity ? `,
         COALESCE(w.channel, c.channel) AS provider,
-        COALESCE(w.account_id, c.account_id) AS accountId, COALESCE(c.native_direct_user_id, c.peer_id) AS senderId,` : "";
-        const windows = db.prepare(`SELECT w.session_id AS sessionId, w.session_key AS sessionKey, w.chat_type AS chatType,
-        c.label AS conversationLabel, c.kind AS conversationKind, c.native_channel_id AS nativeChannelId,${identity}
-        MAX(e.seq) AS latestSeq, MAX(e.created_at) AS latestAt
+        COALESCE(w.account_id, c.account_id) AS accountId, COALESCE(c.native_direct_user_id, c.peer_id) AS senderId` : "";
+        const rewrites = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'transcript_rewrite_watermarks'").get();
+        const sessions = db.prepare(`SELECT w.session_id AS sessionId, w.session_key AS sessionKey, w.chat_type AS chatType,
+        c.label AS conversationLabel, c.kind AS conversationKind, c.native_channel_id AS nativeChannelId${identity},
+        ${rewrites ? "COALESCE(r.generation, '')" : "''"} AS rewriteGeneration
       FROM session_windows w
-      JOIN session_transcript_active_events a ON a.session_id = w.session_id
-      JOIN transcript_events e ON e.session_id = a.session_id AND e.seq = a.event_seq
       LEFT JOIN conversations c ON c.conversation_id = w.primary_conversation_id
-      WHERE e.created_at BETWEEN ? AND ? AND w.chat_type IN (${placeholders})
-        AND (c.kind IS NULL OR c.kind IN (${placeholders}))
-      GROUP BY w.session_id ORDER BY latestAt, w.session_id`)
-            .iterate(options.from, options.to, ...chatTypes, ...chatTypes);
-        return read(windows, reader);
+      ${rewrites ? "LEFT JOIN transcript_rewrite_watermarks r ON r.session_id = w.session_id" : ""}
+      WHERE w.chat_type IN (${placeholders}) AND (c.kind IS NULL OR c.kind IN (${placeholders}))`)
+            .iterate(...chatTypes, ...chatTypes);
+        const owed = owedActivityProbe(db);
+        const cursor = new Map(Object.entries(options.cursor ?? {}));
+        const windows = [];
+        const generations = new Map();
+        for (const { rewriteGeneration, ...session } of sessions) {
+            const sessionId = String(session.sessionId);
+            generations.set(sessionId, String(rewriteGeneration));
+            const cursorSeq = cursor.get(sessionId);
+            const seen = typeof cursorSeq === "number" && Number.isFinite(cursorSeq) ? cursorSeq : 0;
+            const activity = owed(sessionId, seen, options.from, options.to);
+            if (activity)
+                windows.push({ ...session, ...activity });
+        }
+        windows.sort((a, b) => a.latestAt - b.latestAt || (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0));
+        return read(windows, reader, generations);
     }
     finally {
         db.close();
     }
+}
+/**
+ * Synchronous, read-only re-check of a paged sweep's transcript snapshot at the publication boundary: run inside the
+ * commit transaction, with no `await` between it and the write, so nothing can land unseen in between. Returns the
+ * sessions whose evidence changed since the sweep read them — a watched session whose rewrite generation moved (or that
+ * left the window), or any listed, non-`skip` session that still owes activity in `[from, to]` past what the sweep
+ * consumed under the page reader's exact rule ({@link owedActivityProbe}: a hot active event, an unindexed event behind a
+ * stale active index, or a cold archive that may hold an unseen sequence; one that newly entered the window included) —
+ * or `undefined` when the database no longer exists. Indexed probes per session, on a `readOnly` connection: the agent
+ * database is never write-locked.
+ */
+export function verifySweepSnapshotUnchanged(options) {
+    const excluded = options.excludeChatTypes ?? ["direct"];
+    const chatTypes = ["channel", "group", "direct"].filter(type => !excluded.includes(type));
+    if (!statSync(options.databasePath, { throwIfNoEntry: false }))
+        return undefined;
+    const changed = new Set();
+    if (!chatTypes.length)
+        return changed;
+    const db = new DatabaseSync(options.databasePath, { readOnly: true });
+    try {
+        db.exec(`PRAGMA query_only = ON; PRAGMA busy_timeout = ${DEFAULTS.sqlite.mainBusyTimeoutMs}; BEGIN`);
+        const placeholders = chatTypes.map(() => "?").join(",");
+        const rewrites = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'transcript_rewrite_watermarks'").get();
+        const sessions = db.prepare(`SELECT w.session_id AS sessionId, w.session_key AS sessionKey,
+        ${rewrites ? "COALESCE(r.generation, '')" : "''"} AS rewriteGeneration
+      FROM session_windows w
+      LEFT JOIN conversations c ON c.conversation_id = w.primary_conversation_id
+      ${rewrites ? "LEFT JOIN transcript_rewrite_watermarks r ON r.session_id = w.session_id" : ""}
+      WHERE w.chat_type IN (${placeholders}) AND (c.kind IS NULL OR c.kind IN (${placeholders}))`)
+            .iterate(...chatTypes, ...chatTypes);
+        // The page reader's exact owed-activity rule: hot active rows, a stale index's unindexed rows, or a cold archive.
+        const owed = owedActivityProbe(db);
+        const listed = new Set();
+        for (const { sessionId, sessionKey, rewriteGeneration } of sessions) {
+            const id = String(sessionId);
+            listed.add(id);
+            const first = options.generations.get(id);
+            if (first !== undefined && first !== String(rewriteGeneration)) {
+                changed.add(id);
+                continue;
+            }
+            if (options.skip(String(sessionKey)))
+                continue;
+            const seen = Object.hasOwn(options.consumed, id) ? options.consumed[id] : 0;
+            if (owed(id, seen, options.from, options.to))
+                changed.add(id);
+        }
+        for (const id of options.generations.keys())
+            if (!listed.has(id))
+                changed.add(id);
+        return changed;
+    }
+    finally {
+        db.close();
+    }
+}
+const workerFile = (() => {
+    const compiled = new URL("./steward-transcript-worker.js", import.meta.url);
+    return existsSync(fileURLToPath(compiled)) ? compiled : new URL("./steward-transcript-worker.ts", import.meta.url);
+})();
+/** Every spawned transcript worker until its thread has actually exited (including ones terminated after abort). */
+const liveWorkers = new Set();
+/**
+ * Resolves once every transcript worker spawned so far, including ones still terminating after an abort, has exited.
+ * Shutdown awaits this so "stopped" means no steward thread still holds the agent database open.
+ */
+export async function drainTranscriptWorkers() {
+    while (liveWorkers.size)
+        await Promise.allSettled([...liveWorkers]);
+}
+/** Transcript worker threads spawned and not yet exited (diagnostics and tests). */
+export function activeTranscriptWorkers() {
+    return liveWorkers.size;
+}
+/**
+ * Runs a pass's transcript read and excerpt extraction on a `worker_threads` worker with its own read-only SQLite
+ * connection, so decompression and window queries never stall the gateway event loop. Abort terminates the worker
+ * (tracked until it exits: see {@link drainTranscriptWorkers}). Compiled builds always run off-thread; only a source
+ * (`.ts`) checkout whose harness cannot load a worker falls back to `inline`.
+ */
+export function runStewardExcerptRead(pass, input, signal, inline) {
+    if (signal?.aborted)
+        return Promise.reject(signal.reason);
+    return new Promise((resolve, reject) => {
+        let settled = false, online = false;
+        const worker = new Worker(workerFile, { workerData: { pass, input } });
+        const exited = new Promise(done => worker.once("exit", () => done()));
+        liveWorkers.add(exited);
+        void exited.then(() => liveWorkers.delete(exited));
+        const finish = (settle) => {
+            if (settled)
+                return;
+            settled = true;
+            signal?.removeEventListener("abort", abort);
+            settle();
+            worker.terminate().catch(() => { });
+        };
+        const abort = () => finish(() => reject(signal.reason));
+        signal?.addEventListener("abort", abort, { once: true });
+        worker.once("online", () => { online = true; });
+        worker.once("message", (message) => finish(() => message.ok ? resolve(message.value) : reject(new Error(message.error))));
+        worker.once("error", error => finish(() => {
+            if (online || workerFile.pathname.endsWith(".js")) {
+                reject(error);
+                return;
+            }
+            try {
+                resolve(inline());
+            }
+            catch (inlineError) {
+                reject(inlineError);
+            }
+        }));
+        worker.once("exit", code => finish(() => reject(new Error(`Steward transcript worker exited with code ${code}`))));
+    });
 }
 /** A `cron` session key is an unattended run whenever the `cron_wrapper` family is filtered. */
 export function isCronSessionKey(sessionKey, syntheticInput) {
@@ -78,7 +267,7 @@ export function visibleTranscriptMessage(parsed, injectedContext, syntheticInput
  * heartbeat control opens an unattended turn; the next human (non-synthetic) user message closes it. Returns whether
  * the message belongs to an unattended turn.
  */
-export function unattendedTurnTracker() {
+function unattendedTurnTracker() {
     let unattended = false;
     return (role, input) => {
         if (role === "user") {
@@ -90,31 +279,129 @@ export function unattendedTurnTracker() {
         return unattended;
     };
 }
+/** Short identity of a message's redacted text, so a resume offset is only reused against the same text. */
+export function partialContentHash(redacted) {
+    return createHash("sha256").update(redacted).digest("hex").slice(0, 16);
+}
+/** The redacted-text offset to resume `seq` at: `0` unless `resume` names it and its text is unchanged (suffix rewrite). */
+function resumeOffset(resume, seq, redacted) {
+    if (resume?.seq !== seq || resume.offset > redacted.length)
+        return 0;
+    if (resume.contentHash !== undefined && resume.contentHash !== partialContentHash(redacted))
+        return 0;
+    return resume.offset;
+}
+/**
+ * Streams one session's active branch and collects the eligible visible messages (`seq > seenSeq`, in `[from, to]`, not
+ * a routine ping), tracking unattended turns from the start. With a character budget, text collection stops once the
+ * collected candidates exceed it, but every remaining event is still classified: a later automation marker still
+ * disqualifies the session, and the earliest uncollected eligible message is reported as `overflowAt`. (Active
+ * branches are root-to-leaf paths, so active order is sequence order — the order the budget consumes.)
+ */
+export function readSessionCandidates(reader, sessionId, options) {
+    const { seenSeq, from, to, maxChars, resume } = options;
+    const candidates = [];
+    const unattendedTurn = unattendedTurnTracker();
+    let automated = false, capped = false, chars = 0, overflowAt;
+    const read = reader.forEachActiveEvent(sessionId, row => {
+        const classified = options.classify(row.eventJson);
+        if (!classified)
+            return;
+        const { role, input } = classified;
+        if (unattendedTurn(role, input) || isSyntheticEvidence(input)) {
+            if (role === "user" && options.automation.test(input.text)) {
+                automated = true;
+                return false;
+            }
+            return;
+        }
+        if (row.seq <= seenSeq || row.createdAt < from || row.createdAt > to || options.routinePing.test(input.text))
+            return;
+        if (capped) {
+            overflowAt = Math.min(overflowAt ?? Infinity, row.createdAt);
+            return;
+        }
+        candidates.push({ role, text: detachString(input.text), seq: row.seq, createdAt: row.createdAt,
+            ...(options.messageIds ? { messageId: detachString(liveTranscriptMessageId(row)) } : {}) });
+        if (maxChars > 0) {
+            const redacted = redactSecrets(input.text);
+            chars += redacted.length - resumeOffset(resume, row.seq, redacted);
+            if (chars > maxChars)
+                capped = true;
+        }
+    });
+    if (read.kind !== "ready")
+        return { kind: "unavailable" };
+    if (automated)
+        return { kind: "automated" };
+    return { kind: "ready", candidates, ...(overflowAt !== undefined ? { overflowAt } : {}) };
+}
+/**
+ * The earliest timestamp a read still owes after consuming through `maxSeq`: unconsumed candidates and any budget
+ * overflow. Timestamps are not sequence-ordered, so this is a true minimum, never the next sequence's time.
+ */
+export function outstandingAt(read, maxSeq) {
+    let earliest = read.overflowAt ?? Infinity;
+    for (const candidate of read.candidates)
+        if (candidate.seq > maxSeq)
+            earliest = Math.min(earliest, candidate.createdAt);
+    return Number.isFinite(earliest) ? earliest : undefined;
+}
+/**
+ * The earliest in-window message still owed by the `windows` a session cap left unread (`Infinity` when every one of
+ * them would be skipped anyway). Each window's `earliestAt` is exact, so capture time holds no further back than needed.
+ */
+export function earliestOwed(windows, skipped) {
+    let earliest = Infinity;
+    for (const window of windows)
+        if (!skipped(window))
+            earliest = Math.min(earliest, window.earliestAt);
+    return earliest;
+}
+/** A positive budget always admits at least one whole code point, so an astral character is never split or dropped. */
 function clip(text, chars) {
-    return text.slice(0, chars).replace(/[\uD800-\uDBFF]$/u, "");
+    if (chars <= 0)
+        return "";
+    const clipped = text.slice(0, chars).replace(/[\uD800-\uDBFF]$/u, "");
+    if (clipped)
+        return clipped;
+    return String.fromCodePoint(text.codePointAt(0) ?? 0).slice(0, text.length);
 }
 /**
  * Consumes a sequence prefix of `candidates` (sorted in place by `seq`) under a per-session character budget (`0` =
  * unlimited), so the watermark never skips a message the budget excluded. Each text is redacted, then clipped to the
- * remaining budget; an empty clip is consumed but not emitted. `maxSeq` is the last consumed sequence (else `seenSeq`).
+ * remaining budget (never below one whole code point). `maxSeq` is the last fully consumed sequence (else `seenSeq`).
+ * A message larger than a whole budget is emitted in budget-sized slices across passes: `partial` names it, its resume
+ * offset and its content hash, and `maxSeq` stays below it until its last slice is emitted. `resume` continues such a
+ * slice when its text is unchanged. `drained` is false whenever any candidate (or any part of one) was not consumed.
  */
-export function budgetSequencePrefix(candidates, maxChars, seenSeq) {
+export function budgetSequencePrefix(candidates, maxChars, seenSeq, resume) {
     const emitted = [];
     let chars = 0, maxSeq = seenSeq;
-    for (const candidate of candidates.sort((a, b) => a.seq - b.seq)) {
-        const safeText = redactSecrets(candidate.text);
+    const sorted = candidates.sort((a, b) => a.seq - b.seq);
+    for (const [index, candidate] of sorted.entries()) {
+        const redacted = redactSecrets(candidate.text);
+        const offset = resumeOffset(resume, candidate.seq, redacted);
+        const safeText = redacted.slice(offset);
         const remaining = maxChars - chars;
         if (maxChars > 0 && emitted.length && safeText.length > remaining)
-            break;
+            return { emitted, maxSeq, drained: false };
         const text = maxChars > 0 ? clip(safeText, remaining) : safeText;
         if (text)
             emitted.push({ ...candidate, text });
         chars += Math.max(1, text.length);
+        // Never advance past (or call drained) an unemitted suffix: resume this message next pass instead.
+        if (text.length < safeText.length) {
+            if (!text)
+                return { emitted, maxSeq, drained: false };
+            return { emitted, maxSeq, drained: false,
+                partial: { seq: candidate.seq, offset: offset + text.length, contentHash: partialContentHash(redacted) } };
+        }
         maxSeq = candidate.seq;
         if (maxChars > 0 && chars >= maxChars)
-            break;
+            return { emitted, maxSeq, drained: index === sorted.length - 1 };
     }
-    return { emitted, maxSeq };
+    return { emitted, maxSeq, drained: true };
 }
 const OPAQUE_CHANNEL_ID = /^(?:[cdg][0-9a-z]{8,}|\d+)$/iu;
 /** A redacted, human-readable channel label (`#name` when present); never for DMs or opaque native ids. */

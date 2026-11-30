@@ -3,6 +3,7 @@ import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { jsonResult } from "openclaw/plugin-sdk/agent-runtime";
 import { abortable } from "./abortable.js";
+import { createDisposableLongSignal, setLongTimeout } from "./long-timer.js";
 import { resolveDecisionCredential } from "./decision-client.js";
 import { nonBlank } from "./guards.js";
 import { canonicalCorpora, deepThoughtAudienceKey, DEFAULT_DEEP_THOUGHT_JOB_RETENTION_MS } from "./deep-thought-store.js";
@@ -78,6 +79,23 @@ const readMemoryArgs = Type.Object({
 const lookupPersonArgs = Type.Object({
     query: Type.String({ pattern: "\\S", description: "Person name, handle, external ID or person ID." }),
 }, { additionalProperties: false });
+/**
+ * The job registry is process-global and survives plugin hot reloads, so a `cleanupTimer` may have been armed by an older
+ * build: v0.23.3 stored a native `NodeJS.Timeout` (no `.clear()`), newer builds a `LongTimeout`. Clear either safely.
+ */
+export function clearAnyTimer(timer) {
+    if (timer === undefined || timer === null)
+        return;
+    const clear = timer.clear;
+    if (typeof clear === "function") {
+        clear.call(timer);
+        return;
+    }
+    try {
+        clearTimeout(timer);
+    }
+    catch { /* Not a timer: nothing to clear. */ }
+}
 function activeCounter() {
     const global = globalThis;
     global[ACTIVE_COUNTER] ??= { active: 0 };
@@ -92,8 +110,7 @@ function pruneExpiredJobs(nowMs) {
     const jobs = jobRegistry();
     for (const [id, job] of jobs) {
         if (job.expiresAt !== undefined && nowMs >= job.expiresAt) {
-            if (job.cleanupTimer)
-                clearTimeout(job.cleanupTimer);
+            clearAnyTimer(job.cleanupTimer);
             jobs.delete(id);
         }
     }
@@ -202,8 +219,7 @@ export function activeDeepThoughts() {
 export function cancelAllDeepThoughtJobs() {
     const jobs = jobRegistry();
     for (const job of jobs.values()) {
-        if (job.cleanupTimer)
-            clearTimeout(job.cleanupTimer);
+        clearAnyTimer(job.cleanupTimer);
         if (!job.outcome)
             job.controller.abort(new DOMException("Gateway stopping", "AbortError"));
     }
@@ -319,12 +335,11 @@ async function settleWithin(promise, waitMs) {
     try {
         return await Promise.race([
             promise.then(value => ({ settled: true, value })),
-            new Promise(resolve => { timer = setTimeout(() => resolve({ settled: false }), waitMs); timer.unref?.(); }),
+            new Promise(resolve => { timer = setLongTimeout(() => resolve({ settled: false }), waitMs, { unref: true }); }),
         ]);
     }
     finally {
-        if (timer !== undefined)
-            clearTimeout(timer);
+        timer?.clear();
     }
 }
 function runningSnapshot(job, now) {
@@ -360,8 +375,7 @@ async function awaitJob(job, syncWaitMs, signal, now, abortJobOnCallerAbort) {
         let settled = false;
         let timer;
         const cleanup = () => {
-            if (timer !== undefined)
-                clearTimeout(timer);
+            timer?.clear();
             signal?.removeEventListener("abort", onAbort);
         };
         const onAbort = () => {
@@ -379,14 +393,13 @@ async function awaitJob(job, syncWaitMs, signal, now, abortJobOnCallerAbort) {
         };
         signal?.addEventListener("abort", onAbort, { once: true });
         if (syncWaitMs > 0) {
-            timer = setTimeout(() => {
+            timer = setLongTimeout(() => {
                 if (settled)
                     return;
                 settled = true;
                 cleanup();
                 resolve({ finished: false, outcome: runningSnapshot(job, now) });
-            }, syncWaitMs);
-            timer.unref?.();
+            }, syncWaitMs, { unref: true });
         }
         void job.promise.then(outcome => {
             if (settled)
@@ -555,8 +568,7 @@ async function pollDeepThoughtJob(active, jobId, cancel, options) {
         if (!job.outcome)
             job.controller.abort(new DOMException("Cancelled by caller", "AbortError"));
         const outcome = await job.promise;
-        if (job.cleanupTimer)
-            clearTimeout(job.cleanupTimer);
+        clearAnyTimer(job.cleanupTimer);
         jobs.delete(job.id);
         if (store)
             safely(() => store.deleteJob(job.id));
@@ -602,13 +614,22 @@ async function runDeepThought(active, params, deps, signal) {
     const admittedAt = Date.now();
     const jobController = new AbortController();
     const timeoutMs = deps.config.timeoutMs;
-    const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+    // Disposed on every exit (failed admission, cache hit, busy, job settle) so no deadline timer chain outlives the call.
+    const deadline = timeoutMs > 0 ? createDisposableLongSignal(timeoutMs) : undefined;
+    const timeoutSignal = deadline?.signal;
     const runSignal = timeoutSignal ? AbortSignal.any([jobController.signal, timeoutSignal]) : jobController.signal;
     // Verified-answer cache: generations are captured BEFORE the run, so anything indexed mid-run makes the saved row stale.
     // A cold index can make capturing them slow; that wait counts against syncWaitMs. When it does not settle in time,
     // the cache lookup is skipped and the job (which still awaits the snapshot before its run) is handed off.
     const waitStarted = performance.now();
-    const audienceKey = store ? resolveAudienceKey(active, deps) : undefined;
+    let audienceKey;
+    try {
+        audienceKey = store ? resolveAudienceKey(active, deps) : undefined;
+    }
+    catch (error) {
+        deadline?.dispose();
+        throw error;
+    }
     const generationsReady = audienceKey ? captureGenerations(deps, approvedCorpora) : Promise.resolve(undefined);
     // A stalled lookup can never hold admission past the caller's cancellation or the job deadline.
     const admission = AbortSignal.any([...(signal ? [signal] : []), ...(timeoutSignal ? [timeoutSignal] : [])]);
@@ -617,6 +638,7 @@ async function runDeepThought(active, params, deps, signal) {
         timely = await settleWithin(abortable(generationsReady, admission), syncWaitMs);
     }
     catch (error) {
+        deadline?.dispose();
         if (!admission.aborted)
             throw error;
         return timeoutSignal?.aborted
@@ -634,6 +656,7 @@ async function runDeepThought(active, params, deps, signal) {
         const hit = safely(() => store.findFreshDerivedObservation({ ...cacheKey, currentGenerations: generations,
             ...(allowExpired === undefined ? {} : { allowExpired }) }));
         if (hit && CONFIDENCE_LEVELS.includes(hit.confidence)) {
+            deadline?.dispose();
             return {
                 status: "complete",
                 answer: hit.answer,
@@ -653,6 +676,7 @@ async function runDeepThought(active, params, deps, signal) {
     const counter = activeCounter();
     const maxConcurrent = deps.config.maxConcurrent ?? 0;
     if (maxConcurrent > 0 && counter.active >= maxConcurrent) {
+        deadline?.dispose();
         return { ...base(), status: "busy", error: `deep_thought is at capacity (${maxConcurrent} concurrent); retry shortly or use memory_search` };
     }
     counter.active += 1;
@@ -806,18 +830,16 @@ async function runDeepThought(active, params, deps, signal) {
         job.outcome = finalOutcome;
         if (jobs.has(jobId) && jobRetentionMs > 0) {
             job.expiresAt = Date.now() + jobRetentionMs;
-            job.cleanupTimer = setTimeout(() => jobs.delete(jobId), jobRetentionMs);
-            job.cleanupTimer.unref?.();
+            job.cleanupTimer = setLongTimeout(() => jobs.delete(jobId), jobRetentionMs, { unref: true });
         }
         return finalOutcome;
-    });
+    }).finally(() => deadline?.dispose());
     jobs.set(jobId, job);
     // The generations wait already spent part of syncWaitMs (0 = wait forever stays forever).
     const remainingWaitMs = syncWaitMs > 0 ? Math.max(1, syncWaitMs - (performance.now() - waitStarted)) : 0;
     const waited = await awaitJob(job, remainingWaitMs, signal, now, true);
     if (waited.finished) {
-        if (job.cleanupTimer)
-            clearTimeout(job.cleanupTimer);
+        clearAnyTimer(job.cleanupTimer);
         jobs.delete(jobId);
         const { jobId: _droppedJobId, ...syncOutcome } = waited.outcome;
         return syncOutcome;

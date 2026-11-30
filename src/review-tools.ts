@@ -11,12 +11,13 @@ import { resolveDecisionCredential } from "./decision-client.js";
 import { safetyStatus } from "./safety-whisperer.js";
 import { abortable } from "./abortable.js";
 
+const { maxCitations, maxCitationPathChars } = DEFAULTS.review;
 const claimParameters = Type.Object({
   claim: Type.String({ pattern: "\\S", maxLength: DEFAULTS.review.maxClaimChars }),
   citations: Type.Array(Type.Object({
-    path: Type.String({ pattern: "^qmd://", maxLength: 2000 }),
+    path: Type.String({ pattern: "^qmd://", ...(maxCitationPathChars > 0 ? { maxLength: maxCitationPathChars } : {}) }),
     from: Type.Integer({ minimum: 1 }), lines: Type.Integer({ minimum: 1, maximum: DEFAULTS.review.maxCitationLines }),
-  }, { additionalProperties: false }), { minItems: 1, maxItems: 3 }),
+  }, { additionalProperties: false }), { minItems: 1, ...(maxCitations > 0 ? { maxItems: maxCitations } : {}) }),
 }, { additionalProperties: false });
 const clusterParameters = Type.Object({ clusterId: Type.String({ pattern: "^[0-9a-f]{10}$" }) }, { additionalProperties: false });
 const noParameters = Type.Object({}, { additionalProperties: false });

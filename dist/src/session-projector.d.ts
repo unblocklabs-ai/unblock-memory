@@ -66,10 +66,21 @@ export declare function projectDecodedMessage(value: unknown, source: {
     createdAt: number;
 }, input: Omit<SessionProjectionInput, "events" | "timezone">, event?: Record<string, unknown>): ProjectedMessage | undefined;
 export declare function projectSession(input: SessionProjectionInput): string | undefined;
-export declare function projectSessionDocument(input: SessionProjectionInput): {
+type SessionDocumentProjection = {
     content: string;
     messages: SessionMessageSpan[];
-} | undefined;
+};
+/**
+ * Incremental projector: `add` decodes and projects one raw transcript row at a time and keeps only the compact
+ * projected message, so a caller streaming rows (`AgentTranscriptReader.forEachActiveEvent`) never holds the raw
+ * transcript. Retained text is detached (no V8 SlicedString pinning the decoded row) and Loggie retry copies are
+ * deduplicated before retention: a hidden duplicate is never stored and a superseded copy is released immediately.
+ */
+export declare function createSessionProjector(input: Omit<SessionProjectionInput, "events">): {
+    add(event: SessionProjectionInput["events"][number]): void;
+    finish(): SessionDocumentProjection | undefined;
+};
+export declare function projectSessionDocument(input: SessionProjectionInput): SessionDocumentProjection | undefined;
 /** Legacy fallback only. New projections retain exact boundaries before rendering Markdown. */
 export declare function parseSessionMessageSpans(content: string): SessionMessageSpan[];
 export declare function sessionContextSpans(content: string, position: number, markers?: SessionMessageSpan[]): SessionContextSpans | undefined;
@@ -81,6 +92,7 @@ export declare function sessionSnippetMessages(content: string, selected: {
     agentId: string;
     agentName: string;
 }): SessionSnippetMessage[];
-export declare function sessionDocumentPath(metadata: SessionMetadata): string;
+/** `hashSessionId` forces the reserved-namespace session component (the collision alternative for a literal id). */
+export declare function sessionDocumentPath(metadata: SessionMetadata, hashSessionId?: boolean): string;
 export declare function resolveTimezone(configured?: string): string;
 export {};

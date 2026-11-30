@@ -3,6 +3,7 @@ import { getEventListeners } from "node:events";
 import { chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createStore, type QMDStore } from "@unblocklabs/qmd";
 import {
@@ -10,6 +11,7 @@ import {
   ensureMemoryAnalysisSchema,
   latestAnalysisCollections,
   markMemoryAnalysisStale,
+  MEMBER_HYDRATION_SQL,
   readAnalysisSummary,
   readCluster,
   readClusters,
@@ -552,4 +554,225 @@ setInterval(() => {}, 1_000);
   assert.ok(Date.now() - abortedAt < 2_000);
   assert.equal(await readFile(stopped, "utf8"), "stopped");
   assert.equal(getEventListeners(controller.signal, "abort").length, listenerCount);
+});
+
+test("pages member keys before hydrating documents, preserving every sort order", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-prehydrate-"));
+  const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
+  try {
+    const db = store.internal.db;
+    ensureMemoryAnalysisSchema(db);
+    insertRun(db);
+    const size = 400;
+    db.prepare("INSERT INTO memory_analysis_clusters VALUES ('run', 7, ?, 0.5)").run(size);
+    const insertMembership = db.prepare(`INSERT INTO memory_analysis_memberships
+      VALUES ('run', ?, 0, 7, ?, ?, 1.0, 2.0, ?)`);
+    for (let index = 0; index < size; index += 1) {
+      const hash = `big-${String(index).padStart(4, "0")}`;
+      const day = String(1 + (index * 7) % 28).padStart(2, "0");
+      insertChunk(db, hash, `${hash} body`, 1, `2026-08-${day}T00:00:00Z`);
+      insertMembership.run(hash, (index * 37 % 101) / 101, (index * 13 % 97) / 97, index % 3 ? index : null);
+    }
+    const clusterId = readClusters(db).clusters[0]!.clusterId;
+    // Capture every bound key list: the hydration pass must only ever see one page of keys.
+    const prepare = db.prepare.bind(db);
+    const hydrated: number[] = [];
+    (db as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
+      const statement = prepare(sql);
+      if (!sql.includes("json_each(?)")) return statement;
+      return new Proxy(statement, { get(target, key) {
+        const value = Reflect.get(target, key);
+        if (key !== "all") return typeof value === "function" ? value.bind(target) : value;
+        return (...args: unknown[]) => { hydrated.push((JSON.parse(String(args[0])) as unknown[]).length); return value.apply(target, args); };
+      } });
+    }) as typeof db.prepare;
+    for (const sort of ["representative", "score_desc", "score_asc", "date_desc", "date_asc"] as const) {
+      const all: string[] = [];
+      for (let offset = 0; offset < size; offset += 50) {
+        const page = readCluster(db, clusterId, 50, offset, sort);
+        assert.equal(page.members?.length, 50);
+        all.push(...page.members!.map(member => member.hash));
+      }
+      assert.equal(new Set(all).size, size, `${sort}: pages are disjoint and complete`);
+      // Spot-check the order contract on the paged result.
+      const firstPage = readCluster(db, clusterId, 50, 0, sort).members!;
+      if (sort === "score_desc") assert.ok(firstPage.every((m, i) => !i || firstPage[i - 1]!.probability >= m.probability));
+      if (sort === "date_asc") assert.ok(firstPage.every((m, i) => !i || firstPage[i - 1]!.sourceModifiedAt <= m.sourceModifiedAt));
+    }
+    assert.ok(hydrated.length > 0 && hydrated.every(count => count === 50), "only one page is ever hydrated");
+  } finally {
+    await store.close();
+  }
+});
+
+test("alias display caps are configurable and allSourcePaths stays uncapped", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-aliases-"));
+  const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
+  try {
+    const db = store.internal.db;
+    ensureMemoryAnalysisSchema(db);
+    insertRun(db);
+    insertChunk(db, "shared", "shared memory");
+    for (let i = 1; i <= 7; i++) {
+      db.prepare(`INSERT INTO documents(collection, path, title, hash, created_at, modified_at, active)
+        VALUES ('memory', ?, 'Memory', 'shared', 'now', 'now', 1)`).run(`copy-${i}.md`);
+    }
+    db.prepare("INSERT INTO memory_analysis_clusters VALUES ('run', 1, 1, 0.9)").run();
+    db.prepare("INSERT INTO memory_analysis_memberships VALUES ('run', 'shared', 0, 1, 0.9, 0.1, 0, 0, 1)").run();
+    const clusterId = readClusters(db).clusters[0]!.clusterId;
+    const capped = readCluster(db, clusterId).members![0]!;
+    assert.equal(capped.sourcePaths.length, 5);
+    assert.equal(capped.allSourcePaths, undefined);
+    const full = readCluster(db, clusterId, 20, 0, "representative", { includeAllSourcePaths: true }).members![0]!;
+    assert.equal(full.sourcePaths.length, 5);
+    assert.equal(full.allSourcePaths?.length, 8);
+    const unlimited = readCluster(db, clusterId, 20, 0, "representative", { maxAliasesPerMember: 0, maxTotalAliases: 0 }).members![0]!;
+    assert.equal(unlimited.sourcePaths.length, 8);
+    assert.equal(readClusters(db, 20, 0, { maxAliasesPerMember: 0, maxTotalAliases: 0 }).clusters[0]!.preview?.sourcePaths.length, 8);
+  } finally {
+    await store.close();
+  }
+});
+
+function seedLargeCluster(db: AnalysisDatabase, size: number, clusterId = 7): void {
+  insertRun(db);
+  db.prepare("INSERT INTO memory_analysis_clusters VALUES ('run', ?, ?, 0.5)").run(clusterId, size);
+  const content = db.prepare("INSERT INTO content(hash, doc, created_at) VALUES (?, ?, 'now')");
+  const document = db.prepare(`INSERT INTO documents(collection, path, title, hash, created_at, modified_at, active)
+    VALUES ('memory', ?, 'Memory', ?, 'now', ?, 1)`);
+  const vector = db.prepare(`INSERT INTO content_vectors(hash, seq, pos, chunk_len, model, embed_fingerprint, total_chunks, embedded_at)
+    VALUES (?, 0, 0, ?, 'model', 'fingerprint', 1, 'now')`);
+  const membership = db.prepare("INSERT INTO memory_analysis_memberships VALUES ('run', ?, 0, ?, ?, ?, 1.0, 2.0, ?)");
+  db.exec("BEGIN");
+  for (let index = 0; index < size; index += 1) {
+    const hash = `large-${String(index).padStart(6, "0")}`;
+    content.run(hash, `${hash} body`);
+    document.run(`${hash}.md`, hash, `2026-08-${String(1 + index % 28).padStart(2, "0")}T00:00:00Z`);
+    vector.run(hash, hash.length + 5);
+    membership.run(hash, clusterId, (index * 37 % 101) / 101, (index * 13 % 97) / 97, index);
+  }
+  db.exec("COMMIT");
+}
+
+const pageKeys = (from: number, count: number) =>
+  JSON.stringify(Array.from({ length: count }, (_, index) => [`large-${String(from + index).padStart(6, "0")}`, 0]));
+
+test("member hydration is key-first: json_each drives primary-key probes of memberships", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-plan-"));
+  const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
+  try {
+    const db = store.internal.db;
+    ensureMemoryAnalysisSchema(db);
+    seedLargeCluster(db, 200);
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${MEMBER_HYDRATION_SQL}`)
+      .all<{ detail: string }>(pageKeys(0, 50), "run", 7, "").map(row => row.detail);
+    const membershipAccess = plan.filter(detail => /^(SCAN|SEARCH) m\b/u.test(detail));
+    assert.ok(membershipAccess.length > 0, plan.join("\n"));
+    for (const detail of membershipAccess) {
+      assert.match(detail, /^SEARCH m USING INDEX sqlite_autoindex_memory_analysis_memberships_1 \(run_id=\? AND hash=\? AND seq=\?\)$/u,
+        plan.join("\n"));
+    }
+    // Every membership probe is preceded by the json_each scan that drives it.
+    let lastKeyScan = -1;
+    plan.forEach((detail, index) => {
+      if (/^SCAN k VIRTUAL TABLE/u.test(detail)) lastKeyScan = index;
+      if (/^SEARCH m\b/u.test(detail)) assert.ok(lastKeyScan >= 0 && lastKeyScan < index, plan.join("\n"));
+    });
+    assert.ok(!plan.some(detail => detail.includes("idx_memory_analysis_memberships_cluster")), plan.join("\n"));
+  } finally {
+    await store.close();
+  }
+});
+
+test("hydrating one 50-row page of a 16k-member cluster stays fast without ANALYZE statistics", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-scale-"));
+  const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
+  try {
+    const db = store.internal.db;
+    ensureMemoryAnalysisSchema(db);
+    seedLargeCluster(db, 16_000);
+    const hydrate = db.prepare(MEMBER_HYDRATION_SQL);
+    const keys = pageKeys(8_000, 50);
+    assert.equal(hydrate.all(keys, "run", 7, "").length, 50);
+    const started = performance.now();
+    const runs = 5;
+    for (let run = 0; run < runs; run += 1) hydrate.all(keys, "run", 7, "");
+    const perPage = (performance.now() - started) / runs;
+    // Typically < 1 ms; the cluster-driven plan took ~190 ms here. Generous bound against CI noise.
+    assert.ok(perPage < 50, `hydration took ${perPage.toFixed(2)} ms per page`);
+    const page = readCluster(db, readClusters(db).clusters[0]!.clusterId, 50, 8_000, "score_desc");
+    assert.equal(page.members?.length, 50);
+    assert.equal(page.page?.total, 16_000);
+  } finally {
+    await store.close();
+  }
+});
+
+test("a cluster page reads count, keys, hydration and aliases from one snapshot", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-snapshot-"));
+  const dbPath = join(root, "index.sqlite");
+  const store = await createStore({ dbPath, config: { collections: {} } });
+  const writer = new DatabaseSync(dbPath);
+  try {
+    const db = store.internal.db;
+    ensureMemoryAnalysisSchema(db);
+    seedLargeCluster(db, 60);
+    writer.exec("PRAGMA busy_timeout = 5000");
+    const clusterId = readClusters(db).clusters[0]!.clusterId;
+    const handle = db as unknown as { inTransaction?: boolean; isTransaction?: boolean };
+    const prepare = db.prepare.bind(db);
+    const transactional: boolean[] = [];
+    let raced = false;
+    (db as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
+      transactional.push(Boolean(handle.inTransaction ?? handle.isTransaction));
+      // A concurrent recluster/sync commits between key selection and hydration.
+      if (sql === MEMBER_HYDRATION_SQL && !raced) {
+        raced = true;
+        writer.exec("DELETE FROM memory_analysis_memberships WHERE run_id = 'run'");
+      }
+      return prepare(sql);
+    }) as typeof db.prepare;
+    const page = readCluster(db, clusterId, 50, 0, "score_desc");
+    (db as { prepare: typeof db.prepare }).prepare = prepare;
+    assert.ok(raced, "the concurrent commit ran mid-page");
+    assert.ok(transactional.length > 3 && transactional.every(Boolean), "every page query ran inside the read snapshot");
+    assert.equal(handle.inTransaction ?? handle.isTransaction, false, "the snapshot is released");
+    assert.equal(page.page?.total, 60);
+    assert.equal(page.members?.length, 50, "hydration sees the same snapshot as the count and key selection");
+    assert.ok(page.members?.every(member => member.sourcePaths.length === 1));
+    // The next page observes the committed delete.
+    assert.equal(readCluster(db, clusterId, 50, 0, "score_desc").page?.total ?? 0, 0);
+  } finally {
+    writer.close();
+    await store.close();
+  }
+});
+
+test("cluster page snapshot rolls back on failure and joins an outer transaction", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-rollback-"));
+  const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
+  try {
+    const db = store.internal.db;
+    ensureMemoryAnalysisSchema(db);
+    seedLargeCluster(db, 5);
+    const handle = db as unknown as { inTransaction?: boolean; isTransaction?: boolean };
+    const clusterId = readClusters(db).clusters[0]!.clusterId;
+    const prepare = db.prepare.bind(db);
+    (db as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
+      if (sql === MEMBER_HYDRATION_SQL) throw new Error("boom");
+      return prepare(sql);
+    }) as typeof db.prepare;
+    assert.throws(() => readCluster(db, clusterId, 50, 0), /boom/u);
+    (db as { prepare: typeof db.prepare }).prepare = prepare;
+    assert.equal(handle.inTransaction ?? handle.isTransaction, false);
+    db.exec("BEGIN");
+    try {
+      assert.equal(readCluster(db, clusterId, 50, 0).members?.length, 5);
+      assert.equal(handle.inTransaction ?? handle.isTransaction, true, "an outer transaction is left open");
+    } finally {
+      db.exec("COMMIT");
+    }
+  } finally {
+    await store.close();
+  }
 });

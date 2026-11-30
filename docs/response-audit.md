@@ -81,11 +81,17 @@ openclaw memory-responses report --agent main
 openclaw memory-responses report --agent main --episode EPISODE_ID
 openclaw memory-responses report --agent main --sender SLACK_USER_ID --account ACCOUNT_SCOPE --bucket day --since 2026-09-01 --until 2026-10-01
 openclaw memory-responses report --agent main --person PERSON_ID
+openclaw memory-responses report --agent main --max-rows 500
 openclaw memory-responses tasks --agent main
+openclaw memory-responses tasks --agent main --limit 50 --offset 50
 openclaw memory-responses review --agent main --id TASK_ID --evidence-hash EVIDENCE_HASH --status deferred --reviewer human --note "Review the linked exchanges before changing preferences"
 openclaw memory-responses annotate --agent main --date 2026-09-18 --kind prompt --note "Known prompt revision deployed"
 openclaw memory-responses retry-failed --agent main
 ```
+
+`report --max-rows N` aggregates only the newest N episodes (`0`, the default, = all) and sets
+`reportCapped` when more exist. `tasks` returns 1,000 tasks by default; `--limit 0` lists all and
+`--offset` pages, with `capped` reporting whether more follow.
 
 Reports group by scoped human identity as well as task/model/time. Names are not
 identity keys. Existing active people-store links are resolved read-only at assessment

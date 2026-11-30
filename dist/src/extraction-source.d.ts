@@ -3,6 +3,9 @@ import type { ExtractionSession } from "./extraction-store.js";
 import type { ExtractionMessage } from "./extraction-model.js";
 import { type SessionProjectionInput } from "./session-projector.js";
 export declare function extractionSessions(databasePath: string, agentId: string, chatTypes: ChatType[]): ExtractionSession[];
+export declare class ExtractionHostCapacityError extends Error {
+    constructor(requiredBytes: number, cause: unknown);
+}
 export type ExtractionPage = {
     kind: "page";
     cursor: string;
@@ -31,4 +34,6 @@ export declare function readExtractionPage(agentId: string, agentName: string, s
     cursor?: string;
     maxMessages: number;
     maxBytes: number;
-}) => Promise<unknown>, signal?: AbortSignal, syntheticInput?: SessionProjectionInput["syntheticInput"]): Promise<ExtractionPage>;
+}) => Promise<unknown>, signal?: AbortSignal, syntheticInput?: SessionProjectionInput["syntheticInput"], { maxEntryBytes }?: {
+    maxEntryBytes?: number;
+}): Promise<ExtractionPage>;

@@ -24,15 +24,15 @@ export declare const PERSON_DOSSIER_WRITE_SCHEMA: Type.TObject<{
     sections: Type.TArray<Type.TObject<{
         category: Type.TEnum<["role", "relationship", "preferences", "workingStyle"]>;
         claims: Type.TArray<Type.TObject<{
-            epistemicType: Type.TEnum<["observed", "reported", "agent_assessment"]>;
             statement: Type.TString;
+            scope: Type.TOptional<Type.TString>;
+            epistemicType: Type.TEnum<["observed", "reported", "agent_assessment"]>;
             evidence: Type.TArray<Type.TObject<{
                 source: Type.TUnion<[Type.TLiteral<"session">, Type.TLiteral<"memory">, Type.TLiteral<"directory">, Type.TLiteral<"manual">]>;
                 locator: Type.TString;
                 observedAt: Type.TOptional<Type.TString>;
             }>>;
             confidence: Type.TOptional<Type.TUnion<[Type.TLiteral<"low">, Type.TLiteral<"medium">, Type.TLiteral<"high">]>>;
-            scope: Type.TOptional<Type.TString>;
             reviewedAt: Type.TOptional<Type.TString>;
             expiresAt: Type.TOptional<Type.TString>;
         }>>;
@@ -131,15 +131,32 @@ export declare const VERIFIED_DOSSIER_SQL = "\n  FROM person_dossiers d\n  JOIN 
  * atomically with learning-receipt completion without nesting BEGIN IMMEDIATE.
  */
 export declare function recordDossierVerificationInTransaction(db: DatabaseSync, personId: string, revision: string | null, verification: string, now?: string): void;
+type PeopleStoreOptions = {
+    maxOpenTodos: number;
+    /** @deprecated Display limits no longer apply to dossier writes. */
+    maxBlurbChars?: number;
+    dossierMaxBytes?: number;
+    maxEvidenceRefsPerClaim?: number;
+    maxClaimsPerSection?: number;
+    agentLessonMaxTtlMs?: number;
+};
+/**
+ * The one mapping from resolved `people` config to store limits, shared by every entry point (plugin hooks, People
+ * learning, Steward publish). Each limit treats `0` as unlimited natively; omitted config uses `DEFAULTS.people`.
+ */
+export declare function peopleStoreOptions(people?: {
+    todos: {
+        maxOpen: number;
+    };
+}): PeopleStoreOptions;
 export declare class PeopleStore {
     #private;
+    readonly agentLessonMaxTtlMs: number;
     /**
      * `busyTimeoutMs` bounds the lock wait of the open itself (WAL switch, schema and migration), so a hot-path cold start
      * fails fast instead of stalling a turn; the connection then reverts to the main default for later callers.
      */
-    constructor(path: string, options: {
-        maxOpenTodos: number;
-        maxBlurbChars: number;
+    constructor(path: string, options: PeopleStoreOptions & {
         busyTimeoutMs?: number;
     });
     close(): void;
@@ -218,14 +235,12 @@ export declare class PeopleStore {
         kind: string;
         context?: unknown;
     }): PeopleTodo;
-    listTodos(limit?: number): PeopleTodo[];
+    listTodos(limit?: number, offset?: number): PeopleTodo[];
 }
 export declare class PeopleStores {
     #private;
-    constructor(options: {
+    constructor(options: PeopleStoreOptions & {
         stateRoot?: string;
-        maxOpenTodos: number;
-        maxBlurbChars: number;
     });
     /** `busyTimeoutMs` bounds only a cold open of this agent's store (see `PeopleStore`); a cached store is returned as is. */
     get(agentId: string, options?: {

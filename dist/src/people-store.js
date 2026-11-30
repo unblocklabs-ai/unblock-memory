@@ -7,7 +7,7 @@ import { resolveStateDir } from "openclaw/plugin-sdk/memory-core-host-engine-fou
 import { normalizeAgentIdStrict } from "openclaw/plugin-sdk/routing";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import { AGENT_LESSON_MAX_TTL_MS, backgroundWordCount, INTERACTION_DOSSIER_CATEGORIES, isInteractionCategory, PEOPLE_BACKGROUND_MAX_WORDS, renderPeopleDossier, } from "./people-background.js";
+import { AGENT_LESSON_MAX_TTL_MS, backgroundWordCount, INTERACTION_DOSSIER_CATEGORIES, isInteractionCategory, PEOPLE_BACKGROUND_MAX_WORDS, } from "./people-background.js";
 import { agentStateDir } from "./agent-paths.js";
 const BASELINE_DOSSIER_CATEGORIES = [
     "role",
@@ -31,9 +31,15 @@ const evidenceRefSchema = Type.Object({
     locator: Type.String({ minLength: 1, maxLength: 1000 }),
     observedAt: Type.Optional(isoTimestampSchema),
 }, { additionalProperties: false });
+/**
+ * Dossier write bounds shared with Steward People Learning (`DEFAULTS.steward.peopleShadow`; `0` = unlimited), so a
+ * raised Steward limit is accepted by the store instead of moving the rejection to the publish write.
+ */
+const WRITE_LIMITS = DEFAULTS.steward.peopleShadow;
+const bounded = (max) => max > 0 ? { maxLength: max } : {};
 const claimSchema = Type.Object({
-    statement: Type.String({ minLength: 1, maxLength: 2000 }),
-    evidence: Type.Array(evidenceRefSchema, { minItems: 1, maxItems: 50 }),
+    statement: Type.String({ minLength: 1 }),
+    evidence: Type.Array(evidenceRefSchema, { minItems: 1 }),
     epistemicType: Type.Union([
         Type.Literal("observed"),
         Type.Literal("reported"),
@@ -41,7 +47,7 @@ const claimSchema = Type.Object({
         Type.Literal("agent_assessment"),
     ]),
     confidence: Type.Optional(Type.Union([Type.Literal("low"), Type.Literal("medium"), Type.Literal("high")])),
-    scope: Type.Optional(Type.String({ pattern: "\\S", maxLength: 200 })),
+    scope: Type.Optional(Type.String({ pattern: "\\S" })),
     reviewedAt: Type.Optional(isoTimestampSchema),
     expiresAt: Type.Optional(isoTimestampSchema),
 }, { additionalProperties: false });
@@ -51,7 +57,7 @@ const PERSON_DOSSIER_SCHEMA = Type.Object({
     blurb: Type.String({ minLength: 1, pattern: "\\S" }),
     sections: Type.Array(Type.Object({
         category: Type.Enum(BASELINE_DOSSIER_CATEGORIES),
-        claims: Type.Array(claimSchema, { minItems: 1, maxItems: 100 }),
+        claims: Type.Array(claimSchema, { minItems: 1 }),
     }, { additionalProperties: false }), { maxItems: BASELINE_DOSSIER_CATEGORIES.length }),
 }, { additionalProperties: false });
 export const PERSON_DOSSIER_WRITE_SCHEMA = Type.Object({
@@ -60,18 +66,19 @@ export const PERSON_DOSSIER_WRITE_SCHEMA = Type.Object({
         category: Type.Enum(["role", "relationship", ...INTERACTION_DOSSIER_CATEGORIES]),
         claims: Type.Array(Type.Object({
             ...claimSchema.properties,
+            statement: Type.String({ minLength: 1, ...bounded(WRITE_LIMITS.maxClaimChars) }),
+            scope: Type.Optional(Type.String({ pattern: "\\S", ...bounded(WRITE_LIMITS.maxScopeChars) })),
             epistemicType: Type.Enum(["observed", "reported", "agent_assessment"]),
-        }, { additionalProperties: false }), { minItems: 1, maxItems: 100 }),
+        }, { additionalProperties: false }), { minItems: 1 }),
     }, { additionalProperties: false }), { maxItems: 4 }),
 }, { additionalProperties: false });
 export class DossierConflictError extends Error {
     constructor() { super("Dossier or person changed during review; inspect again before retrying"); }
 }
-const MAX_DOSSIER_JSON_BYTES = DEFAULTS.people.dossierMaxBytes;
-function serializeDossier(dossier) {
+function serializeDossier(dossier, maxBytes) {
     const json = JSON.stringify(dossier);
-    if (Buffer.byteLength(json, "utf8") > MAX_DOSSIER_JSON_BYTES) {
-        throw new Error(`dossier must serialize to at most ${MAX_DOSSIER_JSON_BYTES} bytes`);
+    if (maxBytes > 0 && Buffer.byteLength(json, "utf8") > maxBytes) {
+        throw new Error(`dossier must serialize to at most ${maxBytes} bytes`);
     }
     return json;
 }
@@ -117,8 +124,9 @@ function observationUnchanged(row, owner, input) {
 }
 function dossierReason(value) {
     const reason = required(value, "reason");
-    if (reason.length > 1000)
-        throw new Error("reason must not exceed 1000 characters");
+    const max = WRITE_LIMITS.maxDossierReasonChars;
+    if (max > 0 && reason.length > max)
+        throw new Error(`reason must not exceed ${max} characters`);
     return reason;
 }
 function person(row) {
@@ -258,10 +266,20 @@ export function recordDossierVerificationInTransaction(db, personId, revision, v
     }
     upsertDossierVerificationRow(db, personId, verifiedRevision, normalizedVerification, now);
 }
+/**
+ * The one mapping from resolved `people` config to store limits, shared by every entry point (plugin hooks, People
+ * learning, Steward publish). Each limit treats `0` as unlimited natively; omitted config uses `DEFAULTS.people`.
+ */
+export function peopleStoreOptions(people) {
+    return { maxOpenTodos: people?.todos.maxOpen ?? DEFAULTS.people.defaultTodosMaxOpen, dossierMaxBytes: DEFAULTS.people.dossierMaxBytes };
+}
 export class PeopleStore {
     #db;
     #maxOpenTodos;
-    #maxBlurbChars;
+    #dossierMaxBytes;
+    #maxEvidenceRefsPerClaim;
+    #maxClaimsPerSection;
+    agentLessonMaxTtlMs;
     #primerCacheReady = false;
     #dossierVerificationReady = false;
     /**
@@ -271,7 +289,11 @@ export class PeopleStore {
     constructor(path, options) {
         this.#db = openMemoryDatabase(path, options.busyTimeoutMs === undefined ? {} : { busyTimeoutMs: options.busyTimeoutMs });
         this.#maxOpenTodos = options.maxOpenTodos;
-        this.#maxBlurbChars = options.maxBlurbChars;
+        this.#dossierMaxBytes = options.dossierMaxBytes ?? DEFAULTS.people.dossierMaxBytes;
+        // Do not reject a verified correction just because it brings a claim to 51 references.
+        this.#maxEvidenceRefsPerClaim = options.maxEvidenceRefsPerClaim ?? 0;
+        this.#maxClaimsPerSection = options.maxClaimsPerSection ?? 100;
+        this.agentLessonMaxTtlMs = options.agentLessonMaxTtlMs ?? AGENT_LESSON_MAX_TTL_MS;
         try {
             this.#migrate();
             // The second index serves cross-scope matches (inside-out-store PERSON_MATCH).
@@ -801,22 +823,22 @@ export class PeopleStore {
             return todo(row);
         });
     }
-    listTodos(limit = 100) {
+    listTodos(limit = 100, offset = 0) {
         const bounded = Math.max(1, Math.min(100, Math.floor(limit)));
         return this.#db
             .prepare(`
       SELECT * FROM people_todos
       WHERE status IN ('open', 'overflow')
       ORDER BY first_seen_at, id
-      LIMIT ?
+      LIMIT ? OFFSET ?
     `)
-            .all(bounded)
+            .all(bounded, offset)
             .map((row) => todo(row));
     }
     #upsertTodoRow(input, now) {
         const contextJson = JSON.stringify(input.context ?? {});
         const row = this.#todoRowByKey(input.deduplicationKey);
-        if (!row || row.status === "resolved") {
+        if (this.#maxOpenTodos > 0 && (!row || row.status === "resolved")) {
             const count = this.#db
                 .prepare("SELECT COUNT(*) AS count FROM people_todos WHERE status = 'open'")
                 .get();
@@ -904,12 +926,9 @@ export class PeopleStore {
     #parseAndSerializeDossier(input) {
         const dossier = Value.Parse(PERSON_DOSSIER_WRITE_SCHEMA, input);
         this.#checkDossierRules(dossier);
-        return { dossier, dossierJson: serializeDossier(dossier) };
+        return { dossier, dossierJson: serializeDossier(dossier, this.#dossierMaxBytes) };
     }
     #checkDossierRules(dossier) {
-        if (dossier.blurb.length > this.#maxBlurbChars) {
-            throw new Error(`dossier blurb must not exceed ${this.#maxBlurbChars} characters`);
-        }
         const categories = dossier.sections.map((section) => section.category);
         if (new Set(categories).size !== categories.length) {
             throw new Error("dossier sections must have unique categories");
@@ -918,8 +937,14 @@ export class PeopleStore {
             throw new Error(`dossier blurb must not exceed ${PEOPLE_BACKGROUND_MAX_WORDS} words`);
         }
         for (const section of dossier.sections) {
+            if (this.#maxClaimsPerSection > 0 && section.claims.length > this.#maxClaimsPerSection) {
+                throw new Error(`A dossier section must not exceed ${this.#maxClaimsPerSection} claims`);
+            }
             const interaction = isInteractionCategory(section.category);
             for (const claim of section.claims) {
+                if (this.#maxEvidenceRefsPerClaim > 0 && claim.evidence.length > this.#maxEvidenceRefsPerClaim) {
+                    throw new Error(`A dossier claim must not exceed ${this.#maxEvidenceRefsPerClaim} evidence references`);
+                }
                 if (interaction && (!claim.reviewedAt || !claim.scope)) {
                     throw new Error("Interaction claims require explicit scope and reviewedAt after source verification");
                 }
@@ -934,14 +959,13 @@ export class PeopleStore {
                         throw new Error("Agent lessons require a preference/workingStyle section, reviewedAt and expiresAt");
                     }
                     const lifetime = expiresAtMs - reviewedAtMs;
-                    if (lifetime <= 0 || lifetime > AGENT_LESSON_MAX_TTL_MS) {
-                        throw new Error("Agent lessons must expire within 30 days of review");
+                    if (lifetime <= 0)
+                        throw new Error("Agent lessons must expire after review");
+                    if (this.agentLessonMaxTtlMs > 0 && lifetime > this.agentLessonMaxTtlMs) {
+                        throw new Error(`Agent lessons must expire within ${this.agentLessonMaxTtlMs / 86_400_000} days of review`);
                     }
                 }
             }
-        }
-        if (renderPeopleDossier(dossier).length > this.#maxBlurbChars) {
-            throw new Error(`Combined people context must not exceed ${this.#maxBlurbChars} characters`);
         }
     }
     #migrate() {

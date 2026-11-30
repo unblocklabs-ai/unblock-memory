@@ -17,6 +17,8 @@ export const RECALL_LEDGER_SCHEMA_VERSION = 1;
 export type RecallLedgerConfig = {
   enabled: boolean;
   retentionDays: number;
+  maxQueueSize?: number;
+  shutdownTimeoutMs?: number;
 };
 
 type RecallSource = "whisperer" | "tool" | "drift_rerun";
@@ -820,18 +822,18 @@ export class RecallLedgerWriter {
   #closed = false;
   #aborted = false;
 
-  constructor(options: {
+  constructor(options: Pick<RecallLedgerConfig, "maxQueueSize" | "shutdownTimeoutMs"> & {
     retentionDays?: number;
-    maxQueueSize?: number;
     pruneIntervalMs?: number;
-    shutdownTimeoutMs?: number;
     onError?: (error: unknown) => void;
     onDrop?: () => void;
   } = {}) {
     this.#retentionDays = options.retentionDays ?? DEFAULTS.recallLedger.defaultRetentionDays;
-    this.#maxQueueSize = Math.max(1, options.maxQueueSize ?? DEFAULTS.recallLedger.maxQueueSize);
+    const maxQueueSize = options.maxQueueSize ?? DEFAULTS.recallLedger.maxQueueSize;
+    this.#maxQueueSize = maxQueueSize === 0 ? Infinity : Math.max(1, maxQueueSize);
     this.#pruneIntervalMs = Math.max(1, options.pruneIntervalMs ?? DEFAULTS.recallLedger.pruneIntervalMs);
-    this.#shutdownTimeoutMs = Math.max(100, options.shutdownTimeoutMs ?? DEFAULTS.recallLedger.shutdownTimeoutMs);
+    const shutdownTimeoutMs = options.shutdownTimeoutMs ?? DEFAULTS.recallLedger.shutdownTimeoutMs;
+    this.#shutdownTimeoutMs = shutdownTimeoutMs === 0 ? 0 : Math.max(100, shutdownTimeoutMs);
     this.#onError = options.onError;
     this.#onDrop = options.onDrop;
   }
@@ -1010,6 +1012,7 @@ export class RecallLedgerWriter {
     }
   }
 
+  /** Timeout 0 drains all accepted work before shutting down the worker. */
   close(timeoutMs = this.#shutdownTimeoutMs): Promise<void> {
     if (this.#closePromise) return this.#closePromise;
     this.#closed = true;
@@ -1029,6 +1032,7 @@ export class RecallLedgerWriter {
           }
         }
       };
+      if (timeoutMs === 0) return shutdown();
       let timer: NodeJS.Timeout | undefined;
       try {
         await Promise.race([

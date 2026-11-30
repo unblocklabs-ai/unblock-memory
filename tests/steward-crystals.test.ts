@@ -372,6 +372,18 @@ test("pages past the first 50 clusters and 0 members per cluster means every mem
   assert.equal(f.prompts.find(prompt => prompt.members.length > 3)?.members.length, 60, "0 = unlimited, not 50");
 });
 
+test("a finite member cap above one 50-row page gathers its representative sample across pages", async t => {
+  const f = fixture(t);
+  const big = { id: "big", members: Array.from({ length: 80 }, (_, index) => member(`big-${String(index).padStart(2, "0")}`)) };
+  f.load([big]);
+  const result = await f.run({ maxMembersPerCluster: 70 });
+  assert.equal(result.status, "ok");
+  assert.ok(f.events.includes("fetch:big:50:50"), "the second page is read");
+  const sent = f.prompts[0]?.members ?? [];
+  assert.equal(sent.length, 70, "70 representatives, not the first page's 50");
+  assert.deepEqual(sent.map(m => m.text), big.members.slice(0, 70).map(m => m.text), "in native representative order");
+});
+
 test("a corpus-membership change is not a free re-verification", async t => {
   const f = fixture(t);
   const members = [member("alpha"), member("beta"), member("gamma")];

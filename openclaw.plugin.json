@@ -272,8 +272,7 @@
           },
           "intervalMinutes": {
             "type": "integer",
-            "minimum": 0,
-            "maximum": 10080
+            "minimum": 0
           },
           "maxInteractions": {
             "type": "integer",
@@ -285,8 +284,18 @@
           },
           "baselineMinInteractions": {
             "type": "integer",
+            "minimum": 1
+          },
+          "leaseMs": {
+            "type": "integer",
+            "minimum": 2,
+            "default": 120000,
+            "description": "Work lease per Inside Out pass in milliseconds."
+          },
+          "heartbeatMs": {
+            "type": "integer",
             "minimum": 1,
-            "maximum": 10000
+            "description": "Lease renewal period in milliseconds; must be shorter than leaseMs. Unset: min(20000, leaseMs / 6)."
           }
         }
       },
@@ -325,6 +334,31 @@
             "type": "integer",
             "minimum": 0,
             "description": "Maximum batches per run. 0 means unlimited within the run deadline."
+          },
+          "maxEntryBytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Largest single transcript entry read per extraction page, in bytes. 0 = no plugin cap (host SDK cap may still apply)."
+          },
+          "maxProposals": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Lasting-fact proposals accepted per extraction batch. 0 = unlimited."
+          },
+          "maxFactChars": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Characters per proposed fact. 0 = unlimited."
+          },
+          "maxQuoteChars": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Characters per evidence quote. 0 = unlimited."
+          },
+          "maxEvidencePerProposal": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Evidence quotes kept per proposal. 0 = unlimited."
           },
           "minSupport": {
             "type": "number",
@@ -496,6 +530,46 @@
             "minimum": 0,
             "description": "Maximum sessions visited per pass; 0 is unlimited."
           },
+          "maxSessionEvents": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Transcript events read per audited session. 0 = unlimited."
+          },
+          "maxSessionBytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Transcript bytes read per audited session. 0 = unlimited."
+          },
+          "maxEpisodeChars": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Characters per audited episode. 0 = unlimited."
+          },
+          "maxFollowupChars": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Follow-up characters kept per episode. 0 = unlimited."
+          },
+          "maxFollowupMessages": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Follow-up messages kept per episode. 0 = unlimited."
+          },
+          "maxFeedbackMessages": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Feedback messages kept per episode. 0 = unlimited."
+          },
+          "memoryCandidateMaxDocChars": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Characters per memory candidate shown to the audit. 0 = unlimited."
+          },
+          "memoryCandidateLimit": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Memory candidates considered per episode. 0 = unlimited."
+          },
           "memoryCorpora": {
             "type": "array",
             "items": {
@@ -562,14 +636,19 @@
           },
           "minUsefulness": {
             "type": "number",
-            "minimum": 0.5,
+            "minimum": 0,
             "maximum": 1,
             "default": 0.8
           },
           "maxEvidencePerQuestion": {
             "type": "integer",
-            "minimum": 1,
+            "minimum": 0,
             "default": 3
+          },
+          "maxUncertainPerQuestion": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 2
           },
           "timeoutMs": {
             "type": "integer",
@@ -656,7 +735,6 @@
                 "syncIntervalMinutes": {
                   "type": "integer",
                   "minimum": 0,
-                  "maximum": 35791,
                   "default": 5,
                   "description": "Check for session changes every N minutes while the Gateway runs; unchanged sessions skip indexing. 0 disables automatic sync. First check is after one interval."
                 },
@@ -772,7 +850,8 @@
               },
               "maxChars": {
                 "type": "integer",
-                "minimum": 1
+                "minimum": 0,
+                "description": "Characters per People Whisperer blurb. 0 = unlimited."
               }
             },
             "default": {
@@ -785,7 +864,8 @@
             "properties": {
               "maxOpen": {
                 "type": "integer",
-                "minimum": 1
+                "minimum": 0,
+                "description": "Open todos kept per person before new ones fold into an overflow item. 0 = unlimited."
               }
             }
           },
@@ -1118,14 +1198,12 @@
               "emotionDecayStretch": {
                 "type": "number",
                 "minimum": 0,
-                "maximum": 3,
                 "default": 3,
                 "description": "emotion_v1 multiplies the 30-day outcome time constant by (1 + salience \u00d7 emotionDecayStretch)."
               },
               "emotionMaxBonus": {
                 "type": "number",
                 "minimum": 0,
-                "maximum": 0.35,
                 "default": 0.35,
                 "description": "Maximum additive emotion_v1 bonus at peak salience. A confirmed hurt outcome suppresses the bonus."
               }
@@ -1391,23 +1469,19 @@
               "properties": {
                 "name": {
                   "type": "string",
-                  "pattern": "\\S",
-                  "maxLength": 256
+                  "pattern": "\\S"
                 },
                 "provider": {
                   "type": "string",
-                  "pattern": "\\S",
-                  "maxLength": 256
+                  "pattern": "\\S"
                 },
                 "accountId": {
                   "type": "string",
-                  "pattern": "\\S",
-                  "maxLength": 256
+                  "pattern": "\\S"
                 },
                 "channelId": {
                   "type": "string",
-                  "pattern": "\\S",
-                  "maxLength": 256
+                  "pattern": "\\S"
                 }
               }
             }
@@ -1425,7 +1499,7 @@
               "properties": {
                 "id": {
                   "type": "string",
-                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
                 },
                 "enabled": {
                   "type": "boolean",
@@ -1453,8 +1527,7 @@
                   "description": "Limit the scenario to these agents; omit for every agent.",
                   "items": {
                     "type": "string",
-                    "pattern": "\\S",
-                    "maxLength": 256
+                    "pattern": "\\S"
                   }
                 },
                 "approvedRequestors": {
@@ -1470,23 +1543,19 @@
                     "properties": {
                       "name": {
                         "type": "string",
-                        "pattern": "\\S",
-                        "maxLength": 256
+                        "pattern": "\\S"
                       },
                       "provider": {
                         "type": "string",
-                        "pattern": "\\S",
-                        "maxLength": 256
+                        "pattern": "\\S"
                       },
                       "accountId": {
                         "type": "string",
-                        "pattern": "\\S",
-                        "maxLength": 256
+                        "pattern": "\\S"
                       },
                       "senderId": {
                         "type": "string",
-                        "pattern": "\\S",
-                        "maxLength": 256
+                        "pattern": "\\S"
                       }
                     }
                   }
@@ -1504,23 +1573,19 @@
                     "properties": {
                       "name": {
                         "type": "string",
-                        "pattern": "\\S",
-                        "maxLength": 256
+                        "pattern": "\\S"
                       },
                       "provider": {
                         "type": "string",
-                        "pattern": "\\S",
-                        "maxLength": 256
+                        "pattern": "\\S"
                       },
                       "accountId": {
                         "type": "string",
-                        "pattern": "\\S",
-                        "maxLength": 256
+                        "pattern": "\\S"
                       },
                       "channelId": {
                         "type": "string",
-                        "pattern": "\\S",
-                        "maxLength": 256
+                        "pattern": "\\S"
                       }
                     }
                   }
@@ -1586,6 +1651,17 @@
             "type": "integer",
             "minimum": 0,
             "description": "Days to keep recall records; 0 disables pruning."
+          },
+          "maxQueueSize": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Recall-ledger events buffered before new ones are dropped. 0 = unbounded."
+          },
+          "shutdownTimeoutMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647,
+            "description": "How long shutdown waits to flush queued recall events, in ms. 0 = drain everything."
           }
         },
         "default": {
@@ -1836,7 +1912,8 @@
               },
               "lookbackMinutes": {
                 "type": "integer",
-                "minimum": 1
+                "minimum": 0,
+                "description": "Session window per run. 0 = all history."
               },
               "maxSessionsPerRun": {
                 "type": "integer",
@@ -1898,7 +1975,8 @@
               },
               "lookbackMs": {
                 "type": "integer",
-                "minimum": 1
+                "minimum": 0,
+                "description": "First-sweep history and Inside Out baseline window in ms. 0 = all history."
               },
               "maxRowsPerPass": {
                 "type": "integer",
@@ -1915,7 +1993,7 @@
               "lateEvidenceRescanMs": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "History re-scored behind the watermark to pick up late Response Audit / Inside Out evidence, in ms. 0 = the full lookbackMs; unset = up to two days."
+                "description": "History re-scored behind the watermark to pick up late Response Audit / Inside Out evidence, in ms. 0 = the full lookbackMs; unset = up to two days (all history when lookbackMs is 0)."
               }
             }
           },
@@ -1933,7 +2011,8 @@
               },
               "lookbackMinutes": {
                 "type": "integer",
-                "minimum": 1
+                "minimum": 0,
+                "description": "Session window per run. 0 = all history."
               },
               "dueLeadMinutes": {
                 "type": "integer",
@@ -2066,7 +2145,7 @@
               "maxMembersPerCluster": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Evidence members per synthesis. Salient excerpts are prioritized after corpus checks. Default 12; 0 = the analysis page limit."
+                "description": "Evidence members per synthesis, gathered across analysis pages. Salient excerpts are prioritized after corpus checks. Default 12; 0 = every member."
               },
               "stmStaleAfterMinutes": {
                 "type": "integer",
@@ -2218,6 +2297,11 @@
                 },
                 "uniqueItems": true,
                 "description": "Corpora a Voltaire shift must draw all of its evidence from to reach the daily log or an audience-less core_memories anchor. Default [\"memory\", \"knowledge\"]; add \"sessions\" or \"extracted\" to opt in."
+              },
+              "dailyLogMaxSources": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Distinct citation sources listed per daily-log note. Default 3; 0 = unlimited."
               },
               "timeoutMs": {
                 "type": "integer",

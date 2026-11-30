@@ -566,6 +566,23 @@ test("person selectors survive OpenClaw model schema normalization", async () =>
   }
 });
 
+test("People inspection paginates actionable todos", async () => {
+  const h = await harness();
+  try {
+    const store = h.stores.get("bill");
+    const ids = ["first", "second"].map(deduplicationKey => store.upsertTodo({ deduplicationKey, kind: "missing_identity" }).id);
+    const inspect = (offset?: number) => h.tool("memory_people_inspect")
+      .execute("call", { view: "todos", limit: 1, ...(offset === undefined ? {} : { offset }) }).then(resultJson);
+    const first = await inspect();
+    assert.equal(first.nextOffset, 1);
+    const second = await inspect(1);
+    assert.deepEqual([...(first.todos as { id: string }[]), ...(second.todos as { id: string }[])].map(todo => todo.id).sort(), ids.sort());
+    assert.deepEqual((await inspect(2)).todos, []);
+  } finally {
+    h.stores.closeAll();
+  }
+});
+
 test("agents can list a bounded set of active people without full dossiers", async () => {
   const testHarness = await harness();
   try {

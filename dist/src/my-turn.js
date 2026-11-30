@@ -45,8 +45,9 @@ export function resolveMyTurn(value) {
     return { enabled, historyMessages, channels, chatTypes: [...new Set(chatTypes)] };
 }
 const { timeoutMs: DEADLINE_MS, stateMaxTokens: MAX_STATE_TOKENS } = DEFAULTS.myTurn;
-const MAX_SESSIONS = 1_000;
-const MAX_SEEN_RUNS = 64;
+// Tracker sizes; `0` = unlimited.
+const MAX_SESSIONS = DEFAULTS.myTurn.maxTrackedSessions || Number.POSITIVE_INFINITY;
+const MAX_SEEN_RUNS = DEFAULTS.myTurn.maxRunsPerSession || Number.POSITIVE_INFINITY;
 const HINT = "<my_turn>Your internal Decision API determined that you probably don’t need to respond to this conversation. " +
     "If you agree, return exactly NO_REPLY. If it missed a request or obligation directed at you, respond normally.</my_turn>";
 const SHOULD_RESPOND_QUESTIONS = {

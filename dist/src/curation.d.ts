@@ -55,9 +55,11 @@ export declare class CurationStore {
         contentFingerprint?: string;
         detail?: string;
     }): MaintenanceTask;
+    /** Priority-ordered page: `limit` defaults to 5 (`0` = all), `offset` skips that many tasks. */
     listTasks(params?: {
         status?: MaintenanceStatus;
         limit?: number;
+        offset?: number;
     }): MaintenanceTask[];
     updateTask(params: {
         id: string;

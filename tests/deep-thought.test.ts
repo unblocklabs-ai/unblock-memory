@@ -9,6 +9,7 @@ import type { CorpusMemorySearchResult, MemoryReadResult } from "../src/contract
 import {
   activeDeepThoughts,
   cancelAllDeepThoughtJobs,
+  clearAnyTimer,
   createDeepThoughtTool,
   DEEP_THOUGHT_RESULT_SCHEMA,
   type DeepThoughtConfig,
@@ -613,6 +614,95 @@ test("async jobId handoff: returns running past syncWaitMs, isolates caller, col
   const cancelled = await execute(cancelTool, { jobId: started.jobId, cancel: true });
   assert.equal(cancelled.status, "cancelled");
   assert.equal(activeDeepThoughts(), 0);
+});
+
+test("hot reload over a v0.23.3 job registry: native NodeJS.Timeout cleanup timers clear on expiry, cancel and shutdown", async t => {
+  t.after(() => cancelAllDeepThoughtJobs());
+  const registry = (globalThis as Record<symbol, Map<string, Record<string, unknown>>>)[Symbol.for("unblock-memory.deepThought.jobs")] ??
+    ((globalThis as Record<symbol, unknown>)[Symbol.for("unblock-memory.deepThought.jobs")] = new Map()) as Map<string, Record<string, unknown>>;
+  let fired = 0;
+  const legacyJob = (id: string, expiresAt?: number) => {
+    const outcome = { status: "complete", citations: [], openQuestions: [], hopsUsed: 0, toolCallsUsed: 0, elapsedMs: 0 };
+    // v0.23.3 armed `setTimeout(...).unref()` and stored the raw handle: it has no `.clear()`.
+    const cleanupTimer = setTimeout(() => { fired++; }, 60_000);
+    cleanupTimer.unref();
+    registry.set(id, { id, agentId: "main", ownerKey: "legacy", question: "q", started: 0, startedAtMs: 0, corpora: [],
+      controller: new AbortController(), toolCallsUsed: 0, outcome, expiresAt, cleanupTimer, promise: Promise.resolve(outcome) });
+    return cleanupTimer;
+  };
+
+  // Expiry: the next deep_thought call prunes an expired legacy job.
+  legacyJob("dt_legacy_expired", Date.now() - 1);
+  const { runtime } = fakeRuntime();
+  const hanging: RunRunner = {
+    run: request => new Promise(resolve => {
+      request.signal!.addEventListener("abort", () => resolve({ ok: false, code: "aborted", error: "Steward aborted", retryable: false,
+        usage: { requests: 1 }, turns: 1, toolCalls: 0 }), { once: true });
+    }),
+  };
+  const config: DeepThoughtConfig = { ...CONFIG, timeoutMs: 0, syncWaitMs: 20, jobRetentionMs: 60_000 };
+  const tool = createDeepThoughtTool(toolContext(), deps(runtime, hanging, { config }));
+  const started = await execute(tool, { question: "Hot reload" });
+  assert.equal(started.status, "running");
+  assert.equal(registry.has("dt_legacy_expired"), false, "the expired legacy job was pruned without crashing");
+
+  // Cancellation: a live job whose timer was armed by the old build.
+  const live = registry.get(started.jobId!)!;
+  const nativeTimer = setTimeout(() => { fired++; }, 60_000);
+  live.cleanupTimer = nativeTimer;
+  const cancelled = await execute(tool, { jobId: started.jobId, cancel: true });
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(registry.has(started.jobId!), false);
+
+  // Shutdown cleanup.
+  legacyJob("dt_legacy_shutdown");
+  assert.doesNotThrow(() => cancelAllDeepThoughtJobs());
+  assert.equal(registry.size, 0);
+  assert.equal(fired, 0);
+  // Both timer flavors (and junk) are accepted by the shared helper.
+  let longCleared = 0;
+  clearAnyTimer({ clear: () => { longCleared++; } });
+  assert.equal(longCleared, 1);
+  assert.doesNotThrow(() => { clearAnyTimer(undefined); clearAnyTimer(null); clearAnyTimer(42); });
+  clearTimeout(nativeTimer);
+});
+
+test("the job deadline timer is disposed on completion and on a busy (failed-admission) exit: zero timers leak", async t => {
+  t.after(() => cancelAllDeepThoughtJobs());
+  const DEADLINE_MS = 123_457;
+  const pending = new Set<unknown>();
+  const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+  t.mock.method(globalThis, "setTimeout", ((callback: () => void, ms?: number) => {
+    const handle = realSet(() => { pending.delete(handle); callback(); }, ms);
+    if (ms === DEADLINE_MS) pending.add(handle);
+    return handle;
+  }) as typeof setTimeout);
+  t.mock.method(globalThis, "clearTimeout", ((handle: ReturnType<typeof setTimeout>) => {
+    pending.delete(handle);
+    realClear(handle);
+  }) as typeof clearTimeout);
+  const { runtime } = fakeRuntime();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const blocking: RunRunner = {
+    async run<T>(): Promise<StewardRunResult<T>> {
+      await gate;
+      return { ok: true, status: "complete", data: { answer: "done", confidence: "low", citations: [] } as T, summary: "done",
+        turns: 1, toolCalls: 0, usage: { requests: 1 } };
+    },
+  };
+  const config: DeepThoughtConfig = { ...CONFIG, timeoutMs: DEADLINE_MS, maxConcurrent: 1, syncWaitMs: 0 };
+  const make = () => createDeepThoughtTool(toolContext(), deps(runtime, blocking, { config }));
+  const first = execute(make(), { question: "a" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pending.size, 1, "the running job holds one deadline timer");
+  const busy = await execute(make(), { question: "b" });
+  assert.equal(busy.status, "busy");
+  assert.equal(pending.size, 1, "the rejected admission disposed its own deadline");
+  release();
+  assert.equal((await first).status, "complete");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pending.size, 0, "the completed job disposed its deadline");
 });
 
 /* ───────────── Step 1B: durable jobs + generation-keyed derived observations ───────────── */

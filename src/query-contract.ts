@@ -1,9 +1,11 @@
+import { DEFAULTS } from "./defaults.js";
 import { o200kTokenIds } from "./o200k.js";
 
 export type QueryLane = "lex" | "vec";
 export type QueryPair = Record<QueryLane, string>;
 export type QueryConversation = { history: { role: "user" | "assistant"; content: string }[]; currentRequest: string };
-export const QUERY_CONTRACT = { revision: "o200k-v1", conversationBytes: 24_000, conversationTokens: 8192 } as const;
+/** Serialized conversation budget (`DEFAULTS.queryContract`; `0` = unlimited). Must match what the query endpoint accepts. */
+export const QUERY_CONTRACT = { revision: "o200k-v1", ...DEFAULTS.queryContract } as const;
 export class QueryInputBudgetError extends Error {
   constructor() { super("Query input exceeds context budget"); this.name = "QueryInputBudgetError"; }
 }
@@ -31,21 +33,22 @@ export function queryTokenIds(text: string): number[] {
 export function prepareQueryConversation(history: QueryConversation["history"], currentRequest: string) {
   if (!currentRequest) throw new Error("Missing or unparseable current request");
   const conversation: QueryConversation = { history: [], currentRequest };
+  const { conversationBytes: maxBytes, conversationTokens: maxTokens } = QUERY_CONTRACT;
   let bytes = Buffer.byteLength(serializeQueryConversation(conversation));
-  if (bytes > QUERY_CONTRACT.conversationBytes) throw new QueryInputBudgetError();
+  if (maxBytes > 0 && bytes > maxBytes) throw new QueryInputBudgetError();
   // Start with the byte-bounded suffix, rather than repeatedly serializing the
   // entire retained session. This is a byte bound, never a message-count cap.
   for (let index = history.length - 1; index >= 0; index--) {
     const message = history[index]!;
     const added = Buffer.byteLength(JSON.stringify(message).replaceAll("<", "\\u003c")) + (conversation.history.length ? 1 : 0);
-    if (bytes + added > QUERY_CONTRACT.conversationBytes) break;
+    if (maxBytes > 0 && bytes + added > maxBytes) break;
     conversation.history.push(message);
     bytes += added;
   }
   conversation.history.reverse();
-  const fits = (start: number) => queryTokenIds(serializeQueryConversation({
+  const fits = (start: number) => maxTokens <= 0 || queryTokenIds(serializeQueryConversation({
     history: conversation.history.slice(start), currentRequest,
-  })).length <= QUERY_CONTRACT.conversationTokens;
+  })).length <= maxTokens;
   if (fits(0)) return { conversation, contextLimited: conversation.history.length < history.length };
   if (!fits(conversation.history.length)) throw new QueryInputBudgetError();
   // Search whole-message suffixes with the exact serialized tokenizer contract;

@@ -14,7 +14,6 @@ import {
   INTERACTION_DOSSIER_CATEGORIES,
   isInteractionCategory,
   PEOPLE_BACKGROUND_MAX_WORDS,
-  renderPeopleDossier,
 } from "./people-background.js";
 import { agentStateDir } from "./agent-paths.js";
 
@@ -46,10 +45,17 @@ const evidenceRefSchema = Type.Object(
   { additionalProperties: false },
 );
 
+/**
+ * Dossier write bounds shared with Steward People Learning (`DEFAULTS.steward.peopleShadow`; `0` = unlimited), so a
+ * raised Steward limit is accepted by the store instead of moving the rejection to the publish write.
+ */
+const WRITE_LIMITS = DEFAULTS.steward.peopleShadow;
+const bounded = (max: number) => max > 0 ? { maxLength: max } : {};
+
 const claimSchema = Type.Object(
   {
-    statement: Type.String({ minLength: 1, maxLength: 2000 }),
-    evidence: Type.Array(evidenceRefSchema, { minItems: 1, maxItems: 50 }),
+    statement: Type.String({ minLength: 1 }),
+    evidence: Type.Array(evidenceRefSchema, { minItems: 1 }),
     epistemicType: Type.Union([
       Type.Literal("observed"),
       Type.Literal("reported"),
@@ -59,7 +65,7 @@ const claimSchema = Type.Object(
     confidence: Type.Optional(
       Type.Union([Type.Literal("low"), Type.Literal("medium"), Type.Literal("high")]),
     ),
-    scope: Type.Optional(Type.String({ pattern: "\\S", maxLength: 200 })),
+    scope: Type.Optional(Type.String({ pattern: "\\S" })),
     reviewedAt: Type.Optional(isoTimestampSchema),
     expiresAt: Type.Optional(isoTimestampSchema),
   },
@@ -75,7 +81,7 @@ const PERSON_DOSSIER_SCHEMA = Type.Object(
       Type.Object(
         {
           category: Type.Enum(BASELINE_DOSSIER_CATEGORIES),
-          claims: Type.Array(claimSchema, { minItems: 1, maxItems: 100 }),
+          claims: Type.Array(claimSchema, { minItems: 1 }),
         },
         { additionalProperties: false },
       ),
@@ -91,8 +97,10 @@ export const PERSON_DOSSIER_WRITE_SCHEMA = Type.Object({
     category: Type.Enum(["role", "relationship", ...INTERACTION_DOSSIER_CATEGORIES]),
     claims: Type.Array(Type.Object({
       ...claimSchema.properties,
+      statement: Type.String({ minLength: 1, ...bounded(WRITE_LIMITS.maxClaimChars) }),
+      scope: Type.Optional(Type.String({ pattern: "\\S", ...bounded(WRITE_LIMITS.maxScopeChars) })),
       epistemicType: Type.Enum(["observed", "reported", "agent_assessment"]),
-    }, { additionalProperties: false }), { minItems: 1, maxItems: 100 }),
+    }, { additionalProperties: false }), { minItems: 1 }),
   }, { additionalProperties: false }), { maxItems: 4 }),
 }, { additionalProperties: false });
 
@@ -120,12 +128,10 @@ export type PersonDossierChangeSummary = Omit<
   afterDossierBytes: number | null;
 };
 
-const MAX_DOSSIER_JSON_BYTES = DEFAULTS.people.dossierMaxBytes;
-
-function serializeDossier(dossier: PersonDossier): string {
+function serializeDossier(dossier: PersonDossier, maxBytes: number): string {
   const json = JSON.stringify(dossier);
-  if (Buffer.byteLength(json, "utf8") > MAX_DOSSIER_JSON_BYTES) {
-    throw new Error(`dossier must serialize to at most ${MAX_DOSSIER_JSON_BYTES} bytes`);
+  if (maxBytes > 0 && Buffer.byteLength(json, "utf8") > maxBytes) {
+    throw new Error(`dossier must serialize to at most ${maxBytes} bytes`);
   }
   return json;
 }
@@ -308,7 +314,8 @@ function observationUnchanged(row: IdentityRow, owner: PersonRow, input: Identit
 
 function dossierReason(value: string): string {
   const reason = required(value, "reason");
-  if (reason.length > 1000) throw new Error("reason must not exceed 1000 characters");
+  const max = WRITE_LIMITS.maxDossierReasonChars;
+  if (max > 0 && reason.length > max) throw new Error(`reason must not exceed ${max} characters`);
   return reason;
 }
 
@@ -491,10 +498,31 @@ export function recordDossierVerificationInTransaction(
   upsertDossierVerificationRow(db, personId, verifiedRevision, normalizedVerification, now);
 }
 
+type PeopleStoreOptions = {
+  maxOpenTodos: number;
+  /** @deprecated Display limits no longer apply to dossier writes. */
+  maxBlurbChars?: number;
+  dossierMaxBytes?: number;
+  maxEvidenceRefsPerClaim?: number;
+  maxClaimsPerSection?: number;
+  agentLessonMaxTtlMs?: number;
+};
+
+/**
+ * The one mapping from resolved `people` config to store limits, shared by every entry point (plugin hooks, People
+ * learning, Steward publish). Each limit treats `0` as unlimited natively; omitted config uses `DEFAULTS.people`.
+ */
+export function peopleStoreOptions(people?: { todos: { maxOpen: number } }): PeopleStoreOptions {
+  return { maxOpenTodos: people?.todos.maxOpen ?? DEFAULTS.people.defaultTodosMaxOpen, dossierMaxBytes: DEFAULTS.people.dossierMaxBytes };
+}
+
 export class PeopleStore {
   readonly #db: DatabaseSync;
   readonly #maxOpenTodos: number;
-  readonly #maxBlurbChars: number;
+  readonly #dossierMaxBytes: number;
+  readonly #maxEvidenceRefsPerClaim: number;
+  readonly #maxClaimsPerSection: number;
+  readonly agentLessonMaxTtlMs: number;
   #primerCacheReady = false;
   #dossierVerificationReady = false;
 
@@ -502,10 +530,14 @@ export class PeopleStore {
    * `busyTimeoutMs` bounds the lock wait of the open itself (WAL switch, schema and migration), so a hot-path cold start
    * fails fast instead of stalling a turn; the connection then reverts to the main default for later callers.
    */
-  constructor(path: string, options: { maxOpenTodos: number; maxBlurbChars: number; busyTimeoutMs?: number }) {
+  constructor(path: string, options: PeopleStoreOptions & { busyTimeoutMs?: number }) {
     this.#db = openMemoryDatabase(path, options.busyTimeoutMs === undefined ? {} : { busyTimeoutMs: options.busyTimeoutMs });
     this.#maxOpenTodos = options.maxOpenTodos;
-    this.#maxBlurbChars = options.maxBlurbChars;
+    this.#dossierMaxBytes = options.dossierMaxBytes ?? DEFAULTS.people.dossierMaxBytes;
+    // Do not reject a verified correction just because it brings a claim to 51 references.
+    this.#maxEvidenceRefsPerClaim = options.maxEvidenceRefsPerClaim ?? 0;
+    this.#maxClaimsPerSection = options.maxClaimsPerSection ?? 100;
+    this.agentLessonMaxTtlMs = options.agentLessonMaxTtlMs ?? AGENT_LESSON_MAX_TTL_MS;
     try {
       this.#migrate();
       // The second index serves cross-scope matches (inside-out-store PERSON_MATCH).
@@ -1158,16 +1190,16 @@ export class PeopleStore {
     });
   }
 
-  listTodos(limit = 100): PeopleTodo[] {
+  listTodos(limit = 100, offset = 0): PeopleTodo[] {
     const bounded = Math.max(1, Math.min(100, Math.floor(limit)));
     return this.#db
       .prepare(`
       SELECT * FROM people_todos
       WHERE status IN ('open', 'overflow')
       ORDER BY first_seen_at, id
-      LIMIT ?
+      LIMIT ? OFFSET ?
     `)
-      .all(bounded)
+      .all(bounded, offset)
       .map((row) => todo(row as TodoRow));
   }
 
@@ -1177,7 +1209,7 @@ export class PeopleStore {
   ): TodoRow {
     const contextJson = JSON.stringify(input.context ?? {});
     const row = this.#todoRowByKey(input.deduplicationKey);
-    if (!row || row.status === "resolved") {
+    if (this.#maxOpenTodos > 0 && (!row || row.status === "resolved")) {
       const count = this.#db
         .prepare("SELECT COUNT(*) AS count FROM people_todos WHERE status = 'open'")
         .get() as { count: number };
@@ -1274,13 +1306,10 @@ export class PeopleStore {
   #parseAndSerializeDossier(input: unknown): { dossier: PersonDossier; dossierJson: string } {
     const dossier = Value.Parse(PERSON_DOSSIER_WRITE_SCHEMA, input);
     this.#checkDossierRules(dossier);
-    return { dossier, dossierJson: serializeDossier(dossier) };
+    return { dossier, dossierJson: serializeDossier(dossier, this.#dossierMaxBytes) };
   }
 
   #checkDossierRules(dossier: PersonDossier): void {
-    if (dossier.blurb.length > this.#maxBlurbChars) {
-      throw new Error(`dossier blurb must not exceed ${this.#maxBlurbChars} characters`);
-    }
     const categories = dossier.sections.map((section) => section.category);
     if (new Set(categories).size !== categories.length) {
       throw new Error("dossier sections must have unique categories");
@@ -1289,8 +1318,14 @@ export class PeopleStore {
       throw new Error(`dossier blurb must not exceed ${PEOPLE_BACKGROUND_MAX_WORDS} words`);
     }
     for (const section of dossier.sections) {
+      if (this.#maxClaimsPerSection > 0 && section.claims.length > this.#maxClaimsPerSection) {
+        throw new Error(`A dossier section must not exceed ${this.#maxClaimsPerSection} claims`);
+      }
       const interaction = isInteractionCategory(section.category);
       for (const claim of section.claims) {
+        if (this.#maxEvidenceRefsPerClaim > 0 && claim.evidence.length > this.#maxEvidenceRefsPerClaim) {
+          throw new Error(`A dossier claim must not exceed ${this.#maxEvidenceRefsPerClaim} evidence references`);
+        }
         if (interaction && (!claim.reviewedAt || !claim.scope)) {
           throw new Error("Interaction claims require explicit scope and reviewedAt after source verification");
         }
@@ -1307,14 +1342,12 @@ export class PeopleStore {
             throw new Error("Agent lessons require a preference/workingStyle section, reviewedAt and expiresAt");
           }
           const lifetime = expiresAtMs - reviewedAtMs;
-          if (lifetime <= 0 || lifetime > AGENT_LESSON_MAX_TTL_MS) {
-            throw new Error("Agent lessons must expire within 30 days of review");
+          if (lifetime <= 0) throw new Error("Agent lessons must expire after review");
+          if (this.agentLessonMaxTtlMs > 0 && lifetime > this.agentLessonMaxTtlMs) {
+            throw new Error(`Agent lessons must expire within ${this.agentLessonMaxTtlMs / 86_400_000} days of review`);
           }
         }
       }
-    }
-    if (renderPeopleDossier(dossier).length > this.#maxBlurbChars) {
-      throw new Error(`Combined people context must not exceed ${this.#maxBlurbChars} characters`);
     }
   }
 
@@ -1445,10 +1478,10 @@ export class PeopleStore {
 
 export class PeopleStores {
   readonly #stateRoot: string;
-  readonly #options: { maxOpenTodos: number; maxBlurbChars: number };
+  readonly #options: PeopleStoreOptions;
   readonly #stores = new Map<string, PeopleStore>();
 
-  constructor(options: { stateRoot?: string; maxOpenTodos: number; maxBlurbChars: number }) {
+  constructor(options: PeopleStoreOptions & { stateRoot?: string }) {
     this.#stateRoot = options.stateRoot ?? resolveStateDir();
     this.#options = options;
   }

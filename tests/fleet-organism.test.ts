@@ -20,6 +20,7 @@ import { OutcomeLedgerStore, type OutcomeSubjectKind } from "../src/outcome-ledg
 import { PeopleStore } from "../src/people-store.js";
 import { reviewSkillProposal, sha256, upsertSkillProposal } from "../src/skill-proposals-store.js";
 import { WorkStore } from "../src/work-store.js";
+import { purgeCapable } from "./helpers/purge-capable.js";
 
 const HOUR = 3_600_000;
 const NOW = Date.UTC(2026, 10, 27);
@@ -367,10 +368,10 @@ test("real hub authenticates, validates and persists telemetry, Commons, and the
   // End to end: a node's syncFleetCommons consumes the hub feed verbatim (bearer auth + ETag) into its cache and projection.
   const nodeCache = join(root, "node.sqlite");
   const projections: string[][] = [];
-  const store = { async syncProjectedCollection(_collection: string, docs: Iterable<{ path: string }>) {
+  const store = await purgeCapable({ async syncProjectedCollection(_collection: string, docs: Iterable<{ path: string }>) {
     projections.push([...docs].map(doc => doc.path));
     return { upserted: 1, unchanged: 0, retracted: 0, embedded: 0, generation: 1 };
-  } } as Pick<QMDStore, "syncProjectedCollection">;
+  } } as Pick<QMDStore, "syncProjectedCollection">);
   const nodeConfig = { ...resolveFleetCommonsConfig(undefined), enabled: true, endpoint: `${base}/api/v1/commons`, apiKeyFile: tokenFile };
   assert.partialDeepStrictEqual(await syncFleetCommons({ config: nodeConfig, storePath: nodeCache, store }),
     { status: "synced", count: 1, changed: true, rejected: [] });

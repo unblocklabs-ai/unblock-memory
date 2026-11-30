@@ -650,32 +650,34 @@ export async function judgeMemoryOpportunity(
   candidates: readonly { path: string; text: string; hash: string }[],
   params: ResponseJudgeParams,
 ) {
-  if (!candidates.length) return [];
-  const controller = new AbortController();
-  const signal = AbortSignal.any([params.signal, controller.signal]);
-  const candidateParams: ResponseJudgeParams = { ...params, signal };
-  const settled = await Promise.allSettled(candidates.map(async candidate => {
-    try {
-      const request = decideWithModel(
-        candidateParams,
-        { request: episode.request, answer: episode.answer, feedback: episode.feedback, candidates: [{ text: candidate.text }] },
-        MEMORY_OPPORTUNITY_QUESTIONS,
-        { validateModel: false },
-      );
-      request.catch(() => {});
-      const { answers } = await abortable(request, signal);
-      return {
-        path: candidate.path,
-        hash: candidate.hash,
-        usefulness: answers.candidate_0.noul,
-        basis: "current_index_only; historical availability and retrieval exposure unknown",
-      };
-    } catch (error) {
-      if (!controller.signal.aborted) controller.abort(error);
-      throw error;
+  const { signal } = params;
+  const results: { path: string; hash: string; usefulness: number; basis: string }[] = [];
+  const failures: { reason: unknown }[] = [];
+  let next = 0;
+  const worker = async () => {
+    while (!signal.aborted && next < candidates.length) {
+      const i = next++, candidate = candidates[i]!;
+      try {
+        const { answers } = await abortable(decideWithModel(
+          params,
+          { request: episode.request, answer: episode.answer, feedback: episode.feedback, candidates: [{ text: candidate.text }] },
+          MEMORY_OPPORTUNITY_QUESTIONS,
+          { validateModel: false },
+        ), signal);
+        results[i] = {
+          path: candidate.path,
+          hash: candidate.hash,
+          usefulness: answers.candidate_0.noul,
+          basis: "current_index_only; historical availability and retrieval exposure unknown",
+        };
+      } catch (reason) {
+        if (!failures.length) failures.push({ reason });
+      }
     }
-  }));
-  const failure = settled.find((item): item is PromiseRejectedResult => item.status === "rejected");
-  if (failure) throw failure.reason;
-  return settled.map(item => (item as PromiseFulfilledResult<{ path: string; hash: string; usefulness: number; basis: string }>).value);
+  };
+  await Promise.all(Array.from({ length: Math.min(8, candidates.length) }, worker));
+  signal.throwIfAborted();
+  // A partial result is not an exhaustive check; keep the existing stage retry contract.
+  if (failures.length) throw failures[0]!.reason;
+  return results;
 }

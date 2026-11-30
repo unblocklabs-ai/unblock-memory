@@ -7,10 +7,11 @@ export type QueryConversation = {
     }[];
     currentRequest: string;
 };
+/** Serialized conversation budget (`DEFAULTS.queryContract`; `0` = unlimited). Must match what the query endpoint accepts. */
 export declare const QUERY_CONTRACT: {
+    readonly conversationBytes: number;
+    readonly conversationTokens: number;
     readonly revision: "o200k-v1";
-    readonly conversationBytes: 24000;
-    readonly conversationTokens: 8192;
 };
 export declare class QueryInputBudgetError extends Error {
     constructor();

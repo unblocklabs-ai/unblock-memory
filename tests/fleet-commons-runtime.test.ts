@@ -17,6 +17,7 @@ import { registerMemoryWhisperer } from "../src/memory-whisperer.js";
 import { QmdMemoryRuntime } from "../src/runtime.js";
 import { resolveSource } from "../src/sources.js";
 import { registerWhispererPrompt, type WhispererPrompt } from "../src/whisperer-prompt.js";
+import { purgeCapable } from "./helpers/purge-capable.js";
 
 const endpoint = "https://fleet.example.test/api/v1/commons";
 const entry: FleetCommonsEntry = {
@@ -72,7 +73,7 @@ async function fleetManager(t: test.TestContext, config: ReturnType<typeof resol
   await writeFile(join(dir.path, "MEMORY.md"), "memory body\n");
   const manager = new QmdMemoryManager({
     dbPath: join(dir.path, "index.sqlite"), curationPath: join(dir.path, "unblock-memory.sqlite"), workspaceDir: dir.path,
-    sources: [resolveSource(dir.path, "MEMORY.md", "memory")], storeFactory: async () => fakeStore(hits), fleetCommons: config,
+    sources: [resolveSource(dir.path, "MEMORY.md", "memory")], storeFactory: async () => purgeCapable(fakeStore(hits)), fleetCommons: config,
   });
   t.after(() => manager.close());
   await manager.start();
@@ -251,8 +252,8 @@ test("a cached derived observation citing an expired or retired Fleet entry is s
   const now = Date.now();
   const outage = { ...entry, id: "queue-outage", category: "platform_outage" as const, expiresAt: now + 60_000 };
   await writeFile(feedPath, JSON.stringify([entry, outage]));
-  const sync = () => syncFleetCommons({ storePath: dbPath, config: resolveFleetCommonsConfig({ enabled: true, feedPath }),
-    store: { syncProjectedCollection: async () => ({ upserted: 0, unchanged: 0, retracted: 0, embedded: 0, generation: 0 }) } });
+  const sync = async () => syncFleetCommons({ storePath: dbPath, config: resolveFleetCommonsConfig({ enabled: true, feedPath }),
+    store: await purgeCapable({ syncProjectedCollection: async () => ({ upserted: 0, unchanged: 0, retracted: 0, embedded: 0, generation: 0 }) }) });
   await sync();
   const store = new DeepThoughtStore(dbPath);
   t.after(() => store.close());
@@ -313,7 +314,7 @@ async function derivedFleetFixture(t: test.TestContext) {
   const sync = async (entries: FleetCommonsEntry[], allowExpired: boolean) => {
     await writeFile(feedPath, JSON.stringify(entries));
     await syncFleetCommons({ storePath: dbPath, config: resolveFleetCommonsConfig({ enabled: true, feedPath, allowExpired }),
-      store: { syncProjectedCollection: async () => ({ upserted: 0, unchanged: 0, retracted: 0, embedded: 0, generation: 0 }) } });
+      store: await purgeCapable({ syncProjectedCollection: async () => ({ upserted: 0, unchanged: 0, retracted: 0, embedded: 0, generation: 0 }) }) });
   };
   const store = new DeepThoughtStore(dbPath);
   t.after(async () => { store.close(); await dir[Symbol.asyncDispose](); });

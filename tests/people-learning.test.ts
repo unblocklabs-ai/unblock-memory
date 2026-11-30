@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OpenClawConfig, OpenClawPluginApi, OpenClawPluginService, OpenClawPluginToolFactory } from "openclaw/plugin-sdk/plugin-entry";
@@ -14,7 +14,9 @@ import { manifestRevision, PeopleLearningStore, verifyLearningCoverage, type Lea
 import { PeopleStores } from "../src/people-store.js";
 import { ensurePeopleLearningManifests, registerPeopleLearning } from "../src/people-learning-runtime.js";
 import { createAgentDatabase, insertSession, compressAgentTranscripts } from "./helpers/session-database.js";
+import { AgentTranscriptReader } from "../src/agent-transcript.js";
 import { record } from "../src/guards.js";
+import { jsonHash } from "../src/json-hash.js";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -326,6 +328,70 @@ test("pending or stale native projections stay incomplete until the host rebuild
   assert.ok(f.inventory().sourceGaps.some(g => g.sessionId === "pending"));
   f.db.exec("UPDATE session_transcript_index_state SET indexed_seq=4");
   assert.equal(f.inventory().sourceGaps.length, 0);
+});
+
+test("a failed export records its session gap without suppressing later catalog entries", t => {
+  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  f.add("first", "workspace", "direct");
+  f.add("later", "workspace", "direct");
+  const [first, later] = f.inventory().sessions;
+  assert.equal(later!.sessionId, "later");
+  const rows = f.db.prepare("SELECT seq, event_json AS eventJson, created_at AS createdAt FROM transcript_events WHERE session_id=? ORDER BY seq").all("later");
+  assert.equal(JSON.parse(readFileSync(later!.file, "utf8")).sourceRevision, jsonHash(rows), "preserves the legacy source digest");
+  const saved = first!.file + ".saved";
+  renameSync(first!.file, saved);
+  symlinkSync(saved, first!.file);
+
+  const result = f.inventory();
+  assert.deepEqual(result.sourceGaps.map(gap => gap.sessionId), ["first"]);
+  assert.deepEqual(result.sessions, [later]);
+  assert.deepEqual(result.roster.find(person => person.personId === f.a)?.sessionIds, ["later"]);
+});
+
+test("inventory checks the review window before imposing transcript limits", t => {
+  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  f.add("current", "workspace", "direct"); f.add("outside", "workspace", "direct");
+  f.db.prepare("UPDATE transcript_events SET created_at=created_at-86400000 WHERE session_id='outside'").run();
+  f.db.prepare("UPDATE transcript_events SET event_json=? WHERE session_id='outside' AND seq=1")
+    .run(JSON.stringify({ type: "message", message: { role: "assistant", content: "x".repeat(2048) } }));
+  const options = { agentId: "alpha", kind: "nightly" as const, timezone: "UTC", now: Date.parse("2026-11-16T03:10:00Z"),
+    people: f.people, databasePath: f.path, exportRoot: join(f.root, "private/exports") };
+  const bounded = inventoryPeople({ ...options, maxSessionEvents: 1, maxSessionBytes: 1 });
+  assert.deepEqual(bounded.sourceGaps.map(g => g.sessionId), ["current"]);
+  assert.match(bounded.sourceGaps[0]!.reason, /oversized/);
+  assert.doesNotMatch(bounded.sourceGaps[0]!.reason, /activity unknown/);
+  const unlimited = inventoryPeople({ ...options, maxSessionEvents: 0, maxSessionBytes: 0 });
+  assert.deepEqual(unlimited.sessions.map(s => s.sessionId), ["current"]);
+  assert.deepEqual(unlimited.sourceGaps, []);
+});
+
+test("inventory streams each session instead of collecting the decoded transcript", t => {
+  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  f.add("big", "workspace", "direct");
+  const blob = "x".repeat(1 << 20);
+  for (let i = 0; i < 8; i++) {
+    const event = { type: "message", message: { role: "toolResult", toolName: "screenshot", content: [{ type: "image", data: blob }] } };
+    f.db.prepare("INSERT INTO transcript_events VALUES(?,?,?,?)").run("big", 5 + i, JSON.stringify(event), Date.parse("2026-11-15T12:01:00Z") + i);
+    f.db.prepare("INSERT INTO session_transcript_active_events VALUES(?,?,?,?)").run("big", 4 + i, 5 + i, 4 + i);
+  }
+  compressAgentTranscripts(f.db);
+  t.mock.method(AgentTranscriptReader.prototype, "read", () => { throw new Error("collecting read() must not be used"); });
+  const manifest = f.inventory();
+  const [exported] = manifest.sessions;
+  assert.equal(exported?.sessionId, "big");
+  const file = readFileSync(exported!.file, "utf8");
+  assert.ok(file.length < 16_384, "non-text payloads are dropped during the visit, never exported");
+  assert.equal(JSON.parse(file).messages[0].text, "Please explain, no edits.");
+  assert.ok(manifest.sourceGaps.every(g => /Non-text tool result/u.test(g.reason)));
+});
+
+test("a streamed session that turns out unreadable reports only the snapshot gap, not per-event gaps", t => {
+  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  f.add("broken", "workspace", "direct", "U-unmapped");
+  compressAgentTranscripts(f.db);
+  // Rows 1-3 (an unmapped identity) are visited before the corrupt tail is discovered.
+  f.db.prepare("UPDATE transcript_events SET event_utf8_bytes=event_utf8_bytes+1 WHERE session_id='broken' AND seq=4").run();
+  assert.deepEqual(f.inventory().sourceGaps.map(g => [g.sessionId, g.reason]), [["broken", "Transcript unreadable; activity unknown"]]);
 });
 
 test("multimodal requests retain a source gap rather than pretending their text is the whole request", t => {

@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { parseEnv } from "node:util";
 import { deploy } from "../scripts/decision-fleet-remote.mjs";
-import { readRows, safeReport, remoteCommand } from "../scripts/decision-fleet.mjs";
+import { fleetLimits, readRows, safeReport, remoteCommand } from "../scripts/decision-fleet.mjs";
 
 const key = "fixture-SECRET-key#123";
 const endpoint = "https://codex.unblocklabs.ai/v1/decisions";
@@ -235,4 +235,24 @@ test("deployment preserves an existing Codex model pin and clears a cross-endpoi
     assert.equal(f.entry.config.decisionModel.timeoutMs, 1240);
     assert.equal(Object.hasOwn(f.entry.config, legacyKey), false);
   }
+});
+
+test("legacy timeouts up to the 60 s decisions ceiling migrate; larger ones and invalid limits never do", async () => {
+  for (const [timeoutMs, migrated] of [[10_001, true], [60_000, true], [60_001, false]]) {
+    const f = fixture({ [legacyKey]: { apiKey: "old-secret", timeoutMs } });
+    assert.equal((await deploy({ apiKey: key, apply: true, restart: false }, f.cli)).status, "configured");
+    assert.equal(f.entry.config.decisionModel.timeoutMs, migrated ? timeoutMs : undefined, String(timeoutMs));
+  }
+  const f = fixture();
+  assert.equal((await deploy({ apiKey: key, apply: false, restart: false, commandTimeoutMs: -1 }, f.cli)).status, "failed");
+  assert.equal((await deploy({ apiKey: key, apply: false, restart: false, commandTimeoutMs: 0, maxBufferBytes: 0 }, f.cli)).status,
+    "planned", "0 = no command timeout / unlimited output");
+});
+
+test("fleet limits come from the environment with 0 = unlimited and reject invalid values", () => {
+  assert.deepEqual(fleetLimits({}), { maxCsvBytes: 1_000_000, resolveTimeoutMs: 10_000, sshTimeoutMs: 600_000,
+    sshMaxBufferBytes: 2_000_000, remoteCommandTimeoutMs: 60_000, remoteMaxBufferBytes: 2_000_000 });
+  assert.equal(fleetLimits({ DECISION_FLEET_MAX_CSV_BYTES: "0" }).maxCsvBytes, 0);
+  assert.equal(fleetLimits({ DECISION_FLEET_SSH_TIMEOUT_MS: "7200000" }).sshTimeoutMs, 7_200_000);
+  for (const bad of ["-1", "1.5", "lots"]) assert.throws(() => fleetLimits({ DECISION_FLEET_SSH_TIMEOUT_MS: bad }), /DECISION_FLEET_SSH_TIMEOUT_MS/u);
 });

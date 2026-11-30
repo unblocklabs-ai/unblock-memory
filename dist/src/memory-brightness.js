@@ -2,10 +2,9 @@ import { DatabaseSync } from "node:sqlite";
 import { readPathSalience } from "./emotional-salience.js";
 import { HOT_PATH_BUSY_TIMEOUT_MS, readTableColumns } from "./memory-database.js";
 export const BRIGHTNESS_RECIPES = ["off", "actr_v1", "outcome_v1", "emotion_v1"];
-export const EMOTION_BRIGHTNESS_LIMITS = { emotionDecayStretch: 3, emotionMaxBonus: 0.35 };
 export const DEFAULT_BRIGHTNESS_CONFIG = {
     recipe: "off", weight: 0.08, decayRate: 0.5, lookbackDays: 90, maxBoost: 0.15,
-    ...EMOTION_BRIGHTNESS_LIMITS,
+    emotionDecayStretch: 3, emotionMaxBonus: 0.35,
 };
 export function brightnessRecipeHash(recipe) {
     return recipe === "off" ? "default" : `brightness:${recipe}`;
@@ -89,8 +88,9 @@ export function computeBrightnessMap(dbOrPath, options) {
                 const hasExpectations = hasColumns("expectations", "evidence_json", "surprise_score", "agent_id", "status", "resolved_at_ms");
                 if (!hasOutcomes && !hasCore && !hasExpectations && !emotionalEvidence.size)
                     return result;
-                const stretch = Math.max(0, Math.min(EMOTION_BRIGHTNESS_LIMITS.emotionDecayStretch, emotionDecayStretch));
-                const maxBonus = Math.max(0, Math.min(EMOTION_BRIGHTNESS_LIMITS.emotionMaxBonus, emotionMaxBonus));
+                // Operator-tunable without a ceiling; only negative or non-finite values fall back to "no emotional effect".
+                const stretch = Number.isFinite(emotionDecayStretch) ? Math.max(0, emotionDecayStretch) : 0;
+                const maxBonus = Number.isFinite(emotionMaxBonus) ? Math.max(0, emotionMaxBonus) : 0;
                 if (hasOutcomes) {
                     for (const row of db.prepare(`SELECT subject_id, verdict, confidence, measured_at FROM memory_outcomes
             WHERE agent_id=:agent AND subject_kind='memory_hit' AND measured_at BETWEEN :since AND :now

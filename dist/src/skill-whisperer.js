@@ -13,22 +13,23 @@ import { isRecord, nonBlank } from "./guards.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { trustedWhispererOrigin, whispererSurface } from "./whisperer-prompt.js";
 const settings = DEFAULTS.skillWhisperer;
-const MAX_SESSIONS = 1_000;
-const MAX_SEEN_RUNS = 64;
+// Tracker sizes; `0` = unlimited.
+const MAX_SESSIONS = settings.maxTrackedSessions || Number.POSITIVE_INFINITY;
+const MAX_SEEN_RUNS = settings.maxRunsPerSession || Number.POSITIVE_INFINITY;
+const MAX_ENDED_SESSIONS = settings.maxEndedSessions || Number.POSITIVE_INFINITY;
 const DAY_MS = 86_400_000;
 const RETENTION_MS = settings.sessionRetentionDays * DAY_MS;
 export const SKILL_WHISPERER_TIMEOUT_MS = settings.timeoutMs;
 /** OpenClaw's default `before_prompt_build` hook timeout, used when the host configures none and passes no abort signal. */
 const HOST_PROMPT_HOOK_TIMEOUT_MS = 15_000;
-/** Inputs up to this size are redacted whole (`redactSecrets` is linear-time); larger inputs are omitted fail-closed. */
-const MAX_WHOLE_REDACTION_CHARS = 512_000;
 /**
- * Secret-redacted trailing `max` characters of `text`. Redaction ALWAYS happens before the bound is applied, so a slice
- * can never cut a secret (or its `password=` key) away from the text that identifies it. Inputs exceeding
- * `MAX_WHOLE_REDACTION_CHARS` are omitted fail-closed rather than sliced before redaction.
+ * Secret-redacted trailing `max` characters of `text`. The WHOLE text is redacted (`redactSecrets` is linear-time) before
+ * the bound is applied, so a slice can never cut a secret (or its `password=` key) away from the text that identifies it.
+ * Only an operator-set `skillWhisperer.maxRedactionChars` (default `0` = unlimited) omits a larger input, fail-closed.
  */
 function redactedTail(text, max) {
-    if (max <= 0 || text.length > MAX_WHOLE_REDACTION_CHARS)
+    const limit = settings.maxRedactionChars;
+    if (max <= 0 || (limit > 0 && text.length > limit))
         return "";
     return redactSecrets(text).slice(-max);
 }
@@ -575,7 +576,7 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
                     const retired = state?.seenRuns ?? ended.get(key) ?? new Set();
                     ended.delete(key);
                     ended.set(key, retired);
-                    if (ended.size > MAX_SESSIONS)
+                    if (ended.size > MAX_ENDED_SESSIONS)
                         ended.delete(ended.keys().next().value);
                 }
             }

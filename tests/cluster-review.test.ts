@@ -71,3 +71,20 @@ test("oversized members are skipped whole; malformed/provider failures do not be
   await assert.rejects(reviewClusterIngestion({ ...f.params, clusterId }),
     { message: "Decision model HTTP 500", code: "http_error", status: 500 });
 });
+
+test("an approved alias past the 5-alias display cap still authorizes the member", async t => {
+  const f = await reviewFixture(); t.after(f.close);
+  const note = await f.insert("Approved wrapper");
+  // Five unapproved aliases sort before the approved collection, so it is alias #6 and absent from display.
+  for (let i = 1; i <= 5; i++) {
+    f.db.prepare(`INSERT INTO documents(collection, path, title, hash, created_at, modified_at, active)
+      VALUES (?, 'copy.md', 'Note', ?, 'now', 'now', 1)`).run(`aaa-private-${i}`, note.hash);
+  }
+  const clusterId = f.cluster([note.hash]);
+  t.mock.method(globalThis, "fetch", async () => Response.json({ answers: { member_0: answer("wrapper") } }));
+  const result = await reviewClusterIngestion({ ...f.params, clusterId });
+  assert.equal(result.status, "ok");
+  if (result.status !== "ok") assert.fail();
+  assert.equal(result.sampled, 1);
+  assert.equal(result.members[0]!.path, note.uri);
+});

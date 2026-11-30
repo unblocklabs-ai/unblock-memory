@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { Type } from "typebox";
 import { abortable } from "./abortable.js";
+import { createDisposableLongSignal } from "./long-timer.js";
 import { canonicalCorpora, deepThoughtAudienceKey, deepThoughtQuestionHash, derivedObservationGenerationsFresh, DeepThoughtStore, insertFreshObservationInTransaction, normalizeDeepThoughtQuestion, } from "./deep-thought-store.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets, redactStructured, WORKSPACE_AUDIENCE } from "./expectations-store.js";
@@ -41,6 +42,9 @@ const SCHEMA_VERSION = 1;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const WEEK_HOURS = 168;
+const SLOT_PROBE_MS = 15 * 60_000;
+/** Distinct citation sources per daily-log note (`0` = unlimited). */
+export const DEFAULT_DAILY_LOG_MAX_SOURCES = 3;
 const SCHEMA = `CREATE TABLE IF NOT EXISTS voltaire_shifts (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL,
@@ -190,16 +194,24 @@ export function withinQuietHours(hour, start, end) {
         return true;
     return start < end ? hour >= start && hour < end : hour >= start || hour < end;
 }
-function upcomingSlots(nowMs, lookaheadMinutes, timezone) {
-    // Hour steps saturate at one week: every weekday/hour slot is then covered.
-    const steps = lookaheadMinutes === 0 ? WEEK_HOURS : Math.min(WEEK_HOURS, Math.ceil(lookaheadMinutes / 60));
+export function upcomingSlots(nowMs, lookaheadMinutes, timezone) {
+    // Only `0` (unlimited) searches until all 168 weekday/hour slots are seen. Every finite positive window honors its
+    // exact elapsed deadline, even one of a week or more: a spring-forward gap skips one local hour this week, and its
+    // next real occurrence (up to a week further out) is pre-answered only when the configured window reaches it.
+    const full = lookaheadMinutes === 0;
+    const windowMs = full ? Infinity : lookaheadMinutes * 60_000;
+    // Every slot recurs within two weeks of elapsed time (DST included), so no window ever needs to scan past that.
+    // Probe every 15 minutes (plus the exact deadline): every IANA offset and transition is a multiple of 15 minutes, so
+    // a local hour shortened by a sub-hour shift (Lord Howe's 30-minute DST, :45 zones) still lands at least one probe.
+    const maxSteps = 2 * WEEK_HOURS * (HOUR_MS / SLOT_PROBE_MS);
+    const steps = full ? maxSteps : Math.min(maxSteps, Math.ceil(windowMs / SLOT_PROBE_MS));
     const slots = new Map();
-    for (let step = 0; step <= steps; step++) {
-        const at = Math.min(nowMs + step * HOUR_MS, lookaheadMinutes === 0 ? Infinity : nowMs + lookaheadMinutes * 60_000);
-        const { weekday, hour } = overnightLocalParts(at, timezone);
+    for (let step = 0; step <= steps && slots.size < WEEK_HOURS; step++) {
+        const offset = Math.min(step * SLOT_PROBE_MS, windowMs);
+        const { weekday, hour } = overnightLocalParts(nowMs + offset, timezone);
         const key = `${weekday}:${hour}`;
         if (!slots.has(key))
-            slots.set(key, at - nowMs);
+            slots.set(key, offset);
     }
     return slots;
 }
@@ -292,9 +304,10 @@ export function summarizeOvernightThinking(source, options = {}) {
     return summary;
 }
 /** Append-only daily-log markdown: the prior conclusion stays visible (❔), the new one is marked current (✅). */
-export function formatVoltaireDailyLogNote(shift, priorDateIso) {
+export function formatVoltaireDailyLogNote(shift, priorDateIso, maxSources = DEFAULT_DAILY_LOG_MAX_SOURCES) {
     const day = (iso) => iso.slice(0, 10);
-    const sources = [...new Set(shift.citations.map(citationSource))].slice(0, 3);
+    const distinct = [...new Set(shift.citations.map(citationSource))];
+    const sources = maxSources > 0 ? distinct.slice(0, maxSources) : distinct;
     return [
         `- 🔄 Voltaire Shift (${shift.shiftType}, ${shift.confidence} confidence): ${oneLine(shift.question)}`,
         `  - ❔ As of ${day(priorDateIso)}: ${oneLine(shift.priorTruth)}`,
@@ -697,7 +710,8 @@ export async function runOvernightThinkingPass(options) {
     const minRecurrence = options.minRecurrence ?? 2, lookahead = options.lookaheadMinutes ?? 720;
     const maxVoltaire = options.maxVoltairePerRun ?? 5, maxPostmortems = options.maxPostmortemsPerRun ?? 5;
     const maxPreAnswers = options.maxPreAnswersPerRun ?? 3, timeoutMs = options.timeoutMs ?? 0;
-    for (const [name, value, min] of [["intervalMinutes", interval, 1], ["lookbackDays", lookbackDays, 0], ["minRecurrence", minRecurrence, 1],
+    const dailyLogMaxSources = options.dailyLogMaxSources ?? DEFAULT_DAILY_LOG_MAX_SOURCES;
+    for (const [name, value, min] of [["dailyLogMaxSources", dailyLogMaxSources, 0], ["intervalMinutes", interval, 1], ["lookbackDays", lookbackDays, 0], ["minRecurrence", minRecurrence, 1],
         ["lookaheadMinutes", lookahead, 0], ["maxVoltairePerRun", maxVoltaire, 0], ["maxPostmortemsPerRun", maxPostmortems, 0],
         ["maxPreAnswersPerRun", maxPreAnswers, 0], ["timeoutMs", timeoutMs, 0]])
         nonNegative(name, value, min);
@@ -805,7 +819,13 @@ export async function runOvernightThinkingPass(options) {
                 return prior.status === "fresh";
             return derivedObservationGenerationsFresh(prior.generations, await currentGenerations(corpora));
         };
-        const callSignal = () => timeoutMs > 0 ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : signal;
+        /** Per-call deadline; the caller must `dispose()` it once the call settles so no timer chain leaks. */
+        const callSignal = () => {
+            if (!(timeoutMs > 0))
+                return { signal, dispose: () => undefined };
+            const deadline = createDisposableLongSignal(timeoutMs);
+            return { signal: AbortSignal.any([signal, deadline.signal]), dispose: deadline.dispose };
+        };
         const complete = async (schema, purpose, systemPrompt, payload) => {
             const completion = await abortable(runner.complete({ schema, purpose, systemPrompt, userPrompt: JSON.stringify(payload),
                 timeoutMs, signal }), signal);
@@ -821,7 +841,8 @@ export async function runOvernightThinkingPass(options) {
         const pendingSaves = [];
         const investigate = async (candidate, label) => {
             investigated.add(candidate.key);
-            const local = callSignal();
+            const call = callSignal();
+            const local = call.signal;
             let outcome;
             try {
                 outcome = await abortable(options.investigate({ question: candidate.question, corpora: candidate.corpora,
@@ -832,6 +853,9 @@ export async function runOvernightThinkingPass(options) {
                     throw error;
                 result.errors.push(`${label}:${local.aborted ? "timeout" : "investigate_failed"}`);
                 return undefined;
+            }
+            finally {
+                call.dispose();
             }
             const answer = nonEmpty(outcome?.answer);
             if (!outcome || outcome.status !== "complete" || !answer) {
@@ -907,7 +931,7 @@ export async function runOvernightThinkingPass(options) {
             if (!shared || (!options.dailyLogDir && !options.appendDailyLogNote))
                 continue;
             const dateKey = overnightLocalParts(shift.detectedAtMs, timezone).dateKey;
-            const markdown = formatVoltaireDailyLogNote(shift, priorDateIso);
+            const markdown = formatVoltaireDailyLogNote(shift, priorDateIso, dailyLogMaxSources);
             try {
                 if (options.dailyLogDir)
                     appendDailyLogFile(options.dailyLogDir, dateKey, `\n${markdown}`);

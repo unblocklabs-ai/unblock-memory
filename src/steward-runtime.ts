@@ -47,6 +47,7 @@ import {
   type OvernightInvestigate, type OvernightThinkingPassOptions, type OvernightThinkingPassResult,
 } from "./steward-overnight.js";
 import type { StewardRunner } from "./steward-runner.js";
+import { drainTranscriptWorkers } from "./steward-transcript.js";
 import {
   runStewardSkillsPass, SKILLS_WORK_KIND, type SkillReplayDecision, type StewardSkillsPassOptions, type StewardSkillsPassResult,
 } from "./steward-skills.js";
@@ -171,6 +172,13 @@ async function afterCaptainsLogAppend(options: StewardRuntimeOptions, params: {
     warn(`unblock-memory steward captains-log expectations sync (${agentId}): ${String(error)}`);
   }
   return followUp;
+}
+
+/** A non-negative integer millisecond CLI flag. */
+function msOption(value: string, flag: string): number {
+  const ms = Number(value);
+  if (!Number.isSafeInteger(ms) || ms < 0) throw new Error(`${flag} must be a non-negative integer`);
+  return ms;
 }
 
 /** One Expectations pass, shared by the background tick and `memory-steward expectations --run`. */
@@ -351,6 +359,7 @@ function overnightPassOptions(
     saveDerivedObservations: config.saveDerivedObservations,
     dailyLogChatTypes: config.dailyLogChatTypes,
     dailyLogCorpora: config.dailyLogCorpora,
+    dailyLogMaxSources: config.dailyLogMaxSources,
     timeoutMs: config.timeoutMs,
     // Shifts anchor through the default writer: Memory Crystals' shared `recordCoreMemory` on its `core_memories` table.
     ...(manager ? { getCollectionGenerations: (corpora: readonly string[]) => manager.getCollectionGenerations(corpora) } : {}),
@@ -615,13 +624,16 @@ export function registerStewardRuntime(api: OpenClawPluginApi, options: StewardR
     lifetime.abort(new StewardShutdownError());
     for (const store of openStores) { try { store.interruptOwner(owner); } catch {} }
     const pending = running;
-    if (!pending) return;
-    let graceTimer: NodeJS.Timeout | undefined;
-    await Promise.race([
-      pending.catch(() => undefined),
-      new Promise<void>(resolve => { graceTimer = setTimeout(resolve, options.shutdownGraceMs ?? DEFAULTS.steward.shutdownGraceMs); graceTimer.unref?.(); }),
-    ]);
-    if (graceTimer) clearTimeout(graceTimer);
+    if (pending) {
+      let graceTimer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        pending.catch(() => undefined),
+        new Promise<void>(resolve => { graceTimer = setTimeout(resolve, options.shutdownGraceMs ?? DEFAULTS.steward.shutdownGraceMs); graceTimer.unref?.(); }),
+      ]);
+      if (graceTimer) clearTimeout(graceTimer);
+    }
+    // An aborted excerpt read settles at once but its worker thread is still terminating: stop only once it exited.
+    await drainTranscriptWorkers();
   };
 
   const enabled = api.registrationMode !== "cli-metadata" && options.config.enabled &&
@@ -1008,7 +1020,12 @@ function registerStewardCli(
       .option("--agent <id>", "Agent id", "main")
       .option("--dry-run", "Preview the diff without writing or changing state", false)
       .option("--target-dir <dir>", "Directory for new_skill proposals (default: the first configured skills corpus root)")
-      .action((id: string, opts: { agent: string; dryRun?: boolean; targetDir?: string }) => {
+      .option("--lock-wait-ms <n>", "Wait for another apply of the same SKILL.md (0 = indefinitely)",
+        String(DEFAULTS.steward.skillApply.lockWaitMs))
+      .option("--lock-stale-ms <n>", "Break an uncheckable (other-host) apply lock older than this (0 = never)",
+        String(DEFAULTS.steward.skillApply.lockStaleMs))
+      .action((id: string, opts: { agent: string; dryRun?: boolean; targetDir?: string; lockWaitMs: string; lockStaleMs: string }) => {
+        const lockWaitMs = msOption(opts.lockWaitMs, "--lock-wait-ms"), lockStaleMs = msOption(opts.lockStaleMs, "--lock-stale-ms");
         const dbPath = knownAgent(cfg, opts.agent);
         const allowedSources = skillSources(options.pluginConfig, workspaceDirForAgent(cfg, opts.agent)) ?? [];
         const targetDirForNewSkills = opts.targetDir === undefined ? allowedSources[0]?.root : resolve(opts.targetDir);
@@ -1016,7 +1033,7 @@ function registerStewardCli(
         const apply = (db: DatabaseSync) => {
           try {
             const result = applyApprovedProposal(db, { id, agentId: opts.agent, allowedSources, dryRun: Boolean(opts.dryRun),
-              ...(targetDirForNewSkills ? { targetDirForNewSkills } : {}) });
+              lockWaitMs, lockStaleMs, ...(targetDirForNewSkills ? { targetDirForNewSkills } : {}) });
             console.log(JSON.stringify(result, null, 2));
           } catch (error) { proposalFailure(error); }
         };

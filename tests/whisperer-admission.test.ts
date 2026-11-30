@@ -80,6 +80,20 @@ test("deadline aborts with a TimeoutError reason and the disposer cancels it", a
   assert.equal(abortedByTimeout(superseded.signal), false);
 });
 
+test("zero tracker limits retain active sessions and recognize all superseded runs", () => {
+  const sessions = tracker(0, 0);
+  const first = sessions.admit({ ...target("r1", "a"), init });
+  const second = sessions.admit({ ...target("r1", "b"), init });
+  assert.equal(first.signal.aborted, false);
+  assert.equal(sessions.lookup(target("r1", "a")).kind, "replay");
+  sessions.admit({ ...target("r2", "a"), init });
+  sessions.admit({ ...target("r3", "a"), init });
+  assert.equal(first.signal.aborted, true);
+  assert.equal(second.signal.aborted, false);
+  assert.equal(sessions.lookup(target("r1", "a")).kind, "superseded");
+  assert.equal(sessions.lookup(target("r2", "a")).kind, "superseded");
+});
+
 test("session_end and gateway_stop abort and forget matching sessions via attach", () => {
   const sessions = tracker();
   const hooks = new Map<string, (...args: unknown[]) => void>();

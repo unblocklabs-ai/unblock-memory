@@ -314,6 +314,28 @@ test("records a personal valence drop as telemetry without blaming the exposure 
   assert.deepEqual(summarizeOutcomeMetrics(db, { agentId }).byVerdict, { helped: 2, ignored: 0, hurt: 0 });
 });
 
+test("an earlier grade for a different account cannot hide the matching grade", async t => {
+  const { dbPath, db, run } = fixture(t);
+  writeRecallBatch(dbPath, [query("run", base, [hit("qmd://memory/guide.md")])]);
+  openInsideOutStore(dbPath).close();
+  const grade = db.prepare(`INSERT INTO inside_out (interaction_id,rubric,session_id,message_id,assistant_id,human_key,
+    sender_id,channel,source,target_at,reviewed_at,model,context_trimmed,joy,sadness,fear,anger,disgust,surprise)
+    VALUES (?,'v1','session','message','assistant',?,'sender','slack','transcript',?,?,'model',0,?,0,0,0,0,0)`);
+  grade.run("wrong", JSON.stringify(["slack", "other-workspace", "sender"]), base + 10, base + 30, 0.2);
+  grade.run("right", JSON.stringify(["slack", "workspace", "sender"]), base + 20, base + 30, 0.8);
+  assert.equal((await run(base + 1_000)).status, "ok");
+  assert.equal(JSON.parse(String(db.prepare("SELECT signals_json FROM memory_outcomes").get()?.signals_json)).insideOutValence, 0.8);
+});
+
+test("zero lookback includes older exposures even after a bounded pass advanced the watermark", async t => {
+  const { dbPath, db, run } = fixture(t);
+  writeRecallBatch(dbPath, [query("old", base - 20 * day, [hit("qmd://memory/old.md")])]);
+  assert.equal((await run(base + 1_000)).status, "ok");
+  assert.equal(db.prepare("SELECT subject_id FROM memory_outcomes").get(), undefined);
+  assert.equal((await run(base + 61_000, { lookbackMs: 0 })).status, "ok");
+  assert.equal(db.prepare("SELECT subject_id FROM memory_outcomes").get()?.subject_id, "qmd://memory/old.md");
+});
+
 test("a sharp valence drop without a Response Audit shortfall is not hurt; a reported shortfall still is", async t => {
   const { dbPath, db, run } = fixture(t);
   const memory = "qmd://memory/guide.md";

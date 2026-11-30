@@ -5,7 +5,7 @@ import { resolveAgentDir } from "openclaw/plugin-sdk/memory-core-host-engine-fou
 import { listAgentIds } from "openclaw/plugin-sdk/agent-runtime";
 import { MEMORY_DATABASE } from "./memory-database.js";
 import { dateOption } from "./date-option.js";
-import { interruptInsideOut, linkInsideOutPeople, purgeInsideOutPerson, repairInsideOutIdentities, reportInsideOut, runInsideOut, refreshInsideOutBaselinesAsync, reportInsideOutBaselineOverview, reportInsideOutBaselines, reportInsideOutDrift } from "./inside-out.js";
+import { interruptInsideOut, linkInsideOutPeople, purgeInsideOutPerson, repairInsideOutIdentities, reportInsideOut, runInsideOut, refreshInsideOutBaselinesAsync, reportInsideOutBaselineOverview, reportInsideOutBaselines, reportInsideOutDrift, userTurnClassifier } from "./inside-out.js";
 import { SENTIMENT_DRIFT_METRICS } from "./emotion-baselines.js";
 const collect = (value, previous) => [...previous, value];
 /** `metric=value`; `metric=off` disables that flag. */
@@ -44,6 +44,7 @@ function withDriftOptions(command) {
 }
 import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
 import { afterStartupJitter } from "./startup-jitter.js";
+import { setPeriodicTimer } from "./long-timer.js";
 export function registerInsideOut(api, config) {
     const paths = (cfg, agentId) => {
         if (!listAgentIds(cfg).includes(agentId))
@@ -59,7 +60,7 @@ export function registerInsideOut(api, config) {
             .option("--repair-identities", "Recover legacy sender/channel metadata for unlinked reviews")
             .action(async (opts) => {
             const p = paths(cfg, opts.agent);
-            const repair = opts.repairIdentities ? await repairInsideOutIdentities(p) : undefined;
+            const repair = opts.repairIdentities ? await repairInsideOutIdentities({ ...p, classifyUserTurn: userTurnClassifier(config.syntheticInput) }) : undefined;
             console.log(JSON.stringify({ ...repair, ...linkInsideOutPeople(p.storePath) }, null, 2));
             await refreshInsideOutBaselinesAsync(p.storePath, { minInteractions: config.insideOut.baselineMinInteractions, link: false });
             if (repair?.errors.length)
@@ -83,11 +84,14 @@ export function registerInsideOut(api, config) {
         withDriftOptions(root.command("baselines")
             .description("Read person-linked weekly and cumulative baseline history (--with-drift adds intensity profiles and the drift summary)")
             .option("--agent <id>", "Agent id", "main").option("--person <id>", "Exact PeopleSQL person ID")
-            .option("--since <date>", "Inclusive UTC period-end date YYYY-MM-DD").option("--limit <n>", "Maximum weekly snapshots, 1–1000", "100")
+            .option("--since <date>", "Inclusive UTC period-end date YYYY-MM-DD")
+            .option("--before <date>", "Only weeks starting before this UTC date YYYY-MM-DD (page older history)")
+            .option("--limit <n>", "Maximum weekly snapshots (0 = all)", "100").option("--offset <n>", "Skip this many newest snapshots", "0")
             .option("--with-drift", "Print { baselines, intensity, drift } instead of the baseline array; drift flags apply only with it"))
             .action((opts) => {
             const storePath = paths(cfg, opts.agent).storePath;
-            const history = { personId: opts.person, since: opts.since ? dateOption(opts.since, 0) : undefined, limit: Number(opts.limit) };
+            const history = { personId: opts.person, since: opts.since ? dateOption(opts.since, 0) : undefined,
+                before: opts.before ? dateOption(opts.before, 0) : undefined, limit: Number(opts.limit), offset: Number(opts.offset) };
             // The default stays the original array so existing scripts never break.
             console.log(JSON.stringify(opts.withDrift
                 ? reportInsideOutBaselineOverview(storePath, { ...history, drift: driftOptions(opts) })
@@ -133,7 +137,7 @@ export function registerInsideOut(api, config) {
     const clearTimers = () => {
         cancelStart();
         if (timer) {
-            clearInterval(timer);
+            timer.clear();
             timer = undefined;
         }
         if (baselineTimer) {
@@ -193,8 +197,7 @@ export function registerInsideOut(api, config) {
             baselineTimer.unref();
             refresh();
             if (config.decisionModel.enabled && config.insideOut.intervalMinutes) {
-                timer = setInterval(tick, config.insideOut.intervalMinutes * 60_000);
-                timer.unref();
+                timer = setPeriodicTimer(tick, config.insideOut.intervalMinutes * 60_000, { unref: true });
                 tick();
             }
         });

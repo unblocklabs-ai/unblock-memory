@@ -11,26 +11,29 @@ import { resolveDecisionCredential } from "./decision-client.js";
 import { primePersonDossier } from "./people-primer.js";
 import { abortable } from "./abortable.js";
 import { backgroundWordCount, PEOPLE_BACKGROUND_MAX_WORDS } from "./people-background.js";
+import { peopleCitationLimits } from "./people-dossier-review.js";
 
-function primerParameters(maxChars: number) {
+function primerParameters(maxChars: number, { maxCitationLines, maxCitations }: ReturnType<typeof peopleCitationLimits>) {
   return Type.Object({
     personId: Type.String({ pattern: "\\S", maxLength: 1000 }),
     agentName: Type.Optional(Type.String({ pattern: "\\S", maxLength: 100,
       description: "Your human-facing name, e.g. Bill, when no agent identity name is configured. Never a person's name guessed from search results." })),
     draft: Type.Optional(Type.Object({
-      blurb: Type.String({ pattern: "\\S", maxLength: maxChars,
+      blurb: Type.String({ pattern: "\\S", ...(maxChars ? { maxLength: maxChars } : {}),
         description: `Background snippet (at most ${DEFAULTS.people.backgroundMaxWords} words). Supplying a draft reviews it instead of running searches.` }),
       citations: Type.Array(Type.Object({
-        path: Type.String({ pattern: "^qmd://", maxLength: 2000 }),
-        from: Type.Integer({ minimum: 1 }), lines: Type.Integer({ minimum: 1, maximum: 120 }),
-      }, { additionalProperties: false }), { minItems: 1, maxItems: 3 }),
+        path: Type.String({ pattern: "^qmd://", ...(DEFAULTS.review.maxCitationPathChars
+          ? { maxLength: DEFAULTS.review.maxCitationPathChars } : {}) }),
+        from: Type.Integer({ minimum: 1 }), lines: Type.Integer({ minimum: 1, maximum: maxCitationLines }),
+      }, { additionalProperties: false }), { minItems: 1, ...(maxCitations > 0 ? { maxItems: maxCitations } : {}) }),
     }, { additionalProperties: false })),
   }, { additionalProperties: false });
 }
 
-export function registerPeoplePrimerTool(api: OpenClawPluginApi, runtime: QmdMemoryRuntime, stores: PeopleStores, config: UnblockMemoryConfig) {
+export function registerPeoplePrimerTool(api: OpenClawPluginApi, runtime: QmdMemoryRuntime, stores: PeopleStores, config: UnblockMemoryConfig,
+  limits?: Parameters<typeof peopleCitationLimits>[0]) {
   const running = new Set<string>();
-  const parameters = primerParameters(config.people.whisperer.maxChars);
+  const parameters = primerParameters(config.people.whisperer.maxChars, peopleCitationLimits(limits));
   api.registerTool(ctx => {
     const active = getContext(ctx);
     if (!active) return null;

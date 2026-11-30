@@ -1,7 +1,7 @@
-import { setTimeout as delay } from "node:timers/promises";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { abortable, abortedByTimeout } from "./abortable.js";
+import { longDelay, setLongTimeout } from "./long-timer.js";
 import { isRecord, record } from "./guards.js";
 import { o200kTokenCount } from "./o200k.js";
 import { redactSecrets, redactStructured } from "./expectations-store.js";
@@ -130,7 +130,7 @@ function attempt(timeoutMs, caller) {
     const bounded = timeoutMs > 0;
     const deadline = bounded ? performance.now() + timeoutMs : Number.POSITIVE_INFINITY;
     const expire = () => controller.abort(new DOMException("Steward deadline", "TimeoutError"));
-    const timer = bounded ? setTimeout(expire, timeoutMs) : undefined;
+    const timer = bounded ? setLongTimeout(expire, timeoutMs) : undefined;
     const check = () => {
         if (bounded && performance.now() >= deadline)
             expire();
@@ -161,8 +161,7 @@ function attempt(timeoutMs, caller) {
         return { ok: false, code: fault.code, error: fault.message, retryable: ["lifecycle_reload", "timeout", "transient_provider"].includes(fault.code),
             usage: receipt() };
     }
-    return { signal, deadline, check, usage, account, receipt, failure, close: () => { if (timer !== undefined)
-            clearTimeout(timer); } };
+    return { signal, deadline, check, usage, account, receipt, failure, close: () => timer?.clear() };
 }
 async function credential(deps, a) {
     a.check();
@@ -259,10 +258,10 @@ async function post(deps, a, token, body, beforeSend) {
                 throw fault;
             const backoff = retryBaseMs ? (1 + Math.random()) * retryBaseMs * 2 ** retry : 0;
             const wait = Math.max(fault.retryAfterMs, backoff);
-            if (wait >= a.deadline - performance.now() || wait > 2_147_483_647)
+            if (wait >= a.deadline - performance.now())
                 throw fault;
             if (wait > 0)
-                await delay(wait, undefined, { signal: a.signal });
+                await longDelay(wait, a.signal);
         }
     }
 }
@@ -385,8 +384,10 @@ async function run(deps, req) {
         const maxChars = req.maxToolResultChars ?? deps.config.deepThought.maxToolResultChars;
         const wrapUpReserveMs = req.wrapUpReserveMs ??
             (req.wallTimeoutMs > deps.config.deepThought.wrapUpReserveMs ? deps.config.deepThought.wrapUpReserveMs : 0);
+        const maxCorrections = deps.config.provider.maxSchemaRetries;
         for (const [name, value] of Object.entries({ maxTurns: req.maxTurns, maxToolCalls: req.maxToolCalls,
-            maxInputTokens: maxInput, maxToolResultChars: maxChars, wallTimeoutMs: req.wallTimeoutMs, wrapUpReserveMs })) {
+            maxInputTokens: maxInput, maxToolResultChars: maxChars, wallTimeoutMs: req.wallTimeoutMs, wrapUpReserveMs,
+            maxSchemaRetries: maxCorrections })) {
             if (!Number.isSafeInteger(value) || value < 0)
                 throw budget(name);
         }
@@ -463,7 +464,14 @@ async function run(deps, req) {
             }
             return { name, id, ok, elapsedMs: performance.now() - start, output: maxChars > 0 ? output.slice(0, maxChars) : output };
         };
-        let correcting = false, exhausted;
+        // Correction turns after a missing/invalid submission, bounded by `provider.maxSchemaRetries`.
+        let corrections = 0, exhausted;
+        const requestCorrection = (failure) => {
+            if (corrections >= maxCorrections)
+                throw invalid(failure);
+            corrections++;
+            input.push({ role: "user", content: "Call submit_result once with a result matching its schema." });
+        };
         for (;;) {
             if (req.maxTurns > 0 && turns >= req.maxTurns) {
                 exhausted = "maxTurns";
@@ -474,11 +482,17 @@ async function run(deps, req) {
                 exhausted = "wallTimeoutMs";
                 break;
             }
+            const correcting = corrections > 0;
             const calls = await send({ forced: correcting });
             if (calls.some(c => c.name === SUBMIT) && calls.length !== 1)
                 throw invalid("Ambiguous final submission");
-            if (correcting && (calls.length !== 1 || calls[0]?.name !== SUBMIT))
-                throw invalid("Missing corrected submit_result");
+            // A correction turn may only submit: anything else is answered with an error and asks again (bounded).
+            if (correcting && (calls.length !== 1 || calls[0]?.name !== SUBMIT)) {
+                for (const { id } of calls)
+                    input.push({ type: "function_call_output", call_id: id, output: "Error: only submit_result may be called now." });
+                requestCorrection("Missing corrected submit_result");
+                continue;
+            }
             // submit_result never counts against maxToolCalls. A batch that would overrun a finite budget executes nothing.
             const nonSubmitCount = calls.filter(c => c.name !== SUBMIT).length;
             if (req.maxToolCalls > 0 && nonSubmitCount > req.maxToolCalls - toolCalls) {
@@ -511,12 +525,8 @@ async function run(deps, req) {
                     input.push({ type: "function_call_output", call_id: item.id, output: item.output });
                 }
             }
-            if (needsCorrection) {
-                if (correcting)
-                    throw invalid("Invalid corrected submit_result");
-                correcting = true;
-                input.push({ role: "user", content: "Call submit_result once with a result matching its schema." });
-            }
+            if (needsCorrection)
+                requestCorrection(correcting ? "Invalid corrected submit_result" : "Missing or invalid submit_result");
             if (req.maxToolCalls > 0 && toolCalls >= req.maxToolCalls) {
                 exhausted = "maxToolCalls";
                 break;

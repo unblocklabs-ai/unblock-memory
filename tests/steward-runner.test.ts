@@ -79,7 +79,7 @@ test("config defaults, nested overrides and strict boundaries", () => {
       enabled: true, intervalMinutes: 720, voltaireEnabled: true, postmortemsEnabled: true, preAnswerEnabled: true, lookbackDays: 30,
       minRecurrence: 2, lookaheadMinutes: 720, maxVoltairePerRun: 5, maxPostmortemsPerRun: 5, maxPreAnswersPerRun: 3,
       minConfidence: "medium", recallChatTypes: ["channel", "group"], saveDerivedObservations: true, writeDailyLogNotes: true,
-      dailyLogChatTypes: ["workspace", "channel"], dailyLogCorpora: ["memory", "knowledge"], timeoutMs: 0,
+      dailyLogChatTypes: ["workspace", "channel"], dailyLogCorpora: ["memory", "knowledge"], dailyLogMaxSources: 3, timeoutMs: 0,
     },
     // Review-only self-writing skills: on by default, pinned explicitly so a default change is a visible test change.
     skills: {
@@ -122,7 +122,7 @@ test("config defaults, nested overrides and strict boundaries", () => {
     { deepThought: { maxPeopleMatches: -1 } }, { peopleShadow: { mode: "auto" } }, { peopleShadow: { minConfidence: "sure" } },
     { peopleShadow: { intervalMinutes: 0 } }, { peopleShadow: { maxItemsPerRun: -1 } }, { peopleShadow: { timeoutMs: -1 } },
     { peopleShadow: { maxHandles: -1 } }, { peopleShadow: { maxExcerptChars: -1 } }, { peopleShadow: { maxExportBytes: -1 } },
-    { captainsLog: { intervalMinutes: 0 } }, { captainsLog: { lookbackMinutes: 0 } }, { captainsLog: { maxSessionsPerRun: -1 } },
+    { captainsLog: { intervalMinutes: 0 } }, { captainsLog: { lookbackMinutes: -1 } }, { captainsLog: { maxSessionsPerRun: -1 } },
     { captainsLog: { maxCharsPerSession: -1 } }, { captainsLog: { maxExistingLogChars: -1 } }, { captainsLog: { timeoutMs: -1 } },
     { captainsLog: { excludeChatTypes: ["thread"] } }, { captainsLog: { includeEmotionalSalience: "yes" } },
     { captainsLog: { minSalienceScore: 1.1 } }, { captainsLog: { minSalienceScore: -0.1 } },
@@ -283,6 +283,39 @@ test("one bounded correction for a missing or schema-invalid submission", async 
   const failed = await runner.run(req);
   assert.ok(!failed.ok && failed.code === "invalid_output");
   assert.equal(sent.length, 2);
+});
+
+test("investigation correction turns follow provider.maxSchemaRetries instead of a fixed single retry", async () => {
+  const withRetries = (maxSchemaRetries: number, ...responses: Response[]) => {
+    const sent: Wire[] = [];
+    const fetch: typeof globalThis.fetch = async (_url, init) => {
+      sent.push(JSON.parse(String(init?.body)));
+      const reply = responses.shift();
+      if (!reply) throw new Error("Unexpected extra request");
+      return reply;
+    };
+    const tuned = resolveStewardConfig({ provider: { maxSchemaRetries } });
+    return { runner: createStewardRunner({ ...deps, config: tuned, fetch }), sent };
+  };
+  const invalid = (id: string) => collected(call("submit_result", id, { answer: 1, status: "complete" }));
+  // Three retries: two invalid corrections, then a valid one, all on forced submit-only turns.
+  const three = withRetries(3, collected(message("thinking")), invalid("a"), collected(call("lookup", "stray", {})), collected(submit));
+  const ok = await three.runner.run(req);
+  assert.ok(ok.ok, JSON.stringify(ok));
+  assert.equal(ok.turns, 4);
+  assert.equal(ok.toolCalls, 0, "a stray tool call on a correction turn is answered, never executed");
+  assert.ok(three.sent[3]?.input.some(i => i.type === "function_call_output" && i.call_id === "stray"));
+  for (const wire of three.sent.slice(1)) assert.deepEqual(wire.tool_choice, { type: "function", name: "submit_result" });
+  // Zero retries: the first missing submission fails without a correction turn.
+  const zero = withRetries(0, collected(message("thinking")));
+  const failed = await zero.runner.run(req);
+  assert.ok(!failed.ok && failed.code === "invalid_output");
+  assert.equal(zero.sent.length, 1);
+  // Two retries exhausted by two invalid corrections.
+  const two = withRetries(2, invalid("a"), invalid("b"), invalid("c"));
+  const exhausted = await two.runner.run(req);
+  assert.ok(!exhausted.ok && exhausted.code === "invalid_output");
+  assert.equal(two.sent.length, 3);
 });
 
 test("ambiguous calls, refusals, incomplete responses and reserved status cannot dispatch tools or publish data", async () => {

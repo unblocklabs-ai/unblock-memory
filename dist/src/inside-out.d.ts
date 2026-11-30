@@ -1,6 +1,8 @@
+import type { TranscriptReadLimits } from "./agent-transcript.js";
 import type { UnblockMemoryConfig } from "./config.js";
-import { readInsideOutSources } from "./inside-out-sources.js";
+import { readInsideOutSources, type UserTurnClassifier } from "./inside-out-sources.js";
 import { emotionBaselineHistory, type SentimentDriftOptions } from "./emotion-baselines.js";
+import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
 export { linkInsideOutPeople, purgeInsideOutPerson, refreshInsideOutBaselines, refreshInsideOutBaselinesAsync } from "./inside-out-store.js";
 /** One fenced `mode='run'` singleton per agent store replaces the old process-local lock. */
 export declare const INSIDE_OUT_WORK_KIND = "inside_out_grade";
@@ -11,8 +13,17 @@ export type InsideOutConfig = {
     maxInteractions: number;
     maxContextTokens: number;
     baselineMinInteractions: number;
+    /** Work lease per pass (ms); renewed every `heartbeatMs`, which must be shorter. */
+    leaseMs?: number;
+    heartbeatMs?: number;
 };
 export declare function resolveInsideOut(value: unknown): InsideOutConfig;
+/**
+ * Grading's exact {@link UserTurnDecision} for a user turn under the configured synthetic-input policy (provenance and
+ * `display` carriers on the message or event, `extraPrefixes`, bare control replies, decorated prompts). {@link interactions}
+ * and the streaming source reader both use it, so a streamed transcript retains exactly what grading reads.
+ */
+export declare function userTurnClassifier(syntheticInput?: SyntheticInputFilterConfig): UserTurnClassifier;
 /** Synchronous graceful release for `gateway_stop`: call before aborting so the pass adds no strikes. */
 export declare function interruptInsideOut(owner: string, now?: number): number;
 /** Explicit legacy repair: only read sources owning unlinked reviews; never rejudge their text. */
@@ -46,6 +57,8 @@ type InsideOutRunOptions = {
     owner?: string;
     leaseMs?: number;
     heartbeatMs?: number;
+    /** Live-transcript read limits (`0`/omitted = unlimited). */
+    limits?: Omit<TranscriptReadLimits, "maxSeq">;
 };
 /**
  * Scheduled passes run only when the agent's `inside_out_grade` row is due, so repeated `gateway_start`

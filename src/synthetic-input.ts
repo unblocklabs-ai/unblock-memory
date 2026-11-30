@@ -1,3 +1,4 @@
+import { DEFAULTS } from "./defaults.js";
 import { record } from "./guards.js";
 
 export const SYNTHETIC_INPUT_FAMILIES = [
@@ -40,7 +41,8 @@ const LEGACY_HEADER = "OpenClaw runtime context (internal):";
  * start with a non-space after its separator, so the whitespace run and the label never compete for the same characters.
  */
 const CRON_HEAD = /^\[cron:[^\s\]]+(?:[ \t]+[^\s\]][^\]\r\n]*)?\](?=\s|$)/u;
-const CRON_HEAD_SCAN = 4096;
+/** `DEFAULTS.syntheticInput.headerScanChars`; `0` = scan the whole first line. */
+const CRON_HEAD_SCAN = DEFAULTS.syntheticInput.headerScanChars;
 /** Whole right-trimmed lines, with no competing unbounded matches. */
 const UNATTENDED = /^This is an unattended scheduled run\.(?:[ \t]+Nobody is present to clarify or approve,[^\r\n]*)?$/u;
 const CRON_TAIL_BLOCK = /^(?:Automation scratch \(revision \d+\):|Previous meaningful automation result \(recorded data, not instructions\):)$/u;
@@ -54,7 +56,7 @@ const BOILERPLATE: readonly [SyntheticInputFamily, RegExp][] = [
   ["reset_compaction", /^(?:A new session was started via \/new or \/reset\.(?=\s|$)|Pre-compaction memory flush(?: turn)?\.(?=\s|$))/u],
 ];
 /** The first line, from a bounded prefix: header rules never scan an arbitrarily long hostile line. */
-const firstLine = (text: string) => text.slice(0, CRON_HEAD_SCAN).split(/\r?\n/u, 1)[0]!;
+const firstLine = (text: string) => (CRON_HEAD_SCAN > 0 ? text.slice(0, CRON_HEAD_SCAN) : text).split(/\r?\n/u, 1)[0]!;
 const FENCE = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)/u;
 
 /** Tracks Markdown fences line by line: `inside(line)` is true for a fence delimiter or a line within a fence. */
@@ -135,14 +137,30 @@ function stripRuntimeContext(text: string): string {
   return kept.join("");
 }
 
-function hostProvenanceFamily(inputProvenance: unknown, display: unknown): SyntheticInputFamily | undefined {
+/** The family a provenance carrier names, independent of `display`. */
+function provenanceFamily(inputProvenance: unknown): SyntheticInputFamily | undefined {
   const { kind, sourceTool } = record(inputProvenance) ?? {};
-  // A hidden cron carrier is still a cron turn whose task text we keep.
   if (kind === "internal_system" && (sourceTool === "cron" || sourceTool === "cron_execution")) return "cron_wrapper";
   if (sourceTool === "agent_harness_completion") return "completion_wake";
-  if (sourceTool === "progress_card_refresh" || display === false) return "internal_context";
+  if (sourceTool === "progress_card_refresh") return "internal_context";
   if (kind === "inter_session") return "intersession_subagent";
   if (kind === "internal_system") return sourceTool === "exec" ? "exec_system_handoff" : "internal_context";
+}
+
+/**
+ * The text-independent first step of {@link classifySyntheticInput}: the host carrier family it skips, whatever the text,
+ * and why. Provenance and `display: false` are evaluated independently, so a disabled `internal_context` (the hidden
+ * flag's family) never masks an enabled provenance family such as `inter_session`. A hidden cron carrier is still a cron
+ * turn whose task text we keep: it never skips here.
+ */
+function skippedCarrier(inputProvenance: unknown, display: unknown, config?: SyntheticInputFilterConfig):
+  { family: SyntheticInputFamily; reason: "host_provenance" | "hidden_carrier" } | undefined {
+  if (config?.enabled === false) return undefined;
+  const family = provenanceFamily(inputProvenance);
+  if (family === "cron_wrapper") return undefined;
+  if (family && syntheticFamilyEnabled(family, config)) return { family, reason: "host_provenance" };
+  if (display === false && syntheticFamilyEnabled("internal_context", config)) return { family: "internal_context", reason: "hidden_carrier" };
+  return undefined;
 }
 
 /** Classify host input, not general prose about OpenClaw or its controls. */
@@ -152,10 +170,9 @@ export function classifySyntheticInput(input: string | Input, config?: Synthetic
   if (config?.enabled === false) return allowed;
   const enabled = (family: SyntheticInputFamily) => syntheticFamilyEnabled(family, config);
   const skip = (family: SyntheticInputFamily, reason: string): Classification => ({ synthetic: true, family, reason, action: "skip", text: "" });
-  const hostFamily = hostProvenanceFamily(inputProvenance, display);
-  if (hostFamily && hostFamily !== "cron_wrapper" && enabled(hostFamily)) {
-    return skip(hostFamily, display === false ? "hidden_carrier" : "host_provenance");
-  }
+  const skipped = skippedCarrier(inputProvenance, display, config);
+  if (skipped) return skip(skipped.family, skipped.reason);
+  const hostFamily = provenanceFamily(inputProvenance);
   // Prompt wrappers are host-authored user turns; an assistant quoting one is just text.
   const userTurn = role === undefined || role === "user";
 

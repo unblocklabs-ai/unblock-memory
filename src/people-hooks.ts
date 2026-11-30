@@ -4,12 +4,13 @@ import type { UnblockMemoryConfig } from "./config.js";
 import type { PeopleStores } from "./people-store.js";
 import { nonBlank } from "./guards.js";
 import { HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
-import { renderPeopleDossier } from "./people-background.js";
+import { PEOPLE_PREFERENCES_HEADER, renderPeopleDossier } from "./people-background.js";
 import type { WhispererPrompt } from "./whisperer-prompt.js";
 
 const MAX_CORRELATION_ENTRIES = 1000;
 const MAX_PENDING_PER_IDENTITY = 16;
 const CORRELATION_TTL_MS = 10 * 60_000;
+type CorrelationLimits = { maxCorrelationEntries: number; maxPendingPerIdentity: number; correlationTtlMs: number };
 
 type TimedCorrelation<T> = { threadKey: T; messageId?: string; observedAt: number };
 
@@ -52,10 +53,11 @@ function getFreshCorrelation<T>(
   map: Map<string, TimedCorrelation<T>>,
   key: string,
   now: number,
+  ttlMs: number,
 ): TimedCorrelation<T> | undefined {
   const entry = map.get(key);
   if (!entry) return undefined;
-  if (now - entry.observedAt > CORRELATION_TTL_MS) {
+  if (now - entry.observedAt > ttlMs) {
     map.delete(key);
     return undefined;
   }
@@ -63,16 +65,16 @@ function getFreshCorrelation<T>(
 }
 
 /** Maps keep insertion order oldest-first: drop the expired prefix, stopping at the first fresh entry. */
-function pruneExpiredPrefix<V>(map: Map<string, V>, now: number, observedAt: (value: V) => number | undefined): void {
+function pruneExpiredPrefix<V>(map: Map<string, V>, now: number, ttlMs: number, observedAt: (value: V) => number | undefined): void {
   for (const [existingKey, value] of map) {
     const at = observedAt(value);
-    if (at !== undefined && now - at <= CORRELATION_TTL_MS) break;
+    if (at !== undefined && now - at <= ttlMs) break;
     map.delete(existingKey);
   }
 }
 
-function evictOldestBeyondCap(map: Map<string, unknown>): void {
-  while (map.size > MAX_CORRELATION_ENTRIES) {
+function evictOldestBeyondCap(map: Map<string, unknown>, maxEntries: number): void {
+  while (map.size > maxEntries) {
     const oldest = map.keys().next().value;
     if (oldest === undefined) break;
     map.delete(oldest);
@@ -84,12 +86,13 @@ function setBoundedCorrelation<T>(
   key: string,
   threadKey: T,
   now: number,
+  limits: CorrelationLimits,
   messageId?: string,
 ): void {
   map.delete(key);
-  pruneExpiredPrefix(map, now, entry => entry.observedAt);
+  pruneExpiredPrefix(map, now, limits.correlationTtlMs, entry => entry.observedAt);
   map.set(key, { threadKey, messageId, observedAt: now });
-  evictOldestBeyondCap(map);
+  evictOldestBeyondCap(map, limits.maxCorrelationEntries);
 }
 
 function enqueuePendingCorrelation(
@@ -97,18 +100,19 @@ function enqueuePendingCorrelation(
   key: string,
   threadKey: string,
   now: number,
+  limits: CorrelationLimits,
   messageId?: string,
 ): void {
   const existing = map.get(key) ?? [];
   map.delete(key);
-  pruneExpiredPrefix(map, now, entries => entries[entries.length - 1]?.observedAt);
-  const fresh = existing.filter((entry) => now - entry.observedAt <= CORRELATION_TTL_MS);
+  pruneExpiredPrefix(map, now, limits.correlationTtlMs, entries => entries.at(-1)?.observedAt);
+  const fresh = existing.filter((entry) => now - entry.observedAt <= limits.correlationTtlMs);
   fresh.push({ threadKey, messageId, observedAt: now });
-  if (fresh.length > MAX_PENDING_PER_IDENTITY) {
-    fresh.splice(0, fresh.length - MAX_PENDING_PER_IDENTITY);
+  if (fresh.length > limits.maxPendingPerIdentity) {
+    fresh.splice(0, fresh.length - limits.maxPendingPerIdentity);
   }
   map.set(key, fresh);
-  evictOldestBeyondCap(map);
+  evictOldestBeyondCap(map, limits.maxCorrelationEntries);
 }
 
 function removeMatchingPendingCorrelation(
@@ -117,10 +121,11 @@ function removeMatchingPendingCorrelation(
   threadKey: string,
   messageId: string | undefined,
   now: number,
+  ttlMs: number,
 ): void {
   const existing = map.get(key);
   if (!existing) return;
-  const fresh = existing.filter((entry) => now - entry.observedAt <= CORRELATION_TTL_MS);
+  const fresh = existing.filter((entry) => now - entry.observedAt <= ttlMs);
   if (messageId !== undefined) {
     const matchIndex = fresh.findIndex((entry) => matchesPendingMessage(entry, threadKey, messageId));
     if (matchIndex !== -1) fresh.splice(matchIndex, 1);
@@ -133,10 +138,11 @@ function consumeUnambiguousPendingCorrelation(
   map: Map<string, TimedCorrelation<string>[]>,
   key: string,
   now: number,
+  ttlMs: number,
 ): TimedCorrelation<string> | undefined {
   const existing = map.get(key);
   if (!existing) return undefined;
-  const fresh = existing.filter((entry) => now - entry.observedAt <= CORRELATION_TTL_MS);
+  const fresh = existing.filter((entry) => now - entry.observedAt <= ttlMs);
   if (fresh.length === 0) {
     map.delete(key);
     return undefined;
@@ -160,7 +166,10 @@ function observedAt(timestamp: number | undefined): string | undefined {
 
 export function renderPeopleWhisper(blurb: string, maxChars: number): string | undefined {
   const normalized = blurb.trim();
-  return normalized ? normalized.slice(0, maxChars) : undefined;
+  if (!maxChars || normalized.length <= maxChars) return normalized || undefined;
+  // The legacy string-only preview cannot safely recover claim boundaries from arbitrary text.
+  const preferencesStart = normalized.indexOf(PEOPLE_PREFERENCES_HEADER);
+  return normalized.slice(0, preferencesStart < 0 ? maxChars : Math.min(maxChars, preferencesStart)) || undefined;
 }
 
 function peopleContext(contribution: string): { appendContext: string } {
@@ -174,9 +183,14 @@ export function registerPeopleHooks(
   stores: PeopleStores,
   config: UnblockMemoryConfig["people"],
   /** Hot-path tuning: lock wait per inbound message/turn and the unchanged-sighting coalescing window (0 = always write). */
-  options: { busyTimeoutMs?: number; observationCoalesceMs?: number } = {},
+  options: { busyTimeoutMs?: number; observationCoalesceMs?: number } & Partial<CorrelationLimits> = {},
 ): WhispererPrompt | undefined {
   const busyTimeoutMs = options.busyTimeoutMs ?? HOT_PATH_BUSY_TIMEOUT_MS;
+  const limits: CorrelationLimits = {
+    maxCorrelationEntries: (options.maxCorrelationEntries ?? MAX_CORRELATION_ENTRIES) || Infinity,
+    maxPendingPerIdentity: (options.maxPendingPerIdentity ?? MAX_PENDING_PER_IDENTITY) || Infinity,
+    correlationTtlMs: (options.correlationTtlMs ?? CORRELATION_TTL_MS) || Infinity,
+  };
   const threadByRun = new Map<string, TimedCorrelation<string>>();
   const pendingThreadByIdentity = new Map<string, TimedCorrelation<string>[]>();
 
@@ -197,16 +211,17 @@ export function registerPeopleHooks(
         const messageId = identifier(event.messageId) ?? identifier(event.metadata?.messageId);
         const identityKey = promptIdentityKey(sessionKey, accountScope, externalId);
         if (runId) {
-          setBoundedCorrelation(threadByRun, runId, threadKey, now, messageId);
+          setBoundedCorrelation(threadByRun, runId, threadKey, now, limits, messageId);
           removeMatchingPendingCorrelation(
             pendingThreadByIdentity,
             identityKey,
             threadKey,
             messageId,
             now,
+            limits.correlationTtlMs,
           );
         } else {
-          enqueuePendingCorrelation(pendingThreadByIdentity, identityKey, threadKey, now, messageId);
+          enqueuePendingCorrelation(pendingThreadByIdentity, identityKey, threadKey, now, limits, messageId);
         }
       }
     }
@@ -257,7 +272,7 @@ export function registerPeopleHooks(
     if (!sessionKey || !parsed || !accountScope || !externalId || !runId) return;
     const now = Date.now();
     const identityKey = promptIdentityKey(sessionKey, accountScope, externalId);
-    const mapped = getFreshCorrelation(threadByRun, runId, now);
+    const mapped = getFreshCorrelation(threadByRun, runId, now, limits.correlationTtlMs);
     let threadKey: string | undefined;
     if (mapped) {
       threadKey = mapped.threadKey;
@@ -267,13 +282,14 @@ export function registerPeopleHooks(
         mapped.threadKey,
         mapped.messageId,
         now,
+        limits.correlationTtlMs,
       );
     } else if (userSurface) {
       // Only primary user turns may claim a pending inbound message without a run match.
-      const pending = consumeUnambiguousPendingCorrelation(pendingThreadByIdentity, identityKey, now);
+      const pending = consumeUnambiguousPendingCorrelation(pendingThreadByIdentity, identityKey, now, limits.correlationTtlMs);
       threadKey = pending?.threadKey;
       if (threadKey) {
-        setBoundedCorrelation(threadByRun, runId, threadKey, now, pending?.messageId);
+        setBoundedCorrelation(threadByRun, runId, threadKey, now, limits, pending?.messageId);
       }
     }
     if (!threadKey) return;
@@ -292,10 +308,7 @@ export function registerPeopleHooks(
         }
         const verified = store.getVerifiedDossier(person.id);
         if (!verified) return;
-        const contribution = renderPeopleWhisper(
-          renderPeopleDossier(verified.dossier),
-          config.whisperer.maxChars,
-        );
+        const contribution = renderPeopleDossier(verified.dossier, now, store.agentLessonMaxTtlMs, config.whisperer.maxChars);
         if (!contribution) return;
         const receipt = store.recordWhisperReceipt({
           threadKey: receiptKey,

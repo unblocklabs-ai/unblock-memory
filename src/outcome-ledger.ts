@@ -73,8 +73,9 @@ export type OutcomeLedgerPassOptions = {
   /** Must open this agent's durable memory database (People/Audit/Inside Out are agent-local). */
   workStore: WorkStore;
   intervalMinutes?: number;
+  /** 0 scans all history, subject to retention. */
   lookbackMs?: number;
-  /** History to re-score behind the watermark. 0 uses the full lookback; omitted uses up to two days. */
+  /** History to re-score behind the watermark. 0 uses the full lookback; omitted uses up to two days unless lookback is unlimited. */
   lateEvidenceRescanMs?: number;
   maxRowsPerPass?: number;
   matchWindowMs?: number;
@@ -230,8 +231,12 @@ function evidenceReader(db: DatabaseSync, options: OutcomeLedgerPassOptions, win
   // Unsigned 0..3 intensity exists only on grades written since it was added; NULL is unknown, never calm.
   const intensity = insideOutColumns.has("intensity") ? "intensity" : "NULL";
   const grade = insideOut ? db.prepare(`SELECT interaction_id,rubric,human_key,${hasPerson ? "person_id" : "NULL"} person_id,
-    channel,sender_id,${valence} valence,${intensity} intensity FROM inside_out
+    ${valence} valence,${intensity} intensity FROM inside_out
     WHERE session_id=:session AND target_at BETWEEN :from AND :through AND error IS NULL AND (${valence}) IS NOT NULL
+    AND (:person IS NULL OR ${hasPerson ? "person_id=:person" : "0"})
+    AND (:sender IS NULL OR sender_id=:sender)
+    AND (:provider IS NULL OR channel=:provider)
+    AND (:account IS NULL OR CASE WHEN json_valid(human_key) THEN json_extract(human_key,'$[1]') END=:account)
     ORDER BY target_at,reviewed_at DESC,interaction_id,rubric LIMIT 1`) : undefined;
   const baseline = insideOut ? db.prepare(`SELECT count(*) n, avg(v) mean, avg(v*v) squareMean FROM (
     SELECT ${valence} v FROM inside_out
@@ -263,22 +268,20 @@ function evidenceReader(db: DatabaseSync, options: OutcomeLedgerPassOptions, win
     // Inside Out grades the human reply, not the assistant answer. It can arrive at the
     // next turn's start, but must not come from a subsequent exchange.
     const current = session ? grade?.get({ session, from: Math.max(at + 1, Number(episode?.episode_at ?? at) + 1),
-      through: typeof following === "number" ? following : through }) : undefined;
+      through: typeof following === "number" ? following : through,
+      person: kind === "person_whisper" ? subject : null, sender: exposure.sender,
+      provider: exposure.provider, account: exposure.account }) : undefined;
     let insideOutDelta: number | null = null;
     let insideOutValence: number | null = null;
     let insideOutIntensity: number | null = null;
     let baselineCount = 0;
     let sharpDrop = false;
-    if (current && baseline && typeof current.valence === "number" &&
-        (kind !== "person_whisper" || current.person_id === subject) &&
-        (!exposure.sender || exposure.sender === current.sender_id) &&
-        (!exposure.provider || exposure.provider === current.channel) &&
-        (!exposure.account || exposure.account === identityAccount(current.human_key))) {
+    if (current && baseline && typeof current.valence === "number") {
       insideOutValence = current.valence;
       insideOutIntensity = typeof current.intensity === "number" ? current.intensity : null;
       const history = baseline.get({
         person: current.person_id, human: current.human_key, rubric: current.rubric,
-        since: at - lookbackMs, before: at, interaction: current.interaction_id,
+        since: lookbackMs ? at - lookbackMs : Number.MIN_SAFE_INTEGER, before: at, interaction: current.interaction_id,
       })!;
       baselineCount = Number(history.n);
       if (baselineCount >= (options.baselineMinInteractions ?? DEFAULTS.insideOut.defaultBaselineMinInteractions)) {
@@ -337,12 +340,6 @@ function repairValenceAttribution(db: DatabaseSync, agentId: string): number {
     WHERE agent_id=? AND json_extract(signals_json,'$.reason')='personal_valence_drop'`).run(agentId).changes);
 }
 
-function identityAccount(json: SQLOutputValue): unknown {
-  if (typeof json !== "string") return null;
-  try { const value: unknown = JSON.parse(json); return Array.isArray(value) ? value[1] : null; }
-  catch { return null; }
-}
-
 function parseResponse(json: SQLOutputValue | undefined): ResponseOutcome | null {
   if (typeof json !== "string") return null;
   try { return responseOutcome(JSON.parse(json) as Parameters<typeof responseOutcome>[0]); }
@@ -370,7 +367,7 @@ export async function runOutcomeLedgerPass(options: OutcomeLedgerPassOptions): P
   const leaseMs = options.leaseMs ?? DEFAULTS.steward.leaseMs;
   const heartbeatMs = options.heartbeatMs ?? Math.max(1, Math.floor(leaseMs / 3));
   for (const [field, value, minimum] of [
-    ["intervalMinutes", intervalMs, 1], ["lookbackMs", lookbackMs, 1], ["lateEvidenceRescanMs", rescanMs, 0],
+    ["intervalMinutes", intervalMs, 1], ["lookbackMs", lookbackMs, 0], ["lateEvidenceRescanMs", rescanMs, 0],
     ["maxRowsPerPass", maxRows, 0],
     ["matchWindowMs", windowMs, 1], ["retentionDays", retentionMs, 0], ["leaseMs", leaseMs, 1],
     ["heartbeatMs", heartbeatMs, 1], ["baselineMinInteractions", options.baselineMinInteractions ?? 1, 1],
@@ -394,9 +391,9 @@ export async function runOutcomeLedgerPass(options: OutcomeLedgerPassOptions): P
     // later sweeps re-score a bounded window behind the watermark because audit results and
     // Inside Out grades can be backfilled asynchronously.
     const through = startedAt - windowMs;
-    const sweep = watermark.sweep ?? { through, from: watermark.lastMeasuredAtMs
-      ? Math.min(through, watermark.lastMeasuredAtMs - (rescanMs || lookbackMs))
-      : through - lookbackMs };
+    const sweepBudget = watermark.lastMeasuredAtMs ? (rescanMs || lookbackMs) : lookbackMs;
+    const sweep = watermark.sweep ?? { through, from: sweepBudget
+      ? Math.min(through, (watermark.lastMeasuredAtMs || through) - sweepBudget) : Number.MIN_SAFE_INTEGER };
     let heartbeatAt = performance.now();
     let yieldAt = heartbeatAt;
     const page = exposures(db, agentId, { ...sweep, from: Math.max(sweep.from, retentionFloor) }, maxRows ? maxRows + 1 : -1);

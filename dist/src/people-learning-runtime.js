@@ -7,7 +7,7 @@ import { listAgentIds, jsonResult } from "openclaw/plugin-sdk/agent-runtime";
 import { resolveAgentWorkspaceDir, resolveStateDir } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
 import { resolveConfig } from "./config.js";
-import { PeopleStores, recordDossierVerificationInTransaction } from "./people-store.js";
+import { PeopleStores, peopleStoreOptions, recordDossierVerificationInTransaction } from "./people-store.js";
 import { inventoryPeople, dossierAssertions, privateJson, publishPeopleManifest } from "./people-learning-inventory.js";
 import { PeopleLearningStore, LEARNING_RECEIPT_SCHEMA } from "./people-learning-store.js";
 import { learningForAgent } from "./people-learning-config.js";
@@ -103,7 +103,7 @@ function reviewPaths(cfg, config, agentId, stateRoot) {
         databasePath: agentTranscriptDatabase(cfg, agentId), workspace, sources,
     };
 }
-function importLegacyBacklog(cfg, stores, ledger, agentId, paths, manifest) {
+function importLegacyBacklog(cfg, stores, ledger, agentId, paths, manifest, maxBytes = 1024 * 1024) {
     // Carry the original extension's queue forward without modifying its receipts
     // or pretending its free-form entries have already been resolved.
     const legacyPath = join(paths.workspace, "logs", "people-reflection", "backlog.json");
@@ -111,7 +111,7 @@ function importLegacyBacklog(cfg, stores, ledger, agentId, paths, manifest) {
         return;
     let legacy;
     try {
-        if (statSync(legacyPath).size > 1024 * 1024)
+        if (maxBytes > 0 && statSync(legacyPath).size > maxBytes)
             throw new Error("Legacy backlog over read budget");
         legacy = JSON.parse(readFileSync(legacyPath, "utf8"));
     }
@@ -153,7 +153,7 @@ function importLegacyBacklog(cfg, stores, ledger, agentId, paths, manifest) {
         });
     }
 }
-function beginReview(cfg, config, stores, agentId, kind, stateRoot, day, resumeTimezone) {
+function beginReview(cfg, config, stores, agentId, kind, stateRoot, { day, resumeTimezone, limits } = {}) {
     const paths = reviewPaths(cfg, config, agentId, stateRoot);
     const settings = learningForAgent(config.people.learning, agentId);
     return withLearningStore(paths.storePath, agentId, ledger => {
@@ -163,8 +163,9 @@ function beginReview(cfg, config, stores, agentId, kind, stateRoot, day, resumeT
             agentId, kind, people: stores.get(agentId), databasePath: paths.databasePath,
             timezone: priorWindow?.timezone ?? requestedTimezone, day: priorWindow?.localDay ?? day,
             exportRoot: join(paths.root, "exports"),
+            maxSessionEvents: limits?.maxSessionEvents, maxSessionBytes: limits?.maxSessionBytes,
         });
-        importLegacyBacklog(cfg, stores, ledger, agentId, paths, manifest);
+        importLegacyBacklog(cfg, stores, ledger, agentId, paths, manifest, limits?.legacyBacklogMaxBytes);
         ledger.planMissedWindows(manifest);
         let manifestFile = "";
         const run = ledger.begin(manifest, published => {
@@ -251,7 +252,7 @@ async function handleSignalsAction(options) {
         if (analysisConfig.responseAudit.enabled && hasMemoryTable(paths.storePath, "response_results")) {
             const store = new ResponseAuditStore(paths.storePath);
             try {
-                report = store.report(auditCohort(analysisConfig), Date.now() - 8 * 86400_000);
+                report = store.report(auditCohort(analysisConfig), responseLookbackStart(options.cachedResponseLookbackDays ?? 8, Date.now()));
             }
             finally {
                 store.close();
@@ -333,7 +334,9 @@ function handleInspectAction(options) {
     return withLearningStore(paths.storePath, agentId, ledger => {
         const prior = ledger.get(params.runId);
         if (prior && prior.status !== "complete" && !params.runId.startsWith("legacy:")) {
-            beginReview(cfg, config, stores, agentId, prior.manifest.kind, stateRoot, prior.manifest.window.localDay, prior.manifest.window.timezone);
+            beginReview(cfg, config, stores, agentId, prior.manifest.kind, stateRoot, {
+                day: prior.manifest.window.localDay, resumeTimezone: prior.manifest.window.timezone, limits: options.limits,
+            });
         }
         const run = ledger.get(params.runId);
         return jsonResult({ run, manifestRevision: run?.manifestRevision, backlog: ledger.backlog() });
@@ -405,8 +408,7 @@ export function ensurePeopleLearningManifests(options) {
     if (!listAgentIds(cfg).includes(agentId)) {
         return kinds.map(kind => ({ kind, status: "error", error: "Unknown people-learning agent" }));
     }
-    const stores = options.stores ?? new PeopleStores({ stateRoot, maxOpenTodos: config.people.todos.maxOpen,
-        maxBlurbChars: config.people.whisperer.maxChars });
+    const stores = options.stores ?? new PeopleStores({ stateRoot, ...peopleStoreOptions(config.people) });
     try {
         const settings = learningForAgent(config.people.learning, agentId);
         const timezone = settings.timezone ?? resolveTimezone(cfg.agents?.defaults?.userTimezone);
@@ -422,7 +424,7 @@ export function ensurePeopleLearningManifests(options) {
                     results.push({ kind, runId: fresh.manifest.id, manifestRevision: fresh.manifestRevision, status: "fresh" });
                     continue;
                 }
-                const created = beginReview(cfg, config, stores, agentId, kind, stateRoot);
+                const created = beginReview(cfg, config, stores, agentId, kind, stateRoot, { limits: options.limits });
                 results.push({ kind, runId: created.manifest.id, manifestRevision: created.manifestRevision, status: "created" });
             }
             catch (error) {
@@ -623,7 +625,7 @@ export function registerPeopleLearning(api, initial, stores, options = {}) {
                 if (params.action === "inventory") {
                     if (!isLearningEnabled(config, active.agentId, params.kind))
                         return jsonResult({ status: "disabled" });
-                    return jsonResult(beginReview(cfg, config, stores, active.agentId, params.kind, stateRoot));
+                    return jsonResult(beginReview(cfg, config, stores, active.agentId, params.kind, stateRoot, { limits: options.limits }));
                 }
                 const paths = reviewPaths(cfg, config, active.agentId, stateRoot);
                 const runKind = withLearningStore(paths.storePath, active.agentId, ledger => ledger.get(params.runId)?.manifest.kind);
@@ -640,11 +642,12 @@ export function registerPeopleLearning(api, initial, stores, options = {}) {
                         analysisSequence: ++analysisSeq,
                         instanceId,
                         isCurrent: () => live && generation === analysisGeneration,
+                        cachedResponseLookbackDays: options.limits?.cachedResponseLookbackDays,
                         signal,
                     });
                 }
                 if (params.action === "inspect") {
-                    return handleInspectAction({ params, cfg, config, stores, agentId: active.agentId, stateRoot, paths });
+                    return handleInspectAction({ params, cfg, config, stores, agentId: active.agentId, stateRoot, paths, limits: options.limits });
                 }
                 return handleCheckpointAction({ params, config, stores, agentId: active.agentId, paths });
             },
@@ -652,7 +655,7 @@ export function registerPeopleLearning(api, initial, stores, options = {}) {
     }, { names: ["memory_people_learning"] });
 }
 /** Operator CLI keeps raw review output private; no main-agent default. */
-export function registerPeopleLearningCli(api, config) {
+export function registerPeopleLearningCli(api, config, limits) {
     api.registerCli(({ program, config: cfg }) => {
         const root = program.command("memory-people-learning").description("Private People Whisperer inventories and durable coverage/backlog");
         root.command("inventory").requiredOption("--agent <id>", "Exact configured agent id")
@@ -660,9 +663,9 @@ export function registerPeopleLearningCli(api, config) {
             .action((opts) => {
             if (opts.kind !== "nightly" && opts.kind !== "weekly")
                 throw new Error("Invalid review kind");
-            const stores = new PeopleStores({ maxOpenTodos: config.people.todos.maxOpen, maxBlurbChars: config.people.whisperer.maxChars });
+            const stores = new PeopleStores(peopleStoreOptions(config.people));
             try {
-                console.log(JSON.stringify(beginReview(cfg, config, stores, opts.agent, opts.kind, resolveStateDir(), opts.date), null, 2));
+                console.log(JSON.stringify(beginReview(cfg, config, stores, opts.agent, opts.kind, resolveStateDir(), { day: opts.date, limits }), null, 2));
             }
             finally {
                 stores.closeAll();

@@ -12,7 +12,7 @@ import { resolveConfig } from "../src/config.js";
 import { DEFAULTS } from "../src/defaults.js";
 import { EXTRACTION_INPUT_TARGET, EXTRACTION_VERSION, extractWithDecisionModel, validateExtractedMemories, type ExtractionMessage, type MemoryProposal } from "../src/extraction-model.js";
 import { buildCompleteRevision, ExtractionLeaseLostError, extractionPolicyFingerprint, ExtractionStore, readExtractedKeys, readExtractedRecords, type ExtractionSession } from "../src/extraction-store.js";
-import { runExtraction } from "../src/extraction-worker.js";
+import { extractionRunFingerprint, runExtraction } from "../src/extraction-worker.js";
 import { readExtractionPage, type ExtractionPage } from "../src/extraction-source.js";
 import { registerExtraction } from "../src/extraction-runtime.js";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
@@ -37,8 +37,8 @@ const acceptAll = async ({ proposals, thresholds }: ValidationParams) => proposa
 const validateOne = async ({ proposal, ...params }: Omit<ValidationParams, "proposals"> & { proposal: MemoryProposal }) =>
   (await validateExtractedMemories({ ...params, proposals: [proposal] }))[0]!;
 /** QMD's real projected reconcile, minus inline embedding (no model downloads in tests). */
-function withoutEmbedding(qmd: QMDStore): Pick<QMDStore, "syncProjectedCollection"> {
-  return { syncProjectedCollection: (collection, documents, options) =>
+function withoutEmbedding(qmd: QMDStore): Pick<QMDStore, "syncProjectedCollection" | "internal"> {
+  return { internal: qmd.internal, syncProjectedCollection: (collection, documents, options) =>
     qmd.syncProjectedCollection(collection, documents, { ...options, embed: false }) };
 }
 
@@ -59,6 +59,7 @@ test("extraction defaults off; approval must be a configured session subset", ()
   assert.equal(config({ extraction: { maxBatches: 100 } }).extraction.maxBatches, 100);
   assert.equal(config({ extraction: { maxBatches: 0 } }).extraction.maxBatches, 0);
   for (const value of [-1, 1.5, "3"]) assert.throws(() => config({ extraction: { maxBatches: value } }), /maxBatches/);
+  assert.throws(() => config({ extraction: { maxEntryBytes: null } }), /extraction\.maxEntryBytes/);
   assert.equal(thresholds.minSupport, 0.9);
   for (const key of ["minSupport", "minRetention", "minReplacement"]) {
     for (const value of [-0.1, 1.1, NaN, "0.9"]) assert.throws(() => config({ extraction: { [key]: value } }), new RegExp(key));
@@ -134,10 +135,17 @@ test("span mapping keeps a cross-turn exchange and rejects context-only, low con
       confidences: [0.99, 0.99, 0.49, 0.99, 0.99, 0.99],
     } } });
   });
-  assert.deepEqual(await extractWithDecisionModel({ messages: [question, answer], newIds: ["m1"], existing: [], apiKey: "test", signal: signal() }), [{
+  const params = { messages: [question, answer], newIds: ["m1"], apiKey: "test", signal: signal(),
+    maxFactChars: 0, maxQuoteChars: 0, maxEvidencePerProposal: 0 };
+  assert.deepEqual(await extractWithDecisionModel(params), [{
     text: "Bill: Is your favorite color blue? / Bek: No, it is red.", replaces: null,
     evidence: [{ messageId: "q", quote: question.text }, { messageId: "m1", quote: "No, it is red." }],
   }]);
+  assert.deepEqual(await extractWithDecisionModel({ ...params, maxEvidencePerProposal: 1 }), []);
+  assert.deepEqual(await extractWithDecisionModel({ ...params, maxQuoteChars: 10 }), []);
+  const [short] = await extractWithDecisionModel({ ...params, maxFactChars: 8 });
+  assert.ok(short && short.text.length <= 8 && short.text.endsWith("…"));
+  assert.equal(short.evidence[0]?.quote, question.text);
 });
 
 test("no-span responses match exact new-message text; empty and null responses yield no proposals", async t => {
@@ -148,8 +156,10 @@ test("no-span responses match exact new-message text; empty and null responses y
   assert.deepEqual(await extractWithDecisionModel(params), [{ ...proposal, text: `Bek: ${messages[0]!.text}` }]);
   const later = { ...messages[0]!, id: "later" };
   answer = { value: [later.text, later.text] };
-  assert.deepEqual((await extractWithDecisionModel({ ...params, messages: [...params.messages, later], newIds: ["m1", "later"] }))
+  const multiple = { ...params, messages: [...params.messages, later], newIds: ["m1", "later"] };
+  assert.deepEqual((await extractWithDecisionModel({ ...multiple, maxProposals: 0 }))
     .map(p => p.evidence[0]!.messageId), ["m1", "later"]);
+  assert.equal((await extractWithDecisionModel({ ...multiple, maxProposals: 1 })).length, 1);
   for (answer of [{ value: [] }, { value: null, p_null: 0.97 }, { value: [messages[0]!.text], p_null: 1 }]) {
     assert.deepEqual(await extractWithDecisionModel(params), []);
   }
@@ -279,6 +289,24 @@ test("scheduled cadence survives reopening the store, while manual runs remain p
   } finally { reopened.close(); }
 });
 
+test("maxBatches zero drains pending batches across and within sessions", async () => {
+  const f = await fixture();
+  const large = { ...messages[0]!, id: "large", text: " ordinary".repeat(EXTRACTION_INPUT_TARGET * 2) };
+  const result = await runExtraction({
+    config: config({ extraction: { enabled: true, chatTypes: ["channel"], maxBatches: 0, historyMessages: 0 } }),
+    storePath: f.storePath, agentId: "main", agentName: "Bill", since: 0, signal: signal(),
+    sessions: () => [session, { ...session, sessionId: "s2" }, { ...session, sessionId: "s3" }],
+    readPage: async (_agent, _name, candidate, cursor) =>
+      cursor === "c1" ? page("c1", []) : page("c1", candidate.sessionId === "s1" ? [large] : messages),
+    extract: async () => [], validate: acceptAll,
+  });
+  assert.equal(result.status, "completed");
+  assert.ok(result.processed > 3, "the large session requires more than one chunk");
+  const store = new ExtractionStore(f.storePath);
+  try { assert.deepEqual(["s1", "s2", "s3"].map(id => store.readCheckpoint(id)?.cursor), ["c1", "c1", "c1"]); }
+  finally { store.close(); }
+});
+
 test("incremental worker skips unchanged pages, retries failures and never loses its cursor", async () => {
   const f = await fixture(); let calls = 0, fail = true;
   const opts = { config: config(), storePath: f.storePath, agentId: "main", agentName: "Bill", sessions: () => [session], since: 0, signal: signal(),
@@ -386,7 +414,7 @@ test("QMD projection and authoritative reads reject withdrawn versions without a
     store.reset(session.sessionId, null, owner);
     assert.equal((await manager.readFile({ relPath: path })).status, "not_found");
     assert.deepEqual(await manager.search("red", { corpora: ["extracted"] }), []);
-    await assert.rejects(syncExtractedIndex({ syncProjectedCollection: async () => {
+    await assert.rejects(syncExtractedIndex({ internal: qmd.internal, syncProjectedCollection: async () => {
       throw new Error(`Projected collection '${EXTRACTED_COLLECTION}' has 1 failed embedding chunks`);
     } }, []), /failed embedding chunks/);
     // Retraction goes through QMD's projected API and purges the withdrawn plaintext.
@@ -750,6 +778,76 @@ test("readExtractionPage propagates cancellation before and during host page rea
   await assert.rejects(pending, /lease aborted/);
 });
 
+test("entry-size retry has no plugin ceiling by default and honors an explicit byte cap", async () => {
+  const requiredBytes = 64 * 1024 * 1024 + 1;
+  const read = async ({ maxBytes }: { maxBytes: number }) => ({
+    kind: "page", cursor: "c1", hasMore: false, entries: [],
+    ...(maxBytes < requiredBytes ? { requiredBytes } : {}),
+  });
+  assert.equal((await readExtractionPage("main", "Bill", session, null, read)).kind, "page");
+  await assert.rejects(readExtractionPage("main", "Bill", session, null, read, undefined, undefined,
+    { maxEntryBytes: requiredBytes - 1 }), /configured byte limit/);
+  const cappedHost = async ({ maxBytes }: { maxBytes: number }) => {
+    if (maxBytes >= requiredBytes) throw new RangeError("maxBytes must be an integer between 1 and 67108864");
+    return read({ maxBytes });
+  };
+  await assert.rejects(readExtractionPage("main", "Bill", session, null, cappedHost),
+    /67108865 bytes.*OpenClaw SDK's 64 MiB read capacity/);
+});
+
+test("each proposal limit override invalidates a completed extraction policy", async () => {
+  const { storePath } = await fixture();
+  const source = { ...session, sourceRevision: '["g1",1]' };
+  const cfg = config();
+  const run = (limits: Partial<typeof cfg.extraction> = {}) => runExtraction({
+    config: { ...cfg, extraction: { ...cfg.extraction, ...limits } }, storePath, agentId: "main", agentName: "Bill",
+    sessions: () => [source], since: 0, signal: signal(),
+    readPage: async (_id, _name, _session, cursor) => page("c1", cursor ? [] : messages),
+    extract: async () => [],
+  });
+  for (const key of ["maxProposals", "maxFactChars", "maxQuoteChars", "maxEvidencePerProposal"] as const) {
+    assert.equal((await run()).processed, 1);
+    assert.equal((await run()).unchanged, 1);
+    assert.equal((await run({ [key]: 0 })).processed, 1, key);
+    assert.equal((await run({ [key]: 0 })).unchanged, 1, key);
+  }
+});
+
+test("unlimited quotes that cannot fit validation are rejected without wedging extraction", async t => {
+  const { storePath } = await fixture();
+  const cfg = config({ extraction: { enabled: true, chatTypes: ["channel"], maxQuoteChars: 0 } });
+  const source = { ...session, sourceRevision: '["g1",2]' };
+  // Low token count, but >120 KB in UTF-8: transcript + exact quote cannot fit in one validation state.
+  const longQuote = "I prefer" + "\u3000".repeat(41_000) + "red.";
+  const short = messages[0]!;
+  const long = { ...short, id: "m2", timestamp: 2000, text: longQuote };
+  const validated: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    if (url.endsWith("/extractions")) {
+      const quotes = [longQuote, short.text];
+      const spans = quotes.map(quote => {
+        const start = body.state.indexOf(quote);
+        assert.ok(start >= 0, "both quotes share the extraction chunk");
+        return [start, start + quote.length];
+      });
+      return Response.json({ model: body.model, answers: { memories: { value: quotes, spans, p_null: 0.03 } } });
+    }
+    assert.ok(Buffer.byteLength(JSON.stringify(body.state)) <= DEFAULTS.extraction.validatorBatchMaxStateBytes);
+    for (const claim of body.state[0].proposals) validated.push(claim.text);
+    return Response.json({ answers: {
+      support_0: { type: "choice", choice: "supported", confidence: 1, probabilities: { supported: 1, contradicted: 0, unsupported: 0 } },
+      retain_0: { type: "noul", noul: 1 },
+    } });
+  });
+  const run = () => runExtraction({ config: cfg, storePath, agentId: "main", agentName: "Bill", sessions: () => [source],
+    since: 0, signal: signal(), readPage: async (_id, _name, _session, cursor) => page("c1", cursor ? [] : [short, long]) });
+  const result = await run();
+  assert.deepEqual(result, { status: "completed", processed: 1, accepted: 1, rejected: 1, unchanged: 0, failed: 0 });
+  assert.deepEqual(validated, [`Bek: ${short.text}`]);
+  assert.equal((await run()).unchanged, 1, "cursor and completion revision advance");
+});
+
 test("policy change and unversioned legacy partial cursors rewind before processing or certifying completion", async () => {
   const f = await fixture();
   const s = { ...session, sourceRevision: '["g1",2]' };
@@ -977,6 +1075,20 @@ test("upgrading a v0.15.x node is forward-only: same policy fingerprint, no curs
     assert.deepEqual(reopened.records("s1").map(r => r.text), [proposal.text, "Bek lives in Brooklyn."]);
     assert.equal(reopened.db.prepare("SELECT status FROM extracted_memories WHERE id='old'").get()?.status, "superseded");
   } finally { reopened.close(); }
+});
+
+test("a non-default validatorBatchMaxStateBytes changes the run fingerprint; the legacy default keeps exact parity", () => {
+  const legacy = "legacy-fingerprint";
+  assert.equal(DEFAULTS.extraction.validatorBatchMaxStateBytes, 240_000);
+  assert.equal(extractionRunFingerprint(legacy, {}), legacy, "bundled defaults keep the legacy fingerprint");
+  assert.equal(extractionRunFingerprint(legacy, {}, 240_000), legacy);
+  const raised = extractionRunFingerprint(legacy, {}, 480_000);
+  assert.notEqual(raised, legacy, "raising the validator budget reopens proposals rejected as state_too_large");
+  assert.notEqual(extractionRunFingerprint(legacy, {}, 120_000), raised);
+  // Proposal-limit overrides alone keep their pre-existing recipe.
+  assert.equal(extractionRunFingerprint(legacy, { maxProposals: 3 }, 240_000),
+    createHash("sha256").update(JSON.stringify({ legacyFingerprint: legacy, proposalLimits: { maxProposals: 3 } })).digest("hex"));
+  assert.notEqual(extractionRunFingerprint(legacy, { maxProposals: 3 }, 480_000), extractionRunFingerprint(legacy, { maxProposals: 3 }));
 });
 
 test("an intentional rewind verifies the stored cursor first, so a rewritten source withdraws stale observations", async t => {

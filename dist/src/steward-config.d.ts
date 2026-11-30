@@ -68,6 +68,7 @@ type StewardPeopleShadowConfig = {
 type StewardCaptainsLogConfig = {
     enabled: boolean;
     intervalMinutes: number;
+    /** Session window per run (`0` = all history). */
     lookbackMinutes: number;
     /** Maximum eligible sessions distilled per run (`0` = unlimited). */
     maxSessionsPerRun: number;
@@ -92,7 +93,7 @@ type StewardCaptainsLogConfig = {
 type StewardOutcomeLedgerConfig = {
     enabled: boolean;
     intervalMinutes: number;
-    /** First-sweep history and Inside Out personal-baseline window in ms; later sweeps resume from the watermark. */
+    /** First-sweep history and Inside Out personal-baseline window in ms (`0` = all history); later sweeps resume from the watermark. */
     lookbackMs: number;
     /** Exposures scored per pass; a capped pass resumes from its cursor next pass (`0` = unlimited). */
     maxRowsPerPass: number;
@@ -110,6 +111,7 @@ type StewardOutcomeLedgerConfig = {
 type StewardExpectationsConfig = {
     enabled: boolean;
     intervalMinutes: number;
+    /** Session window per run (`0` = all history). */
     lookbackMinutes: number;
     /** Sweep open expectations due within this many minutes (overdue ones always qualify). */
     dueLeadMinutes: number;
@@ -159,7 +161,7 @@ type StewardCrystalsConfig = {
     minClusterSize: number;
     /** Synthesis model calls per pass (`0` = unlimited); unchanged, private or ineligible clusters never count. */
     maxClustersPerRun: number;
-    /** Evidence members sent per cluster (`0` = the analysis page limit). */
+    /** Evidence members sent per cluster, gathered across analysis pages (`0` = every member). */
     maxMembersPerCluster: number;
     /** STM crystals retire after this many minutes without re-verification (`0` = never). */
     stmStaleAfterMinutes: number;
@@ -216,6 +218,8 @@ type StewardOvernightConfig = {
      * (default: `["memory", "knowledge"]`; add `"sessions"` / `"extracted"` to opt in).
      */
     dailyLogCorpora: string[];
+    /** Distinct citation sources listed per daily-log note (`0` = unlimited). */
+    dailyLogMaxSources: number;
     /** Per model call and per investigation timeout in ms (`0` = unlimited). */
     timeoutMs: number;
 };

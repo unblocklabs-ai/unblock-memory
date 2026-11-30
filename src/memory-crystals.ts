@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { canonicalCorpora, derivedObservationTokens } from "./deep-thought-store.js";
+import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
 import { immediateTransaction, openMemoryDatabase, tableExists } from "./memory-database.js";
 
@@ -657,20 +658,21 @@ export function updateCrystalBrightness(db: DatabaseSync, id: string, agentId: s
 
 /**
  * Count surfaced hits (call from a writable connection after a whisper actually used the crystal). Best-effort and
- * zero-stall: the write runs with `busy_timeout = 0`, so a busy ledger throws `SQLITE_BUSY` immediately instead of
- * blocking the Gateway event loop. A borrowed connection's own busy timeout is restored afterwards.
+ * near-stall-free: the write waits at most `sqlite.hotPathBusyTimeoutMs` (default 250 ms; `0` = fail at once), so a
+ * briefly busy ledger still records the promotion evidence while a stuck one throws `SQLITE_BUSY` instead of blocking
+ * the Gateway event loop. A borrowed connection's own busy timeout is restored afterwards.
  */
 export function recordCrystalHits(db: DatabaseSync, ids: readonly string[], agentId: string): number {
   if (!ids.length || !hasTables(db, ["memory_crystals"])) return 0;
   const previous = Number((db.prepare("PRAGMA busy_timeout").get() as { timeout?: unknown } | undefined)?.timeout ?? 0);
-  db.exec("PRAGMA busy_timeout = 0");
+  db.exec(`PRAGMA busy_timeout = ${DEFAULTS.sqlite.hotPathBusyTimeoutMs}`);
   try {
     return atomically(db, () => {
       const bump = db.prepare("UPDATE memory_crystals SET hit_count=hit_count+1 WHERE id=? AND agent_id=?");
       return [...new Set(ids)].reduce((sum, id) => sum + Number(bump.run(id, agentId).changes), 0);
     });
   } finally {
-    if (previous > 0) db.exec(`PRAGMA busy_timeout = ${Math.floor(previous)}`);
+    db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(previous))}`);
   }
 }
 

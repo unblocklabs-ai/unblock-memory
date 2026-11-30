@@ -7,8 +7,8 @@ export class WhispererAdmissionTracker {
     #maxRuns;
     #sessionKeyScope;
     constructor(options) {
-        this.#maxSessions = options.maxSessions;
-        this.#maxRuns = options.maxRunsPerSession;
+        this.#maxSessions = options.maxSessions || Infinity;
+        this.#maxRuns = options.maxRunsPerSession || Infinity;
         this.#sessionKeyScope = options.sessionKeyScope ?? false;
     }
     get size() {

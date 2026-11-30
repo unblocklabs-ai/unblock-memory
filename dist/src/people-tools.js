@@ -69,6 +69,7 @@ const inspectParameters = Type.Union([
             maximum: 100,
             description: "Maximum actionable todos to return.",
         })),
+        offset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Todos to skip." })),
     }, { additionalProperties: false }),
 ]);
 const updateParameters = Type.Union([
@@ -132,7 +133,7 @@ function personView(stores, agentId, selector, maxChars) {
     const revision = store.getDossierRevision(person.id);
     const dossier = store.getDossier(person.id);
     const contribution = person.status === "active" && person.injectionEnabled && dossier
-        ? renderPeopleWhisper(renderPeopleDossier(dossier.dossier), maxChars)
+        ? renderPeopleWhisper(renderPeopleDossier(dossier.dossier, Date.now(), store.agentLessonMaxTtlMs), maxChars)
         : undefined;
     return {
         status: "ok",
@@ -255,11 +256,15 @@ function createInspectTool(stores, config, ctx) {
                     const change = store.getDossierChange(input.personId, input.changeId);
                     return jsonResult(change ? { status: "ok", change } : { status: "not_found" });
                 }
-                case "todos":
+                case "todos": {
+                    const limit = input.limit ?? 20, offset = input.offset ?? 0;
+                    const todos = store.listTodos(limit, offset);
                     return jsonResult({
                         status: "ok",
-                        todos: store.listTodos(input.limit ?? 20),
+                        todos,
+                        nextOffset: nextPageOffset(offset, todos.length, limit),
                     });
+                }
             }
         },
     };
@@ -271,7 +276,7 @@ function createUpdateTool(stores, config, runtime, ctx) {
     return {
         name: "memory_people_update",
         label: "Update People Memory",
-        description: `Curate ongoing interaction feedback during nightly dreaming for the exact person. Replace a complete dossier: identity blurb <=${DEFAULTS.people.backgroundMaxWords} words; role/relationship, preferences and workingStyle sections. Cite original evidence for every claim; preserve verified existing claims and their scope. Agent-assessed lessons require reviewedAt and expiresAt within 30 days. Automatic review checks every statement; use source-specific manualVerification only after checking original sources yourself. Delete contradicted/stale claims with a reason. Context refreshes on the next user turn.`,
+        description: `Curate ongoing interaction feedback during nightly dreaming for the exact person. Replace a complete dossier: identity blurb <=${DEFAULTS.people.backgroundMaxWords} words; role/relationship, preferences and workingStyle sections. Cite original evidence for every claim; preserve verified existing claims and their scope. Agent-assessed lessons require reviewedAt and expiresAt. Automatic review checks every statement; use source-specific manualVerification only after checking original sources yourself. Delete contradicted/stale claims with a reason. Context refreshes on the next user turn.`,
         parameters: updateParameters,
         async execute(_toolCallId, raw, signal) {
             const input = Value.Parse(updateParameters, raw);

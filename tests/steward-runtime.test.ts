@@ -22,6 +22,7 @@ import { createStewardRunner, type StewardCompleteRequest, type StewardCompleteR
 import { registerStewardRuntime, type StewardMemoryAccess } from "../src/steward-runtime.js";
 import { WorkStore } from "../src/work-store.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
+import { purgeCapable } from "./helpers/purge-capable.js";
 
 const HOUR = 3_600_000;
 
@@ -779,9 +780,9 @@ test("memory-steward fleet-telemetry / fleet-brief / fleet-commons read real sto
   const entry: FleetCommonsEntry = { id: "deploy-flag", revision: 3, category: "tool_pitfall", severity: "warn", title: "Deploy flag",
     body: "Pass --wait to the deploy tool.", tags: ["deploy"], updatedAt: Date.now() };
   writeFileSync(join(h.root, "feed.json"), JSON.stringify({ entries: [entry] }));
-  const store = { syncProjectedCollection: async () => ({ upserted: 1, unchanged: 0, retracted: 0, embedded: 0, generation: 1 }) };
+  const store = await purgeCapable({ syncProjectedCollection: async () => ({ upserted: 1, unchanged: 0, retracted: 0, embedded: 0, generation: 1 }) });
   await syncFleetCommons({ config: resolveConfig({ fleetCommons: { enabled: true, feedPath: join(h.root, "feed.json") } }).fleetCommons,
-    storePath: h.dbPath, store: store as Pick<QMDStore, "syncProjectedCollection"> });
+    storePath: h.dbPath, store });
 
   assert.deepEqual((await h.run("fleet-telemetry", "--node", "charizard")).skillProposals,
     { pending: 2, byKind: { description_update: 1, new_skill: 1 } });

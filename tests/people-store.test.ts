@@ -348,7 +348,7 @@ test("reopens a recurring resolved todo", async () => {
 });
 
 test("lists actionable todos before applying the requested limit", async () => {
-  const store = new PeopleStore(await temporaryPath(), options);
+  const store = new PeopleStore(await temporaryPath(), { ...options, maxOpenTodos: 0 });
   try {
     store.upsertTodo({ deduplicationKey: "missing:resolved", kind: "missing_identity" });
     assert.equal(store.resolveTodoByKey("missing:resolved")?.status, "resolved");
@@ -358,6 +358,10 @@ test("lists actionable todos before applying the requested limit", async () => {
       store.listTodos(1).map((todo) => todo.deduplicationKey),
       [open.deduplicationKey],
     );
+    store.upsertTodo({ deduplicationKey: "missing:second", kind: "missing_identity" });
+    const all = store.listTodos();
+    assert.equal(all.length, 2);
+    assert.deepEqual(store.listTodos(1, 1), all.slice(1));
   } finally {
     store.close();
   }
@@ -412,7 +416,7 @@ test("resolves each actionable todo once and reopens recurring overflow", async 
   }
 });
 
-test("validates and replaces one bounded baseline dossier", async () => {
+test("validates dossier storage independently of the whisperer display budget", async () => {
   const store = new PeopleStore(await temporaryPath(), { ...options, maxBlurbChars: 20 });
   try {
     const { person } = store.upsertIdentity({
@@ -422,7 +426,7 @@ test("validates and replaces one bounded baseline dossier", async () => {
     });
     const dossier = {
       schemaVersion: 1,
-      blurb: "Mira is CEO.",
+      blurb: "Mira is CEO of ExampleCo.",
       sections: [
         {
           category: "role",
@@ -442,10 +446,6 @@ test("validates and replaces one bounded baseline dossier", async () => {
     assert.equal(store.getDossierBlurb(person.id), dossier.blurb);
 
     assert.throws(() => store.replaceDossier(person.id, "test setup", { ...dossier, blurb: "   " }));
-    assert.throws(
-      () => store.replaceDossier(person.id, "test setup", { ...dossier, blurb: "x".repeat(21) }),
-      /20 characters/,
-    );
     assert.throws(() =>
       store.replaceDossier(person.id, "test setup", {
         ...dossier,
@@ -498,6 +498,25 @@ test("new background writes reject long blurbs, legacy categories and inferred p
     assert.equal(store.getDossier(person.id), undefined);
     assert.equal(store.listDossierChanges(person.id).length, 0);
     assert.equal(store.replaceDossier(person.id, "test", { ...dossier, blurb: "word ".repeat(70).trim() })?.blurb.split(" ").length, 70);
+  } finally { store.close(); }
+});
+
+test("correcting a claim at 50 evidence references preserves its new citation and history", async () => {
+  const store = new PeopleStore(await temporaryPath(), options);
+  try {
+    const { person } = store.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U123" });
+    const claim = { statement: "Mira leads support.", epistemicType: "reported" as const,
+      evidence: Array.from({ length: 50 }, (_, i) => ({ source: "manual" as const, locator: `source-${i}` })) };
+    const dossier = { schemaVersion: 1, blurb: "Mira leads support.", sections: [{ category: "role", claims: [claim] }] };
+    store.replaceDossier(person.id, "Original review", dossier);
+    claim.statement = "Mira now leads operations.";
+    claim.evidence.push({ source: "manual", locator: "correction" });
+    store.replaceDossier(person.id, "Verified correction", { ...dossier, blurb: claim.statement });
+    assert.equal(store.getDossier(person.id)?.dossier.sections[0]?.claims[0]?.evidence.length, 51);
+    const [change] = store.listDossierChanges(person.id);
+    assert.ok(change);
+    assert.equal(store.getDossierChange(person.id, change.id)?.beforeDossier?.sections[0]?.claims[0]?.evidence.length, 50);
+    assert.equal(store.getDossierChange(person.id, change.id)?.afterDossier?.sections[0]?.claims[0]?.evidence.at(-1)?.locator, "correction");
   } finally { store.close(); }
 });
 
@@ -1328,4 +1347,67 @@ test("a hot-path cold open fails fast behind a writer and skips the write lock o
     const store = stores.get("main", { busyTimeoutMs: 20 });
     assert.equal(stores.get("main"), store, "cached after the cold open");
   } finally { stores.closeAll(); }
+});
+
+test("dossier write bounds follow steward.peopleShadow limits, with 0 = unlimited", async t => {
+  const { spawnSync } = await import("node:child_process");
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const directory = mkdtempSync(join(tmpdir(), "unblock-people-limits-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const overrides = join(directory, "overrides.json");
+  writeFileSync(overrides, JSON.stringify({ steward: { peopleShadow: { maxClaimChars: 0, maxScopeChars: 300, maxDossierReasonChars: 0 } } }));
+  const script = `
+    import { PeopleStore } from "./src/people-store.ts";
+    const store = new PeopleStore(${JSON.stringify(join(directory, "people.sqlite"))}, { maxOpenTodos: 0 });
+    const claim = (statement, scope) => ({ schemaVersion: 1, blurb: "Mira leads ExampleCo.", sections: [{ category: "role",
+      claims: [{ statement, scope, evidence: [{ source: "session", locator: "s#1" }], epistemicType: "observed" }] }] });
+    const ok = f => { try { f(); return true; } catch { return false; } };
+    const { person } = store.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U1" });
+    console.log(JSON.stringify([
+      ok(() => store.validateDossier(claim("x".repeat(5000), "s".repeat(300)))),
+      ok(() => store.validateDossier(claim("x", "s".repeat(301)))),
+      ok(() => store.replaceDossier(person.id, "r".repeat(5000), claim("x", "team"))),
+    ]));
+    store.close();`;
+  const run = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script],
+    { env: { ...process.env, UNBLOCK_MEMORY_DEFAULTS_FILE: overrides }, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout.trim().split("\n").at(-1)!), [true, false, true],
+    "unlimited claims and reasons are accepted; a raised scope bound is enforced at its new value");
+});
+
+test("lowering write caps leaves historical dossiers inspectable, replaceable, and deletable", async t => {
+  const { spawnSync } = await import("node:child_process");
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const directory = mkdtempSync(join(tmpdir(), "unblock-people-lowered-limits-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const overrides = join(directory, "overrides.json");
+  const setup = `
+    import assert from "node:assert/strict";
+    import { PeopleStore } from "./src/people-store.ts";
+    const store = new PeopleStore(${JSON.stringify(join(directory, "people.sqlite"))}, { maxOpenTodos: 0 });
+    const person = externalId => store.upsertIdentity({ provider: "slack", accountScope: "default", externalId }).person;
+    const dossier = length => ({ schemaVersion: 1, blurb: "Mira leads ExampleCo.", sections: [{ category: "role",
+      claims: [{ statement: "x".repeat(length), scope: "s".repeat(length), evidence: [{ source: "session", locator: "s#1" }],
+        epistemicType: "observed" }] }] });
+    const replace = person("replace"), remove = person("remove");
+  `;
+  const run = (max: number, code: string) => {
+    writeFileSync(overrides, JSON.stringify({ steward: { peopleShadow: { maxClaimChars: max, maxScopeChars: max } } }));
+    const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", setup + code + "store.close();"],
+      { env: { ...process.env, UNBLOCK_MEMORY_DEFAULTS_FILE: overrides }, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  run(300, `
+    for (const p of [replace, remove]) assert.ok(store.replaceDossier(p.id, "Original", dossier(300)));
+  `);
+  run(200, `
+    assert.deepEqual(store.getDossier(replace.id)?.dossier, dossier(300));
+    assert.throws(() => store.replaceDossier(replace.id, "Still too large", dossier(201)));
+    assert.ok(store.replaceDossier(replace.id, "Shorter", dossier(200)));
+    assert.deepEqual(store.getDossier(replace.id)?.dossier, dossier(200));
+    assert.deepEqual(store.getDossierChange(replace.id, store.getDossierRevision(replace.id))?.beforeDossier, dossier(300));
+    assert.equal(store.deleteDossier(remove.id, "Remove legacy dossier"), true);
+    assert.equal(store.getDossier(remove.id), undefined);
+  `);
 });

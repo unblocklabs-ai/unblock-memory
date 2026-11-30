@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { DatabaseSync } from "node:sqlite";
 import picomatch from "picomatch";
 import { isMap, isNode, isScalar, parseDocument } from "yaml";
+import { DEFAULTS } from "./defaults.js";
 import { ensureSchemaUnderWriteLock, immediateTransaction, tableExists } from "./memory-database.js";
 // Loaded by plain-Node workers and offline tools (`memory-steward skills`): keep this module free of `openclaw`.
 /**
@@ -491,13 +492,13 @@ function replaceAtomically(target, content, mode, expectedSha) {
 /* ── Cross-process apply lock ── */
 /** One lock per target directory: every proposal for one `SKILL.md` (any kind, any process) serializes on it. */
 const APPLY_LOCK_NAME = `.${SKILL_FILE_NAME}.apply.lock`;
-/** How long an apply waits for a busy lock (`0` = wait indefinitely). */
-const DEFAULT_LOCK_WAIT_MS = 30_000;
+/** How long an apply waits for a busy lock (`DEFAULTS.steward.skillApply.lockWaitMs`; `0` = wait indefinitely). */
+const DEFAULT_LOCK_WAIT_MS = DEFAULTS.steward.skillApply.lockWaitMs;
 /**
  * Age after which a lock whose owner CANNOT be checked (another host, or an unreadable/partial owner record) is broken;
  * `0` = never. A same-host owner is only ever judged by its pid: a live process's lock is never broken by age.
  */
-const DEFAULT_LOCK_STALE_MS = 10 * 60_000;
+const DEFAULT_LOCK_STALE_MS = DEFAULTS.steward.skillApply.lockStaleMs;
 const sleepSync = (ms) => { if (ms > 0)
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
 function lockOwner(raw) {

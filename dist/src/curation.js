@@ -145,9 +145,13 @@ export class CurationStore {
       WHERE type = ? AND corpus = ? AND collection = ? AND path = ? AND reason = ? AND content_fingerprint = ?`)
             .get(candidate.type, candidate.corpus, candidate.collection, candidate.path, candidate.reason, candidate.contentFingerprint ?? ""));
     }
+    /** Priority-ordered page: `limit` defaults to 5 (`0` = all), `offset` skips that many tasks. */
     listTasks(params = {}) {
         const status = params.status ?? "pending";
-        const limit = Math.max(1, Math.min(10, Math.floor(params.limit ?? 5)));
+        const requested = Math.floor(params.limit ?? 5);
+        // SQLite's `LIMIT -1` is unlimited.
+        const limit = Number.isFinite(requested) && requested > 0 ? requested : -1;
+        const offset = Math.max(0, Math.floor(params.offset ?? 0)) || 0;
         return this.#db.prepare(`
       SELECT * FROM maintenance_tasks
       WHERE status = ?
@@ -155,8 +159,8 @@ export class CurationStore {
         CASE WHEN json_extract(detail, '$.evidence') >= 0.8 AND
           (json_extract(detail, '$.noise') >= 0.8 OR reason = 'possible_double_encoded_message') THEN 0 ELSE 1 END
         ELSE 1 END, created_at, id
-      LIMIT ?
-    `).all(status, limit).map((row) => task(row));
+      LIMIT ? OFFSET ?
+    `).all(status, limit, offset).map((row) => task(row));
     }
     updateTask(params) {
         return immediateTransaction(this.#db, () => {

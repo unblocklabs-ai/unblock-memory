@@ -98,15 +98,21 @@ export declare function deviationReader(db: DatabaseSync): (row: Row, history?: 
     }[];
     status: "not_compared";
 };
+type BaselineHistoryOptions = {
+    personId?: string;
+    since?: number;
+    /** Keeps weeks that started before this instant (exclusive), for paging older history by date. */
+    before?: number;
+    /** Default 100; `0` = every matching week. */
+    limit?: number;
+    /** Skips that many newest-first snapshots. */
+    offset?: number;
+};
 /**
  * Weekly snapshots, newest first; cumulative statistics are prefix sums of each population's stored weeks.
  * `since` keeps weeks whose last day is on or after that UTC date (`week_end` is the exclusive next Monday).
  */
-export declare function emotionBaselineHistory(db: DatabaseSync, options?: {
-    personId?: string;
-    since?: number;
-    limit?: number;
-}): {
+export declare function emotionBaselineHistory(db: DatabaseSync, options?: BaselineHistoryOptions): {
     id: string;
     person_id: string;
     rubric: string;

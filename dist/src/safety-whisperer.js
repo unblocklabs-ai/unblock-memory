@@ -7,7 +7,10 @@ import { SKILL_WHISPERER_TIMEOUT_MS } from "./skill-whisperer.js";
 import { abortable } from "./abortable.js";
 import { nonBlank, record } from "./guards.js";
 import { hasWhispererTrigger, trustedWhispererOrigin } from "./whisperer-prompt.js";
-const { stateMaxTokens: MAX_STATE_TOKENS, maxTrackedSessions: MAX_SESSIONS, maxRunsPerSession: RUNS_PER_SESSION } = DEFAULTS.safetyWhisperer;
+const { stateMaxTokens: MAX_STATE_TOKENS } = DEFAULTS.safetyWhisperer;
+// Tracker sizes; `0` = unlimited.
+const MAX_SESSIONS = DEFAULTS.safetyWhisperer.maxTrackedSessions || Number.POSITIVE_INFINITY;
+const RUNS_PER_SESSION = DEFAULTS.safetyWhisperer.maxRunsPerSession || Number.POSITIVE_INFINITY;
 class SafetyInputError extends Error {
 }
 // Missing turn identity is undefined and therefore never equals a configured identifier.

@@ -2,13 +2,12 @@ import { DEFAULTS } from "./defaults.js";
 import { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
 import { AgentTranscriptReader } from "./agent-transcript.js";
-import { responseLookbackStart } from "./response-config.js";
+import { responseEpisodeLimits, responseLimitOverrides, responseLookbackStart } from "./response-config.js";
 import { messageText } from "./whisperer-context.js";
 import { responseUserText } from "./response-text.js";
 import { jsonHash } from "./json-hash.js";
 import { record } from "./guards.js";
 export const RESPONSE_EXTRACTOR_VERSION = 7;
-const { maxSessionEvents: MAX_EVENTS, maxSessionBytes: MAX_SESSION_BYTES, maxEpisodeChars: MAX_EPISODE_CHARS } = DEFAULTS.responseAudit;
 const DISCOVERY_PAGE_SIZE = 101;
 function isApprovedSender(senderIds, senderId) {
     return senderId.trim().length > 0 && (senderIds.includes("*") || senderIds.includes(senderId));
@@ -79,6 +78,7 @@ function classifyEvent(row, session, config) {
 }
 /** Never deduce human identity from text or the user role alone. */
 export function responseEpisodes(session, rows, config) {
+    const { maxEpisodeChars, maxFollowupChars, maxFollowupMessages, maxFeedbackMessages } = responseEpisodeLimits(config);
     const coverage = { completedResponses: 0, eligible: 0, noFeedback: 0,
         pendingFeedback: 0, oversized: 0, filteredEvents: 0 };
     const episodes = [];
@@ -89,8 +89,8 @@ export function responseEpisodes(session, rows, config) {
             return;
         if (!safe || !current?.answer.length || (!partial && !current.final))
             followupTarget.followup = { status: "unavailable", messages: [] };
-        else if (current.answer.length > DEFAULTS.responseAudit.maxFollowupMessages ||
-            JSON.stringify(current.answer).length > DEFAULTS.responseAudit.maxFollowupChars) {
+        else if ((maxFollowupMessages > 0 && current.answer.length > maxFollowupMessages) ||
+            (maxFollowupChars > 0 && JSON.stringify(current.answer).length > maxFollowupChars)) {
             followupTarget.followup = { status: "oversized", messages: [] };
         }
         else
@@ -109,8 +109,8 @@ export function responseEpisodes(session, rows, config) {
             coverage.noFeedback++;
         else if (!closed)
             coverage.pendingFeedback++;
-        else if (current.feedback.length > DEFAULTS.responseAudit.maxFeedbackMessages ||
-            JSON.stringify(current).length > MAX_EPISODE_CHARS)
+        else if ((maxFeedbackMessages > 0 && current.feedback.length > maxFeedbackMessages) ||
+            (maxEpisodeChars > 0 && JSON.stringify(current).length > maxEpisodeChars))
             coverage.oversized++;
         else {
             const { final: _final, ...content } = current;
@@ -229,14 +229,19 @@ export class ResponseTranscriptReader {
         const since = responseLookbackStart(config.lookbackDays, now);
         const sessionLimit = config.maxSessionsPerPass || Infinity;
         const sessions = [];
+        const oversizedSessionIds = new Set();
+        const { maxSessionEvents, maxSessionBytes } = responseEpisodeLimits(config);
+        const limits = { maxEvents: maxSessionEvents || Infinity, maxBytes: maxSessionBytes || Infinity };
         this.#db.exec("BEGIN");
         try {
             for (;;) {
                 signal?.throwIfAborted();
                 const page = candidates.all(...config.chatTypes, after, since);
                 for (const session of page) {
-                    const snapshot = this.#transcripts.read(session.sessionId, { maxEvents: MAX_EVENTS, maxBytes: MAX_SESSION_BYTES });
+                    const snapshot = this.#transcripts.read(session.sessionId, limits);
                     // Saved unavailable sessions are reconciled separately by the caller.
+                    if (snapshot.kind === "oversized")
+                        oversizedSessionIds.add(session.sessionId);
                     if (snapshot.kind !== "ready")
                         continue;
                     const approved = snapshot.rows.some(row => {
@@ -256,14 +261,14 @@ export class ResponseTranscriptReader {
                     if (approved)
                         sessions.push(session);
                     if (sessions.length > sessionLimit)
-                        return sessions;
+                        return { sessions, oversizedSessionIds };
                 }
                 if (page.length < DISCOVERY_PAGE_SIZE)
                     break;
                 after = page.at(-1).sessionId;
                 await setImmediate();
             }
-            return sessions;
+            return { sessions, oversizedSessionIds };
         }
         finally {
             this.#db.exec("COMMIT");
@@ -282,13 +287,16 @@ export class ResponseTranscriptReader {
                 return null;
             const session = { sessionId, accountId: String(window.accountId),
                 conversationId: String(window.conversationId), chatType: String(window.chatType) };
-            const snapshot = this.#transcripts.read(session.sessionId, { maxEvents: MAX_EVENTS, maxBytes: MAX_SESSION_BYTES });
+            const limits = responseEpisodeLimits(config);
+            const snapshot = this.#transcripts.read(session.sessionId, { maxEvents: limits.maxSessionEvents || Infinity, maxBytes: limits.maxSessionBytes || Infinity });
             if (snapshot.kind !== "ready")
                 return undefined;
             const rows = snapshot.rows;
             // Exact active content catches in-place edits and branch changes even when writer
             // watermarks are absent. Raw text is never retained in the checkpoint database.
-            const revision = jsonHash([RESPONSE_EXTRACTOR_VERSION, session, config.historyMessages, [...config.senderIds].sort(), rows]);
+            const overrides = responseLimitOverrides(limits);
+            const revision = jsonHash([RESPONSE_EXTRACTOR_VERSION, session, config.historyMessages, [...config.senderIds].sort(), rows,
+                ...(Object.keys(overrides).length ? [overrides] : [])]);
             if (revision === previousRevision)
                 return { unchanged: true, revision };
             return { ...responseEpisodes(session, rows, config), revision };

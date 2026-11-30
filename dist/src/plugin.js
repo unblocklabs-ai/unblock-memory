@@ -5,7 +5,7 @@ import { Value } from "typebox/value";
 import { jsonResult } from "openclaw/plugin-sdk/agent-runtime";
 import { resolveConfig } from "./config.js";
 import { registerPeopleHooks } from "./people-hooks.js";
-import { PeopleStores } from "./people-store.js";
+import { PeopleStores, peopleStoreOptions } from "./people-store.js";
 import { registerPeopleTools } from "./people-tools.js";
 import { registerPeoplePrimerTool } from "./people-primer-tool.js";
 import { QmdMemoryRuntime } from "./runtime.js";
@@ -434,16 +434,19 @@ const reclusterTool = managerTool({
         }
     },
 });
+// Page sizes are bounded by the store (`page.hasMore` / `page.nextOffset` report the rest), not by the schema.
 const listClustersParameters = Type.Object({
-    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
+    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })),
+    offset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),
 }, { additionalProperties: false });
 const listClustersTool = managerTool({
     name: "memory_list_clusters",
     label: "List Memory Clusters",
-    description: "List current memory clusters and freshness. Call this before memory_recluster or memory_fetch_cluster.",
+    description: "List current memory clusters and freshness. Call this before memory_recluster or memory_fetch_cluster. " +
+        "Pass offset = page.nextOffset to read the next page.",
     parameters: listClustersParameters,
-    async run(manager, { limit }) {
-        return jsonResult(await manager.listClusters(limit));
+    async run(manager, { limit, offset }) {
+        return jsonResult(await manager.listClusters(limit, offset));
     },
 });
 const fetchClusterParameters = Type.Object({
@@ -506,17 +509,23 @@ function createAuditQualityTool(runtime, ctx, config) {
         },
     };
 }
+/** Matches the curation inbox's own default page. */
+const DEFAULT_MAINTENANCE_PAGE = 5;
 const listMaintenanceParameters = Type.Object({
     status: Type.Optional(maintenanceStatus),
-    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })),
+    /** `0` = every matching task. */
+    limit: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),
+    offset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),
 }, { additionalProperties: false });
 const listMaintenanceTool = managerTool({
     name: "memory_list_maintenance_tasks",
     label: "List Memory Maintenance Tasks",
-    description: "List a bounded curation inbox of chronology, duplicate and quality-review indicators.",
+    description: "List a bounded curation inbox of chronology, duplicate and quality-review indicators. Skip `offset` tasks to page; `limit: 0` lists all.",
     parameters: listMaintenanceParameters,
-    async run(manager, options) {
-        return jsonResult({ status: "ok", tasks: await manager.listMaintenanceTasks(options) });
+    async run(manager, { status, limit = DEFAULT_MAINTENANCE_PAGE, offset = 0 }) {
+        // The curation inbox pages natively in SQL (`LIMIT`/`OFFSET`); `limit: 0` is unlimited.
+        const tasks = await manager.listMaintenanceTasks({ ...(status ? { status } : {}), limit, offset });
+        return jsonResult({ status: "ok", tasks });
     },
 });
 const isoTimestamp = Type.String({ pattern: ISO_TIMESTAMP_PATTERN });
@@ -692,10 +701,7 @@ export function registerUnblockMemory(api) {
         }));
     }
     let peopleWhisperer;
-    const peopleStores = new PeopleStores({
-        maxOpenTodos: config.people.todos.maxOpen,
-        maxBlurbChars: config.people.whisperer.maxChars,
-    });
+    const peopleStores = new PeopleStores(peopleStoreOptions(config.people));
     // Always reconcile so disabling PeopleSQL or promoting Steward publishing disables previously owned jobs.
     registerPeopleLearning(api, config, peopleStores, {
         stewardOwnsPublishing: (resolved) => resolved.steward.enabled && resolved.steward.peopleShadow.enabled && resolved.steward.peopleShadow.mode === "publish",
@@ -711,6 +717,8 @@ export function registerUnblockMemory(api) {
         ? {
             writer: new RecallLedgerWriter({
                 retentionDays: config.recallLedger.retentionDays,
+                ...(config.recallLedger.maxQueueSize !== undefined ? { maxQueueSize: config.recallLedger.maxQueueSize } : {}),
+                ...(config.recallLedger.shutdownTimeoutMs !== undefined ? { shutdownTimeoutMs: config.recallLedger.shutdownTimeoutMs } : {}),
                 onError: (error) => api.logger.warn(`unblock-memory recall_ledger write failed: ${String(error)}`),
                 onDrop: () => api.logger.warn("unblock-memory recall_ledger queue full; dropped event"),
             }),

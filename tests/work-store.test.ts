@@ -534,3 +534,27 @@ test("scoped claims address one row by key and interruptOwner uses the partial r
     store.close();
   }
 });
+
+test("huge leases and due times clamp to safe integers so get()/list() never throw ERR_OUT_OF_RANGE", async t => {
+  const store = new WorkStore(await storePath());
+  t.after(() => store.close());
+  const now = 1_800_000_000_000;
+  store.enqueue({ kind: KIND, scope: "lease", mode: "item", now });
+  const claim = store.claim({ kind: KIND, scope: "lease", owner: "w", leaseMs: Number.MAX_SAFE_INTEGER, now })!;
+  assert.ok(claim, "a near-unlimited lease still claims");
+  assert.equal(store.get(KIND, "lease")?.leaseUntil, Number.MAX_SAFE_INTEGER, "now + leaseMs clamps instead of overflowing");
+  store.renew(claim, Number.MAX_SAFE_INTEGER, now + 1);
+  assert.equal(store.get(KIND, "lease")?.leaseUntil, Number.MAX_SAFE_INTEGER);
+  store.commitWithDomain(claim, { nextDueAt: now + Number.MAX_SAFE_INTEGER, now }, () => undefined);
+  assert.equal(store.get(KIND, "lease")?.dueAt, Number.MAX_SAFE_INTEGER, "a far-future re-arm stays readable");
+
+  store.enqueue({ kind: KIND, scope: "due", mode: "item", dueAt: Number.MAX_VALUE, now });
+  assert.equal(store.get(KIND, "due")?.dueAt, Number.MAX_SAFE_INTEGER);
+  store.requeue(KIND, "due", Infinity, now);
+  assert.equal(store.get(KIND, "due")?.dueAt, Number.MAX_SAFE_INTEGER);
+  const retry = store.claim({ kind: KIND, scope: "due", owner: "w", leaseMs: 1_000, now, ignoreDueAt: true })!;
+  store.fail(retry, { error: "later", retryAt: 2 ** 60, now });
+  assert.equal(store.get(KIND, "due")?.dueAt, Number.MAX_SAFE_INTEGER);
+  assert.equal(store.list(KIND).length, 2, "every row stays listable");
+  assert.throws(() => store.enqueue({ kind: KIND, scope: "nan", mode: "item", dueAt: Number.NaN }), /dueAt must be a number/u);
+});

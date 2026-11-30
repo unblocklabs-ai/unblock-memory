@@ -8,8 +8,9 @@ export const peoplePrimerSchema = Type.Object({
   corpora: Type.Array(Type.String({ minLength: 1 }), { default: [] }),
   hitsPerQuestion: Type.Integer({ minimum: 1, default: 30 }),
   minScore: Type.Number({ minimum: 0, maximum: 1, default: 0.35 }),
-  minUsefulness: Type.Number({ minimum: 0.5, maximum: 1, default: 0.8 }),
-  maxEvidencePerQuestion: Type.Integer({ minimum: 1, default: 3 }),
+  minUsefulness: Type.Number({ minimum: 0, maximum: 1, default: 0.8 }),
+  maxEvidencePerQuestion: Type.Integer({ minimum: 0, default: 3 }),
+  maxUncertainPerQuestion: Type.Optional(Type.Integer({ minimum: 0, default: 2 })),
   timeoutMs: Type.Optional(Type.Integer({ minimum: 1, maximum: 60000 })),
 }, { additionalProperties: false });
 

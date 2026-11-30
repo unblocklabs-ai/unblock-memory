@@ -38,6 +38,12 @@ const pageSchema = Type.Object({ kind: Type.Literal("page"), cursor: Type.String
         message: Type.Unknown(), createdAt: Type.Optional(Type.String()) })) });
 const resetSchema = Type.Object({ kind: Type.Literal("reset"), cursor: Type.String() });
 const missingSchema = Type.Object({ kind: Type.Union([Type.Literal("missing"), Type.Literal("unavailable")]) });
+const HOST_DELTA_CAP_BYTES = 64 * 1024 * 1024;
+export class ExtractionHostCapacityError extends Error {
+    constructor(requiredBytes, cause) {
+        super(`Transcript entry requires ${requiredBytes} bytes, exceeding the OpenClaw SDK's 64 MiB read capacity`, { cause });
+    }
+}
 export function bindExtractionPageReader({ agentId, agentName, session, signal, readPage }) {
     const read = readPage ?? readExtractionPage;
     return async (cursor) => {
@@ -47,7 +53,7 @@ export function bindExtractionPageReader({ agentId, agentName, session, signal, 
         return page;
     };
 }
-export async function readExtractionPage(agentId, agentName, session, cursor, read, signal, syntheticInput) {
+export async function readExtractionPage(agentId, agentName, session, cursor, read, signal, syntheticInput, { maxEntryBytes = 0 } = {}) {
     signal?.throwIfAborted();
     // Runtime-only import: the supported host export ships JS without a declaration file.
     const sdkPath = "openclaw/plugin-sdk/session-transcript-runtime";
@@ -55,21 +61,32 @@ export async function readExtractionPage(agentId, agentName, session, cursor, re
     const readDelta = read ?? sdk?.readSessionTranscriptVisibleMessageDelta;
     if (!readDelta)
         throw new Error("Host visible transcript API unavailable");
-    let maxBytes = 1_000_000;
+    const entryLimit = maxEntryBytes || Infinity;
+    let maxBytes = Math.min(1_000_000, entryLimit);
     let result;
     for (;;) {
         signal?.throwIfAborted();
-        const pending = readDelta({ agentId, sessionId: session.sessionId,
-            sessionKey: session.sessionKey, ...(cursor ? { cursor } : {}), maxMessages: 40, maxBytes });
-        result = await abortable(pending, signal);
+        try {
+            result = await abortable(readDelta({ agentId, sessionId: session.sessionId,
+                sessionKey: session.sessionKey, ...(cursor ? { cursor } : {}), maxMessages: 40, maxBytes }), signal);
+        }
+        catch (error) {
+            signal?.throwIfAborted();
+            if (maxBytes > HOST_DELTA_CAP_BYTES && error instanceof RangeError &&
+                error.message === `maxBytes must be an integer between 1 and ${HOST_DELTA_CAP_BYTES}`) {
+                throw new ExtractionHostCapacityError(maxBytes, error);
+            }
+            throw error;
+        }
         signal?.throwIfAborted();
         if (!Value.Check(pageSchema, result))
             break;
         if (!result.entries.length && result.requiredBytes) {
-            // The host caps reads at 64 MiB. This is an allocation bound, not a model budget.
-            if (!Number.isSafeInteger(result.requiredBytes) || result.requiredBytes <= maxBytes || result.requiredBytes > 64 * 1024 * 1024) {
+            if (!Number.isSafeInteger(result.requiredBytes) || result.requiredBytes <= maxBytes) {
                 throw new Error("Transcript entry exceeds host read capacity");
             }
+            if (result.requiredBytes > entryLimit)
+                throw new Error("Transcript entry exceeds configured byte limit");
             maxBytes = result.requiredBytes;
             continue;
         }

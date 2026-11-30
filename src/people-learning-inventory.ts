@@ -1,5 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import {
   chmodSync,
@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { AgentTranscriptReader, decodeTranscriptEvent, hostSessionCatalog } from "./agent-transcript.js";
-import { record, nonBlank } from "./guards.js";
+import { detachString, record, nonBlank } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
 import { isInteractionCategory } from "./people-background.js";
 import type { PeopleStore, PersonDossier } from "./people-store.js";
@@ -60,7 +60,7 @@ export type ReviewManifest = {
 };
 
 type IdentityEntry = { person: ReviewPerson; confirmedHuman: boolean };
-type TranscriptSnapshot = Extract<ReturnType<AgentTranscriptReader["read"]>, { kind: "ready" }>;
+type TranscriptRow = Parameters<Parameters<AgentTranscriptReader["forEachActiveEvent"]>[1]>[0];
 type Exchange = { kind: "attributed"; person: ReviewPerson } | { kind: "unattributed" } | { kind: "excluded" };
 
 /**
@@ -199,35 +199,57 @@ function loadRosterAndDossiers(people: PeopleStore) {
   return { roster, dossiers, byIdentity };
 }
 
-function inventorySessionTranscript(
+/** A deep copy whose strings are flat, so an exported field never pins the decoded transcript row it came from. */
+function detached<T>(value: T): T {
+  if (typeof value === "string") return detachString(value) as T;
+  if (Array.isArray(value)) return value.map(detached) as T;
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, detached(item)])) as T;
+  }
+  return value;
+}
+
+/**
+ * Streams one session: `visit` hashes, window-checks and classifies each decoded row, retaining only detached compact
+ * fields of exportable turns, so raw (possibly multi-MiB) payloads are dropped as soon as their row is visited.
+ * Gaps are buffered until the whole snapshot proves readable, matching the collect-then-classify order.
+ */
+function sessionInventory(
   session: Record<string, unknown>,
-  snapshot: TranscriptSnapshot,
   window: ReviewManifest["window"],
   byIdentity: Map<string, IdentityEntry>,
-  exportRoot: string,
-  gap: (reason: string, sessionId?: string) => void,
+  classify: boolean,
 ) {
   const sessionId = String(session.sessionId);
   const participants = new Set<string>();
   const messages: unknown[] = [];
-  let exchange: Exchange = { kind: "unattributed" };
+  const gaps: string[] = [];
+  const gap = (reason: string, _sessionId?: string) => { gaps.push(reason); };
+  const keep = (entry: Record<string, unknown>) => { messages.push(detached(entry)); };
+  // Preserve the existing JSON-array digest of every active row without ever holding the rows.
+  const sourceHash = createHash("sha256").update("[");
+  let exchange: Exchange = { kind: "unattributed" }, rows = 0, active = false;
 
-  for (const row of snapshot.rows) {
+  const visit = (row: TranscriptRow) => {
+    if (rows++) sourceHash.update(",");
+    sourceHash.update(JSON.stringify(row));
     const inWindow = row.createdAt >= window.since && row.createdAt < window.until;
+    active ||= inWindow;
+    if (!classify) return;
     let event: ReturnType<typeof decodeTranscriptEvent>;
     try { event = decodeTranscriptEvent(row); }
-    catch { gap(`Invalid event JSON at ${row.seq}`, sessionId); exchange = { kind: "unattributed" }; continue; }
-    if (event?.type !== "message") continue;
+    catch { gap(`Invalid event JSON at ${row.seq}`, sessionId); exchange = { kind: "unattributed" }; return; }
+    if (event?.type !== "message") return;
     const message = record(event.message), meta = record(message?.__openclaw);
     if (!message || (message.provenance !== undefined && record(message.provenance)?.kind !== "external_user")) {
       exchange = { kind: "excluded" };
-      continue;
+      return;
     }
     if (message.role === "user") {
       const transport = record(meta?.transport), sender = nonBlank(meta?.senderId);
       const identity = record(meta?.senderIdentity);
       const provider = nonBlank(transport?.channel), account = nonBlank(transport?.accountId) ?? nonBlank(session.accountId);
-      if (identity?.senderKind === "bot") { exchange = { kind: "excluded" }; continue; }
+      if (identity?.senderKind === "bot") { exchange = { kind: "excluded" }; return; }
       const resolved = sender && provider && account ? byIdentity.get(JSON.stringify([provider, account, sender])) : undefined;
       const person = resolved?.person;
       if (!person || (!resolved.confirmedHuman && identity?.senderKind !== "human") || provider !== session.provider || account !== session.accountId ||
@@ -235,8 +257,8 @@ function inventorySessionTranscript(
         exchange = provider && account && (provider !== session.provider || account !== session.accountId)
           ? { kind: "excluded" } : { kind: "unattributed" };
         if (inWindow) gap(`Unmapped or ambiguous exact identity at event ${row.seq}`, sessionId);
-        messages.push({ seq: row.seq, role: "boundary", timestamp: row.createdAt });
-        continue;
+        keep({ seq: row.seq, role: "boundary", timestamp: row.createdAt });
+        return;
       }
       const raw = nonBlank(meta?.upstreamUserText) ?? messageText(message)?.text;
       const nonText = Array.isArray(message.content) ? message.content.map(record)
@@ -251,12 +273,12 @@ function inventorySessionTranscript(
       exchange = { kind: "attributed", person };
       if (inWindow) participants.add(person.personId);
       if (!extracted) gap(`Unreadable human request at event ${row.seq}`, sessionId);
-      messages.push({
+      keep({
         seq: row.seq, timestamp: row.createdAt, role: "user", personId: person.personId,
         provider, accountScope: account, senderId: sender, threadId: transport?.threadId ?? null,
         text: extracted?.text ?? "Unreadable request; inspect the native original", nonText, media,
       });
-      continue;
+      return;
     }
     if (exchange.kind !== "attributed") {
       // A rejected user identity fences its entire exchange, not just the
@@ -264,28 +286,28 @@ function inventorySessionTranscript(
       if (inWindow && exchange.kind === "unattributed" && ["assistant", "toolResult", "tool"].includes(String(message.role))) {
         gap(`Unattributed output at event ${row.seq}; relevant activity unknown`, sessionId);
       }
-      continue;
+      return;
     }
     const personId = exchange.person.personId;
     if (meta?.turnTainted === true || meta?.resultContentSource === "network") {
       if (inWindow) participants.add(personId);
       gap(`Untrusted ${String(message.role)} output requires original-source review at event ${row.seq}`, sessionId);
       if (message.role === "assistant" && ["error", "aborted", "cancelled"].includes(String(message.stopReason))) {
-        messages.push({ seq: row.seq, role: "assistant_outcome", timestamp: row.createdAt, stopReason: message.stopReason, detailsWithheld: true });
+        keep({ seq: row.seq, role: "assistant_outcome", timestamp: row.createdAt, stopReason: message.stopReason, detailsWithheld: true });
       }
     } else if (message.role === "assistant") {
-      if (message.provider === "openclaw" && ["delivery-mirror", "gateway-injected"].includes(String(message.model))) continue;
+      if (message.provider === "openclaw" && ["delivery-mirror", "gateway-injected"].includes(String(message.model))) return;
       const calls = Array.isArray(message.content) ? message.content.map(record).filter(part => part?.type === "toolCall") : [];
       if (calls.length) {
         if (inWindow) participants.add(personId);
-        messages.push({ seq: row.seq, role: "tool_calls", timestamp: row.createdAt, calls });
+        keep({ seq: row.seq, role: "tool_calls", timestamp: row.createdAt, calls });
       }
-      if (message.channel === "analysis") continue; // Never export hidden reasoning.
+      if (message.channel === "analysis") return; // Never export hidden reasoning.
       const visibleContent = Array.isArray(message.openclawDisplayContent) ? message.openclawDisplayContent : message.content;
       const text = messageText({ ...message, content: visibleContent })?.text;
       if (message.errorMessage || ["error", "aborted", "cancelled"].includes(String(message.stopReason))) {
         if (inWindow) participants.add(personId);
-        messages.push({
+        keep({
           seq: row.seq, role: "assistant_outcome", timestamp: row.createdAt,
           stopReason: message.stopReason, errorMessage: message.errorMessage,
         });
@@ -295,14 +317,14 @@ function inventorySessionTranscript(
           (Array.isArray(mediaUrls) && mediaUrls.length > 0)) {
         gap(`Non-text assistant output requires original-source review at event ${row.seq}`, sessionId);
         if (inWindow) participants.add(personId);
-        messages.push({
+        keep({
           seq: row.seq, role: "assistant_media", timestamp: row.createdAt,
           mediaUrls: Array.isArray(mediaUrls) ? mediaUrls.filter(url => typeof url === "string") : [],
         });
       }
-      if (!text || ["NO_REPLY", "HEARTBEAT_OK"].includes(text.trim())) continue;
+      if (!text || ["NO_REPLY", "HEARTBEAT_OK"].includes(text.trim())) return;
       if (inWindow) participants.add(personId);
-      messages.push({ seq: row.seq, role: "assistant", timestamp: row.createdAt, text });
+      keep({ seq: row.seq, role: "assistant", timestamp: row.createdAt, text });
     } else if (message.role === "toolResult" || message.role === "tool") {
       if (inWindow) participants.add(personId);
       const parts = Array.isArray(message.content) ? message.content.map(record) : undefined;
@@ -312,19 +334,27 @@ function inventorySessionTranscript(
       if (!text || (parts && parts.some(part => part?.type !== "text"))) {
         gap(`Non-text tool result requires original-source review at event ${row.seq}`, sessionId);
       }
-      messages.push({
+      keep({
         seq: row.seq, role: "tool_result", timestamp: row.createdAt,
         toolName: message.toolName, toolCallId: message.toolCallId, isError: message.isError,
         text: text || "Non-text tool result; inspect the native original",
       });
     }
-  }
-  // Export the complete relevant session, including context and later repair.
-  if (!participants.size) return undefined;
-  const value = { ...session, window, messages, sourceRevision: jsonHash(snapshot.rows) };
-  const revision = jsonHash(value);
-  const file = privateJson(exportRoot, `${revision}.json`, value);
-  return { exported: { sessionId, revision, file }, participants };
+  };
+  return {
+    visit,
+    /** Whether any active row falls in the review window (the pre-classification activity test). */
+    get active() { return active; },
+    finish(exportRoot: string, report: (reason: string, sessionId?: string) => void) {
+      for (const reason of gaps) report(reason, sessionId);
+      // Export the complete relevant session, including context and later repair.
+      if (!participants.size) return undefined;
+      const value = { ...session, window, messages, sourceRevision: sourceHash.update("]").digest("hex") };
+      const revision = jsonHash(value);
+      const file = privateJson(exportRoot, `${revision}.json`, value);
+      return { exported: { sessionId, revision, file }, participants };
+    },
+  };
 }
 
 function collectManifestAssertions(
@@ -353,6 +383,7 @@ function collectManifestAssertions(
 export function inventoryPeople(options: {
   agentId: string; timezone: string; kind: ReviewKind; now?: number; day?: string;
   people: PeopleStore; databasePath: string; exportRoot: string;
+  maxSessionEvents?: number; maxSessionBytes?: number;
 }): ReviewManifest {
   const now = options.now ?? Date.now(), { people, agentId, kind } = options;
   const window = reviewWindow(now, options.timezone, kind, options.day);
@@ -372,13 +403,19 @@ export function inventoryPeople(options: {
     db = new DatabaseSync(options.databasePath, { readOnly: true });
     db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${DEFAULTS.sqlite.peopleInventoryBusyTimeoutMs}; BEGIN`);
     const reader = new AgentTranscriptReader(db, agentId);
-    // Scan the catalog, not session start dates or audit's capped candidate window.
-    // Cold/inaccessible history cannot be proven irrelevant and remains explicit work.
+    const limits = {
+      maxEvents: options.maxSessionEvents === 0 ? Infinity : options.maxSessionEvents,
+      maxBytes: options.maxSessionBytes === 0 ? Infinity : options.maxSessionBytes,
+    };
+    // Hot event timestamps establish possible review-window activity before decoding or applying a byte budget.
+    // Check raw events here because an incomplete active projection must still surface as a source gap.
     const sessions = db.prepare(`SELECT w.session_id sessionId, w.session_key sessionKey,
       w.primary_conversation_id conversationId, COALESCE(${hostSessionCatalog.accountId},'') accountId,
       COALESCE(${hostSessionCatalog.provider},'') provider, w.chat_type chatType
       ${hostSessionCatalog.from}
-      ORDER BY w.session_id`).all();
+      WHERE ${reader.coldSql("w.session_id")} OR EXISTS (SELECT 1 FROM transcript_events e
+        WHERE e.session_id=w.session_id AND e.created_at>=? AND e.created_at<?)
+      ORDER BY w.session_id`).all(window.since, window.until);
     const orphaned = db.prepare(`SELECT DISTINCT e.session_id sessionId FROM transcript_events e
       LEFT JOIN session_windows w ON w.session_id=e.session_id
       WHERE w.session_id IS NULL AND e.created_at>=? AND e.created_at<?`).all(window.since, window.until);
@@ -386,16 +423,21 @@ export function inventoryPeople(options: {
     for (const session of sessions) {
       const sessionId = String(session.sessionId);
       if (typeof session.sessionKey === "string" && /^agent:[^:]+:(?:cron|subagent):/u.test(session.sessionKey)) continue;
-      const snapshot = reader.read(sessionId);
-      if (snapshot.kind !== "ready") { gap(`Transcript ${snapshot.kind}; activity unknown`, sessionId); continue; }
-      if (!snapshot.rows.some(row => row.createdAt >= window.since && row.createdAt < window.until)) continue;
-      if (!["direct", "group", "channel"].includes(String(session.chatType))) {
-        gap("Missing or unsupported conversation type; relevance unknown", sessionId); continue;
+      try {
+        const supported = ["direct", "group", "channel"].includes(String(session.chatType));
+        const inventory = sessionInventory(session, window, byIdentity, supported);
+        const snapshot = reader.forEachActiveEvent(sessionId, inventory.visit, limits);
+        if (snapshot.kind === "oversized") { gap("Transcript oversized; review export exceeds read budget", sessionId); continue; }
+        if (snapshot.kind !== "ready") { gap(`Transcript ${snapshot.kind}; activity unknown`, sessionId); continue; }
+        if (!inventory.active) continue;
+        if (!supported) { gap("Missing or unsupported conversation type; relevance unknown", sessionId); continue; }
+        const result = inventory.finish(options.exportRoot, gap);
+        if (!result) continue;
+        manifest.sessions.push(result.exported);
+        for (const person of manifest.roster) if (result.participants.has(person.personId)) person.sessionIds.push(sessionId);
+      } catch {
+        gap("Native transcript read or review export failed; session inventory incomplete", sessionId);
       }
-      const result = inventorySessionTranscript(session, snapshot, window, byIdentity, options.exportRoot, gap);
-      if (!result) continue;
-      manifest.sessions.push(result.exported);
-      for (const person of manifest.roster) if (result.participants.has(person.personId)) person.sessionIds.push(sessionId);
     }
   } catch { gap("Native transcript source unavailable or unsupported; activity inventory incomplete"); }
   finally { if (db?.isTransaction) db.exec("ROLLBACK"); db?.close(); }

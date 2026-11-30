@@ -2,7 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import { normalizeAgentIdStrict } from "openclaw/plugin-sdk/routing";
 import { isRecord } from "./guards.js";
 const DEFAULT_SAFETY_MIN_PROBABILITY = DEFAULTS.safetyWhisperer.defaultMinProbability;
-const SCENARIO_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
+const SCENARIO_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
 function checkedConfig(value, label, allowed) {
     if (!isRecord(value))
         throw new Error(`${label} must be an object`);
@@ -11,13 +11,10 @@ function checkedConfig(value, label, allowed) {
         throw new Error(`${label} has unknown property: ${unknown}`);
     return value;
 }
-function text(value, label, maximum) {
+function text(value, label) {
     if (typeof value !== "string" || !value.trim())
         throw new Error(`${label} must be a non-empty string`);
-    const trimmed = value.trim();
-    if (maximum !== undefined && trimmed.length > maximum)
-        throw new Error(`${label} must be at most ${maximum} characters`);
-    return trimmed;
+    return value.trim();
 }
 function list(value, label) {
     const raw = value ?? [];
@@ -26,7 +23,7 @@ function list(value, label) {
     return raw;
 }
 function optionalName(value, label) {
-    return value.name === undefined ? {} : { name: text(value.name, `${label}.name`, 256) };
+    return value.name === undefined ? {} : { name: text(value.name, `${label}.name`) };
 }
 // Trusted identifiers; names are labels only and never participate in matching. The host
 // lowercases provider and account IDs, and session keys fold channel IDs, so those compare
@@ -35,17 +32,17 @@ function channels(value, label) {
     return list(value, label).map((entry, index) => {
         const at = `${label}[${index}]`;
         const channel = checkedConfig(entry, at, ["name", "provider", "accountId", "channelId"]);
-        return { ...optionalName(channel, at), provider: text(channel.provider, `${at}.provider`, 256).toLowerCase(),
-            accountId: text(channel.accountId, `${at}.accountId`, 256).toLowerCase(),
-            channelId: text(channel.channelId, `${at}.channelId`, 256).toLowerCase() };
+        return { ...optionalName(channel, at), provider: text(channel.provider, `${at}.provider`).toLowerCase(),
+            accountId: text(channel.accountId, `${at}.accountId`).toLowerCase(),
+            channelId: text(channel.channelId, `${at}.channelId`).toLowerCase() };
     });
 }
 function requestors(value, label) {
     return list(value, label).map((entry, index) => {
         const at = `${label}[${index}]`;
         const requestor = checkedConfig(entry, at, ["name", "provider", "accountId", "senderId"]);
-        return { ...optionalName(requestor, at), provider: text(requestor.provider, `${at}.provider`, 256).toLowerCase(),
-            accountId: text(requestor.accountId, `${at}.accountId`, 256).toLowerCase(), senderId: text(requestor.senderId, `${at}.senderId`, 256) };
+        return { ...optionalName(requestor, at), provider: text(requestor.provider, `${at}.provider`).toLowerCase(),
+            accountId: text(requestor.accountId, `${at}.accountId`).toLowerCase(), senderId: text(requestor.senderId, `${at}.senderId`) };
     });
 }
 function scenario(value, index) {
@@ -54,7 +51,7 @@ function scenario(value, index) {
         "approvedRequestors", "excludedChannels", "agentIds"]);
     const id = typeof entry.id === "string" ? entry.id : "";
     if (!SCENARIO_ID.test(id))
-        throw new Error(`${at}.id must be 1-64 letters, digits, '.', '_' or '-'`);
+        throw new Error(`${at}.id must be letters, digits, '.', '_' or '-', starting with a letter or digit`);
     const enabled = entry.enabled ?? true;
     if (typeof enabled !== "boolean")
         throw new Error(`${at}.enabled must be a boolean`);
@@ -69,7 +66,7 @@ function scenario(value, index) {
             throw new Error(`${at}.agentIds must be omitted or non-empty`);
         // The host normalizes agent IDs (lowercase), so match its form rather than the configured spelling.
         agentIds = [...new Set(raw.map((agentId, i) => {
-                const normalized = normalizeAgentIdStrict(text(agentId, `${at}.agentIds[${i}]`, 256));
+                const normalized = normalizeAgentIdStrict(text(agentId, `${at}.agentIds[${i}]`));
                 if (!normalized.ok)
                     throw new Error(`${at}.agentIds[${i}] is not a valid agent ID`);
                 return normalized.value;

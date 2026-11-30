@@ -108,6 +108,8 @@ const RECIPE_HASH = sha256(JSON.stringify([DESCRIPTION_PROMPT, PITFALL_PROMPT, N
 const WATERMARK = Type.Object({ schemaVersion: Type.Literal(1), attempted: Type.Record(Type.String(), Type.String()) });
 const MINUTE_MS = 60_000;
 const DAY_MS = 86_400_000;
+/** `@unblocklabs/decisions` rejects a per-request timeout above 60 s, which would fail every replay judgment. */
+const DECISION_SDK_MAX_TIMEOUT_MS = 60_000;
 const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/u;
 /* ───────────────────────────── Small helpers ───────────────────────────── */
 const clip = (text, max) => max > 0 && text.length > max ? `${text.slice(0, max)}…` : text;
@@ -717,7 +719,8 @@ export async function runStewardSkillsPass(options) {
                     }
                     const replay = await replaySkillDescription({ skillName: skill.name, baselineDescription: baseline,
                         candidateDescription: proposed, examples, scoreCatalog: scorer, decision: options.decision ?? { apiKey: "" },
-                        timeoutMs: replayTimeoutMs || DEFAULTS.decisionModel.unboundedTimeoutMs, minUsefulness: replayMinUsefulness,
+                        timeoutMs: Math.min(replayTimeoutMs || DEFAULTS.decisionModel.unboundedTimeoutMs, DECISION_SDK_MAX_TIMEOUT_MS),
+                        minUsefulness: replayMinUsefulness,
                         concurrency: replayConcurrency, signal });
                     replayJudgments += replay.judgments;
                     if (replay.failures)
@@ -820,7 +823,7 @@ export async function runStewardSkillsPass(options) {
                 const userPrompt = JSON.stringify({
                     crystal: { title: clean(crystal.title, maxEvidenceChars), summary: clean(crystal.summary, maxEvidenceChars), tier: crystal.tier },
                     members: [...handles].map(([handle, sourcePath]) => ({ handle, corpus: corpusOf.get(sourcePath) })),
-                    existingSkills: skills.map(skill => ({ name: skill.name, description: clean(skill.description, maxDescriptionChars || maxEvidenceChars) })),
+                    existingSkills: skills.map(skill => ({ name: skill.name, description: clean(skill.description, maxDescriptionChars) })),
                 });
                 const completion = await complete("new_skill", NEW_SKILL_SCHEMA, NEW_SKILL_PROMPT, userPrompt);
                 if (!completion.ok) {

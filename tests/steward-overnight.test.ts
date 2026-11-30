@@ -10,7 +10,8 @@ import { ensureMemoryCrystalsSchema, listCoreMemories } from "../src/memory-crys
 import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
 import { openRecallLedger, writeRecallBatch } from "../src/recall-ledger.js";
 import {
-  ensureOvernightThinkingSchema, listShortfallPostmortems, listVoltaireShifts, OVERNIGHT_KIND, overnightLocalParts,
+  ensureOvernightThinkingSchema, formatVoltaireDailyLogNote, listShortfallPostmortems, listVoltaireShifts, OVERNIGHT_KIND,
+  overnightLocalParts, upcomingSlots, type VoltaireShift,
   runOvernightThinkingPass, summarizeOvernightThinking, withinQuietHours, type OvernightInvestigateParams,
   type OvernightInvestigateResult, type OvernightThinkingPassOptions, type ShortfallDiagnosis, type VoltaireDiff,
 } from "../src/steward-overnight.js";
@@ -753,4 +754,58 @@ test("recall rows stored without a chat_type infer it from the session key (agen
   assert.equal(probe.calls.length, 1);
   assert.equal(probe.calls[0]!.audienceKey, deepThoughtAudienceKey({ agentId: AGENT, sessionKey: "agent:main:main", provider: "slack",
     accountId: "default", senderId: "U1" }), "the inferred DM keeps its own per-sender audience");
+});
+
+test("only an unlimited (0) pre-answer scan covers all 168 weekday/hour slots across a spring-forward DST gap", () => {
+  // Wednesday before the 2027-03-14 US spring-forward: Sunday 02:00 local does not exist that week.
+  const wednesday = Date.parse("2027-03-10T15:00:00Z");
+  for (const lookahead of [0, 30 * 24 * 60]) {
+    const slots = upcomingSlots(wednesday, lookahead, "America/New_York");
+    assert.equal(slots.size, 168, `lookahead ${lookahead}`);
+    assert.ok(slots.has("0:2"), "Sunday 02:00 is still a pre-answer slot");
+    assert.ok(slots.get("0:2")! > 7 * DAY, "the skipped hour's next real occurrence lies beyond this week");
+  }
+  assert.equal(upcomingSlots(wednesday, 0, "UTC").size, 168);
+  assert.ok(upcomingSlots(wednesday, 120, "UTC").size <= 3, "a finite window stays bounded");
+});
+
+test("every finite positive lookahead honors its exact elapsed deadline, even a full week across DST", () => {
+  const wednesday = Date.parse("2027-03-10T15:00:00Z");
+  const week = 7 * 24 * 60;
+  const slots = upcomingSlots(wednesday, week, "America/New_York");
+  assert.equal(slots.has("0:2"), false, "the skipped Sunday 02:00 recurs only after the 7-day deadline");
+  assert.equal(slots.size, 167);
+  for (const lookahead of [1, 59, 61, 90, week, week + 30, 10 * 24 * 60]) {
+    for (const [key, offset] of upcomingSlots(wednesday, lookahead, "America/New_York")) {
+      assert.ok(offset <= lookahead * MINUTE, `lookahead ${lookahead}: ${key} at ${offset}ms is past the deadline`);
+    }
+  }
+  assert.deepEqual([...upcomingSlots(wednesday + 30 * MINUTE, 90, "UTC").values()], [0, 30 * MINUTE, 90 * MINUTE],
+    "each slot carries its earliest probed offset; the last is clamped to the exact deadline");
+});
+
+test("a finite lookahead catches local hours shortened by a sub-hour DST shift (Australia/Lord_Howe)", () => {
+  // Lord Howe springs forward 30 minutes at 2026-10-03T15:30Z: Sunday 02:00–02:29 local is skipped, 02:30–02:59 exists.
+  const before = Date.parse("2026-10-03T15:15:00Z"); // Sunday 01:45 +10:30
+  const slots = upcomingSlots(before, 120, "Australia/Lord_Howe");
+  assert.equal(slots.get("0:2"), 15 * MINUTE, "Sunday 02:30 local is probed instead of being stepped over");
+  assert.deepEqual([...slots.keys()], ["0:1", "0:2", "0:3", "0:4"], "01:45 + 2h elapsed = 04:15 local");
+  for (const offset of slots.values()) assert.ok(offset <= 120 * MINUTE);
+  // :45 offsets resolve every local hour too (24h inclusive of the deadline = 25 weekday/hour slots).
+  for (const zone of ["Asia/Kathmandu", "Pacific/Chatham"]) {
+    const day = upcomingSlots(Date.parse("2027-01-06T00:00:00Z"), 24 * 60, zone);
+    assert.equal(day.size, 25, zone);
+    assert.equal(new Set([...day.keys()].map(key => key.split(":")[1])).size, 24, zone);
+  }
+});
+
+test("daily-log notes list a configurable number of distinct sources (0 = unlimited)", () => {
+  const citations = ["a.md", "b.md", "c.md", "d.md", "a.md"].map(path => ({ corpus: "memory", path, quote: "q" }));
+  const shift = { id: "s", agentId: AGENT, question: "Who owns billing?", questionHash: "h", audienceKey: "workspace",
+    priorObservationId: null, newObservationId: null, shiftType: "updated", confidence: "high", priorTruth: "Ann",
+    newTruth: "Bo", summary: "Handover", citations, detectedAtMs: START } as unknown as VoltaireShift;
+  const sources = (note: string) => /\(sources: ([^)]*)\)/u.exec(note)?.[1]?.split(", ") ?? [];
+  assert.deepEqual(sources(formatVoltaireDailyLogNote(shift, "2026-11-01T00:00:00Z")), ["memory:a.md", "memory:b.md", "memory:c.md"]);
+  assert.equal(sources(formatVoltaireDailyLogNote(shift, "2026-11-01T00:00:00Z", 0)).length, 4);
+  assert.deepEqual(sources(formatVoltaireDailyLogNote(shift, "2026-11-01T00:00:00Z", 1)), ["memory:a.md"]);
 });

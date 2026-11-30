@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Value } from "typebox/value";
@@ -10,6 +11,7 @@ import { resolveConfig } from "../src/config.js";
 import { peoplePrimerSchema } from "../src/people-primer-config.js";
 import { primePersonDossier } from "../src/people-primer.js";
 import { registerPeoplePrimerTool } from "../src/people-primer-tool.js";
+import { peopleCitationLimits } from "../src/people-dossier-review.js";
 import type { QmdMemoryRuntime } from "../src/runtime.js";
 import type { CorpusMemorySearchResult } from "../src/contracts.js";
 import { DEFAULTS } from "../src/defaults.js";
@@ -50,13 +52,19 @@ test("primer defaults, strict config and manifest schema agree", async () => {
   assert.equal(resolveConfig({}).peoplePrimer.enabled, false);
   assert.equal(config.peoplePrimer.hitsPerQuestion, 30);
   for (const bad of [null, true, [], { unexpected: true }, { hitsPerQuestion: 0 }, { hitsPerQuestion: "30" },
-    { minScore: NaN }, { minUsefulness: 0.2 }, { timeoutMs: 60001 }, { corpora: ["unknown"] }]) {
+    { minScore: NaN }, { minUsefulness: -0.1 }, { timeoutMs: 60001 }, { corpora: ["unknown"] }]) {
     assert.throws(() => resolveConfig({ peoplePrimer: bad }), /peoplePrimer/);
   }
   assert.throws(() => resolveConfig({ peoplePrimer: { enabled: true, corpora: ["memory"] } }), /people.enabled/);
   assert.throws(() => resolveConfig({ people: { enabled: true }, peoplePrimer: { enabled: true } }), /corpora/);
+  const unlimited = resolveConfig({ peoplePrimer: { minUsefulness: 0, maxEvidencePerQuestion: 0, maxUncertainPerQuestion: 0 } }).peoplePrimer;
+  assert.equal(unlimited.minUsefulness, 0);
+  assert.equal(unlimited.maxEvidencePerQuestion, 0);
+  assert.equal(unlimited.maxUncertainPerQuestion, 0);
   const manifest = JSON.parse(await readFile(new URL("../openclaw.plugin.json", import.meta.url), "utf8"));
-  assert.deepEqual(JSON.parse(JSON.stringify(peoplePrimerSchema.properties)), manifest.configSchema.properties.peoplePrimer.properties);
+  const declared = manifest.configSchema.properties.peoplePrimer.properties;
+  const resolved = JSON.parse(JSON.stringify(peoplePrimerSchema.properties));
+  assert.deepEqual(resolved, declared);
   assert.ok(Value.Check(peoplePrimerSchema, config.peoplePrimer));
 });
 
@@ -271,10 +279,12 @@ test("draft mode reviews indexed evidence with primer approval, skips search and
       return { status: "ok", needsReview: false };
     },
   } }; } } as unknown as QmdMemoryRuntime,
-  { get() { return f.store; } } as unknown as PeopleStores, cfg);
-  const args = { personId: f.personId, agentName: "Bill", draft: { blurb: "Mira is CEO.", citations: [{ path: hit().path, from: 2, lines: 3 }] } };
+  { get() { return f.store; } } as unknown as PeopleStores, cfg, { maxCitationLines: 4, maxCitations: 1 });
+  const args = { personId: f.personId, agentName: "Bill", draft: { blurb: "Mira is CEO.", citations: [{ path: hit().path, from: 2, lines: 4 }] } };
   assert.equal(cfg.evidenceReview.enabled, false);
   assert.equal(JSON.parse((await tool!.execute("id", args)).content[0].text).status, "ok");
+  await assert.rejects(tool!.execute("id", { ...args, draft: { ...args.draft, citations: [{ ...args.draft.citations[0]!, lines: 5 }] } }));
+  await assert.rejects(tool!.execute("id", { ...args, draft: { ...args.draft, citations: [...args.draft.citations, ...args.draft.citations] } }));
   const longBlurb = "Mira " + "long-description-".repeat(85);
   assert.equal(JSON.parse((await tool!.execute("id", { ...args, draft: { ...args.draft, blurb: longBlurb } })).content[0].text).status, "ok");
   await assert.rejects(tool!.execute("id", { ...args, draft: { ...args.draft, blurb: longBlurb + "a".repeat(200) } }));
@@ -287,4 +297,38 @@ test("draft mode reviews indexed evidence with primer approval, skips search and
   assert.equal(unavailable.needsReview, true);
   assert.equal(JSON.stringify(unavailable).includes("PRIVATE"), false);
   assert.equal(f.store.getDossier(f.personId), undefined);
+});
+
+test("review.maxCitations 0 = unlimited reaches the primer tool schema and the shared citation limits", () => {
+  assert.deepEqual(peopleCitationLimits(), { maxCitationLines: DEFAULTS.review.maxCitationLines, maxCitations: DEFAULTS.review.maxCitations });
+  const cfg = resolveConfig({ people: { enabled: true }, peoplePrimer: { enabled: true, corpora: ["memory"] }, decisionModel: { apiKey: "fake" } });
+  const schemaFor = (limits: Parameters<typeof peopleCitationLimits>[0]) => {
+    let parameters: { properties: { draft: { properties: { citations: { maxItems?: number } } } } } | undefined;
+    registerPeoplePrimerTool({ registerTool(factory: (ctx: OpenClawPluginToolContext) => { parameters: typeof parameters } | null) {
+      parameters = factory({ agentId: "bill", config: {} } as OpenClawPluginToolContext)?.parameters;
+    } } as unknown as OpenClawPluginApi, {} as QmdMemoryRuntime, {} as PeopleStores, cfg, limits);
+    return parameters!.properties.draft.properties.citations;
+  };
+  assert.equal(schemaFor({ maxCitations: 2 }).maxItems, 2);
+  assert.equal(schemaFor({ maxCitations: 0 }).maxItems, undefined, "0 drops the cap instead of rejecting every citation");
+});
+
+test("review.maxCitationPathChars zero permits a 2,121-character QMD path through the primer tool", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "people-primer-path-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const overrides = join(directory, "defaults.json");
+  await writeFile(overrides, JSON.stringify({ review: { maxCitationPathChars: 0 } }));
+  const run = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { resolveConfig } from "./src/config.ts";
+    import { registerPeoplePrimerTool } from "./src/people-primer-tool.ts";
+    let tool;
+    registerPeoplePrimerTool({ registerTool(factory) { tool = factory({ agentId: "main", config: {} }); } }, {}, {}, resolveConfig({}));
+    const path = "qmd://memory/" + "x".repeat(2105) + ".md";
+    assert.equal(path.length, 2121);
+    const result = await tool.execute("test", { personId: "p1", draft: { blurb: "Team lead.",
+      citations: [{ path, from: 1, lines: 1 }] } });
+    assert.equal(JSON.parse(result.content[0].text).status, "disabled");
+  `], { env: { ...process.env, UNBLOCK_MEMORY_DEFAULTS_FILE: overrides }, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
 });

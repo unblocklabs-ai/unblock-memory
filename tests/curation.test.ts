@@ -170,3 +170,23 @@ test("date annotations cannot be attached to duplicate proposals", async () => {
     store.close();
   }
 });
+
+test("pages maintenance tasks with offset and lists every task with limit 0", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unblock-curation-page-"));
+  const store = new CurationStore(join(root, "curation.sqlite"));
+  try {
+    const ids = Array.from({ length: 25 }, (_, i) => store.addTask({
+      type: "exact_duplicate", corpus: "memory", collection: "source", path: `note-${String(i).padStart(2, "0")}.md`,
+      reason: "duplicate", contentFingerprint: `f${i}`,
+    }).id);
+    assert.equal(store.listTasks().length, 5);
+    assert.equal(store.listTasks({ limit: 0 }).length, 25);
+    assert.equal(store.listTasks({ limit: 20 }).length, 20);
+    const pages = [0, 10, 20].flatMap(offset => store.listTasks({ limit: 10, offset }).map(task => task.id));
+    assert.deepEqual(pages, store.listTasks({ limit: 0 }).map(task => task.id));
+    assert.deepEqual(new Set(pages), new Set(ids));
+    assert.deepEqual(store.listTasks({ limit: 0, offset: 24 }).length, 1);
+  } finally {
+    store.close();
+  }
+});

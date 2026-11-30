@@ -7,7 +7,7 @@ import { listAgentIds } from "openclaw/plugin-sdk/agent-runtime";
 import type { UnblockMemoryConfig } from "./config.js";
 import { MEMORY_DATABASE } from "./memory-database.js";
 import { dateOption } from "./date-option.js";
-import { interruptInsideOut, linkInsideOutPeople, purgeInsideOutPerson, repairInsideOutIdentities, reportInsideOut, runInsideOut, refreshInsideOutBaselinesAsync, reportInsideOutBaselineOverview, reportInsideOutBaselines, reportInsideOutDrift } from "./inside-out.js";
+import { interruptInsideOut, linkInsideOutPeople, purgeInsideOutPerson, repairInsideOutIdentities, reportInsideOut, runInsideOut, refreshInsideOutBaselinesAsync, reportInsideOutBaselineOverview, reportInsideOutBaselines, reportInsideOutDrift, userTurnClassifier } from "./inside-out.js";
 import { SENTIMENT_DRIFT_METRICS, type SentimentDriftMetric, type SentimentDriftOptions } from "./emotion-baselines.js";
 
 type DriftCliOptions = { person?: string; rubric?: string; cohort?: string; recentWeeks?: string; anchorWeeks?: string;
@@ -55,6 +55,7 @@ function withDriftOptions<T extends OptionChain>(command: T): T {
 }
 import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
 import { afterStartupJitter } from "./startup-jitter.js";
+import { setPeriodicTimer, type LongTimeout } from "./long-timer.js";
 
 export function registerInsideOut(api: OpenClawPluginApi, config: UnblockMemoryConfig) {
   const paths = (cfg: OpenClawConfig, agentId: string) => {
@@ -70,7 +71,7 @@ export function registerInsideOut(api: OpenClawPluginApi, config: UnblockMemoryC
       .option("--repair-identities", "Recover legacy sender/channel metadata for unlinked reviews")
       .action(async (opts: { agent: string; repairIdentities?: boolean }) => {
         const p = paths(cfg, opts.agent);
-        const repair = opts.repairIdentities ? await repairInsideOutIdentities(p) : undefined;
+        const repair = opts.repairIdentities ? await repairInsideOutIdentities({ ...p, classifyUserTurn: userTurnClassifier(config.syntheticInput) }) : undefined;
         console.log(JSON.stringify({ ...repair, ...linkInsideOutPeople(p.storePath) }, null, 2));
         await refreshInsideOutBaselinesAsync(p.storePath, { minInteractions: config.insideOut.baselineMinInteractions, link: false });
         if (repair?.errors.length) process.exitCode = 1;
@@ -93,11 +94,14 @@ export function registerInsideOut(api: OpenClawPluginApi, config: UnblockMemoryC
     withDriftOptions(root.command("baselines")
       .description("Read person-linked weekly and cumulative baseline history (--with-drift adds intensity profiles and the drift summary)")
       .option("--agent <id>", "Agent id", "main").option("--person <id>", "Exact PeopleSQL person ID")
-      .option("--since <date>", "Inclusive UTC period-end date YYYY-MM-DD").option("--limit <n>", "Maximum weekly snapshots, 1–1000", "100")
+      .option("--since <date>", "Inclusive UTC period-end date YYYY-MM-DD")
+      .option("--before <date>", "Only weeks starting before this UTC date YYYY-MM-DD (page older history)")
+      .option("--limit <n>", "Maximum weekly snapshots (0 = all)", "100").option("--offset <n>", "Skip this many newest snapshots", "0")
       .option("--with-drift", "Print { baselines, intensity, drift } instead of the baseline array; drift flags apply only with it"))
-      .action((opts: DriftCliOptions & { agent: string; since?: string; limit: string; withDrift?: boolean }) => {
+      .action((opts: DriftCliOptions & { agent: string; since?: string; before?: string; limit: string; offset: string; withDrift?: boolean }) => {
         const storePath = paths(cfg, opts.agent).storePath;
-        const history = { personId: opts.person, since: opts.since ? dateOption(opts.since, 0) : undefined, limit: Number(opts.limit) };
+        const history = { personId: opts.person, since: opts.since ? dateOption(opts.since, 0) : undefined,
+          before: opts.before ? dateOption(opts.before, 0) : undefined, limit: Number(opts.limit), offset: Number(opts.offset) };
         // The default stays the original array so existing scripts never break.
         console.log(JSON.stringify(opts.withDrift
           ? reportInsideOutBaselineOverview(storePath, { ...history, drift: driftOptions(opts) })
@@ -133,7 +137,7 @@ export function registerInsideOut(api: OpenClawPluginApi, config: UnblockMemoryC
     }
   }, { descriptors: [{ name: "memory-emotions", description: "Inside Out emotion reviews and reports", hasSubcommands: true }] });
   if (api.registrationMode === "cli-metadata" || !config.insideOut.enabled) return;
-  let timer: NodeJS.Timeout | undefined, baselineTimer: NodeJS.Timeout | undefined, running: Promise<void> | undefined;
+  let timer: LongTimeout | undefined, baselineTimer: NodeJS.Timeout | undefined, running: Promise<void> | undefined;
   let refreshing: Promise<void> | undefined;
   let lifetime = new AbortController();
   // One lease owner per registration: hot-replaced instances contend through the shared work row.
@@ -141,7 +145,7 @@ export function registerInsideOut(api: OpenClawPluginApi, config: UnblockMemoryC
   let cancelStart = () => {};
   const clearTimers = () => {
     cancelStart();
-    if (timer) { clearInterval(timer); timer = undefined; }
+    if (timer) { timer.clear(); timer = undefined; }
     if (baselineTimer) { clearInterval(baselineTimer); baselineTimer = undefined; }
   };
   const tick = () => {
@@ -178,7 +182,7 @@ export function registerInsideOut(api: OpenClawPluginApi, config: UnblockMemoryC
       // Local statistics remain available when inference is manual-only or lacks a key.
       baselineTimer = setInterval(refresh, DEFAULTS.insideOut.baselineRefreshMs); baselineTimer.unref(); refresh();
       if (config.decisionModel.enabled && config.insideOut.intervalMinutes) {
-        timer = setInterval(tick, config.insideOut.intervalMinutes * 60_000); timer.unref(); tick();
+        timer = setPeriodicTimer(tick, config.insideOut.intervalMinutes * 60_000, { unref: true }); tick();
       }
     });
   });

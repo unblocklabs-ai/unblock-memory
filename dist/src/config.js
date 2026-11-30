@@ -14,7 +14,7 @@ import { resolveStewardConfig } from "./steward-config.js";
 import { SYNTHETIC_INPUT_FAMILIES } from "./synthetic-input.js";
 import { EXPECTATIONS_WHISPERER_DEFAULTS } from "./expectations-whisperer.js";
 import { DEFAULT_DERIVED_MATCH_MIN_SHARED_TOKENS, DEFAULT_DERIVED_MATCH_MIN_TOKEN_OVERLAP } from "./deep-thought-store.js";
-import { BRIGHTNESS_RECIPES, brightnessRecipeHash, DEFAULT_BRIGHTNESS_CONFIG, EMOTION_BRIGHTNESS_LIMITS, } from "./memory-brightness.js";
+import { BRIGHTNESS_RECIPES, brightnessRecipeHash, DEFAULT_BRIGHTNESS_CONFIG, } from "./memory-brightness.js";
 import { DEFAULT_CRYSTAL_LTM_RANK_BOOST, DEFAULT_CRYSTAL_MATCH_MIN_SHARED_TOKENS, DEFAULT_CRYSTAL_MATCH_MIN_TOKEN_OVERLAP, } from "./memory-crystals.js";
 const DEFAULT_PATHS = ["MEMORY.md", "USER.md", "memory/*.md", "memory/!(dreaming)/**/*.md"];
 const DEFAULT_SESSION_MAX_EXPANDED_TOKENS = 500;
@@ -158,9 +158,6 @@ function resolveBrightness(value) {
         const resolved = config[key] === undefined ? DEFAULT_BRIGHTNESS_CONFIG[key] : config[key];
         if (typeof resolved !== "number" || !Number.isFinite(resolved) || (positive ? resolved <= 0 : resolved < 0)) {
             throw new Error(`unblock-memory memoryWhisperer.brightness.${key} must be a ${positive ? "positive" : "non-negative"} number`);
-        }
-        if ((key === "emotionDecayStretch" || key === "emotionMaxBonus") && resolved > EMOTION_BRIGHTNESS_LIMITS[key]) {
-            throw new Error(`unblock-memory memoryWhisperer.brightness.${key} must be <= ${EMOTION_BRIGHTNESS_LIMITS[key]}`);
         }
         return resolved;
     };
@@ -417,7 +414,8 @@ function resolveCorpora(value) {
                 !chatTypes.every((chatType) => CHAT_TYPES.includes(chatType))) {
                 throw new Error(`unblock-memory corpus sessions chatTypes must contain channel, group, or direct`);
             }
-            const syncIntervalMinutes = integer(corpus.syncIntervalMinutes, 5, "corpus sessions syncIntervalMinutes", 0, Math.floor(MAX_TIMER_MS / 60_000));
+            // The sync timer chunks long periods (`long-timer.ts`), so only the ms conversion bounds the interval.
+            const syncIntervalMinutes = integer(corpus.syncIntervalMinutes, 5, "corpus sessions syncIntervalMinutes", 0, Math.floor(Number.MAX_SAFE_INTEGER / 60_000));
             return {
                 name: "sessions",
                 syncIntervalMinutes,
@@ -461,11 +459,14 @@ function resolveLimits(config, defaults, label) {
     ]));
 }
 function resolveRecallLedger(value) {
-    const config = checkedConfig(value === undefined ? {} : value, ["enabled", "retentionDays"], "recallLedger");
+    const config = checkedConfig(value === undefined ? {} : value, ["enabled", "retentionDays", "maxQueueSize", "shutdownTimeoutMs"], "recallLedger");
     const enabled = config.enabled === undefined ? false : config.enabled;
     if (typeof enabled !== "boolean")
         throw new Error("unblock-memory recallLedger.enabled must be a boolean");
-    return { enabled, retentionDays: integer(config.retentionDays, DEFAULTS.recallLedger.defaultRetentionDays, "recallLedger.retentionDays") };
+    return { enabled, retentionDays: integer(config.retentionDays, DEFAULTS.recallLedger.defaultRetentionDays, "recallLedger.retentionDays"),
+        // `0` = unbounded queue / drain every accepted event before shutdown; the writer handles both natively.
+        maxQueueSize: integer(config.maxQueueSize, DEFAULTS.recallLedger.maxQueueSize, "recallLedger.maxQueueSize"),
+        shutdownTimeoutMs: integer(config.shutdownTimeoutMs, DEFAULTS.recallLedger.shutdownTimeoutMs, "recallLedger.shutdownTimeoutMs", 0, MAX_TIMER_MS) };
 }
 function resolvePeople(value) {
     if (value === undefined)
@@ -500,10 +501,11 @@ function resolvePeople(value) {
         learning: resolvePeopleLearning(people.learning, enabled && whispererEnabled),
         whisperer: {
             enabled: whispererEnabled,
-            maxChars: integer(whispererRecord.maxChars, DEFAULT_PEOPLE_CONFIG.whisperer.maxChars, "people.whisperer.maxChars", 1),
+            // `0` = unlimited: every consumer (store, hooks, person view, primer tool) handles it natively.
+            maxChars: integer(whispererRecord.maxChars, DEFAULT_PEOPLE_CONFIG.whisperer.maxChars, "people.whisperer.maxChars"),
         },
         todos: {
-            maxOpen: integer(todosRecord.maxOpen, DEFAULT_PEOPLE_CONFIG.todos.maxOpen, "people.todos.maxOpen", 1),
+            maxOpen: integer(todosRecord.maxOpen, DEFAULT_PEOPLE_CONFIG.todos.maxOpen, "people.todos.maxOpen"),
         },
         slackDirectory: { maxEntriesPerRun: integer(directory.maxEntriesPerRun, DEFAULTS.people.slackMaxEntriesPerRun, "people.slackDirectory.maxEntriesPerRun") },
     };

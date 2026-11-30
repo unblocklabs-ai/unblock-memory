@@ -66,5 +66,7 @@ export declare function inventoryPeople(options: {
     people: PeopleStore;
     databasePath: string;
     exportRoot: string;
+    maxSessionEvents?: number;
+    maxSessionBytes?: number;
 }): ReviewManifest;
 export {};

@@ -4,3 +4,8 @@ export declare function isRecord(value: unknown): value is Record<string, unknow
 export declare function record(value: unknown): Record<string, unknown> | undefined;
 /** A trimmed non-empty string, or undefined. */
 export declare function nonBlank(value: unknown): string | undefined;
+/**
+ * A flat copy with no reference to a parent string. V8 `slice`/`substring`/regex results can be SlicedStrings that pin
+ * their (possibly multi-MiB) parent alive; call this on any short text retained past the decode that produced it.
+ */
+export declare function detachString(value: string): string;

@@ -245,9 +245,13 @@ export class CurationStore {
         candidate.reason, candidate.contentFingerprint ?? "") as TaskRow);
   }
 
-  listTasks(params: { status?: MaintenanceStatus; limit?: number } = {}): MaintenanceTask[] {
+  /** Priority-ordered page: `limit` defaults to 5 (`0` = all), `offset` skips that many tasks. */
+  listTasks(params: { status?: MaintenanceStatus; limit?: number; offset?: number } = {}): MaintenanceTask[] {
     const status = params.status ?? "pending";
-    const limit = Math.max(1, Math.min(10, Math.floor(params.limit ?? 5)));
+    const requested = Math.floor(params.limit ?? 5);
+    // SQLite's `LIMIT -1` is unlimited.
+    const limit = Number.isFinite(requested) && requested > 0 ? requested : -1;
+    const offset = Math.max(0, Math.floor(params.offset ?? 0)) || 0;
     return this.#db.prepare(`
       SELECT * FROM maintenance_tasks
       WHERE status = ?
@@ -255,8 +259,8 @@ export class CurationStore {
         CASE WHEN json_extract(detail, '$.evidence') >= 0.8 AND
           (json_extract(detail, '$.noise') >= 0.8 OR reason = 'possible_double_encoded_message') THEN 0 ELSE 1 END
         ELSE 1 END, created_at, id
-      LIMIT ?
-    `).all(status, limit).map((row) => task(row as TaskRow));
+      LIMIT ? OFFSET ?
+    `).all(status, limit, offset).map((row) => task(row as TaskRow));
   }
 
   updateTask(params: {

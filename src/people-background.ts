@@ -17,6 +17,7 @@ export function isInteractionCategory(
 export function isRenderableInteractionClaim(
   claim: PersonDossier["sections"][number]["claims"][number],
   now = Date.now(),
+  agentLessonMaxTtlMs = AGENT_LESSON_MAX_TTL_MS,
 ): boolean {
   if (!claim.scope || !claim.reviewedAt) return false;
   const reviewedAtMs = Date.parse(claim.reviewedAt);
@@ -27,26 +28,29 @@ export function isRenderableInteractionClaim(
   }
   if (claim.epistemicType === "observed" || claim.epistemicType === "reported") return true;
   if (claim.epistemicType !== "agent_assessment") return false;
-  return expiresAtMs !== undefined && expiresAtMs - reviewedAtMs <= AGENT_LESSON_MAX_TTL_MS;
+  return expiresAtMs !== undefined && (!agentLessonMaxTtlMs || expiresAtMs - reviewedAtMs <= agentLessonMaxTtlMs);
 }
 
 export function backgroundWordCount(text: string): number {
   return text.trim().split(/\s+/u).filter(Boolean).length;
 }
 
-export function renderPeopleDossier(dossier: PersonDossier, now = Date.now()): string {
-  const preferences = dossier.sections.flatMap((section) =>
-    isInteractionCategory(section.category)
-      ? section.claims
-          .filter((claim) => isRenderableInteractionClaim(claim, now))
-          .map(
-            (claim) =>
-              `- ${claim.epistemicType === "agent_assessment" ? "Provisional agent lesson: " : ""}${claim.statement} [Scope: ${claim.scope}]`,
-          )
-      : [],
-  );
-  return [
-    dossier.blurb.trim(),
-    ...(preferences.length ? ["Interaction preferences and lessons:\n" + preferences.join("\n")] : []),
-  ].join("\n\n");
+export const PEOPLE_PREFERENCES_HEADER = "\n\nInteraction preferences and lessons:\n";
+
+export function renderPeopleDossier(dossier: PersonDossier, now = Date.now(),
+  agentLessonMaxTtlMs = AGENT_LESSON_MAX_TTL_MS, maxChars = 0): string {
+  const limit = maxChars || Infinity;
+  let rendered = dossier.blurb.trim().slice(0, limit);
+  let separator = PEOPLE_PREFERENCES_HEADER;
+  for (const section of dossier.sections) {
+    if (!isInteractionCategory(section.category)) continue;
+    for (const claim of section.claims) {
+      if (!isRenderableInteractionClaim(claim, now, agentLessonMaxTtlMs)) continue;
+      const unit = `- ${claim.epistemicType === "agent_assessment" ? "Provisional agent lesson: " : ""}${claim.statement} [Scope: ${claim.scope}]`;
+      if (rendered.length + separator.length + unit.length > limit) continue;
+      rendered += separator + unit;
+      separator = "\n";
+    }
+  }
+  return rendered;
 }

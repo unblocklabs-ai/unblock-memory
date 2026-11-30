@@ -41,6 +41,8 @@ export declare class WorkFenceLostError extends Error {
 }
 /** Transient lock contention: the caller may simply try again later. */
 export declare function isSqliteBusy(error: unknown): boolean;
+/** `at + ms` clamped to the safe integer range (a lease or delay near `MAX_SAFE_INTEGER` means "effectively never"). */
+export declare function safeDeadline(at: number, ms: number, field?: string): number;
 export declare class WorkStore {
     #private;
     readonly db: DatabaseSync;

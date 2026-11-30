@@ -1,4 +1,4 @@
-import type { ExtractionConfig } from "./extraction-config.js";
+import { type ExtractionConfig, type ExtractionProposalLimits } from "./extraction-config.js";
 export declare const EXTRACTION_VERSION: string;
 export declare const EXTRACTION_INPUT_TARGET: number;
 export declare const EXTRACTION_INPUT_LIMIT: number;
@@ -38,12 +38,12 @@ type ProposeParams = {
     signal: AbortSignal;
     timeoutMs?: number;
     minReplacement?: number;
-};
+} & ExtractionProposalLimits;
 export declare function extractWithDecisionModel(params: ProposeParams): Promise<MemoryProposal[]>;
 type ValidationThresholds = Pick<ExtractionConfig, "minSupport" | "minRetention">;
 type ValidationJudgment = {
     accepted: false;
-    reason: "invalid_evidence";
+    reason: "invalid_evidence" | "state_too_large";
 } | {
     accepted: boolean;
     reason: "judged";

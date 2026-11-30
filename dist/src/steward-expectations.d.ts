@@ -4,6 +4,7 @@ import { type ChoiceAnswer, type ChoiceQuestion } from "@unblocklabs/decisions";
 import type { ChatType, UnblockMemoryConfig } from "./config.js";
 import { type DeterministicSyncResult, type ExpectationChatType, type ExpectationKind } from "./expectations-store.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
+import { type PartialMessage, type StewardExcerptInput, type TranscriptRole } from "./steward-transcript.js";
 import type { WorkStore } from "./work-store.js";
 import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
 /**
@@ -46,6 +47,8 @@ declare const EXPECTATION_SWEEP_SCHEMA: Type.TObject<{
         surpriseScore: Type.TNumber;
         resolutionNote: Type.TString;
         sessionRefs: Type.TArray<Type.TString>;
+        /** The ISO "at" of the latest message supporting the verdict. */
+        evidenceTimestamp: Type.TOptional<Type.TString>;
     }>>;
 }>;
 export type ExpectationSweep = Static<typeof EXPECTATION_SWEEP_SCHEMA>;
@@ -60,6 +63,7 @@ export type ExpectationsPassOptions = {
     databasePath?: string;
     timezone?: string;
     intervalMinutes?: number;
+    /** Session window per pass; `0` = all history. */
     lookbackMinutes?: number;
     /** Sweep open expectations due within this many minutes (overdue ones always qualify). */
     dueLeadMinutes?: number;
@@ -109,6 +113,62 @@ export type ExpectationsPassResult = PassOutcome & {
     nextDueAt?: number;
     usage?: StewardUsage;
 };
+type Message = {
+    role: TranscriptRole;
+    text: string;
+    atMs: number;
+};
+type SessionExcerpt = {
+    sessionId: string;
+    chatType: ChatType;
+    audienceKey: string;
+    channel?: string;
+    nativeChannelId?: string;
+    senderId?: string;
+    maxSeq: number;
+    messages: Message[];
+    /** The last message was only partly emitted; resume it here next pass. */
+    partial?: PartialMessage;
+};
+export type ExpectationExcerptRead = {
+    excerpts: SessionExcerpt[];
+    /** Messages still owed by a character or session budget: the earliest one's time, which capture must not pass. */
+    resumeAtMs?: number;
+    /** Sessions of a known audience that could not be read (stale, cold, unreadable): their earliest in-window time. */
+    unread?: {
+        audienceKey: string;
+        chatType: ChatType;
+        atMs: number;
+    }[];
+    /** A character budget left messages unread: re-reading from `consumed` (and each excerpt's `partial`) continues it. */
+    more?: true;
+    /**
+     * A conversation with owed in-window activity had no resolvable audience (e.g. its native channel id is not assigned
+     * yet): left unconsumed, and its evidence may belong to any audience, so a sweep holds every due verdict and mark.
+     */
+    unattributedUnread?: true;
+    /** Per session read, the sequence it is consumed through (its whole window unless the budget stopped it). */
+    consumed?: Record<string, number>;
+    /** The configured transcript database does not exist: nothing was read, so nothing may be certified as checked. */
+    sourceUnavailable?: true;
+    /**
+     * With `watchGenerations`: the rewrite generation of each watched or consumed session that still exists, plus its
+     * audience when this read computed one. A paged sweep compares them across pages to detect mid-sweep rewrites.
+     */
+    generations?: Record<string, {
+        generation: string;
+        audienceKey?: string;
+        chatType?: ChatType;
+    }>;
+};
+/**
+ * Eligible messages, redacted, per session, each in its own strict audience. A session whose audience identity is
+ * incomplete (no provider, account, or native channel / sender id) is skipped, never pooled, and left unconsumed
+ * (`unattributedUnread`). `resumeAtMs` is set when `maxSessions` stopped the read before every session in the window
+ * was considered, or a character budget left messages unread. Pure and structured-cloneable: runs on the steward
+ * transcript worker (see `runStewardExcerptRead`).
+ */
+export declare function readExpectationExcerpts(input: StewardExcerptInput): ExpectationExcerptRead;
 /** Scheduled Expectations pass. Only a live WorkStore attempt may write expectations or move the watermark. */
 export declare function runExpectationsPass(options: ExpectationsPassOptions): Promise<ExpectationsPassResult>;
 /** A just-appended Captain's Log entry (`id` is its `captains_log_entries` row). */

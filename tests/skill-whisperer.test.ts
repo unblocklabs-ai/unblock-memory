@@ -751,8 +751,8 @@ test("a senderless turn records request text only in a known shared (channel/gro
     await h.prompt(prompt("Deploy with sender but no provider"), { ...ctx("noprovider-run", "np"), senderId: "U1", chatType: "direct" } as Context);
     await h.prompt(prompt("Deploy for the channel"), { ...ctx("channel-run", "channel"), sessionKey: "agent:main:slack:channel:c1" });
     await h.prompt(prompt("Deploy for the group"), { ...ctx("group-run", "group"), chatType: "group" } as Context);
-    // An oversized (>512K) prompt is omitted fail-closed rather than sliced before redaction.
-    const oversized = `password=OversizedSecretValue\n${"x".repeat(512_001)}`;
+    // An oversized (>512K) prompt is redacted whole, then bounded: its tail is recorded, never its secret.
+    const oversized = `${"x".repeat(512_001)}\nBearer OversizedSecretValue tail`;
     await h.prompt(prompt(oversized), { ...ctx("oversized-run", "ov"), sessionKey: "agent:main:slack:channel:c1" });
     await writer.flush();
   } finally { h.stop(); await writer.close(); }
@@ -771,7 +771,9 @@ test("a senderless turn records request text only in a known shared (channel/gro
     assert.equal(byRun.get("noprovider-run")?.request_text, null, "sender without provider cannot be erased directly");
     assert.equal(byRun.get("channel-run")?.request_text, "Deploy for the channel");
     assert.equal(byRun.get("group-run")?.request_text, "Deploy for the group");
-    assert.equal(byRun.get("oversized-run")?.request_text, null, "oversized >512K prompt is omitted fail-closed");
+    const oversizedText = String(byRun.get("oversized-run")?.request_text ?? "");
+    assert.match(oversizedText, /\[redacted\] tail$/u, "oversized >512K prompt keeps its redacted tail");
+    assert.doesNotMatch(oversizedText, /OversizedSecretValue/u);
   } finally { db.close(); }
 });
 

@@ -3,6 +3,7 @@ import { isAbsolute } from "node:path";
 import { DEFAULT_EMOTIONAL_SALIENCE_OPTIONS } from "./emotional-salience.js";
 import { isRecord } from "./guards.js";
 import { CRYSTALS_DEFAULTS } from "./steward-crystals.js";
+import { DEFAULT_DAILY_LOG_MAX_SOURCES } from "./steward-overnight.js";
 import { SKILLS_DEFAULTS } from "./steward-skills.js";
 import { DEFAULTS } from "./defaults.js";
 const efforts = ["off", "minimal", "low", "medium", "high", "xhigh"];
@@ -112,6 +113,7 @@ const DEFAULT_STEWARD_CONFIG = {
         writeDailyLogNotes: true,
         dailyLogChatTypes: ["workspace", "channel"],
         dailyLogCorpora: ["memory", "knowledge"],
+        dailyLogMaxSources: DEFAULT_DAILY_LOG_MAX_SOURCES,
         timeoutMs: 0,
     },
     // Default-on is safe: proposals are review-only and nothing touches a live skill without an operator apply.
@@ -296,7 +298,7 @@ export function resolveStewardConfig(value) {
         captainsLog: {
             enabled: enabled(cl.enabled, "steward.captainsLog"),
             intervalMinutes: integer(cl.intervalMinutes, 1, "captainsLog.intervalMinutes"),
-            lookbackMinutes: integer(cl.lookbackMinutes, 1, "captainsLog.lookbackMinutes"),
+            lookbackMinutes: integer(cl.lookbackMinutes, 0, "captainsLog.lookbackMinutes"),
             maxSessionsPerRun: integer(cl.maxSessionsPerRun, 0, "captainsLog.maxSessionsPerRun"),
             maxCharsPerSession: integer(cl.maxCharsPerSession, 0, "captainsLog.maxCharsPerSession"),
             maxExistingLogChars: integer(cl.maxExistingLogChars, 0, "captainsLog.maxExistingLogChars"),
@@ -310,7 +312,7 @@ export function resolveStewardConfig(value) {
         outcomeLedger: {
             enabled: enabled(o.enabled, "steward.outcomeLedger"),
             intervalMinutes: integer(o.intervalMinutes, 1, "outcomeLedger.intervalMinutes"),
-            lookbackMs: integer(o.lookbackMs, 1, "outcomeLedger.lookbackMs"),
+            lookbackMs: integer(o.lookbackMs, 0, "outcomeLedger.lookbackMs"),
             maxRowsPerPass: integer(o.maxRowsPerPass, 0, "outcomeLedger.maxRowsPerPass"),
             matchWindowMs: integer(o.matchWindowMs, 1, "outcomeLedger.matchWindowMs"),
             retentionDays: integer(o.retentionDays, 0, "outcomeLedger.retentionDays"),
@@ -320,7 +322,7 @@ export function resolveStewardConfig(value) {
         expectations: {
             enabled: enabled(e.enabled, "steward.expectations"),
             intervalMinutes: integer(e.intervalMinutes, 1, "expectations.intervalMinutes"),
-            lookbackMinutes: integer(e.lookbackMinutes, 1, "expectations.lookbackMinutes"),
+            lookbackMinutes: integer(e.lookbackMinutes, 0, "expectations.lookbackMinutes"),
             dueLeadMinutes: integer(e.dueLeadMinutes, 0, "expectations.dueLeadMinutes"),
             sweepAfterMinutes: integer(e.sweepAfterMinutes, 0, "expectations.sweepAfterMinutes"),
             maxSessionsPerRun: integer(e.maxSessionsPerRun, 0, "expectations.maxSessionsPerRun"),
@@ -374,6 +376,7 @@ export function resolveStewardConfig(value) {
             writeDailyLogNotes: boolean(on.writeDailyLogNotes, "steward.overnight.writeDailyLogNotes"),
             dailyLogChatTypes: expectationChatTypeList(on.dailyLogChatTypes, "overnight.dailyLogChatTypes"),
             dailyLogCorpora: corpusList(on.dailyLogCorpora, "overnight.dailyLogCorpora"),
+            dailyLogMaxSources: integer(on.dailyLogMaxSources, 0, "overnight.dailyLogMaxSources"),
             timeoutMs: integer(on.timeoutMs, 0, "overnight.timeoutMs"),
         },
         skills: {

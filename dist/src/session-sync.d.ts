@@ -1,7 +1,9 @@
+import { type TranscriptReadLimits } from "./agent-transcript.js";
 import type { ChatType } from "./config.js";
 import { type SessionMetadata, type SessionProjectionInput } from "./session-projector.js";
 import type { SessionManifest } from "./session-sync-state.js";
-export declare const PROJECTOR_VERSION = 9;
+/** v10: Loggie retry copies are deduplicated before retention, so v9 documents must reproject on upgrade. */
+export declare const PROJECTOR_VERSION = 10;
 export type SessionSyncResult = {
     scanned: number;
     unchanged: number;
@@ -14,7 +16,13 @@ export type SessionSyncResult = {
     lastCheckedAt?: number;
     lastIndexedAt?: number;
     skipReason?: "no_changes" | "no_indexable_changes";
-    diagnostics?: NonNullable<SessionProjectionInput["diagnostics"]>;
+    diagnostics?: SessionSyncDiagnostics;
+};
+/** Why a changed window could not be read this run (`error` = the read threw). */
+type TranscriptUnavailableReason = "cold" | "oversized" | "unreadable" | "stale" | "error";
+type SessionSyncDiagnostics = NonNullable<SessionProjectionInput["diagnostics"]> & {
+    /** Failed windows by exact reason; omitted when every changed window was readable. */
+    unavailable?: Partial<Record<TranscriptUnavailableReason, number>>;
 };
 type ProjectionOptions = {
     databasePath: string;
@@ -41,8 +49,14 @@ export type SessionIndex = {
     replace(documents: readonly SessionDocument[], signal?: AbortSignal): Promise<number>;
     /** Paths of every active document in the collection (for a partial reconcile's explicit stray sweep). */
     activePaths(): Promise<readonly string[]>;
-    /** Embed pending chunks; returns the number of chunks embedded. */
-    embed(): Promise<number>;
+    /**
+     * Embed pending chunks; returns the number of chunks embedded. Implementations re-run `fence` (lease probe; throws
+     * when lost) and re-check `signal` after any awaited maintenance and immediately before mutating the index.
+     */
+    embed(options?: {
+        signal?: AbortSignal;
+        fence?: () => void;
+    }): Promise<number>;
     ready(): Promise<boolean>;
     /** Index file whose stat fingerprint certifies the no-store quiet check. */
     path?: string;
@@ -79,6 +93,8 @@ export declare function syncSessionProjections(params: ProjectionOptions & {
     signal?: AbortSignal;
     beforeWrite?: () => void;
     onIndexing?: () => void;
+    /** Per-session transcript read limits (`0` = unlimited, the default): over-limit windows fail as `oversized`. */
+    limits?: TranscriptReadLimits;
 }): Promise<{
     result: SessionSyncResult;
     manifest: SessionManifest;

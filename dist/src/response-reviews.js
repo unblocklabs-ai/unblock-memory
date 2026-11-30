@@ -91,10 +91,12 @@ export class ResponseReviews {
         SELECT t.id FROM response_results r JOIN response_review_tasks t ON t.episode_id=r.id
         WHERE r.cohort=? AND r.session_id=?)`).run(cohort, cohort, sessionId);
     }
-    list(cohort, id) {
+    list(cohort, id, { limit = 0, offset = 0 } = {}) {
+        if (!Number.isSafeInteger(limit) || limit < 0 || !Number.isSafeInteger(offset) || offset < 0)
+            throw new RangeError("Invalid response review page");
         return this.db.prepare(`SELECT t.*,e.input_hash,e.active,e.detail FROM response_review_tasks t
       JOIN response_review_evidence e ON e.task_id=t.id WHERE e.cohort=? ${id ? "AND t.id=?" : ""}
-      ORDER BY t.updated_at DESC,t.id LIMIT 1001`).all(cohort, ...(id ? [id] : [])).map(row => {
+      ORDER BY t.updated_at DESC,t.id LIMIT ? OFFSET ?`).all(cohort, ...(id ? [id] : []), limit || -1, offset).map(row => {
             const inputHash = String(row.input_hash);
             const detail = String(row.detail);
             return {

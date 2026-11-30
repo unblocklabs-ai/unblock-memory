@@ -13,8 +13,18 @@ const MAX_TOTAL_ALIASES = 50;
 
 type AnalysisDatabase = QMDStore["internal"]["db"];
 
-export type TemporalReadOptions = {
+/** Display alias caps (`0` = unlimited). Aliases are display-only; never use them for access control. */
+export type AliasDisplayOptions = {
+  /** Default 5. */
+  maxAliasesPerMember?: number;
+  /** Shared across one page. Default 50. */
+  maxTotalAliases?: number;
+};
+
+export type TemporalReadOptions = AliasDisplayOptions & {
   sessionCollection?: string;
+  /** Also return every active `qmd://` alias per member (`allSourcePaths`, uncapped) for path-scoped authorization. */
+  includeAllSourcePaths?: boolean;
 };
 
 export type MemoryReclusterOptions = {
@@ -58,6 +68,8 @@ type MemoryAnalysisMember = {
   text: string;
   /** Display aliases, capped per member and per page. Never use for access control. */
   sourcePaths: string[];
+  /** EVERY active alias (uncapped), only when `includeAllSourcePaths` is requested: the path-scoped ACL input. */
+  allSourcePaths?: string[];
   /** UTF-16 offset/length of this chunk inside the indexed document (`content.doc`). */
   chunkPos: number;
   chunkLen: number;
@@ -415,7 +427,8 @@ function prepareSourcePaths(db: AnalysisDatabase) {
 }
 
 function sourcePaths(statement: ReturnType<typeof prepareSourcePaths>, hash: string, limit: number): string[] {
-  return statement.all<SourcePathRow>(hash, limit).map((row) => `qmd://${row.collection}/${row.path}`);
+  // SQLite's `LIMIT -1` is unlimited.
+  return statement.all<SourcePathRow>(hash, Number.isFinite(limit) ? limit : -1).map((row) => `qmd://${row.collection}/${row.path}`);
 }
 
 function prepareSourceCollections(db: AnalysisDatabase) {
@@ -445,25 +458,20 @@ function representativeOrder(clusterId: number): string {
        m.seq`;
 }
 
-function members(
-  db: AnalysisDatabase,
-  runId: string,
-  clusterId: number,
-  limit: number,
-  offset: number,
-  sort: MemoryClusterSort,
-  temporal: TemporalReadOptions,
-): MemoryAnalysisMember[] {
-  const score = clusterId === -1 ? "m.outlier_score" : "m.probability";
-  const order = {
-    representative: representativeOrder(clusterId),
-    score_desc: `${score} DESC, m.hash, m.seq`,
-    score_asc: `${score} ASC, m.hash, m.seq`,
-    date_desc: "julianday(COALESCE(m.event_time, m.source_modified_at)) DESC, m.hash, m.seq",
-    date_asc: "julianday(COALESCE(m.event_time, m.source_modified_at)) ASC, m.hash, m.seq",
-  }[sort];
-  const rows = db.prepare(`
-    WITH chronology AS (
+/** Alias budgets: `0` = unlimited. Display aliases only; authorization reads `sourceCollections` / `allSourcePaths`. */
+function aliasCaps(options: AliasDisplayOptions) {
+  const perMember = options.maxAliasesPerMember ?? MAX_ALIASES_PER_MEMBER;
+  const total = options.maxTotalAliases ?? MAX_TOTAL_ALIASES;
+  return { perMember: perMember > 0 ? Math.floor(perMember) : Infinity, total: total > 0 ? Math.floor(total) : Infinity };
+}
+
+/**
+ * Member chronology over `scope` (a CTE named `scope` with membership columns). Shared by the key pass (date sorts
+ * order by resolved event time) and the hydration pass, so both resolve identical times.
+ */
+function memberChronologySql(scope: string, withDocument: boolean): string {
+  return `
+    WITH scope AS (${scope}), chronology AS (
       SELECT
         m.hash,
         m.seq,
@@ -474,14 +482,13 @@ function members(
         d.path GLOB '*[12][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9].md' AS is_dated_path,
         annotation.event_time AS annotation_time,
         annotation.basis AS annotation_basis
-      FROM memory_analysis_available_memberships m
+      FROM scope m
       JOIN documents d ON d.hash = m.hash AND d.active = 1
       LEFT JOIN memory_temporal_annotations annotation
         ON annotation.collection = d.collection
        AND annotation.path = d.path
        AND (annotation.document_wide = 1 OR
             (annotation.qmd_hash = m.hash AND annotation.qmd_seq = m.seq))
-      WHERE m.run_id = ? AND m.cluster_id = ?
     ), candidate_times AS (
       SELECT
         hash,
@@ -515,7 +522,7 @@ function members(
     ), member_rows AS (
       SELECT
         m.hash, m.seq, m.probability, m.outlier_score, m.x, m.y,
-        m.representative_rank, m.pos, m.chunk_len, m.doc,
+        m.representative_rank${withDocument ? ", m.pos, m.chunk_len, m.doc" : ""},
         (
           SELECT d.modified_at
           FROM documents d
@@ -527,34 +534,103 @@ function members(
         temporal.event_time_basis,
         temporal.collection AS event_collection,
         temporal.path AS event_path
-      FROM memory_analysis_available_memberships m
+      FROM scope m
       JOIN ranked_times temporal
         ON temporal.hash = m.hash AND temporal.seq = m.seq AND temporal.rank = 1
-      WHERE m.run_id = ? AND m.cluster_id = ?
-    )
-    SELECT * FROM member_rows m
-    ORDER BY ${order}
-    LIMIT ? OFFSET ?
-  `).all<MemberRow>(
-    temporal.sessionCollection ?? "",
-    runId,
-    clusterId,
-    runId,
-    clusterId,
-    limit,
-    offset,
-  );
+    )`;
+}
+
+/**
+ * Key-first hydration scope: the page's `limit` keys drive the join (`CROSS JOIN` pins `json_each` as the outer loop)
+ * and each probes the `(run_id, hash, seq)` primary key, so a 50-row page of a 16k-member cluster never scans the
+ * cluster. Same columns and liveness filter as `memory_analysis_available_memberships`.
+ */
+const HYDRATION_KEYS = `SELECT m.run_id, m.hash, m.seq, m.cluster_id, m.probability, m.outlier_score, m.x, m.y,
+  m.representative_rank, cv.pos, cv.chunk_len, c.doc
+  FROM json_each(?) AS k
+  CROSS JOIN memory_analysis_memberships m
+    ON m.run_id = ? AND m.hash = json_extract(k.value, '$[0]') AND m.seq = json_extract(k.value, '$[1]')
+  CROSS JOIN content_vectors cv ON cv.hash = m.hash AND cv.seq = m.seq
+  CROSS JOIN content c ON c.hash = m.hash
+  WHERE m.cluster_id = ? AND EXISTS (SELECT 1 FROM documents d WHERE d.hash = m.hash AND d.active = 1)`;
+
+/** Binds `(keysJson, runId, clusterId, sessionCollection)`. Exported for query-plan regression tests. */
+export const MEMBER_HYDRATION_SQL = `${memberChronologySql(HYDRATION_KEYS, true)}
+    SELECT * FROM member_rows m`;
+
+const MEMBERSHIP_KEYS = `SELECT m.run_id, m.hash, m.seq, m.cluster_id, m.probability, m.outlier_score, m.x, m.y,
+  m.representative_rank FROM memory_analysis_available_memberships m WHERE m.run_id = ? AND m.cluster_id = ?`;
+
+/**
+ * One member page. Page keys are chosen first, then only those `limit` rows are hydrated (document text, temporal
+ * annotations, aliases): a 50-row page of a 16k-member cluster never sorts or reads 16k documents. Membership sorts
+ * (`representative`, `score_*`) page straight off the membership columns; date sorts must resolve every member's
+ * event time to order them, but still read no document text before paging.
+ */
+/**
+ * Run one page read (count, key selection, hydration, aliases) on a single SQLite read snapshot, so a concurrent
+ * recluster/sync commit can never mix orderings or counts across its queries. Joins an outer transaction as-is.
+ */
+function readSnapshot<T>(db: AnalysisDatabase, read: () => T): T {
+  const handle = db as { inTransaction?: boolean; isTransaction?: boolean };
+  if (handle.inTransaction ?? handle.isTransaction) return read();
+  db.exec("BEGIN DEFERRED");
+  let committed = false;
+  try {
+    const result = read();
+    db.exec("COMMIT");
+    committed = true;
+    return result;
+  } finally {
+    if (!committed) { try { db.exec("ROLLBACK"); } catch { /* the original error wins */ } }
+  }
+}
+
+function members(
+  db: AnalysisDatabase,
+  runId: string,
+  clusterId: number,
+  limit: number,
+  offset: number,
+  sort: MemoryClusterSort,
+  options: TemporalReadOptions,
+): MemoryAnalysisMember[] {
+  const score = clusterId === -1 ? "m.outlier_score" : "m.probability";
+  const dateOrder = (direction: "ASC" | "DESC") =>
+    `julianday(COALESCE(m.event_time, m.source_modified_at)) ${direction}, m.hash, m.seq`;
+  const order = {
+    representative: representativeOrder(clusterId),
+    score_desc: `${score} DESC, m.hash, m.seq`,
+    score_asc: `${score} ASC, m.hash, m.seq`,
+    date_desc: dateOrder("DESC"),
+    date_asc: dateOrder("ASC"),
+  }[sort];
+  const sessionCollection = options.sessionCollection ?? "";
+  const keys = sort === "date_asc" || sort === "date_desc"
+    ? db.prepare(`${memberChronologySql(MEMBERSHIP_KEYS, false)}
+        SELECT m.hash, m.seq FROM member_rows m ORDER BY ${order} LIMIT ? OFFSET ?`)
+      .all<{ hash: string; seq: number }>(runId, clusterId, sessionCollection, limit, offset)
+    : db.prepare(`SELECT m.hash, m.seq FROM memory_analysis_available_memberships m
+        WHERE m.run_id = ? AND m.cluster_id = ? ORDER BY ${order} LIMIT ? OFFSET ?`)
+      .all<{ hash: string; seq: number }>(runId, clusterId, limit, offset);
+  if (!keys.length) return [];
+  const position = new Map(keys.map((key, index) => [`${key.seq}:${key.hash}`, index]));
+  const hydrated = db.prepare(MEMBER_HYDRATION_SQL)
+    .all<MemberRow>(JSON.stringify(keys.map(key => [key.hash, key.seq])), runId, clusterId, sessionCollection);
+  const rows = hydrated.toSorted((left, right) =>
+    position.get(`${left.seq}:${left.hash}`)! - position.get(`${right.seq}:${right.hash}`)!);
   let collections: ReturnType<typeof prepareSourceCollections> | undefined;
   let paths: ReturnType<typeof prepareSourcePaths> | undefined;
   let remaining = DEFAULTS.analysis.totalExcerptMaxBytes;
-  let remainingAliases = MAX_TOTAL_ALIASES;
+  const caps = aliasCaps(options);
+  let remainingAliases = caps.total;
   return rows.map((row, index) => {
     const remainingRows = rows.length - index;
     const excerptBudget = Math.min(DEFAULTS.analysis.memberExcerptMaxBytes, Math.floor(remaining / remainingRows));
     const fullText = row.doc.slice(row.pos, row.pos + row.chunk_len);
     const text = byteSlice(fullText, excerptBudget);
     remaining -= Buffer.byteLength(text);
-    const aliasBudget = Math.min(MAX_ALIASES_PER_MEMBER, Math.floor(remainingAliases / remainingRows));
+    const aliasBudget = Math.min(caps.perMember, Math.floor(remainingAliases / remainingRows));
     const aliases = aliasBudget > 0 ? sourcePaths(paths ??= prepareSourcePaths(db), row.hash, aliasBudget) : [];
     remainingAliases -= aliases.length;
     return {
@@ -572,6 +648,7 @@ function members(
       contentFingerprint: chunkFingerprint(fullText),
       text,
       sourcePaths: aliases,
+      ...(options.includeAllSourcePaths ? { allSourcePaths: sourcePaths(paths ??= prepareSourcePaths(db), row.hash, Infinity) } : {}),
       chunkPos: row.pos,
       chunkLen: row.chunk_len,
       sourceCollections: (collections ??= prepareSourceCollections(db))
@@ -614,6 +691,7 @@ function clusterPreview(
   clusterId: number,
   maxBytes: number,
   aliasLimit: number,
+  perMember: number,
 ): MemoryClusterSummary["preview"] {
   const row = db.prepare(`
     SELECT m.hash, m.seq, m.probability, m.pos, m.chunk_len, m.doc
@@ -628,7 +706,7 @@ function clusterPreview(
     seq: row.seq,
     probability: row.probability,
     text: byteSlice(row.doc.slice(row.pos, row.pos + row.chunk_len), maxBytes),
-    sourcePaths: aliasLimit <= 0 ? [] : sourcePaths(prepareSourcePaths(db), row.hash, Math.min(MAX_ALIASES_PER_MEMBER, aliasLimit)),
+    sourcePaths: aliasLimit <= 0 ? [] : sourcePaths(prepareSourcePaths(db), row.hash, Math.min(perMember, aliasLimit)),
   };
 }
 
@@ -638,9 +716,10 @@ function toSummary(
   row: ClusterRow,
   previewBytes = 0,
   aliasLimit = MAX_TOTAL_ALIASES,
+  perMember = MAX_ALIASES_PER_MEMBER,
 ): MemoryClusterSummary {
   const preview = previewBytes > 0
-    ? clusterPreview(db, run.id, row.cluster_id, previewBytes, aliasLimit)
+    ? clusterPreview(db, run.id, row.cluster_id, previewBytes, aliasLimit, perMember)
     : undefined;
   return {
     clusterId: clusterReference(run.id, row.cluster_id),
@@ -672,6 +751,16 @@ export function readClusters(
   db: AnalysisDatabase,
   requestedLimit = DEFAULT_CLUSTER_LIMIT,
   requestedOffset = 0,
+  display: AliasDisplayOptions = {},
+): MemoryClusterList {
+  return readSnapshot(db, () => readClustersSnapshot(db, requestedLimit, requestedOffset, display));
+}
+
+function readClustersSnapshot(
+  db: AnalysisDatabase,
+  requestedLimit: number,
+  requestedOffset: number,
+  display: AliasDisplayOptions,
 ): MemoryClusterList {
   const run = latestValidRun(db);
   if (!run) {
@@ -698,10 +787,11 @@ export function readClusters(
   const nextOffset = offset + rows.length;
   const hasMore = nextOffset < total;
   let remainingBytes = DEFAULTS.analysis.totalExcerptMaxBytes;
-  let remainingAliases = MAX_TOTAL_ALIASES;
+  const caps = aliasCaps(display);
+  let remainingAliases = caps.total;
   const clusters = rows.map((row) => {
     const previewBytes = Math.min(DEFAULTS.analysis.clusterPreviewMaxBytes, remainingBytes);
-    const summary = toSummary(db, run, row, previewBytes, remainingAliases);
+    const summary = toSummary(db, run, row, previewBytes, remainingAliases, caps.perMember);
     remainingBytes -= Buffer.byteLength(summary.preview?.text ?? "");
     remainingAliases -= summary.preview?.sourcePaths.length ?? 0;
     return summary;
@@ -738,6 +828,17 @@ export function readCluster(
   requestedOffset = 0,
   sort: MemoryClusterSort = "representative",
   temporal: TemporalReadOptions = {},
+): MemoryClusterDetail {
+  return readSnapshot(db, () => readClusterSnapshot(db, clusterReferenceId, requestedLimit, requestedOffset, sort, temporal));
+}
+
+function readClusterSnapshot(
+  db: AnalysisDatabase,
+  clusterReferenceId: string,
+  requestedLimit: number,
+  requestedOffset: number,
+  sort: MemoryClusterSort,
+  temporal: TemporalReadOptions,
 ): MemoryClusterDetail {
   const run = latestValidRun(db);
   if (!run) {

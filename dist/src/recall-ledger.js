@@ -608,9 +608,11 @@ export class RecallLedgerWriter {
     #aborted = false;
     constructor(options = {}) {
         this.#retentionDays = options.retentionDays ?? DEFAULTS.recallLedger.defaultRetentionDays;
-        this.#maxQueueSize = Math.max(1, options.maxQueueSize ?? DEFAULTS.recallLedger.maxQueueSize);
+        const maxQueueSize = options.maxQueueSize ?? DEFAULTS.recallLedger.maxQueueSize;
+        this.#maxQueueSize = maxQueueSize === 0 ? Infinity : Math.max(1, maxQueueSize);
         this.#pruneIntervalMs = Math.max(1, options.pruneIntervalMs ?? DEFAULTS.recallLedger.pruneIntervalMs);
-        this.#shutdownTimeoutMs = Math.max(100, options.shutdownTimeoutMs ?? DEFAULTS.recallLedger.shutdownTimeoutMs);
+        const shutdownTimeoutMs = options.shutdownTimeoutMs ?? DEFAULTS.recallLedger.shutdownTimeoutMs;
+        this.#shutdownTimeoutMs = shutdownTimeoutMs === 0 ? 0 : Math.max(100, shutdownTimeoutMs);
         this.#onError = options.onError;
         this.#onDrop = options.onDrop;
     }
@@ -799,6 +801,7 @@ export class RecallLedgerWriter {
             await this.#draining;
         }
     }
+    /** Timeout 0 drains all accepted work before shutting down the worker. */
     close(timeoutMs = this.#shutdownTimeoutMs) {
         if (this.#closePromise)
             return this.#closePromise;
@@ -820,6 +823,8 @@ export class RecallLedgerWriter {
                     }
                 }
             };
+            if (timeoutMs === 0)
+                return shutdown();
             let timer;
             try {
                 await Promise.race([

@@ -129,7 +129,7 @@ test("a failed old startup does not evict its replacement after close", async t 
 });
 
 test("schedules configured agents after the interval, retries failures, and stops cleanly", async (t) => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const runtime = new QmdMemoryRuntime(sessionCorpora);
   const calls: string[] = [];
   const errors: unknown[] = [];
@@ -156,7 +156,7 @@ test("schedules configured agents after the interval, retries failures, and stop
 });
 
 test("does not schedule absent or manual-only sessions", (t) => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   for (const corpora of [[], [{ ...sessionCorpora[0], syncIntervalMinutes: 0 }]]) {
     const runtime = new QmdMemoryRuntime(corpora);
     const start = t.mock.method(runtime, "startSessionSync");

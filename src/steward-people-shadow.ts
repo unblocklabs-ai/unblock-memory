@@ -11,7 +11,7 @@ import { jsonHash } from "./json-hash.js";
 import { record, nonBlank } from "./guards.js";
 import { blurbSentenceSpans, dossierAssertions, publishPeopleManifest, type ReviewAssertion, type ReviewManifest } from "./people-learning-inventory.js";
 import { manifestRevision, LEARNING_RECEIPT_SCHEMA, PeopleLearningStore, type LearningReceipt } from "./people-learning-store.js";
-import { PeopleStore, recordDossierVerificationInTransaction, VERIFIED_DOSSIER_SQL, type PersonDossier } from "./people-store.js";
+import { PeopleStore, peopleStoreOptions, recordDossierVerificationInTransaction, VERIFIED_DOSSIER_SQL, type PersonDossier } from "./people-store.js";
 import type { PeopleManifestEnsureResult } from "./people-learning-runtime.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import { startWorkHeartbeat, WorkFenceLostError, type WorkClaim, type WorkItem, type WorkStore } from "./work-store.js";
@@ -38,14 +38,19 @@ export const PEOPLE_SHADOW_KIND = "people_shadow";
 export const PEOPLE_INTERACTIONS_KIND = "people_interactions";
 const INTERACTIONS_SUFFIX = ":interactions";
 const INTERACTION_PROMPT_VERSION = 1;
-/** The People dossier write schema allows at most this many evidence refs per claim (`people-store.ts` claimSchema). */
-const CLAIM_EVIDENCE_MAX = 50;
+/**
+ * Model-output and write limits (`DEFAULTS.steward.peopleShadow`; `0` = unlimited). The People dossier write schema
+ * (`people-store.ts`) reads the same claim, scope and reason limits, so a raised limit is honored end to end.
+ */
+const LIMITS = DEFAULTS.steward.peopleShadow;
+const CLAIM_EVIDENCE_MAX = LIMITS.maxClaimEvidenceRefs;
+const bounded = (max: number) => max > 0 ? { maxLength: max } : {};
 const PROPOSAL_STAGE = "proposal";
 const PROMPT_VERSION = 2;
 /** Defaults only: every limit is configurable and `0` means unlimited. */
 const DEFAULT_LEASE_MS = DEFAULTS.steward.leaseMs;
 /** The People store's own audit-reason column limit (`people-store.ts` dossierReason). */
-const DOSSIER_REASON_CHARS = 1_000;
+const DOSSIER_REASON_CHARS = LIMITS.maxDossierReasonChars;
 
 type PeopleLearningMode = "publish" | "shadow";
 type Confidence = "low" | "medium" | "high";
@@ -56,9 +61,9 @@ type Disposition = typeof DISPOSITIONS[number];
 
 export const PEOPLE_SHADOW_PROPOSAL_SCHEMA = Type.Object({
   disposition: Type.Enum(DISPOSITIONS),
-  proposedClaim: Type.Optional(Type.String({ pattern: "\\S", maxLength: 2_000 })),
-  reason: Type.String({ pattern: "\\S", maxLength: 2_000 }),
-  citedHandles: Type.Array(Type.String({ maxLength: 40 })),
+  proposedClaim: Type.Optional(Type.String({ pattern: "\\S", ...bounded(LIMITS.maxClaimChars) })),
+  reason: Type.String({ pattern: "\\S", ...bounded(LIMITS.maxReasonChars) }),
+  citedHandles: Type.Array(Type.String(bounded(LIMITS.maxHandleChars))),
   confidence: Type.Union([Type.Literal("high"), Type.Literal("medium"), Type.Literal("low")]),
 }, { additionalProperties: false });
 export type PeopleShadowProposal = Static<typeof PEOPLE_SHADOW_PROPOSAL_SCHEMA>;
@@ -95,15 +100,15 @@ export const PEOPLE_INTERACTION_SCHEMA = Type.Object({
   status: Type.Enum(LEARNING_STATUSES),
   proposals: Type.Array(Type.Object({
     section: Type.Enum(LEARNABLE_SECTIONS),
-    statement: Type.String({ pattern: "\\S", maxLength: 2_000 }),
+    statement: Type.String({ pattern: "\\S", ...bounded(LIMITS.maxClaimChars) }),
     /** Where the claim applies (required by the People store for preference/workingStyle claims). */
-    scope: Type.String({ pattern: "\\S", maxLength: 200 }),
+    scope: Type.String({ pattern: "\\S", ...bounded(LIMITS.maxScopeChars) }),
     epistemicType: Type.Enum(["reported", "observed"]),
     confidence: Type.Union([Type.Literal("high"), Type.Literal("medium"), Type.Literal("low")]),
-    reason: Type.String({ pattern: "\\S", maxLength: 2_000 }),
-    citedHandles: Type.Array(Type.String({ maxLength: 40 })),
+    reason: Type.String({ pattern: "\\S", ...bounded(LIMITS.maxReasonChars) }),
+    citedHandles: Type.Array(Type.String(bounded(LIMITS.maxHandleChars))),
   }, { additionalProperties: false })),
-  summary: Type.String({ pattern: "\\S", maxLength: 2_000 }),
+  summary: Type.String({ pattern: "\\S", ...bounded(LIMITS.maxSummaryChars) }),
 }, { additionalProperties: false });
 export type PeopleInteractionResult = Static<typeof PEOPLE_INTERACTION_SCHEMA>;
 type InteractionProposal = PeopleInteractionResult["proposals"][number];
@@ -320,7 +325,7 @@ type StoredRun = { manifest: ReviewManifest; revision: string; receipt: Learning
 function openReadOnly(dbPath: string): DatabaseSync | undefined {
   try {
     const db = new DatabaseSync(dbPath, { readOnly: true });
-    db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=1000");
+    db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${DEFAULTS.sqlite.readerBusyTimeoutMs}`);
     return db;
   } catch { return undefined; }
 }
@@ -896,7 +901,7 @@ function publishInteractionsInTransaction(db: DatabaseSync, input: {
     // Every cited handle was minted and verified; keep the most recent refs within the dossier schema's own bound.
     const cited = proposal.citedHandles.flatMap(handle => byHandle.get(handle) ?? []);
     const claim: Claim = {
-      statement: proposal.statement.trim(), evidence: evidenceRefsOf(cited).slice(-CLAIM_EVIDENCE_MAX),
+      statement: proposal.statement.trim(), evidence: CLAIM_EVIDENCE_MAX > 0 ? evidenceRefsOf(cited).slice(-CLAIM_EVIDENCE_MAX) : evidenceRefsOf(cited),
       epistemicType: proposal.epistemicType, confidence: proposal.confidence, scope: proposal.scope.trim(), reviewedAt: at,
     };
     const candidate = structuredClone(working);
@@ -1377,10 +1382,7 @@ export async function runPeopleShadowPass(options: PeopleShadowPassOptions): Pro
 
   const config = options.inventoryContext?.config;
   // Publish mode only: a People store on the same file validates edits with the store's exact dossier rules.
-  const people = publishing ? new PeopleStore(options.dbPath, {
-    maxOpenTodos: config?.people.todos.maxOpen ?? DEFAULTS.people.defaultTodosMaxOpen,
-    maxBlurbChars: config?.people.whisperer.maxChars ?? DEFAULTS.people.defaultWhispererMaxChars,
-  }) : undefined;
+  const people = publishing ? new PeopleStore(options.dbPath, peopleStoreOptions(config?.people)) : undefined;
   const minConfidence = options.minConfidence ?? "medium";
   const publisher = (staged: WorkClaim, artifact: PeopleShadowArtifact, assertion: ReviewAssertion) => people
     ? (domain: DatabaseSync) => publishInTransaction(domain, { claim: staged, artifact, assertion, minConfidence,

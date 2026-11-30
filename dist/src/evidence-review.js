@@ -8,8 +8,10 @@ export function readActiveDocument(db, collection, path) {
     WHERE d.active = 1 AND d.collection = ? AND d.path = ?`).get(collection, path);
 }
 export async function reviewIndexedClaim(params) {
+    const { maxCitations, maxCitationPathChars: maxPathChars } = DEFAULTS.review;
     const unavailable = (reason) => ({ status: "unavailable", verdict: "insufficient_evidence", needsReview: true, reason });
-    if (!params.claim.trim() || params.claim.length > DEFAULTS.review.maxClaimChars || !params.citations.length || params.citations.length > 3)
+    if (!params.claim.trim() || params.claim.length > DEFAULTS.review.maxClaimChars || !params.citations.length || (maxCitations > 0 && params.citations.length > maxCitations) ||
+        (maxPathChars > 0 && params.citations.some(citation => citation.path.length > maxPathChars)))
         return unavailable("Invalid review bounds");
     params.signal.throwIfAborted();
     const sources = new Map(params.sources.filter(source => source.kind !== "skills").map(source => [source.collection, source]));

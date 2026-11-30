@@ -1,8 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import { Type, type Static } from "typebox";
 import type { ChatType } from "./config.js";
-import { type EmotionalSalienceOptions } from "./emotional-salience.js";
+import { type EmotionalSalienceOptions, type EmotionalSalienceSignal } from "./emotional-salience.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
+import { type PartialMessage, type StewardExcerptInput, type TranscriptRole } from "./steward-transcript.js";
 import type { WorkStore } from "./work-store.js";
 import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
 export declare const CAPTAINS_LOG_KIND = "captains_log";
@@ -57,6 +58,14 @@ declare const ARTIFACT: Type.TObject<{
         priorMatches: Type.TInteger;
         capturedAtMs: Type.TInteger;
         sessionMaxSeq: Type.TRecord<"^.*$", Type.TInteger>;
+        sessionPartial: Type.TOptional<Type.TRecord<"^.*$", Type.TObject<{
+            seq: Type.TInteger;
+            offset: Type.TInteger;
+            /** 16-hex SHA-256 prefix of the redacted text `offset` applies to (older watermarks omit it). */
+            contentHash: Type.TOptional<Type.TString>;
+        }>>>;
+        /** Capture time held back for messages a budget still owes (older receipts advance to `capturedAtMs`). */
+        resumeAtMs: Type.TOptional<Type.TInteger>;
         entries: Type.TOptional<Type.TArray<Type.TObject<{
             topic: Type.TString;
             summary: Type.TString;
@@ -91,7 +100,15 @@ declare const ARTIFACT: Type.TObject<{
     schemaVersion: Type.TLiteral<1>;
     lastCapturedAtMs: Type.TInteger;
     sessionMaxSeq: Type.TRecord<"^.*$", Type.TInteger>;
+    sessionPartial: Type.TOptional<Type.TRecord<"^.*$", Type.TObject<{
+        seq: Type.TInteger;
+        offset: Type.TInteger;
+        /** 16-hex SHA-256 prefix of the redacted text `offset` applies to (older watermarks omit it). */
+        contentHash: Type.TOptional<Type.TString>;
+    }>>>;
     lastEntryHash: Type.TOptional<Type.TString>;
+    /** The earliest window start a source-unavailable pass could not read: the next window opens no later than this. */
+    resumeAtMs: Type.TOptional<Type.TInteger>;
 }>;
 export type CaptainsLogWatermark = Omit<Static<typeof ARTIFACT>, "pendingAppend">;
 export type CaptainsLogEntry = Omit<CapturedEntry, "salienceSignals"> & {
@@ -134,6 +151,7 @@ export type CaptainsLogPassOptions = {
     owner: string;
     timezone?: string;
     intervalMinutes?: number;
+    /** Session window per pass; `0` = all history. */
     lookbackMinutes?: number;
     maxSessionsPerRun?: number;
     /** Text character budget per session; zero is unlimited. */
@@ -196,6 +214,38 @@ export type CaptainsLogPassResult = {
     nextDueAt?: number;
     usage?: StewardUsage;
 } & PassOutcome;
+type Message = {
+    role: TranscriptRole;
+    text: string;
+};
+type SessionExcerpt = {
+    sessionId: string;
+    chatType: ChatType;
+    channel?: string;
+    nativeChannelId?: string;
+    maxSeq: number;
+    messages: Message[];
+    /** The last message was only partly emitted; resume it here next pass. */
+    partial?: PartialMessage;
+};
+/** An excerpt message with its opaque prompt handle (`m1`, …) and its exact transcript message id. */
+type ExcerptMessage = Message & {
+    ref: string;
+    messageId: string;
+    salience?: EmotionalSalienceSignal;
+};
+type CaptainsLogExcerpt = Omit<SessionExcerpt, "messages"> & {
+    messages: ExcerptMessage[];
+};
+export type CaptainsLogExcerptRead = {
+    excerpts: CaptainsLogExcerpt[];
+    /** Messages still owed by a character or session budget: the earliest one's time, which capture must not pass. */
+    resumeAtMs?: number;
+    /** The configured transcript database does not exist: nothing was read, so capture time must not move. */
+    sourceUnavailable?: true;
+};
+/** Pure, structured-cloneable excerpt read: runs on the steward transcript worker (see `runStewardExcerptRead`). */
+export declare function readCaptainsLogExcerpts(input: StewardExcerptInput): CaptainsLogExcerptRead;
 /**
  * Checked append to `<dir>/<day>.md` (e.g. Overnight shift notes): the directory and log are never followed through a
  * symlink (no-follow open + inode recheck), and the write is fsynced. Returns the log path.

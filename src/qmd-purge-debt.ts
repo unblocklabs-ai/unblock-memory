@@ -1,0 +1,191 @@
+import { randomUUID } from "node:crypto";
+import type { QMDStore } from "@unblocklabs/qmd";
+import { hasInactiveDocuments, hasPendingPurgeRows, purgeQmdStore, type QmdPurgeMode } from "./qmd-purge-worker.js";
+
+export type MaintenanceStore = Pick<QMDStore, "internal">;
+type MaintenanceDb = MaintenanceStore["internal"]["db"];
+/** Aggregate durable purge debt: one row per mutation `token`; `removed` dominates `superseded`. */
+type PurgeDebt = { mode: QmdPurgeMode; tokens: string[] };
+type PurgeDebtRow = { token: string; mode: string; state: string; owner: string | null };
+/** The pre-per-token singleton row (`unblock_memory_maintenance`), migrated into one token row on first use. */
+const LEGACY_PURGE_DEBT_KEY = "qmd_purge_debt";
+/**
+ * This process's debt owner (`pid:boot`). A `pending` row is an in-flight mutation: only a verified purge that ran after
+ * its writer settled (`ready`) or died (an owner from a dead process) may certify it.
+ */
+const PURGE_DEBT_OWNER = `${process.pid}:${randomUUID()}`;
+const maintenanceReady = new WeakSet<object>();
+
+export function ensureMaintenanceTable(db: MaintenanceDb): void {
+  if (maintenanceReady.has(db)) return;
+  db.exec(`CREATE TABLE IF NOT EXISTS unblock_memory_purge_debt (token TEXT PRIMARY KEY, mode TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'ready', owner TEXT)`);
+  const columns = new Set((db.prepare("PRAGMA table_info(unblock_memory_purge_debt)").all() as { name: string }[])
+    .map(column => column.name));
+  // Pre-state rows were all recorded by settled (or dead) writers: they migrate as `ready`.
+  if (!columns.has("state")) db.exec("ALTER TABLE unblock_memory_purge_debt ADD COLUMN state TEXT NOT NULL DEFAULT 'ready'");
+  if (!columns.has("owner")) db.exec("ALTER TABLE unblock_memory_purge_debt ADD COLUMN owner TEXT");
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'unblock_memory_maintenance'").get()) {
+    const legacy = db.prepare("SELECT value FROM unblock_memory_maintenance WHERE key = ?").get(LEGACY_PURGE_DEBT_KEY) as
+      { value?: unknown } | undefined;
+    if (legacy !== undefined) {
+      const value = String(legacy.value);
+      let parsed: { mode?: unknown; token?: unknown } = {};
+      try { parsed = JSON.parse(value) as typeof parsed; } catch { /* Unrecognized legacy debt is still `removed` debt. */ }
+      // Idempotent: a crash between these two statements re-imports the same token next time.
+      db.prepare("INSERT OR IGNORE INTO unblock_memory_purge_debt(token, mode) VALUES(?, ?)")
+        .run(typeof parsed.token === "string" ? parsed.token : value, parsed.mode === "superseded" ? "superseded" : "removed");
+      db.prepare("DELETE FROM unblock_memory_maintenance WHERE key = ?").run(LEGACY_PURGE_DEBT_KEY);
+    }
+  }
+  maintenanceReady.add(db);
+}
+
+function purgeDebtRows(db: MaintenanceDb): PurgeDebtRow[] {
+  ensureMaintenanceTable(db);
+  return db.prepare("SELECT token, mode, state, owner FROM unblock_memory_purge_debt ORDER BY token").all() as PurgeDebtRow[];
+}
+
+/** Whether a `pending` row's writer may still be mutating: this process (any boot), or another live process. */
+function pendingOwnerAlive(owner: string | null): boolean {
+  const pid = Number(owner?.split(":", 1)[0]);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+/** Persisted purge debt in the QMD index itself, so it survives crashes, aborts and restarts between mutation and purge. */
+export function readPurgeDebt(db: MaintenanceDb): PurgeDebt | undefined {
+  return aggregatePurgeDebt(purgeDebtRows(db));
+}
+
+function aggregatePurgeDebt(rows: readonly PurgeDebtRow[]): PurgeDebt | undefined {
+  if (rows.length === 0) return undefined;
+  // An unrecognized mode is still debt: the strongest purge certifies it.
+  return { mode: rows.every(row => row.mode === "superseded") ? "superseded" : "removed", tokens: rows.map(row => row.token) };
+}
+
+/**
+ * Records settled purge debt (`ready`) as a fresh token row and returns the token: for a mutation that already
+ * committed, or one in the same transaction. Concurrent writers never share a row, so no writer can release another's.
+ */
+export function recordPurgeDebt(db: MaintenanceDb, mode: QmdPurgeMode): string {
+  ensureMaintenanceTable(db);
+  const token = randomUUID();
+  db.prepare("INSERT INTO unblock_memory_purge_debt(token, mode) VALUES(?, ?)").run(token, mode);
+  return token;
+}
+
+/** Deletes exactly the given tokens: a writer's own no-op debt, or the snapshot a verified purge certified. */
+function releasePurgeDebt(db: MaintenanceDb, tokens: readonly string[]): void {
+  const release = db.prepare("DELETE FROM unblock_memory_purge_debt WHERE token = ?");
+  for (const token of tokens) release.run(token);
+}
+
+/**
+ * Runs one mutation under its own `pending` debt token, recorded BEFORE the mutation can rewrite or delete indexed
+ * plaintext. A concurrent purge never certifies a pending token (it may predate the commit), so a writer that commits
+ * after a purge snapshot and then dies still leaves debt. Once the mutation settles the token flips to `ready`; a
+ * mutation that changed nothing releases only its own token. A failed mutation may have partially committed: `ready`.
+ */
+export async function mutateOwingPurge<T>(db: MaintenanceDb | undefined, mode: QmdPurgeMode, mutate: () => Promise<T>,
+  changed: (result: T) => boolean): Promise<T> {
+  if (!db) return mutate();
+  ensureMaintenanceTable(db);
+  const token = randomUUID();
+  db.prepare("INSERT INTO unblock_memory_purge_debt(token, mode, state, owner) VALUES(?, ?, 'pending', ?)")
+    .run(token, mode, PURGE_DEBT_OWNER);
+  let settled = false;
+  try {
+    const result = await mutate();
+    settled = !changed(result);
+    return result;
+  } finally {
+    if (settled) releasePurgeDebt(db, [token]);
+    else db.prepare("UPDATE unblock_memory_purge_debt SET state = 'ready' WHERE token = ?").run(token);
+  }
+}
+
+/**
+ * Runs QMD's file-backed `update()` owing the `removed` purge BEFORE it can rewrite or delete indexed plaintext (as the
+ * session retract and full-reconcile paths do): a crash right after QMD commits leaves retried debt, never superseded
+ * FTS/content residue with none. An update that changed nothing releases only its own token, so a clean store still
+ * never spawns the purge worker and a concurrent writer's debt always survives; a failed update keeps it.
+ */
+export function updateOwingPurge<T extends { updated: number; removed: number }>(db: MaintenanceDb | undefined,
+  update: () => Promise<T>): Promise<T> {
+  return mutateOwingPurge(db, "removed", update, result => result.updated + result.removed > 0);
+}
+
+/**
+ * Runs a verified purge and clears durable debt only once the worker certified physical erasure (no orphan vector left,
+ * WAL fully checkpointed and truncated). `pending` marks debt this caller just created. A clean store (no pending work,
+ * no persisted debt, no leftover tombstones/orphans) never spawns the worker. Any inactive tombstone escalates to the
+ * `removed` purge, whose verification refuses to certify while one remains. Pre-existing debt is a retry: the worker
+ * compacts FTS (and VACUUMs for `removed`) even when this attempt deletes nothing, since an interrupted earlier purge
+ * may have deleted rows without compacting. Only the settled tokens snapshotted before the purge started are cleared, so
+ * debt a concurrent mutation records meanwhile, or an in-flight (`pending`) mutation still owes, stays for the next purge.
+ * An incomplete purge throws, keeping the debt, so the sync fails closed instead of certifying an index whose WAL may
+ * still hold erased plaintext.
+ */
+export async function purgeWithDebt(store: MaintenanceStore, mode: QmdPurgeMode, changedDocuments = 0,
+  pending = changedDocuments > 0): Promise<number> {
+  const { db } = store.internal;
+  const rows = purgeDebtRows(db);
+  const snapshot = aggregatePurgeDebt(rows);
+  if (!pending && !snapshot && !hasPendingPurgeRows(db)) return 0;
+  if (hasInactiveDocuments(db)) mode = "removed";
+  // An in-flight writer's `pending` token may commit after this snapshot: only its writer (or recovery) settles it.
+  const tokens = rows.filter(row => row.state !== "pending" || !pendingOwnerAlive(row.owner)).map(row => row.token);
+  if (!snapshot || pending || (mode === "removed" && snapshot.mode !== "removed")) tokens.push(recordPurgeDebt(db, mode));
+  const outcome = await purgeQmdStore(store, snapshot?.mode === "removed" ? "removed" : mode, changedDocuments, snapshot !== undefined);
+  if (!outcome.completed) {
+    throw new Error(`QMD purge incomplete (${outcome.reason ?? "unknown"}): purge debt retained for retry`);
+  }
+  releasePurgeDebt(db, tokens);
+  return outcome.cleaned;
+}
+
+type ProjectedSyncStore = Pick<QMDStore, "syncProjectedCollection"> & MaintenanceStore;
+type ProjectedSyncArgs = Parameters<QMDStore["syncProjectedCollection"]>;
+type ProjectionFootprint = { inactive: number; documents: number; content: number };
+
+function projectionFootprint(db: MaintenanceDb): ProjectionFootprint {
+  const count = (sql: string) => Number((db.prepare(sql).get() as { n: number | bigint }).n);
+  return { inactive: count("SELECT COUNT(*) AS n FROM documents WHERE active = 0"),
+    documents: count("SELECT COUNT(*) AS n FROM documents"), content: count("SELECT COUNT(*) AS n FROM content") };
+}
+
+/**
+ * QMD's projected-collection replace owing the `removed` purge BEFORE it can retract or rewrite indexed plaintext, then a
+ * verified purge before the caller acknowledges the withdrawal: QMD's own `cleanup` drops the rows but leaves the
+ * withdrawn tokens in FTS segment blocks, which only the debt-driven FTS optimize + VACUUM erase. A crash in between
+ * leaves retried debt; a sync that changed nothing releases only its own token (a clean store never spawns the worker).
+ *
+ * "Changed" is not just `upserted + retracted`: `cleanup` also deletes tombstones a prior sync left inactive (and their
+ * orphaned content) while reporting neither, so any inactive document before the sync, or any change in the document or
+ * content row count across it, keeps the debt and runs the purge. A store without purge capability (`internal.db`) is
+ * rejected BEFORE the projection is touched: a withdrawal must never be acknowledged without its verified purge.
+ */
+export async function syncProjectedOwingPurge(store: ProjectedSyncStore, ...[collection, documents, options]: ProjectedSyncArgs):
+  ReturnType<QMDStore["syncProjectedCollection"]> {
+  const db = (store as Partial<MaintenanceStore>).internal?.db;
+  if (!db || typeof db.prepare !== "function") {
+    throw new Error(`Projected collection '${collection}' requires a purge-capable QMD store (internal.db): refusing to sync without a verified purge`);
+  }
+  const before = projectionFootprint(db);
+  let wrote = false;
+  const result = await mutateOwingPurge(db, "removed", () => store.syncProjectedCollection(collection, documents, options), result => {
+    const after = projectionFootprint(db);
+    wrote = result.upserted > 0 || result.retracted > 0 || before.inactive > 0 ||
+      after.documents !== before.documents || after.content !== before.content;
+    return wrote;
+  });
+  await purgeWithDebt(store, "removed", result.retracted, wrote);
+  return result;
+}

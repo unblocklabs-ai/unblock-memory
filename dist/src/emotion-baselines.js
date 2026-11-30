@@ -465,18 +465,23 @@ export function deviationReader(db) {
  * `since` keeps weeks whose last day is on or after that UTC date (`week_end` is the exclusive next Monday).
  */
 export function emotionBaselineHistory(db, options = {}) {
-    const limit = options.limit ?? 100;
-    if (!Number.isInteger(limit) || limit < 1 || limit > 1000)
-        throw new Error("Baseline limit must be between 1 and 1000");
+    const limit = options.limit ?? 100, offset = options.offset ?? 0;
+    if (!Number.isSafeInteger(limit) || limit < 0)
+        throw new Error("Baseline limit must be a non-negative integer (0 = all)");
+    if (!Number.isSafeInteger(offset) || offset < 0)
+        throw new Error("Baseline offset must be a non-negative integer");
+    if (options.before !== undefined && !Number.isFinite(options.before))
+        throw new Error("Baseline before must be a timestamp");
     if (schemaVersion(db) !== 2)
         return [];
     // One read snapshot: a concurrent refresh may replace or drop weeks between the two queries.
-    return readSnapshot(db, () => readBaselineHistory(db, options, limit));
+    return readSnapshot(db, () => readBaselineHistory(db, options, limit || -1, offset));
 }
-function readBaselineHistory(db, options, limit) {
+function readBaselineHistory(db, options, limit, offset) {
     const selected = db.prepare(`SELECT person_id,rubric,model,week_start FROM person_emotion_baselines
-    WHERE (? IS NULL OR person_id=?) AND (? IS NULL OR week_end>?) ORDER BY week_end DESC,person_id,rubric,model LIMIT ?`)
-        .all(options.personId ?? null, options.personId ?? null, options.since ?? null, options.since ?? null, limit);
+    WHERE (? IS NULL OR person_id=?) AND (? IS NULL OR week_end>?) AND (? IS NULL OR week_start<?)
+    ORDER BY week_end DESC,person_id,rubric,model LIMIT ? OFFSET ?`)
+        .all(options.personId ?? null, options.personId ?? null, options.since ?? null, options.since ?? null, options.before ?? null, options.before ?? null, limit, offset);
     const wanted = new Map();
     for (const row of selected) {
         const population = JSON.stringify([row.person_id, row.rubric, row.model]);

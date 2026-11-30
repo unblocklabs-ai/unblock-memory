@@ -87,7 +87,8 @@ export declare class FleetCommonsReader {
 export declare function fleetCitationsActive(db: DatabaseSync, sources: readonly string[], nowMs: number, allowExpired?: boolean): boolean;
 /** Recheck selected syntheses at delivery, using the running plugin's policy rather than the previous sync's. */
 export declare function filterActiveFleetCitations<T>(path: string, items: readonly T[], sources: (item: T) => readonly string[], allowExpired?: boolean): T[];
-type FleetCommonsProjectionStore = Pick<QMDStore, "syncProjectedCollection"> & Partial<Pick<QMDStore, "listCollections" | "addCollection">>;
+/** Purge-capable (`internal`): a withdrawn entry is acknowledged only after its verified purge. */
+type FleetCommonsProjectionStore = Pick<QMDStore, "syncProjectedCollection" | "internal"> & Partial<Pick<QMDStore, "listCollections" | "addCollection">>;
 export type FleetCommonsSyncOptions = Pick<FleetCommonsHygieneOptions, "forbiddenTerms"> & {
     config: FleetCommonsConfig;
     storePath: string;

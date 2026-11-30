@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { abortable } from "./abortable.js";
 import { isRecord, nonBlank } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
+import { syncProjectedOwingPurge } from "./qmd-purge-debt.js";
 import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase, tableExists } from "./memory-database.js";
 export const FLEET_COMMONS_COLLECTION = "unblock-fleet";
 export const FLEET_COMMONS_PREFIX = `qmd://${FLEET_COMMONS_COLLECTION}/`;
@@ -725,7 +726,8 @@ async function commitSync(options, db, prepared, store, origin, generation) {
             const date = new Date(entry.updatedAt).toISOString();
             return { path: fleetCommonsPath(entry), title: entry.title, content: entry.body, createdAt: date, modifiedAt: date };
         });
-        await store.syncProjectedCollection(FLEET_COMMONS_COLLECTION, documents, {
+        // Owes and runs the verified `removed` purge BEFORE `feed_digest` acknowledges the withdrawal below.
+        await syncProjectedOwingPurge(store, FLEET_COMMONS_COLLECTION, documents, {
             embed: true, chunkStrategy: "semantic", cleanup: true, ...(options.signal ? { signal: options.signal } : {}),
         });
         options.signal?.throwIfAborted();

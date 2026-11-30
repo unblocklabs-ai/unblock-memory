@@ -35,8 +35,9 @@ import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { FLEET_COMMONS_PREFIX, filterActiveFleetCitations } from "./fleet-commons.js";
 
 const MAX_GENERATION_TIMEOUT_MS = DEFAULTS.memoryWhisperer.maxQueryGenMs;
-const MAX_SESSIONS = DEFAULTS.memoryWhisperer.maxTrackedSessions;
-const MAX_SEEN_RUNS = DEFAULTS.memoryWhisperer.maxRunsPerSession;
+// Tracker sizes; `0` = unlimited.
+const MAX_SESSIONS = DEFAULTS.memoryWhisperer.maxTrackedSessions || Number.POSITIVE_INFINITY;
+const MAX_SEEN_RUNS = DEFAULTS.memoryWhisperer.maxRunsPerSession || Number.POSITIVE_INFINITY;
 
 type MemoryHint = { source: string; lines: string; body: string };
 /** A verified `deep_thought` synthesis whispered verbatim; `source` is always `derived_observation:<id>`. */

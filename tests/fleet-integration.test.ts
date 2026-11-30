@@ -9,6 +9,7 @@ import { FLEET_COMMONS_COLLECTION, resolveFleetCommonsConfig, type FleetCommonsE
 import { QmdMemoryManager, type ManagerStore } from "../src/manager.js";
 import { QmdMemoryRuntime } from "../src/runtime.js";
 import { resolveSource } from "../src/sources.js";
+import { purgeCapable } from "./helpers/purge-capable.js";
 
 const NOW = Date.now();
 const pitfall: FleetCommonsEntry = {
@@ -66,7 +67,7 @@ test("integration: an enabled fleetCommons is synced, scoped, searched, cited an
   const fake = fleetStore([hit("task-run/1", pitfall.body), hit("queue-outage/1", expiring.body), hit("retired/3", "Old advice.")]);
   const manager = new QmdMemoryManager({
     dbPath: join(dir.path, "index.sqlite"), curationPath: join(dir.path, "unblock-memory.sqlite"), workspaceDir: dir.path,
-    sources: [resolveSource(dir.path, "MEMORY.md", "memory")], storeFactory: async () => fake.store,
+    sources: [resolveSource(dir.path, "MEMORY.md", "memory")], storeFactory: async () => purgeCapable(fake.store),
     fleetCommons: resolveFleetCommonsConfig({ enabled: true, feedPath }),
   });
   t.after(() => manager.close());
@@ -102,7 +103,7 @@ test("integration: a disabled fleetCommons exposes no fleet corpus, collection, 
   const fake = fleetStore([hit("task-run/1", pitfall.body)]);
   const manager = new QmdMemoryManager({
     dbPath: join(dir.path, "index.sqlite"), curationPath: join(dir.path, "unblock-memory.sqlite"), workspaceDir: dir.path,
-    sources: [resolveSource(dir.path, "MEMORY.md", "memory")], storeFactory: async () => fake.store,
+    sources: [resolveSource(dir.path, "MEMORY.md", "memory")], storeFactory: async () => purgeCapable(fake.store),
     fleetCommons: resolveFleetCommonsConfig(undefined),
   });
   t.after(() => manager.close());

@@ -71,6 +71,10 @@
     "planningTimeoutMs": 2000,
     "planningTurnShare": 0.5
   },
+  "queryContract": {
+    "conversationBytes": 24000,
+    "conversationTokens": 8192
+  },
   "skillWhisperer": {
     "maxCandidates": 10,
     "maxDirectCatalogSkills": 500,
@@ -85,13 +89,19 @@
     "contextMaxChars": 12000,
     "defaultHistoryMessages": 5,
     "defaultMinScore": 0.5,
-    "defaultCooldownTurns": 10
+    "defaultCooldownTurns": 10,
+    "maxTrackedSessions": 1000,
+    "maxRunsPerSession": 64,
+    "maxEndedSessions": 1000,
+    "maxRedactionChars": 0
   },
   "myTurn": {
     "timeoutMs": 1500,
     "nudgeMaxProbability": 0.2,
     "stateMaxTokens": 24000,
-    "defaultHistoryMessages": 10
+    "defaultHistoryMessages": 10,
+    "maxTrackedSessions": 1000,
+    "maxRunsPerSession": 64
   },
   "safetyWhisperer": {
     "stateMaxTokens": 24000,
@@ -114,7 +124,9 @@
     "toolTimeoutMs": 30000,
     "maxClaimChars": 2000,
     "maxCombinedCitationChars": 6000,
-    "maxCitationLines": 120
+    "maxCitationLines": 120,
+    "maxCitations": 3,
+    "maxCitationPathChars": 2000
   },
   "quality": {
     "defaultMinNoise": 0.8,
@@ -197,6 +209,10 @@
     "watchRetryMs": 1000,
     "flushReserveTokensFloor": 20000
   },
+  "manager": {
+    "watchRetries": 1,
+    "maxDuplicateGroups": 10
+  },
   "analysis": {
     "memberExcerptMaxBytes": 2000,
     "totalExcerptMaxBytes": 12000,
@@ -217,6 +233,19 @@
       "retryBaseMs": 100,
       "maxSchemaRetries": 1,
       "maxResponseBytes": 16777216
+    },
+    "skillApply": {
+      "lockWaitMs": 30000,
+      "lockStaleMs": 600000
+    },
+    "peopleShadow": {
+      "maxClaimChars": 2000,
+      "maxReasonChars": 2000,
+      "maxScopeChars": 200,
+      "maxHandleChars": 40,
+      "maxSummaryChars": 2000,
+      "maxClaimEvidenceRefs": 50,
+      "maxDossierReasonChars": 1000
     }
   },
   "fleetOrganism": {
@@ -228,5 +257,16 @@
   },
   "startup": {
     "jitterMaxMs": 15000
+  },
+  "transcripts": {
+    "maxEvents": 0,
+    "maxBytes": 0,
+    "maxCompressedEventBytes": 0
+  },
+  "syntheticInput": {
+    "headerScanChars": 4096
+  },
+  "loggie": {
+    "maxSpeakerLabelChars": 160
   }
 }

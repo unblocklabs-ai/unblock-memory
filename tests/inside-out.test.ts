@@ -12,10 +12,12 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { resolveConfig } from "../src/config.js";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
-import { INSIDE_OUT_WORK_KIND, INSIDE_OUT_WORK_SCOPE, interruptInsideOut, linkInsideOutPeople, purgeInsideOutPerson, repairInsideOutIdentities, reportInsideOut, reportInsideOutBaselines, runInsideOut } from "../src/inside-out.js";
+import { INSIDE_OUT_WORK_KIND, INSIDE_OUT_WORK_SCOPE, interruptInsideOut, userTurnClassifier, linkInsideOutPeople, purgeInsideOutPerson, repairInsideOutIdentities, reportInsideOut, reportInsideOutBaselines, runInsideOut } from "../src/inside-out.js";
 import { WorkFenceLostError } from "../src/work-store.js";
 import { registerInsideOut } from "../src/inside-out-runtime.js";
+import { INSIDE_OUT_PRECLASSIFIED, liveTranscriptMessageId, readInsideOutSources } from "../src/inside-out-sources.js";
 import { PeopleStore } from "../src/people-store.js";
+import type { SyntheticInputFilterConfig } from "../src/synthetic-input.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
 
 const emotions = ["joy", "sadness", "fear", "anger", "disgust", "surprise"];
@@ -72,8 +74,18 @@ test("Inside Out judges visible replies, not replay metadata, and leaves unsafe 
   const rows = reportInsideOut(storePath);
   assert.equal(rows.length, 5, "ambiguous replies are not assessed; genuine oversized text remains recorded");
   const oversized = rows.find(r => r.session_id === "oversized");
-  assert.equal(oversized?.error, "Target reply and preceding assistant exceed context budget");
+  const budget = cfg().insideOut.maxContextTokens;
+  assert.equal(oversized?.error, `Target reply and preceding assistant exceed context budget (${budget} tokens)`);
   assert.ok(emotions.every(e => oversized?.[e] === null), "oversized inputs receive no fabricated emotion scores");
+  // Same budget: the recorded context failure is not re-sent. A larger configured budget re-evaluates it automatically.
+  requests.length = 0;
+  await runInsideOut({ agentId: "main", databasePath, storePath, config: cfg(), manual: true });
+  assert.equal(requests.length, 0);
+  await runInsideOut({ agentId: "main", databasePath, storePath, config: cfg({ maxContextTokens: 200_000 }), manual: true });
+  assert.deepEqual(requests.map(r => r.target.text), ["x".repeat(100000)]);
+  const regraded = reportInsideOut(storePath).find(r => r.session_id === "oversized");
+  assert.equal(regraded?.error, null);
+  assert.equal(regraded?.joy, 0.4);
 });
 
 test("People links are stored on new reviews and backfilled on legacy rows without repeating the decision model", async t => {
@@ -166,12 +178,12 @@ test("legacy sender metadata links only unambiguous People identities without gu
   const immutable = () => reportInsideOut(storePath).map(({ channel: _channel, sender_id: _sender, human_key: _human, person_id: _person, ...row }) => row);
   const before = immutable(), checkpoints = db.prepare("SELECT * FROM inside_out_checkpoints").all();
   fetch.mock.mockImplementation(async () => { throw new Error("Identity repair must not call the decision model"); });
-  assert.deepEqual(await repairInsideOutIdentities(options), { repaired: 1, errors: [] });
+  assert.deepEqual(await repairInsideOutIdentities({ ...options, classifyUserTurn: userTurnClassifier() }), { repaired: 1, errors: [] });
   assert.deepEqual(linkInsideOutPeople(storePath), { updated: 1, linked: 2, unlinked: 4 });
   assert.deepEqual(reportInsideOut(storePath).find(r => r.message_id === "unique"), rows.find(r => r.message_id === "unique"));
   assert.deepEqual(immutable(), before, "identity repair preserves every non-identity review field");
   assert.deepEqual(db.prepare("SELECT * FROM inside_out_checkpoints").all(), checkpoints);
-  assert.deepEqual(await repairInsideOutIdentities(options), { repaired: 0, errors: [] });
+  assert.deepEqual(await repairInsideOutIdentities({ ...options, classifyUserTurn: userTurnClassifier() }), { repaired: 0, errors: [] });
   assert.deepEqual(linkInsideOutPeople(storePath), { updated: 0, linked: 2, unlinked: 4 });
   await runInsideOut(options);
   assert.equal(fetch.mock.callCount(), 6, "repair and unchanged runs never repeat inference");
@@ -413,6 +425,8 @@ test("Inside Out uses real OpenClaw storage: follow-ups, queued progress replies
     db.close();
     await program.parseAsync(["node","openclaw","memory-emotions","baselines","--person",person,"--limit","1"]);
     await program.parseAsync(["node","openclaw","memory-emotions","baselines","--person",person,"--limit","1","--with-drift"]);
+    await program.parseAsync(["node","openclaw","memory-emotions","baselines","--person",person,"--limit","0"]);
+    await program.parseAsync(["node","openclaw","memory-emotions","baselines","--person",person,"--limit","0","--offset","1"]);
     process.stdout.write(JSON.stringify({output,calls}));
   `);
   const cli = await promisify(execFile)(process.execPath, ["--import", import.meta.resolve("tsx"), cliPath], childOptions);
@@ -436,6 +450,8 @@ test("Inside Out uses real OpenClaw storage: follow-ups, queued progress replies
   assert.deepEqual(cliResult.output[9].baselines, cliResult.output[8], "the same snapshots, only wrapped");
   assert.deepEqual(cliResult.output[9].intensity, [], "fixture grades predate intensity, so no profile is invented");
   assert.deepEqual(Object.keys(cliResult.output[9].drift), ["people", "evaluated", "flagged"]);
+  assert.ok(cliResult.output[10].length > 1, "--limit 0 lists every weekly snapshot");
+  assert.deepEqual(cliResult.output[11], cliResult.output[10].slice(1), "--offset pages past the newest snapshots");
   assert.equal(cliResult.calls, 8, "reports and the cached background pass do not repeat inference");
   const evolved = new DatabaseSync(options.databasePath);
   try {
@@ -1260,4 +1276,413 @@ test("insideOut limits are configurable: maxInteractions 0 is unlimited and cont
   const result = await runInsideOut({ agentId: "main", databasePath: join(root, "absent.sqlite"), sessionsDir,
     storePath: join(root, "unblock-memory.sqlite"), config: cfg({ maxInteractions: 0 }) });
   assert.equal("reviewed" in result && result.reviewed, 3, "0 never reads as an exhausted budget");
+});
+
+test("legacy context failures without a recorded budget re-evaluate once and record it", async t => {
+  const root = await mkdtemp(join(tmpdir(), "inside-out-context-legacy-")), sessionsDir = join(root, "sessions");
+  await mkdir(sessionsDir);
+  await writeFile(join(sessionsDir, "s.jsonl"), [{ type: "session", id: "s" }, event("a", assistant("Answer")),
+    event("r", user("y".repeat(100000)))].map(e => JSON.stringify(e)).join("\n"));
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ answers: Object.fromEntries(emotions.map(e => [e, { type: "noul", noul: 0.4 }])) }));
+  const options = { agentId: "main", databasePath: join(root, "absent.sqlite"), sessionsDir,
+    storePath: join(root, "unblock-memory.sqlite"), config: cfg() };
+  await runInsideOut(options);
+  const db = new DatabaseSync(options.storePath);
+  t.after(() => db.close());
+  db.prepare("UPDATE inside_out SET error='Target reply and preceding assistant exceed context budget'").run();
+  await runInsideOut({ ...options, manual: true });
+  assert.equal(fetch.mock.callCount(), 0, "context failures are decided locally, never sent");
+  const budget = cfg().insideOut.maxContextTokens;
+  assert.equal(db.prepare("SELECT error FROM inside_out").get()?.error,
+    `Target reply and preceding assistant exceed context budget (${budget} tokens)`, "the legacy row now records its budget");
+});
+
+test("insideOut lease and heartbeat timing accept config overrides", () => {
+  const defaults = cfg().insideOut;
+  assert.equal(defaults.leaseMs, 120_000);
+  assert.equal(defaults.heartbeatMs, 20_000);
+  assert.deepEqual([cfg({ leaseMs: 600_000, heartbeatMs: 30_000 }).insideOut.leaseMs, cfg({ leaseMs: 600_000, heartbeatMs: 30_000 }).insideOut.heartbeatMs], [600_000, 30_000]);
+  assert.equal(cfg({ leaseMs: 60 }).insideOut.heartbeatMs, 10, "an unset heartbeat follows the lease");
+  assert.throws(() => cfg({ leaseMs: 1000, heartbeatMs: 1000 }), /heartbeatMs must be shorter/u);
+});
+
+test("insideOut rejects an explicit null leaseMs/heartbeatMs (only an omitted key takes the default)", () => {
+  assert.throws(() => cfg({ leaseMs: null }), /insideOut.leaseMs/u);
+  assert.throws(() => cfg({ heartbeatMs: null }), /insideOut.heartbeatMs/u);
+  assert.throws(() => cfg({ intervalMinutes: null }), /insideOut.intervalMinutes/u);
+  assert.equal(cfg({ leaseMs: undefined }).insideOut.leaseMs, 120_000);
+  assert.equal(cfg({ heartbeatMs: undefined }).insideOut.heartbeatMs, 20_000);
+});
+
+test("insideOut interval and baseline floors stay, but the former 10080 / 10000 ceilings are lifted", () => {
+  const wide = cfg({ intervalMinutes: 525_600, baselineMinInteractions: 50_000, leaseMs: 600_000, heartbeatMs: 60_000 }).insideOut;
+  assert.deepEqual([wide.intervalMinutes, wide.baselineMinInteractions, wide.leaseMs, wide.heartbeatMs], [525_600, 50_000, 600_000, 60_000]);
+  assert.throws(() => cfg({ baselineMinInteractions: 0 }), /insideOut.baselineMinInteractions/u);
+  assert.throws(() => cfg({ intervalMinutes: -1 }), /insideOut.intervalMinutes/u);
+  assert.throws(() => cfg({ intervalMinutes: Math.floor(Number.MAX_SAFE_INTEGER / 60_000) + 1 }), /insideOut.intervalMinutes/u,
+    "the interval still converts to safe milliseconds");
+});
+
+test("a configured insideOut.leaseMs sets the live work lease", async t => {
+  const root = await mkdtemp(join(tmpdir(), "inside-out-lease-config-")), sessionsDir = join(root, "sessions");
+  await oneReplySessions(sessionsDir);
+  const options = { agentId: "main", databasePath: join(root, "absent.sqlite"), sessionsDir,
+    storePath: join(root, "unblock-memory.sqlite"), config: cfg({ leaseMs: 3_600_000, heartbeatMs: 600_000 }) };
+  let release!: (response: Response) => void, started!: () => void;
+  const inflight = new Promise<Response>(resolve => { release = resolve; });
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  t.mock.method(globalThis, "fetch", () => { started(); return inflight; });
+  const before = Date.now();
+  const pass = runInsideOut(options);
+  await ready;
+  const leaseUntil = Number(workRow(options.storePath)?.lease_until);
+  assert.ok(leaseUntil >= before + 3_600_000 && leaseUntil <= Date.now() + 3_600_000, "the lease follows config");
+  release(Response.json({ answers: Object.fromEntries(emotions.map(e => [e, { type: "noul", noul: 0.4 }])) }));
+  await pass;
+});
+
+test("live sources stream: only gradeable text turns are retained, with full-event ids and the true last sequence", async () => {
+  const root = await mkdtemp(join(tmpdir(), "inside-out-stream-"));
+  const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
+  insertSession(db, { sessionId: "big", chatType: "channel",
+    message: { type: "message", id: "u1", message: { role: "user", content: "Can you run the import?", timestamp: 1000 } } });
+  const insert = db.prepare("INSERT INTO transcript_events VALUES ('big', ?, ?, ?)");
+  const active = db.prepare("INSERT INTO session_transcript_active_events VALUES ('big', ?, ?, ?)");
+  const blob = "x".repeat(2 * 1024 * 1024);
+  const rows = [
+    { type: "message", id: "t1", message: { role: "toolResult", content: [{ type: "text", text: blob }] } },
+    { type: "message", message: { role: "assistant", content: [{ type: "text", text: "Done." }, { type: "image", data: blob }] } },
+    { type: "custom", data: blob },
+    { type: "message", id: "mirror", message: { role: "assistant", content: "Done.", openclawDeliveryMirror: { copy: blob } } },
+    { type: "message", id: "system", message: { role: "user", content: `notice ${blob}`, provenance: { kind: "internal_system" } } },
+    { type: "message", id: "u2", message: { role: "user", content: [{ type: "text", text: "Thanks!" }, { type: "image", data: blob }],
+      __openclaw: { senderId: "U1", upstreamUserText: blob, raw: { blob }, senderIdentity: { id: "U1", pluginId: "slack", extra: blob },
+        transport: { channel: "slack", threadId: 7, payload: blob } } } },
+  ];
+  rows.forEach((event, i) => { insert.run(i + 2, JSON.stringify(event), 4000 + i); active.run(i + 1, i + 2, i + 1); });
+  db.close();
+  const errors: string[] = [];
+  const sources = [];
+  for await (const reader of readInsideOutSources({ agentId: "main", databasePath, classifyUserTurn: userTurnClassifier() }, errors)) sources.push(reader.read());
+  assert.deepEqual(errors, []);
+  const [source] = sources;
+  assert.equal(source?.lastSeq, 7, "the checkpoint covers every streamed row, not just the retained ones");
+  assert.deepEqual(source?.events.map(event => [event.seq, event.message?.role, event.message?.content]),
+    // An internal-system user carrier resets history (as grading does for any provenance field), keeping no body.
+    [[1, "user", "Can you run the import?"], [3, "assistant", "Done."], [6, undefined, undefined], [7, "user", "Thanks!"]]);
+  assert.equal(source?.events[2]?.type, "reset");
+  assert.ok(JSON.stringify(source?.events).length < 4096, "no raw tool/image/mirror/metadata payload is retained");
+  // Ungraded mirrors and internal-system bodies are discarded during the visit; metadata keeps only graded fields.
+  assert.deepEqual(source?.events[3]?.message?.__openclaw,
+    { senderId: "U1", senderIdentity: { id: "U1", pluginId: "slack" }, transport: { channel: "slack", threadId: 7 } });
+  // An ID-less event keeps the identity Inside Out and Captain's Log join on: the hash of the full event.
+  assert.equal(source?.events[1]?.id, liveTranscriptMessageId({ eventJson: JSON.stringify(rows[1]), seq: 3, createdAt: 4001 }));
+});
+
+test("hidden host carriers in any field are discarded during the visit, leaving only a timestamped history reset", async () => {
+  const root = await mkdtemp(join(tmpdir(), "inside-out-carrier-"));
+  const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
+  insertSession(db, { sessionId: "big", chatType: "channel",
+    message: { type: "message", id: "a0", message: { role: "assistant", content: "Ready.", timestamp: 1000 } } });
+  const insert = db.prepare("INSERT INTO transcript_events VALUES ('big', ?, ?, ?)");
+  const active = db.prepare("INSERT INTO session_transcript_active_events VALUES ('big', ?, ?, ?)");
+  const blob = "x".repeat(1024 * 1024);
+  const rows = [
+    { type: "message", id: "mp", message: { role: "user", content: `wake ${blob}`, timestamp: 2000, inputProvenance: { kind: "internal_system" } } },
+    { type: "message", id: "ep", inputProvenance: { kind: "internal_system", sourceTool: "exec" }, message: { role: "user", content: `handoff ${blob}` } },
+    { type: "message", id: "hd", display: false, message: { role: "user", content: `hidden ${blob}`, timestamp: 4000 } },
+    { type: "message", id: "md", message: { role: "user", content: `hidden ${blob}`, display: false } },
+    { type: "message", id: "ok", message: { role: "user", content: "NO_REPLY", display: false } },
+    { type: "message", id: "u1", message: { role: "user", content: "Thanks!", timestamp: 6000 } },
+  ];
+  rows.forEach((event, i) => { insert.run(i + 2, JSON.stringify(event), 3000 + i); active.run(i + 1, i + 2, i + 1); });
+  db.close();
+  const read = async (syntheticInput?: SyntheticInputFilterConfig) => {
+    const errors: string[] = [], sources = [];
+    for await (const reader of readInsideOutSources({ agentId: "main", databasePath, classifyUserTurn: userTurnClassifier(syntheticInput) }, errors)) sources.push(reader.read());
+    assert.deepEqual(errors, []);
+    return sources[0]!;
+  };
+  const source = await read();
+  assert.deepEqual(source.events.map(event => [event.id, event.type, event.message?.timestamp, event.message?.content]), [
+    ["a0", "message", 1000, "Ready."],
+    ["mp", "reset", 2000, undefined],
+    ["ep", "reset", undefined, undefined],
+    ["hd", "reset", 4000, undefined],
+    ["md", "reset", undefined, undefined],
+    // A bare control reply is skipped by grading without resetting history, so it is dropped, not turned into a reset.
+    ["u1", "message", 6000, "Thanks!"],
+  ]);
+  assert.ok(source.events[2]?.timestamp, "an untimed carrier's reset still sorts by its event timestamp");
+  assert.ok(JSON.stringify(source.events).length < 4096, "no hidden carrier body is retained");
+  // The configured synthetic-input policy decides: with filtering disabled, grading would read the body, so it is kept.
+  const unfiltered = await read({ enabled: false });
+  assert.equal(unfiltered.events.filter(event => event.type === "reset").length, 0);
+  assert.ok(String(unfiltered.events[1]?.message?.content).startsWith("wake "));
+});
+
+test("streaming applies grading's exact user-turn decision: cron carriers and configured prefixes retain 0 body chars", async () => {
+  const root = await mkdtemp(join(tmpdir(), "inside-out-decision-"));
+  const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
+  insertSession(db, { sessionId: "big", chatType: "channel",
+    message: { type: "message", id: "a0", message: { role: "assistant", content: "Ready.", timestamp: 1000 } } });
+  const insert = db.prepare("INSERT INTO transcript_events VALUES ('big', ?, ?, ?)");
+  const active = db.prepare("INSERT INTO session_transcript_active_events VALUES ('big', ?, ?, ?)");
+  const blob = "x".repeat(1024 * 1024);
+  const rows = [
+    // Astra's triggers: a hidden cron-execution carrier (grading resets: cron tasks are never human evidence) ...
+    { type: "message", id: "cron", display: false, message: { role: "user", content: blob, timestamp: 2000,
+      inputProvenance: { kind: "internal_system", sourceTool: "cron_execution" } } },
+    // ... and a configured `extraPrefixes` match (grading resets before reading the body).
+    { type: "message", id: "prefix", message: { role: "user", content: `[[relay]] ${blob}`, timestamp: 3000 } },
+    // A decorated prompt with no visible human text resets after grading tracks its thread.
+    { type: "message", id: "ctx", message: { role: "user", content: `Context: ⟦openclaw:ctx⟧ ${blob}`, timestamp: 4000,
+      __openclaw: { transport: { channel: "slack", threadId: "T9" } } } },
+    { type: "message", id: "u1", message: { role: "user", content: "Thanks!", timestamp: 5000 } },
+  ];
+  rows.forEach((event, i) => { insert.run(i + 2, JSON.stringify(event), 3000 + i); active.run(i + 1, i + 2, i + 1); });
+  db.close();
+  const syntheticInput: SyntheticInputFilterConfig = { extraPrefixes: ["[[relay]]"] };
+  const errors: string[] = [], sources = [];
+  for await (const reader of readInsideOutSources({ agentId: "main", databasePath, classifyUserTurn: userTurnClassifier(syntheticInput) }, errors)) sources.push(reader.read());
+  assert.deepEqual(errors, []);
+  const source = sources[0]!;
+  assert.deepEqual(source.events.map(event => [event.id, event.type, event.message?.timestamp, event.message?.content]), [
+    ["a0", "message", 1000, "Ready."],
+    ["cron", "reset", 2000, undefined],
+    ["prefix", "reset", 3000, undefined],
+    ["ctx", "reset", 4000, undefined],
+    ["u1", "message", 5000, "Thanks!"],
+  ]);
+  assert.deepEqual(source.events[3]?.message?.__openclaw, { transport: { threadId: "T9" } },
+    "a reset reached after thread tracking keeps only the thread id");
+  const retained = JSON.stringify(source.events);
+  assert.ok(!retained.includes("xxxx"), "no reset body chars are retained");
+  assert.ok(retained.length < 2048);
+  assert.equal(source.events.at(-1)?.[INSIDE_OUT_PRECLASSIFIED], true, "a kept turn is marked as already decided");
+  assert.equal(JSON.stringify(source.events.at(-1)).includes("insideOutPreclassified"), false, "the mark never serializes");
+  // Without the configured prefix, grading reads that body, so streaming keeps it too.
+  const plain = [];
+  for await (const reader of readInsideOutSources({ agentId: "main", databasePath, classifyUserTurn: userTurnClassifier() }, errors)) plain.push(reader.read());
+  assert.equal(plain[0]!.events.find(event => event.id === "prefix")?.type, "message");
+});
+
+const CRON_PROVENANCE = [{ kind: "internal_system", sourceTool: "cron_execution" }, { kind: "internal_system", sourceTool: "cron" }];
+
+test("a display:false cron carrier in message.provenance streams as a zero-body reset, exactly like inputProvenance", async () => {
+  const root = await mkdtemp(join(tmpdir(), "inside-out-provenance-"));
+  const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
+  insertSession(db, { sessionId: "big", chatType: "channel",
+    message: { type: "message", id: "a0", message: { role: "assistant", content: "Ready.", timestamp: 1000 } } });
+  const insert = db.prepare("INSERT INTO transcript_events VALUES ('big', ?, ?, ?)");
+  const active = db.prepare("INSERT INTO session_transcript_active_events VALUES ('big', ?, ?, ?)");
+  const blob = "x".repeat(1024 * 1024);
+  const rows = [
+    ...CRON_PROVENANCE.map((provenance, i) => ({ type: "message", id: `message-${provenance.sourceTool}`, display: false,
+      message: { role: "user", content: blob, timestamp: 2000 + i, provenance } })),
+    { type: "message", id: "input", display: false, message: { role: "user", content: blob, timestamp: 3000,
+      inputProvenance: CRON_PROVENANCE[0] } },
+    { type: "message", id: "event", display: false, inputProvenance: CRON_PROVENANCE[0],
+      message: { role: "user", content: blob, timestamp: 3500 } },
+    // A bare control reply stays a skip whatever carrier it rides on.
+    { type: "message", id: "ok", display: false, message: { role: "user", content: "NO_REPLY", timestamp: 4000,
+      provenance: CRON_PROVENANCE[0] } },
+    { type: "message", id: "u1", message: { role: "user", content: "Thanks!", timestamp: 5000 } },
+  ];
+  rows.forEach((row, i) => { insert.run(i + 2, JSON.stringify(row), 3000 + i); active.run(i + 1, i + 2, i + 1); });
+  db.close();
+  const errors: string[] = [], sources = [];
+  for await (const reader of readInsideOutSources({ agentId: "main", databasePath, classifyUserTurn: userTurnClassifier() }, errors)) sources.push(reader.read());
+  assert.deepEqual(errors, []);
+  assert.deepEqual(sources[0]!.events.map(e => [e.id, e.type, e.message?.timestamp, e.message?.content]), [
+    ["a0", "message", 1000, "Ready."],
+    ["message-cron_execution", "reset", 2000, undefined],
+    ["message-cron", "reset", 2001, undefined],
+    ["input", "reset", 3000, undefined],
+    ["event", "reset", 3500, undefined],
+    ["u1", "message", 5000, "Thanks!"],
+  ]);
+  assert.ok(!JSON.stringify(sources[0]!.events).includes("xxxx"), "no carrier body chars are retained");
+});
+
+/** Grades one raw JSONL file session (never pre-classified) and returns every decision request body. */
+async function gradeFile(t: import("node:test").TestContext, events: unknown[], config = cfg()) {
+  const root = await mkdtemp(join(tmpdir(), "inside-out-file-")), sessionsDir = join(root, "sessions");
+  await mkdir(sessionsDir);
+  await writeFile(join(sessionsDir, "s.jsonl"), [{ type: "session", id: "s" }, ...events].map(e => JSON.stringify(e)).join("\n"));
+  const bodies: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    bodies.push(String(init.body));
+    return Response.json({ answers: Object.fromEntries(emotions.map(e => [e, { type: "noul", noul: 0.4 }])) });
+  });
+  await runInsideOut({ agentId: "main", databasePath: join(root, "absent.sqlite"), sessionsDir,
+    storePath: join(root, "unblock-memory.sqlite"), config });
+  return bodies;
+}
+
+test("grading resets history on a display:false cron carrier in message.provenance, for either cron provenance shape", async t => {
+  for (const provenance of CRON_PROVENANCE) {
+    const bodies = await gradeFile(t, [event("a1", assistant("STALE_ANSWER before the cron run")),
+      { type: "message", id: "cron", display: false, message: { ...user("Run the nightly digest"), provenance } },
+      event("a2", assistant("Fresh answer")), event("u1", user("Thanks, that helps"))]);
+    assert.equal(bodies.length, 1, `one human target (${provenance.sourceTool})`);
+    assert.match(bodies[0]!, /Fresh answer/u);
+    assert.doesNotMatch(bodies[0]!, /STALE_ANSWER|nightly digest/u, `the carrier reset history (${provenance.sourceTool})`);
+  }
+});
+
+/**
+ * Astra's conflicting carriers: an `external_user` in `message.inputProvenance` never masks a cron carrier riding in
+ * `event.inputProvenance` or `message.provenance`.
+ */
+const MASKED_CRON = (body: string) => [
+  ["event.inputProvenance", { type: "message", id: "cron", inputProvenance: CRON_PROVENANCE[0],
+    message: { ...user(body), inputProvenance: { kind: "external_user" } } }],
+  ["message.provenance", { type: "message", id: "cron",
+    message: { ...user(body), inputProvenance: { kind: "external_user" }, provenance: CRON_PROVENANCE[0] } }],
+] as const;
+
+test("live streaming: a cron carrier in any provenance field resets with zero body, even behind an external_user", async () => {
+  for (const [field, row] of MASKED_CRON("x".repeat(1024 * 1024))) {
+    const root = await mkdtemp(join(tmpdir(), "inside-out-masked-cron-"));
+    const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
+    insertSession(db, { sessionId: "big", chatType: "channel",
+      message: { type: "message", id: "a0", message: { role: "assistant", content: "Ready.", timestamp: 1000 } } });
+    const insert = db.prepare("INSERT INTO transcript_events VALUES ('big', ?, ?, ?)");
+    const active = db.prepare("INSERT INTO session_transcript_active_events VALUES ('big', ?, ?, ?)");
+    const timed = { ...row, message: { ...row.message, timestamp: 2000 } };
+    [timed, { type: "message", id: "ok", message: { role: "user", content: "NO_REPLY", timestamp: 2500,
+      inputProvenance: { kind: "external_user" }, provenance: CRON_PROVENANCE[0] } },
+    { type: "message", id: "u1", message: { role: "user", content: "Thanks!", timestamp: 3000 } }]
+      .forEach((event, i) => { insert.run(i + 2, JSON.stringify(event), 3000 + i); active.run(i + 1, i + 2, i + 1); });
+    db.close();
+    const errors: string[] = [], sources = [];
+    for await (const reader of readInsideOutSources({ agentId: "main", databasePath, classifyUserTurn: userTurnClassifier() }, errors)) sources.push(reader.read());
+    assert.deepEqual(errors, []);
+    assert.deepEqual(sources[0]!.events.map(e => [e.id, e.type, e.message?.timestamp, e.message?.content]), [
+      ["a0", "message", 1000, "Ready."], ["cron", "reset", 2000, undefined], ["u1", "message", 3000, "Thanks!"],
+    ], `${field}: a reset (bare NO_REPLY stays a skip)`);
+    assert.ok(!JSON.stringify(sources[0]!.events).includes("xxxx"), `${field}: no carrier body chars are retained`);
+  }
+});
+
+test("file grading: a cron carrier in any provenance field resets history, even behind an external_user", async t => {
+  for (const [field, row] of MASKED_CRON("CRON_TASK_BODY run the nightly digest")) {
+    const bodies = await gradeFile(t, [event("a1", assistant("STALE_ANSWER before the cron run")), row,
+      event("a2", assistant("Fresh answer")), event("u1", user("Thanks, that helps"))]);
+    assert.equal(bodies.length, 1, `${field}: one human target`);
+    assert.match(bodies[0]!, /Fresh answer/u);
+    assert.doesNotMatch(bodies[0]!, /STALE_ANSWER|CRON_TASK_BODY/u, `${field}: the carrier reset history and was never graded`);
+  }
+});
+
+test("archive grading: a cron carrier in any provenance field resets history, even behind an external_user", async t => {
+  for (const [field, row] of MASKED_CRON("CRON_TASK_BODY run the nightly digest")) {
+    const root = await mkdtemp(join(tmpdir(), "inside-out-archive-cron-"));
+    const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
+    db.exec(`CREATE TABLE session_transcript_archives (session_id TEXT, session_key TEXT, generation INTEGER, archive_name TEXT,
+      created_at INTEGER, archive_blob BLOB, encoding TEXT)`);
+    const lines = [{ type: "session", id: "s" }, event("a1", assistant("STALE_ANSWER before the cron run")), row,
+      event("a2", assistant("Fresh answer")), event("u1", user("Thanks, that helps"))].map(e => JSON.stringify(e)).join("\n");
+    db.prepare("INSERT INTO session_transcript_archives VALUES ('s', 'agent:main:slack:channel:c1', 1, 's.jsonl', 1, ?, 'utf8')")
+      .run(Buffer.from(lines));
+    db.close();
+    const bodies: string[] = [];
+    t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+      bodies.push(String(init.body));
+      return Response.json({ answers: Object.fromEntries(emotions.map(e => [e, { type: "noul", noul: 0.4 }])) });
+    });
+    await runInsideOut({ agentId: "main", databasePath, storePath: join(root, "unblock-memory.sqlite"), config: cfg() });
+    t.mock.restoreAll();
+    assert.equal(bodies.length, 1, `${field}: one human target`);
+    assert.match(bodies[0]!, /Fresh answer/u);
+    assert.doesNotMatch(bodies[0]!, /STALE_ANSWER|CRON_TASK_BODY/u, `${field}: the carrier reset history and was never graded`);
+  }
+});
+
+test("a raw file turn with a JSON \"visible\": true field is still classified: display:false never grades as human text", async t => {
+  const bodies = await gradeFile(t, [event("a1", assistant("Answer")),
+    { type: "message", id: "forged", visible: true, display: false, message: user("HIDDEN_CARRIER_BODY pretending to be human") },
+    event("a2", assistant("Second answer")), event("u1", user("Real human reply"))]);
+  assert.equal(bodies.length, 1);
+  assert.doesNotMatch(bodies.join("\n"), /HIDDEN_CARRIER_BODY/u, "neither a target nor history");
+  assert.match(bodies[0]!, /Real human reply/u);
+});
+
+/**
+ * Astra's Round-7 #6: with only `intersession_subagent` enabled (`internal_context` off), a `display: false` flag must
+ * never short-circuit the provenance check, wherever the `inter_session` carrier rides.
+ */
+const INTERSESSION_ONLY: SyntheticInputFilterConfig = { skipFamilies: ["intersession_subagent"] };
+const HIDDEN_INTERSESSION = (body: string) => [
+  ["message.inputProvenance", { type: "message", id: "handoff", display: false,
+    message: { ...user(body), inputProvenance: { kind: "inter_session" } } }],
+  ["message.provenance", { type: "message", id: "handoff", display: false,
+    message: { ...user(body), provenance: { kind: "inter_session" } } }],
+  ["event.inputProvenance", { type: "message", id: "handoff", display: false, inputProvenance: { kind: "inter_session" },
+    message: user(body) }],
+  ["message.display", { type: "message", id: "handoff",
+    message: { ...user(body), display: false, inputProvenance: { kind: "inter_session" } } }],
+] as const;
+
+test("live streaming: a display:false inter_session carrier resets with zero body while internal_context is disabled", async () => {
+  for (const [field, row] of HIDDEN_INTERSESSION(`INTERSESSION_BODY ${"x".repeat(1024 * 1024)}`)) {
+    const root = await mkdtemp(join(tmpdir(), "inside-out-hidden-intersession-"));
+    const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
+    insertSession(db, { sessionId: "big", chatType: "channel",
+      message: { type: "message", id: "a0", message: { role: "assistant", content: "Ready.", timestamp: 1000 } } });
+    const insert = db.prepare("INSERT INTO transcript_events VALUES ('big', ?, ?, ?)");
+    const active = db.prepare("INSERT INTO session_transcript_active_events VALUES ('big', ?, ?, ?)");
+    [{ ...row, message: { ...row.message, timestamp: 2000 } },
+      { type: "message", id: "u1", message: { role: "user", content: "Thanks!", timestamp: 3000 } }]
+      .forEach((event, i) => { insert.run(i + 2, JSON.stringify(event), 3000 + i); active.run(i + 1, i + 2, i + 1); });
+    db.close();
+    const errors: string[] = [], sources = [];
+    for await (const reader of readInsideOutSources({ agentId: "main", databasePath,
+      classifyUserTurn: userTurnClassifier(INTERSESSION_ONLY) }, errors)) sources.push(reader.read());
+    assert.deepEqual(errors, []);
+    assert.deepEqual(sources[0]!.events.map(e => [e.id, e.type, e.message?.timestamp, e.message?.content]), [
+      ["a0", "message", 1000, "Ready."], ["handoff", "reset", 2000, undefined], ["u1", "message", 3000, "Thanks!"],
+    ], `${field}: a reset`);
+    assert.ok(!JSON.stringify(sources[0]!.events).includes("INTERSESSION_BODY"), `${field}: zero carrier body retained`);
+  }
+});
+
+test("file grading: a display:false inter_session carrier resets history while internal_context is disabled", async t => {
+  for (const [field, row] of HIDDEN_INTERSESSION("INTERSESSION_BODY relayed from the other session")) {
+    const bodies = await gradeFile(t, [event("a1", assistant("STALE_ANSWER before the handoff")), row,
+      event("a2", assistant("Fresh answer")), event("u1", user("Thanks, that helps"))],
+    resolveConfig({ decisionModel: { apiKey: "fake", timeoutMs: 1000 }, insideOut: { enabled: true, intervalMinutes: 0 },
+      syntheticInput: INTERSESSION_ONLY }));
+    t.mock.restoreAll();
+    assert.equal(bodies.length, 1, `${field}: one human target`);
+    assert.match(bodies[0]!, /Fresh answer/u);
+    assert.doesNotMatch(bodies[0]!, /STALE_ANSWER|INTERSESSION_BODY/u, `${field}: the carrier reset history and was never graded`);
+  }
+});
+
+test("archive grading: a display:false inter_session carrier resets history while internal_context is disabled", async t => {
+  for (const [field, row] of HIDDEN_INTERSESSION("INTERSESSION_BODY relayed from the other session")) {
+    const root = await mkdtemp(join(tmpdir(), "inside-out-archive-hidden-intersession-"));
+    const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
+    db.exec(`CREATE TABLE session_transcript_archives (session_id TEXT, session_key TEXT, generation INTEGER, archive_name TEXT,
+      created_at INTEGER, archive_blob BLOB, encoding TEXT)`);
+    const lines = [{ type: "session", id: "s" }, event("a1", assistant("STALE_ANSWER before the handoff")), row,
+      event("a2", assistant("Fresh answer")), event("u1", user("Thanks, that helps"))].map(e => JSON.stringify(e)).join("\n");
+    db.prepare("INSERT INTO session_transcript_archives VALUES ('s', 'agent:main:slack:channel:c1', 1, 's.jsonl', 1, ?, 'utf8')")
+      .run(Buffer.from(lines));
+    db.close();
+    const bodies: string[] = [];
+    t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+      bodies.push(String(init.body));
+      return Response.json({ answers: Object.fromEntries(emotions.map(e => [e, { type: "noul", noul: 0.4 }])) });
+    });
+    await runInsideOut({ agentId: "main", databasePath, storePath: join(root, "unblock-memory.sqlite"),
+      config: resolveConfig({ decisionModel: { apiKey: "fake", timeoutMs: 1000 }, insideOut: { enabled: true, intervalMinutes: 0 },
+        syntheticInput: INTERSESSION_ONLY }) });
+    t.mock.restoreAll();
+    assert.equal(bodies.length, 1, `${field}: one human target`);
+    assert.match(bodies[0]!, /Fresh answer/u);
+    assert.doesNotMatch(bodies[0]!, /STALE_ANSWER|INTERSESSION_BODY/u, `${field}: the carrier reset history and was never graded`);
+  }
 });

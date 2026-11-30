@@ -200,6 +200,11 @@ export type DeepThoughtOutcome = {
      */
     collectionGenerations?: Record<string, number>;
 };
+/**
+ * The job registry is process-global and survives plugin hot reloads, so a `cleanupTimer` may have been armed by an older
+ * build: v0.23.3 stored a native `NodeJS.Timeout` (no `.clear()`), newer builds a `LongTimeout`. Clear either safely.
+ */
+export declare function clearAnyTimer(timer: unknown): void;
 /** Current process-wide in-flight `deep_thought` investigations (diagnostics/tests). */
 export declare function activeDeepThoughts(): number;
 /** Abort and clear any background `deep_thought` jobs on Gateway stop (or test cleanup). */

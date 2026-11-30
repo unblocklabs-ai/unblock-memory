@@ -1,7 +1,11 @@
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { type UnblockMemoryConfig } from "./config.js";
 import { PeopleStores } from "./people-store.js";
-import { type ReviewKind } from "./people-learning-inventory.js";
+import { inventoryPeople, type ReviewKind } from "./people-learning-inventory.js";
+type PeopleLearningLimits = Pick<Parameters<typeof inventoryPeople>[0], "maxSessionEvents" | "maxSessionBytes"> & {
+    legacyBacklogMaxBytes?: number;
+    cachedResponseLookbackDays?: number;
+};
 /** Whether automatic external analysis is approved for People Learning receipts (else receipts record `not_approved`). */
 export declare function isPeopleLearningAnalysisApproved(config: UnblockMemoryConfig): boolean;
 export type PeopleManifestEnsureResult = {
@@ -23,6 +27,7 @@ export declare function ensurePeopleLearningManifests(options: {
     stateRoot?: string;
     stores?: PeopleStores;
     kinds?: readonly ReviewKind[];
+    limits?: PeopleLearningLimits;
 }): PeopleManifestEnsureResult[];
 export type RegisterPeopleLearningOptions = {
     /**
@@ -31,7 +36,9 @@ export type RegisterPeopleLearningOptions = {
      * live plugin config on every reconcile so a reload that switches back to `"shadow"` re-enables them.
      */
     stewardOwnsPublishing?: boolean | ((config: UnblockMemoryConfig) => boolean);
+    limits?: PeopleLearningLimits;
 };
 export declare function registerPeopleLearning(api: OpenClawPluginApi, initial: UnblockMemoryConfig, stores: PeopleStores, options?: RegisterPeopleLearningOptions): void;
 /** Operator CLI keeps raw review output private; no main-agent default. */
-export declare function registerPeopleLearningCli(api: OpenClawPluginApi, config: UnblockMemoryConfig): void;
+export declare function registerPeopleLearningCli(api: OpenClawPluginApi, config: UnblockMemoryConfig, limits?: PeopleLearningLimits): void;
+export {};

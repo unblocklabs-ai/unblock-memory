@@ -260,8 +260,9 @@ export declare function retireCrystal(db: DatabaseSync, id: string, agentId: str
 export declare function updateCrystalBrightness(db: DatabaseSync, id: string, agentId: string, brightness: number, _nowMs?: number): boolean;
 /**
  * Count surfaced hits (call from a writable connection after a whisper actually used the crystal). Best-effort and
- * zero-stall: the write runs with `busy_timeout = 0`, so a busy ledger throws `SQLITE_BUSY` immediately instead of
- * blocking the Gateway event loop. A borrowed connection's own busy timeout is restored afterwards.
+ * near-stall-free: the write waits at most `sqlite.hotPathBusyTimeoutMs` (default 250 ms; `0` = fail at once), so a
+ * briefly busy ledger still records the promotion evidence while a stuck one throws `SQLITE_BUSY` instead of blocking
+ * the Gateway event loop. A borrowed connection's own busy timeout is restored afterwards.
  */
 export declare function recordCrystalHits(db: DatabaseSync, ids: readonly string[], agentId: string): number;
 /**

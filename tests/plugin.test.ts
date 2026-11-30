@@ -175,6 +175,8 @@ test("registers exactly the clean memory tool contract and validates every tool 
   assert.ok(tool("memory_search").parameters.properties?.corpora);
   assert.ok(tool("memory_search").parameters.properties?.sessionFilter);
   assert.ok(tool("memory_fetch_cluster").parameters.properties?.offset);
+  assert.ok(tool("memory_list_clusters").parameters.properties?.offset);
+  assert.ok(tool("memory_list_maintenance_tasks").parameters.properties?.offset);
   assert.ok(tool("memory_fetch_cluster").parameters.properties?.sort);
   assert.ok(tool("memory_list_maintenance_tasks").parameters.properties?.limit);
   assert.ok(tool("memory_update_maintenance_task").parameters.properties?.action);
@@ -212,11 +214,15 @@ test("registers exactly the clean memory tool contract and validates every tool 
     ["memory_recluster", { seed: -1 }],
     ["memory_recluster", { extra: true }],
     ["memory_list_clusters", { limit: 0 }],
+    ["memory_list_clusters", { offset: -1 }],
+    ["memory_list_clusters", { limit: 1.5 }],
     ["memory_fetch_cluster", { clusterId: "cluster-1" }],
     ["memory_fetch_cluster", { clusterId: "0123456789", topK: 51 }],
     ["memory_fetch_cluster", { clusterId: "0123456789", offset: -1 }],
     ["memory_fetch_cluster", { clusterId: "0123456789", sort: "newest" }],
-    ["memory_list_maintenance_tasks", { limit: 11 }],
+    ["memory_list_maintenance_tasks", { limit: -1 }],
+    ["memory_list_maintenance_tasks", { limit: 1.5 }],
+    ["memory_list_maintenance_tasks", { offset: -1 }],
     ["memory_list_maintenance_tasks", { status: "ignored" }],
     ["memory_update_maintenance_task", { taskId: "task", action: "delete" }],
     [

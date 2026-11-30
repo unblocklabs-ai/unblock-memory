@@ -35,6 +35,8 @@ export type ManagerSessionConfig = {
     legacyStateDir?: string;
     timezone: string;
     syntheticInput?: import("./synthetic-input.js").SyntheticInputFilterConfig;
+    /** Per-session transcript read limits (`0`/omitted = unlimited); over-limit windows fail as `oversized`. */
+    transcriptLimits?: import("./agent-transcript.js").TranscriptReadLimits;
 };
 export type SkillCatalogEntry = {
     name: string;
@@ -54,7 +56,8 @@ export type SkillSearchCandidate = SkillCatalogEntry & {
 export declare function ignoredWatchPath(roots: readonly string[], path: string, isDirectory: boolean | undefined): boolean;
 export declare function readSkillCatalogEntry(path: string): SkillCatalogEntry;
 export declare function enableSecureDelete(store: QMDStore): void;
-export declare function cleanupRemovedDocuments(store: QMDStore, changedDocuments?: number): number;
+export { cleanupRemovedDocuments } from "./qmd-purge-worker.js";
+export { purgeWithDebt, readPurgeDebt, recordPurgeDebt, updateOwingPurge } from "./qmd-purge-debt.js";
 export declare function buildReadResult({ content, path, from: start, lines, cursor }: {
     content: string;
     path: string;
@@ -149,6 +152,10 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
         trackRecallLocators?: boolean;
         /** `retrieval.candidatesPerLane`: passages per lane before fusion (default 10; `0` = backend maximum). */
         candidatesPerLane?: number;
+        /** Retries of a failed watch-triggered sync before waiting for the next change (default 1; `0` = none). */
+        watchRetries?: number;
+        /** Exact-duplicate groups turned into review tasks per cluster page (default 10; `0` = unlimited). */
+        maxDuplicateGroups?: number;
     });
     start(): Promise<void>;
     /**
@@ -278,6 +285,7 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
     listMaintenanceTasks(params?: {
         status?: MaintenanceStatus;
         limit?: number;
+        offset?: number;
     }): Promise<(MaintenanceTask & {
         indexPresence?: ReturnType<typeof qualityTaskPresence>;
     })[]>;

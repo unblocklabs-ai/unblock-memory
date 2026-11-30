@@ -135,3 +135,20 @@ test("prompt-wrapper rules apply to user turns only; humanEvidenceText yields on
   assert.equal(humanEvidenceText(context), undefined);
   assert.equal(humanEvidenceText(cron), undefined, "unattended tasks are never human evidence");
 });
+
+test("display:false and provenance are evaluated independently: a disabled internal_context never masks an enabled inter_session", () => {
+  const config = { skipFamilies: ["intersession_subagent" as const] };
+  for (const display of [true, false, undefined]) {
+    const result = classifySyntheticInput({ text: "Handoff body from another session", role: "user", display,
+      inputProvenance: { kind: "inter_session" } }, config);
+    assert.deepEqual([result.action, result.family, result.text], ["skip", "intersession_subagent", ""], `display=${display}`);
+  }
+  // `internal_context` disabled: a bare hidden carrier with no provenance stays human text.
+  assert.equal(classifySyntheticInput({ text: "Hidden but allowed", display: false }, config).action, "allow");
+  // Both families enabled: the hidden carrier still skips (either reason suffices).
+  assert.equal(classifySyntheticInput({ text: "x", display: false, inputProvenance: { kind: "inter_session" } }).action, "skip");
+  // A hidden cron carrier is still a cron turn whose task text is kept.
+  const cron = classifySyntheticInput({ text: "Run the nightly digest", role: "user", display: false,
+    inputProvenance: { kind: "internal_system", sourceTool: "cron" } });
+  assert.equal(cron.family, "cron_wrapper");
+});

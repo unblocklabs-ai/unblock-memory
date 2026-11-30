@@ -22,6 +22,7 @@ import {
 import { resolveConfiguredSkillPath, resolveSessionSource, resolveSources } from "./sources.js";
 import { classifyWorkspaceMemoryPaths } from "./workspace-path-classifier.js";
 import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
+import { setLongInterval, type LongTimeout } from "./long-timer.js";
 import { WorkFenceLostError, WorkStore, startWorkHeartbeat, type WorkClaim, type WorkItem } from "./work-store.js";
 
 export type SessionSyncStatus =
@@ -92,9 +93,9 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
   #reloadFences = 0;
   #closeAllFences = 0;
   #closePromise?: Promise<void>;
-  #sessionSyncTimer?: NodeJS.Timeout;
+  #sessionSyncTimer?: LongTimeout;
   #schedule?: { cfg: OpenClawConfig; onError: (error: unknown) => void };
-  #fleetCommonsTimer?: NodeJS.Timeout;
+  #fleetCommonsTimer?: LongTimeout;
   #fleetCommonsRun?: Promise<void>;
   /** Retain the aborted schedule so a manager finishing startup cannot lose the gateway's cancellation. */
   #fleetCommonsSchedule?: FleetCommonsSchedule;
@@ -119,8 +120,8 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     }
     options.signal?.addEventListener("abort", () => this.stopFleetCommonsSchedule(),
       { once: true, signal: scheduleController.signal });
-    const intervalMs = Math.min(2 ** 31 - 1, Math.max(1, Math.round(fleetCommons.syncIntervalMinutes * 60_000)));
-    this.#fleetCommonsTimer = setInterval(() => {
+    const intervalMs = Math.max(1, Math.round(fleetCommons.syncIntervalMinutes * 60_000));
+    this.#fleetCommonsTimer = setLongInterval(() => {
       if (scheduleController.signal.aborted || this.#shutdownStarted || this.#fleetCommonsRun) return;
       this.#fleetCommonsRun = (async () => {
         for (const [agentId, entry] of [...this.#managers]) {
@@ -130,12 +131,11 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
           }
         }
       })().catch(onError).finally(() => { this.#fleetCommonsRun = undefined; });
-    }, intervalMs);
-    this.#fleetCommonsTimer.unref();
+    }, intervalMs, { unref: true });
   }
 
   stopFleetCommonsSchedule(): void {
-    if (this.#fleetCommonsTimer) clearInterval(this.#fleetCommonsTimer);
+    this.#fleetCommonsTimer?.clear();
     this.#fleetCommonsTimer = undefined;
     this.#fleetCommonsSchedule?.controller.abort();
   }
@@ -186,7 +186,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
   }
 
   #pauseSessionSyncSchedule(): void {
-    if (this.#sessionSyncTimer) clearInterval(this.#sessionSyncTimer);
+    this.#sessionSyncTimer?.clear();
     this.#sessionSyncTimer = undefined;
   }
 
@@ -210,12 +210,11 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     cfg: OpenClawConfig,
     onError: (error: unknown) => void,
   ): void {
-    this.#sessionSyncTimer = setInterval(() => {
+    this.#sessionSyncTimer = setLongInterval(() => {
       for (const agentId of listAgentIds(cfg)) {
         void this.startSessionSync({ cfg, agentId }).catch(onError);
       }
-    }, syncIntervalMinutes * 60_000);
-    this.#sessionSyncTimer.unref();
+    }, syncIntervalMinutes * 60_000, { unref: true });
   }
 
   #admissionBlockedReason(): string | undefined {

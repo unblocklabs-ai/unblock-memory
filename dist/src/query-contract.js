@@ -1,5 +1,7 @@
+import { DEFAULTS } from "./defaults.js";
 import { o200kTokenIds } from "./o200k.js";
-export const QUERY_CONTRACT = { revision: "o200k-v1", conversationBytes: 24_000, conversationTokens: 8192 };
+/** Serialized conversation budget (`DEFAULTS.queryContract`; `0` = unlimited). Must match what the query endpoint accepts. */
+export const QUERY_CONTRACT = { revision: "o200k-v1", ...DEFAULTS.queryContract };
 export class QueryInputBudgetError extends Error {
     constructor() { super("Query input exceeds context budget"); this.name = "QueryInputBudgetError"; }
 }
@@ -24,23 +26,24 @@ export function prepareQueryConversation(history, currentRequest) {
     if (!currentRequest)
         throw new Error("Missing or unparseable current request");
     const conversation = { history: [], currentRequest };
+    const { conversationBytes: maxBytes, conversationTokens: maxTokens } = QUERY_CONTRACT;
     let bytes = Buffer.byteLength(serializeQueryConversation(conversation));
-    if (bytes > QUERY_CONTRACT.conversationBytes)
+    if (maxBytes > 0 && bytes > maxBytes)
         throw new QueryInputBudgetError();
     // Start with the byte-bounded suffix, rather than repeatedly serializing the
     // entire retained session. This is a byte bound, never a message-count cap.
     for (let index = history.length - 1; index >= 0; index--) {
         const message = history[index];
         const added = Buffer.byteLength(JSON.stringify(message).replaceAll("<", "\\u003c")) + (conversation.history.length ? 1 : 0);
-        if (bytes + added > QUERY_CONTRACT.conversationBytes)
+        if (maxBytes > 0 && bytes + added > maxBytes)
             break;
         conversation.history.push(message);
         bytes += added;
     }
     conversation.history.reverse();
-    const fits = (start) => queryTokenIds(serializeQueryConversation({
+    const fits = (start) => maxTokens <= 0 || queryTokenIds(serializeQueryConversation({
         history: conversation.history.slice(start), currentRequest,
-    })).length <= QUERY_CONTRACT.conversationTokens;
+    })).length <= maxTokens;
     if (fits(0))
         return { conversation, contextLimited: conversation.history.length < history.length };
     if (!fits(conversation.history.length))

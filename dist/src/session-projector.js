@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { projectLoggieMessage } from "./loggie-projection.js";
 import { applyProposal, nextMarkdownFence, parseAttachments, parseInternalMessage } from "./session-noise.js";
 import { decodeTranscriptEvent } from "./agent-transcript.js";
-import { nonBlank, record } from "./guards.js";
+import { detachString, nonBlank, record } from "./guards.js";
 import { classifySyntheticInput, isSyntheticEvidence } from "./synthetic-input.js";
 const MESSAGE_HEADING = /^## (User|Assistant) — (.+) — (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \S.*)$/u;
 function timestamp(value) {
@@ -128,59 +128,89 @@ function formatTimestamp(value, formatter) {
 export function projectSession(input) {
     return projectSessionDocument(input)?.content;
 }
-export function projectSessionDocument(input) {
-    const messages = input.events.flatMap((event) => {
-        const projected = projectMessage(event, input);
-        return projected ? [projected] : [];
-    });
-    if (messages.length === 0)
-        return undefined;
-    // Retry copies disappear only in the derived index. Source history is untouched.
-    const latest = new Map();
-    const hidden = new Set();
-    for (const message of messages) {
-        const meeting = message.meeting;
-        if (!meeting?.key)
-            continue;
-        const previous = latest.get(meeting.key);
-        if (previous?.meeting && previous.meeting.hash === meeting.hash &&
-            (meeting.complete || previous.meeting.complete || previous.text === message.text)) {
-            if (meeting.complete && !previous.meeting.complete) {
-                hidden.add(previous);
-                latest.set(meeting.key, message);
+/**
+ * Incremental projector: `add` decodes and projects one raw transcript row at a time and keeps only the compact
+ * projected message, so a caller streaming rows (`AgentTranscriptReader.forEachActiveEvent`) never holds the raw
+ * transcript. Retained text is detached (no V8 SlicedString pinning the decoded row) and Loggie retry copies are
+ * deduplicated before retention: a hidden duplicate is never stored and a superseded copy is released immediately.
+ */
+export function createSessionProjector(input) {
+    const messages = [];
+    /**
+     * The one retained copy of each distinct meeting revision (meeting key + source sequence + content hash), whatever its
+     * age. The sequence keeps a genuine revert (`1:A → 2:B → 3:A`) apart from a retry of `1:A`.
+     */
+    const copies = new Map();
+    /** The newest complete, sequenced revision per meeting, for supersession labels only. */
+    const newest = new Map();
+    const projectionInput = { ...input, events: [] };
+    return {
+        add(event) {
+            const projected = projectMessage(event, projectionInput);
+            if (!projected)
+                return;
+            const meeting = projected.meeting && { key: projected.meeting.key, hash: projected.meeting.hash,
+                sequence: projected.meeting.sequence, complete: projected.meeting.complete };
+            // Detach before any comparison so a lone surrogate (normalized by detaching) never defeats dedup.
+            const message = { role: projected.role, speaker: detachString(projected.speaker),
+                text: detachString(projected.text), timestamp: projected.timestamp, ...(meeting ? { meeting } : {}) };
+            // Retry copies disappear only in the derived index. Source history is untouched.
+            if (!meeting?.key) {
+                messages.push(message);
+                return;
             }
-            else
-                hidden.add(message);
-        }
-        else if (previous?.meeting?.complete && meeting.complete &&
-            previous.meeting.sequence !== undefined && meeting.sequence !== undefined) {
+            const revision = JSON.stringify([meeting.key, meeting.sequence ?? null, meeting.hash ?? null]);
+            const index = copies.get(revision);
+            if (index !== undefined) {
+                const copy = messages[index];
+                // A retry of ANY retained revision is dropped before insertion; only a complete delivery (or a different
+                // truncation) replaces an incomplete copy, so each revision is retained at most once.
+                if (copy.meeting.complete || (!meeting.complete && copy.text === message.text))
+                    return;
+                messages[index] = undefined;
+            }
+            copies.set(revision, messages.push(message) - 1);
+            if (!meeting.complete || meeting.sequence === undefined)
+                return;
             // Keep historical revisions alongside their assistant follow-ups, but label
             // supersession explicitly rather than silently presenting both as current.
-            if (meeting.sequence > previous.meeting.sequence) {
-                previous.text = `Transcript revision ${previous.meeting.sequence} (superseded by revision ${meeting.sequence}).\n\n${previous.text}`;
-                latest.set(meeting.key, message);
+            const current = newest.get(meeting.key);
+            const sequence = current?.meeting?.sequence;
+            if (sequence === undefined || meeting.sequence > sequence) {
+                if (current && sequence !== undefined) {
+                    current.text = `Transcript revision ${sequence} (superseded by revision ${meeting.sequence}).\n\n${current.text}`;
+                }
+                newest.set(meeting.key, message);
             }
-            else if (meeting.sequence < previous.meeting.sequence) {
-                message.text = `Transcript revision ${meeting.sequence} (superseded by revision ${previous.meeting.sequence}).\n\n${message.text}`;
+            else if (meeting.sequence < sequence) {
+                message.text = `Transcript revision ${meeting.sequence} (superseded by revision ${sequence}).\n\n${message.text}`;
             }
-        }
-        else if (!previous || (!previous.meeting?.complete && meeting.complete))
-            latest.set(meeting.key, message);
-    }
-    let content = "# Transcript\n\n";
-    const spans = [];
-    const formatter = timestampFormatter(input.timezone);
-    for (const message of messages.filter(message => !hidden.has(message))) {
-        if (spans.length)
-            content += "\n\n";
-        const start = content.length;
-        const timestamp = formatTimestamp(message.timestamp, formatter);
-        content += `## ${message.role === "user" ? "User" : "Assistant"} — ${message.speaker} — ${timestamp}\n\n`;
-        const bodyStart = content.length;
-        content += message.text;
-        spans.push({ type: message.role, name: message.speaker, timestamp, timestampMs: message.timestamp, start, bodyStart, end: content.length });
-    }
-    return { content: `${content}\n`, messages: spans };
+        },
+        finish() {
+            let content = "# Transcript\n\n";
+            const spans = [];
+            const formatter = timestampFormatter(input.timezone);
+            for (const message of messages) {
+                if (!message)
+                    continue;
+                if (spans.length)
+                    content += "\n\n";
+                const start = content.length;
+                const timestamp = formatTimestamp(message.timestamp, formatter);
+                content += `## ${message.role === "user" ? "User" : "Assistant"} — ${message.speaker} — ${timestamp}\n\n`;
+                const bodyStart = content.length;
+                content += message.text;
+                spans.push({ type: message.role, name: message.speaker, timestamp, timestampMs: message.timestamp, start, bodyStart, end: content.length });
+            }
+            return spans.length ? { content: `${content}\n`, messages: spans } : undefined;
+        },
+    };
+}
+export function projectSessionDocument(input) {
+    const projector = createSessionProjector(input);
+    for (const event of input.events)
+        projector.add(event);
+    return projector.finish();
 }
 /** Legacy fallback only. New projections retain exact boundaries before rendering Markdown. */
 export function parseSessionMessageSpans(content) {
@@ -266,23 +296,39 @@ export function sessionSnippetMessages(content, selected, spans, identity) {
 function hash(value) {
     return createHash("sha256").update(value).digest("hex").slice(0, 16);
 }
+/**
+ * Reserved namespace for every hashed path component (private, truncated or lossily normalized ids). Literal
+ * components only ever use `[a-zA-Z0-9._-]`, so `~` can never appear in one: a literal `h~...` id is itself lossy and
+ * lands in the hash namespace (the spec's `h~~` escape, made unnecessary by construction). Hashing covers the FULL
+ * original value, so a hashed component never equals any literal nor another value's hashed component.
+ */
+const HASHED_COMPONENT = "h~";
+function hashedComponent(prefix, value) {
+    return `${HASHED_COMPONENT}${prefix.slice(0, 63) || "id"}-${hash(value)}`;
+}
 function pathComponent(value, fallback, privateId = false) {
     const normalized = value?.trim();
     if (!normalized)
         return fallback;
     if (privateId || normalized.includes("@") || /^\+?\d{6,}$/u.test(normalized)) {
-        return `id-${hash(normalized)}`;
+        return hashedComponent("id", value);
     }
     const safe = normalized.replace(/[^a-zA-Z0-9._-]+/gu, "-").replace(/^-+|-+$/gu, "");
-    return safe && safe !== "." && safe !== ".." ? safe.slice(0, 80) : `id-${hash(normalized)}`;
+    // Literal only when lossless (no trimming, replacement, or truncation): otherwise `a b`/`a-b` or ids sharing an
+    // 80-char prefix would map onto one document key.
+    if (safe === value && safe.length <= 80 && safe !== "." && safe !== "..")
+        return safe;
+    return hashedComponent(safe === "." || safe === ".." ? "id" : safe, value);
 }
-export function sessionDocumentPath(metadata) {
+/** `hashSessionId` forces the reserved-namespace session component (the collision alternative for a literal id). */
+export function sessionDocumentPath(metadata, hashSessionId = false) {
     const provider = pathComponent(metadata.provider?.toLowerCase(), "unknown");
     const privateConversation = provider === "imessage";
     const account = pathComponent(metadata.accountId, "default", privateConversation);
     const conversation = pathComponent(metadata.conversationId, `session-${hash(metadata.sessionId)}`, privateConversation);
     const started = new Date(metadata.startedAt).toISOString().replaceAll(":", "-").replace(/\.\d{3}Z$/u, "Z");
-    const sessionId = pathComponent(metadata.sessionId, hash(metadata.sessionId));
+    const sessionId = hashSessionId ? hashedComponent("session", metadata.sessionId)
+        : pathComponent(metadata.sessionId, hashedComponent("session", metadata.sessionId));
     return `${provider}/${metadata.chatType}/${account}/${conversation}/${started}--${sessionId}.md`;
 }
 export function resolveTimezone(configured) {

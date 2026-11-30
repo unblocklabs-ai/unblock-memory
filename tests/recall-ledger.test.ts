@@ -84,15 +84,19 @@ function sampleQuery(overrides: Partial<RecallQueryRecord> = {}): RecallQueryRec
 
 test("resolveConfig and openclaw.plugin.json manifest declare recallLedger with defaults.json alignment", async () => {
   const defaults = resolveConfig({});
-  assert.deepEqual(defaults.recallLedger, { enabled: false, retentionDays: DEFAULTS.recallLedger.defaultRetentionDays });
+  const queue = { maxQueueSize: DEFAULTS.recallLedger.maxQueueSize, shutdownTimeoutMs: DEFAULTS.recallLedger.shutdownTimeoutMs };
+  assert.deepEqual(defaults.recallLedger, { enabled: false, retentionDays: DEFAULTS.recallLedger.defaultRetentionDays, ...queue });
 
   const enabled = resolveConfig({ recallLedger: { enabled: true, retentionDays: 30 } });
-  assert.deepEqual(enabled.recallLedger, { enabled: true, retentionDays: 30 });
+  assert.deepEqual(enabled.recallLedger, { enabled: true, retentionDays: 30, ...queue });
+  // `0` = unbounded queue / drain-all shutdown, forwarded to the writer as-is.
+  assert.deepEqual(resolveConfig({ recallLedger: { maxQueueSize: 0, shutdownTimeoutMs: 0 } }).recallLedger,
+    { enabled: false, retentionDays: DEFAULTS.recallLedger.defaultRetentionDays, maxQueueSize: 0, shutdownTimeoutMs: 0 });
 
   assert.throws(() => resolveConfig({ recallLedger: { enabled: "yes" } }), /boolean/);
   assert.throws(() => resolveConfig({ recallLedger: { enabled: null } }), /boolean/);
   // `0` = never auto-prune (matches the manifest's `minimum: 0`); the old 3650-day ceiling is gone.
-  assert.deepEqual(resolveConfig({ recallLedger: { retentionDays: 0 } }).recallLedger, { enabled: false, retentionDays: 0 });
+  assert.deepEqual(resolveConfig({ recallLedger: { retentionDays: 0 } }).recallLedger, { enabled: false, retentionDays: 0, ...queue });
   assert.equal(resolveConfig({ recallLedger: { retentionDays: 10_000 } }).recallLedger.retentionDays, 10_000);
   for (const retentionDays of [null, -1, 1.5, "30"]) {
     assert.throws(() => resolveConfig({ recallLedger: { retentionDays } }), /recallLedger\.retentionDays/);
@@ -106,6 +110,8 @@ test("resolveConfig and openclaw.plugin.json manifest declare recallLedger with 
   assert.equal(manifest.configSchema.properties.recallLedger.additionalProperties, false);
   assert.ok("enabled" in manifest.configSchema.properties.recallLedger.properties);
   assert.ok("retentionDays" in manifest.configSchema.properties.recallLedger.properties);
+  assert.ok("maxQueueSize" in manifest.configSchema.properties.recallLedger.properties);
+  assert.ok("shutdownTimeoutMs" in manifest.configSchema.properties.recallLedger.properties);
 });
 
 test("an existing v1 ledger self-heals the additive Brightness and retention indexes on open", async () => {
@@ -764,6 +770,23 @@ test("RecallLedgerWriter close(timeoutMs) coalesces concurrent calls, rejects qu
     blocker.close();
     assert.ok(writer.stats().dropped >= 1);
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("zero queue and shutdown limits accept a burst and drain it on close", async () => {
+  const root = await tempDir();
+  const writer = new RecallLedgerWriter({ maxQueueSize: 0, shutdownTimeoutMs: 0 });
+  try {
+    const dbPath = join(root, MEMORY_DATABASE);
+    for (let i = 0; i < 3; i++) {
+      assert.equal(writer.enqueue(dbPath, { kind: "query", record: sampleQuery({ eventKey: `burst:${i}` }) }), true);
+    }
+    await writer.close();
+    assert.equal(writer.stats().written, 3);
+    assert.equal(writer.stats().dropped, 0);
+  } finally {
+    await writer.close();
     await rm(root, { recursive: true, force: true });
   }
 });

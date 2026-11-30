@@ -8,6 +8,8 @@ export declare const RECALL_LEDGER_SCHEMA_VERSION = 1;
 export type RecallLedgerConfig = {
     enabled: boolean;
     retentionDays: number;
+    maxQueueSize?: number;
+    shutdownTimeoutMs?: number;
 };
 type RecallSource = "whisperer" | "tool" | "drift_rerun";
 type RecallRankingMode = "decision" | "retrieval";
@@ -212,11 +214,9 @@ export declare function createRecallWorkerHandler(): {
  */
 export declare class RecallLedgerWriter {
     #private;
-    constructor(options?: {
+    constructor(options?: Pick<RecallLedgerConfig, "maxQueueSize" | "shutdownTimeoutMs"> & {
         retentionDays?: number;
-        maxQueueSize?: number;
         pruneIntervalMs?: number;
-        shutdownTimeoutMs?: number;
         onError?: (error: unknown) => void;
         onDrop?: () => void;
     });
@@ -224,6 +224,7 @@ export declare class RecallLedgerWriter {
     /** Orders person erasure behind any previously accepted writes so queued events cannot resurrect deleted rows. */
     purgePerson(dbPath: string, identity: RecallPersonIdentity): Promise<RecallPurgeResult>;
     flush(): Promise<void>;
+    /** Timeout 0 drains all accepted work before shutting down the worker. */
     close(timeoutMs?: number): Promise<void>;
     stats(): {
         enqueued: number;

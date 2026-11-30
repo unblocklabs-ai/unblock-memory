@@ -170,7 +170,7 @@ function indexedSpan(member: CrystalAnalysisMember): Span | undefined {
 }
 
 async function readWorkspaceEvidence<T>(options: CrystalsPassOptions, clusterId: string, availableSize: number, runId: string | undefined,
-  limit: number, allowed: ReadonlySet<string>, signal: AbortSignal, sampleAll: boolean,
+  limit: number, allowed: ReadonlySet<string>, signal: AbortSignal, representatives: number,
   excerpt: (member: AnalysisMember) => T): Promise<Evidence<T>[] | "audience" | undefined> {
   const evidence: Evidence<T>[] = [];
   const seen = new Set<string>();
@@ -193,7 +193,8 @@ async function readWorkspaceEvidence<T>(options: CrystalsPassOptions, clusterId:
       if (member.text.trim()) {
         const span = indexedSpan(member);
         if (span) evidence.push({ ...resolved.sources[0]!, ...span, docHash: member.hash, key, excerpt: excerpt(member), corpora: resolved.corpora,
-          paths: resolved.sources.map(source => source.sourcePath), representative: sampleAll || offset === 0 });
+          // Pages arrive in representative order: the first `representatives` members are the sample, across pages.
+          paths: resolved.sources.map(source => source.sourcePath), representative: seen.size <= representatives });
       }
     }
     if (seen.size === availableSize && !page?.hasMore) return evidence;
@@ -407,13 +408,13 @@ export async function runCrystalsPass(options: CrystalsPassOptions): Promise<Cry
       const occupiedIds = new Set(crystals.map(crystal => crystal.id));
       const plannedIds = new Set<string>();
       const plannedDigests = new Set<string>();
-      // `0` = unlimited: page every member and send them all (natively ordered), not one 50-row page.
+      // Pages hold at most 50 rows: a larger (or `0` = unlimited) member cap gathers its sample across pages.
       const memberLimit = maxMembersPerCluster || Number.POSITIVE_INFINITY;
       const pageLimit = Math.min(memberLimit, ANALYSIS_PAGE_LIMIT);
       const reserved = Math.max(1, Math.floor(memberLimit * EMOTION_SLOT_SHARE));
       const readRanked = async <T>(clusterId: string, availableSize: number, excerpt: (member: AnalysisMember) => T) => {
         const members = await readWorkspaceEvidence(options, clusterId, availableSize, runId, pageLimit, allowed, signal,
-          !maxMembersPerCluster, excerpt);
+          memberLimit, excerpt);
         if (!members || members === "audience") return members;
         // Never read salience before every member and alias has passed the corpus check.
         const salience = prioritizeEmotionalSalience ? readPathSalience(workStore.db, agentId, members.flatMap(member => member.paths),

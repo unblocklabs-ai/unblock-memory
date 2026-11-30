@@ -99,6 +99,13 @@ test("person-relative grading uses preceding weeks and preserves comparisons acr
   const snapshots = reportInsideOutBaselines(path);
   assert.equal(snapshots.length, 6);
   assert.ok(snapshots.some(s => s.model === "other-model" && s.cumulative.joy.count === 1));
+  // Pagination: `limit: 0` is every week; offset pages are disjoint slices; `before` filters by week start.
+  assert.deepEqual(reportInsideOutBaselines(path, { limit: 0 }), snapshots);
+  assert.deepEqual([...reportInsideOutBaselines(path, { limit: 4 }), ...reportInsideOutBaselines(path, { limit: 4, offset: 4 })], snapshots);
+  const cutoff = Math.max(...snapshots.map(s => s.week_start));
+  assert.deepEqual(reportInsideOutBaselines(path, { before: cutoff }), snapshots.filter(s => s.week_start < cutoff));
+  assert.ok(reportInsideOutBaselines(path, { before: cutoff }).length < snapshots.length);
+  assert.throws(() => reportInsideOutBaselines(path, { limit: -1 }), /non-negative/u);
   const initial = snapshots.find(s => s.person_id === expressive && s.model === "liquid/d1.2-ultra" && s.week_end === firstWeek + week)!;
   assert.equal(initial.weekly.joy.count, 20);
   assert.equal(initial.weekly.joy.p10, 0.8);

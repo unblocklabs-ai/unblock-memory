@@ -2,7 +2,7 @@ import { choice, listField, noul, type ChoiceQuestion, type NoulQuestion } from 
 import { decideWithModel, extractWithModel } from "./decision-client.js";
 import { decisionStateBytes, packDecisionState } from "./decision-packs.js";
 import { DEFAULTS } from "./defaults.js";
-import type { ExtractionConfig } from "./extraction-config.js";
+import { extractionProposalLimits, LEGACY_EXTRACTION_PROPOSAL_LIMITS, type ExtractionConfig, type ExtractionProposalLimits } from "./extraction-config.js";
 import { o200kTokenCount } from "./o200k.js";
 import { codePointSpanToUtf16 } from "./text-span.js";
 
@@ -79,14 +79,18 @@ export function extractionMessageBytes(message: ExtractionMessage): number {
 
 export function extractionValidationTranscriptBudget(_existing: PriorMemory[] = []): number {
   const empty = decisionStateBytes({ messages: [], newMessageIds: [], proposals: [{ text: "", evidence: [] }] });
+  const { maxQuoteChars, maxFactChars, maxEvidencePerProposal } = limits;
+  const legacy = LEGACY_EXTRACTION_PROPOSAL_LIMITS;
   // A UTF-16 code unit can require up to six bytes as a JSON escape.
-  const quote = jsonBytes({ messageId: "", quote: "" }) + 1 + 6 * limits.maxQuoteChars;
-  const singleton = empty + 6 * limits.maxFactChars + limits.maxEvidencePerProposal * quote;
-  return limits.validatorBatchMaxStateBytes - singleton;
+  const quote = jsonBytes({ messageId: "", quote: "" }) + 1 + 6 * (maxQuoteChars || legacy.maxQuoteChars);
+  const singleton = empty + 6 * (maxFactChars || legacy.maxFactChars) + (maxEvidencePerProposal || legacy.maxEvidencePerProposal) * quote;
+  // This is an allowance, not a worst-case guarantee for raised or unlimited limits.
+  // Keep room for transcript progress; packing enforces the exact byte limit on actual proposals.
+  return limits.validatorBatchMaxStateBytes - Math.min(singleton, Math.floor(limits.validatorBatchMaxStateBytes / 2));
 }
 
 type ProposeParams = { messages: ExtractionMessage[]; newIds: string[]; existing?: PriorMemory[];
-  apiKey: string; endpoint?: string; model?: string; signal: AbortSignal; timeoutMs?: number; minReplacement?: number };
+  apiKey: string; endpoint?: string; model?: string; signal: AbortSignal; timeoutMs?: number; minReplacement?: number } & ExtractionProposalLimits;
 type QuotedMessage = { message: ExtractionMessage; quote: string };
 
 function spanQuotes(bodies: ReturnType<typeof transcript>["bodies"], span: [number, number]): QuotedMessage[] {
@@ -99,10 +103,10 @@ function spanQuotes(bodies: ReturnType<typeof transcript>["bodies"], span: [numb
   });
 }
 
-function attributedText(quotes: QuotedMessage[]): string {
+function attributedText(quotes: QuotedMessage[], maxFactChars: number): string {
   const text = quotes.map(({ message, quote }) => `${message.speaker}: ${quote}`).join(" / ");
-  if (text.length <= limits.maxFactChars) return text;
-  const prefix = text.slice(0, limits.maxFactChars - 1).replace(/[\uD800-\uDBFF]$/u, "").trimEnd();
+  if (!maxFactChars || text.length <= maxFactChars) return text;
+  const prefix = text.slice(0, maxFactChars - 1).replace(/[\uD800-\uDBFF]$/u, "").trimEnd();
   const lastSpace = prefix.lastIndexOf(" ");
   return (lastSpace > prefix.length / 2 ? prefix.slice(0, lastSpace) : prefix) + "…";
 }
@@ -117,6 +121,7 @@ function resolveUtf16Span(state: string, span: [number, number], value: string):
 }
 
 export async function extractWithDecisionModel(params: ProposeParams): Promise<MemoryProposal[]> {
+  const { maxProposals, maxFactChars, maxQuoteChars, maxEvidencePerProposal } = extractionProposalLimits(params);
   const fresh = new Set(params.newIds);
   if (!params.messages.length || !fresh.size) return [];
   const { state, bodies } = transcript(params.messages, fresh);
@@ -152,16 +157,16 @@ export async function extractWithDecisionModel(params: ProposeParams): Promise<M
       if (message) matchedWithoutSpan.set(quote, [...(matched ?? []), message]);
       quotes = message ? [{ message, quote }] : [];
     }
-    if (quotes.length > limits.maxEvidencePerProposal ||
-        quotes.some(({ quote }) => quote.length > limits.maxQuoteChars || /[\uD800-\uDFFF]/u.test(quote)) ||
+    if ((maxEvidencePerProposal > 0 && quotes.length > maxEvidencePerProposal) ||
+        quotes.some(({ quote }) => (maxQuoteChars > 0 && quote.length > maxQuoteChars) || /[\uD800-\uDFFF]/u.test(quote)) ||
         !quotes.some(({ message }) => fresh.has(message.id))) continue;
-    const text = attributedText(quotes);
+    const text = attributedText(quotes, maxFactChars);
     const evidence = quotes.map(({ message, quote }) => ({ messageId: message.id, quote }));
     const key = JSON.stringify([normalize(text), evidence.map(({ messageId, quote }) => [messageId, normalize(quote)])]);
     if (seen.has(key)) continue;
     seen.add(key);
     candidates.push({ text, evidence, replaces: null });
-    if (candidates.length >= limits.maxProposals) break;
+    if (maxProposals > 0 && candidates.length >= maxProposals) break;
   }
   return candidates;
 }
@@ -210,7 +215,7 @@ function validationQuestions(index: number) {
 }
 
 type ValidationThresholds = Pick<ExtractionConfig, "minSupport" | "minRetention">;
-type ValidationJudgment = { accepted: false; reason: "invalid_evidence" } | {
+type ValidationJudgment = { accepted: false; reason: "invalid_evidence" | "state_too_large" } | {
   accepted: boolean; reason: "judged"; scores: { supported: number; useful: number }; thresholds: ValidationThresholds;
 };
 
@@ -238,7 +243,10 @@ export async function validateExtractedMemories(params: { proposals: readonly Me
   }));
   for (const { items, state } of packs) {
     signal.throwIfAborted();
-    if (!state) throw new Error("Extraction validation state exceeds byte budget");
+    if (!state) {
+      for (const { order } of items) judgments[order] = { accepted: false, reason: "state_too_large" };
+      continue;
+    }
     const questions: Record<`support_${number}`, ChoiceQuestion<"supported" | "contradicted" | "unsupported">> &
       Record<`retain_${number}`, NoulQuestion> = {};
     for (const index of items.keys()) {

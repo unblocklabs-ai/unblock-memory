@@ -247,6 +247,31 @@ test("a collection changed behind the manifest reconciles and restores retracted
   assert.equal(repaired.manifest.generation, await h.fake.index.generation());
 });
 
+test("a v9 manifest reprojects on upgrade to v10, replacing the stale pre-dedup document", async (t) => {
+  assert.equal(PROJECTOR_VERSION, 10, "the Loggie dedup fix ships as projector v10");
+  const h = await harness("unblock-memory-projector-v9-");
+  t.after(h.close);
+  const databasePath = join(h.root, "openclaw-agent.sqlite");
+  const db = createAgentDatabase(databasePath);
+  insertSession(db, { sessionId: "v9", chatType: "channel", message: { type: "message", message: { role: "user", content: "Ship on Monday." } } });
+  db.close();
+  const params = { databasePath, state: h.store, index: h.fake.index, agentId: "main", agentName: "Pearl",
+    timezone: "UTC", chatTypes: ["channel"] as const, force: false };
+  const first = await syncSessionProjections(params);
+  const entry = first.manifest.sessions.v9!;
+  const clean = h.fake.content(entry.documentPath)!;
+  // Model v9's indexed document (a retry copy retained twice) plus its manifest, with the source unchanged.
+  await h.fake.index.upsert({ ...h.fake.documents.get(entry.documentPath)!, content: `${clean}\n${clean}` });
+  entry.projectorVersion = 9;
+  h.state.writeManifest({ ...first.manifest, generation: await h.fake.index.generation() });
+  const upgraded = await syncSessionProjections(params);
+  assert.equal(upgraded.result.updated, 1, "an unchanged v9 source is still reprojected");
+  assert.equal(upgraded.manifest.sessions.v9!.projectorVersion, 10);
+  assert.equal(h.fake.content(entry.documentPath), clean);
+  const settled = await syncSessionProjections(params);
+  assert.equal(settled.result.updated, 0, "a v10 manifest settles");
+});
+
 test("upgrading a v5 projection reindexes cleaned content without editing raw events", async (t) => {
   const h = await harness("unblock-memory-noise-migration-");
   t.after(h.close);
@@ -645,4 +670,118 @@ test("manifest revision is a scalar lookup: receipt-only rows read 0, each manif
     assert.equal(state.revision(), 2);
     assert.equal(new SessionSyncState(db, "other").revision(), 0);
   } finally { db.close(); }
+});
+
+test("failed windows keep their exact reason in diagnostics; transcripts are unlimited unless a limit is configured", async (t) => {
+  const h = await harness("unblock-memory-unavailable-reasons-");
+  t.after(h.close);
+  const databasePath = join(h.root, "agent.sqlite");
+  const db = await coldCapableDatabase(databasePath, { healthy: "Healthy window", frozen: "Frozen window", big: "x".repeat(4096) });
+  t.after(() => db.close());
+  db.prepare("INSERT INTO session_transcript_cold_archives VALUES ('frozen')").run();
+  const params = { databasePath, state: h.store, index: h.fake.index,
+    agentId: "main", agentName: "Theo", timezone: "UTC", chatTypes: ["channel"] as const };
+  const unlimited = await syncSessionProjections(params);
+  assert.equal(unlimited.result.failed, 1);
+  assert.deepEqual(unlimited.result.diagnostics?.unavailable, { cold: 1 });
+  const limited = await syncSessionProjections({ ...params, force: true, limits: { maxBytes: 1024 } });
+  assert.equal(limited.result.failed, 2);
+  assert.deepEqual(limited.result.diagnostics?.unavailable, { cold: 1, oversized: 1 });
+  assert.ok(limited.manifest.sessions.big, "an oversized window keeps its previous projection");
+  db.exec("DELETE FROM session_transcript_cold_archives");
+  const healthy = await syncSessionProjections(params);
+  assert.equal(healthy.result.failed, 0);
+  assert.equal(healthy.result.diagnostics?.unavailable, undefined);
+});
+
+test("streams a ~96 MB transcript through the projector without the collecting read()", async (t) => {
+  const h = await harness("unblock-memory-streaming-sync-");
+  t.after(h.close);
+  const databasePath = join(h.root, "agent.sqlite");
+  const db = createAgentDatabase(databasePath);
+  insertSession(db, { sessionId: "huge", chatType: "channel",
+    message: { type: "message", message: { role: "user", content: "Kick off the big job" } } });
+  // 24 × 4 MiB tool payloads (Theo's 92 MB / Bill's 89 MB sessions) plus one indexable assistant reply.
+  const blob = "x".repeat(4 * 1024 * 1024);
+  const insert = db.prepare("INSERT INTO transcript_events VALUES ('huge', ?, ?, 3000)");
+  const active = db.prepare("INSERT INTO session_transcript_active_events VALUES ('huge', ?, ?, ?)");
+  db.exec("BEGIN");
+  for (let seq = 2; seq <= 25; seq++) {
+    insert.run(seq, JSON.stringify({ type: "message", message: { role: "toolResult", content: [{ type: "text", text: blob }] } }));
+    active.run(seq - 1, seq, seq - 1);
+  }
+  insert.run(26, JSON.stringify({ type: "message", message: { role: "assistant", content: "All 24 shards done." } }));
+  active.run(25, 26, 25);
+  db.exec("COMMIT");
+  db.close();
+  const { AgentTranscriptReader } = await import("../src/agent-transcript.js");
+  const collecting = AgentTranscriptReader.prototype.read;
+  AgentTranscriptReader.prototype.read = () => { throw new Error("session-sync must stream, not collect"); };
+  t.after(() => { AgentTranscriptReader.prototype.read = collecting; });
+  const synced = await syncSessionProjections({ databasePath, state: h.store, index: h.fake.index,
+    agentId: "main", agentName: "Theo", timezone: "UTC", chatTypes: ["channel"] });
+  assert.deepEqual({ updated: synced.result.updated, failed: synced.result.failed }, { updated: 1, failed: 0 });
+  const content = h.fake.content(synced.manifest.sessions.huge!.documentPath)!;
+  assert.match(content, /Kick off the big job[\s\S]*All 24 shards done\./u);
+  assert.ok(content.length < 1024, "only the compact projection is kept, never the raw payloads");
+});
+
+test("keeps a pre-upgrade document path (stable qmd:// citations) reserved for its owner, even while it is cold", async (t) => {
+  const h = await harness("unblock-memory-legacy-paths-");
+  t.after(h.close);
+  const databasePath = join(h.root, "agent.sqlite");
+  const db = createAgentDatabase(databasePath);
+  insertSession(db, { sessionId: "a b", chatType: "channel",
+    message: { type: "message", message: { role: "user", content: "Original citation" } } });
+  db.exec("UPDATE conversations SET native_channel_id='C1'");
+  const params = { databasePath, state: h.store, index: h.fake.index,
+    agentId: "main", agentName: "Bill", timezone: "UTC", chatTypes: ["channel"] as const };
+  const first = await syncSessionProjections(params);
+  const fresh = first.manifest.sessions["a b"]!.documentPath;
+  assert.match(fresh, /--h~a-b-[0-9a-f]{16}\.md$/u, "lossy ids now hash into the reserved namespace");
+  // Simulate a v0.23.3 index: the same session was projected (and cited) at its lossy literal path.
+  const legacy = fresh.replace(/--h~a-b-[0-9a-f]{16}\.md$/u, "--a-b.md");
+  const manifest = structuredClone(first.manifest);
+  manifest.sessions["a b"]!.documentPath = legacy;
+  h.state.writeManifest(manifest);
+  h.fake.documents.set(legacy, { ...h.fake.documents.get(fresh)!, path: legacy });
+  h.fake.documents.delete(fresh);
+
+  const quiet = await syncSessionProjections(params);
+  assert.equal(quiet.result.unchanged, 1);
+  assert.equal(quiet.manifest.sessions["a b"]!.documentPath, legacy);
+  db.prepare("INSERT INTO transcript_events VALUES ('a b', 2, ?, 4000)")
+    .run(JSON.stringify({ type: "message", message: { role: "assistant", content: "Follow-up reply" } }));
+  db.exec("INSERT INTO session_transcript_active_events VALUES ('a b', 1, 2, 1)");
+  const updated = await syncSessionProjections(params);
+  assert.equal(updated.result.updated, 1);
+  assert.equal(updated.manifest.sessions["a b"]!.documentPath, legacy, "existing citations keep resolving");
+  assert.match(h.fake.content(legacy)!, /Original citation[\s\S]*Follow-up reply/u);
+  assert.equal(h.fake.content(fresh), undefined);
+
+  // The legacy owner goes cold: its issued path stays reserved, so a newcomer whose literal path equals it is hashed.
+  db.exec(`CREATE TABLE session_transcript_cold_archives (session_id TEXT PRIMARY KEY);
+    INSERT INTO session_transcript_cold_archives VALUES ('a b');`);
+  insertSession(db, { sessionId: "a-b", chatType: "channel",
+    message: { type: "message", message: { role: "user", content: "Different session" } } });
+  db.exec("UPDATE session_windows SET primary_conversation_id='conversation-a b' WHERE session_id='a-b'");
+  const collided = await syncSessionProjections(params);
+  assert.equal(collided.result.failed, 1, "the cold owner fails but keeps its manifest entry");
+  assert.equal(collided.manifest.sessions["a b"]!.documentPath, legacy);
+  const newcomer = collided.manifest.sessions["a-b"]!.documentPath;
+  assert.match(newcomer, /--h~session-[0-9a-f]{16}\.md$/u, "the newcomer takes the hashed alternative");
+  assert.notEqual(newcomer, fresh);
+  assert.match(h.fake.content(legacy)!, /Original citation/u, "the old citation still returns the old session");
+  assert.doesNotMatch(h.fake.content(legacy)!, /Different session/u);
+  assert.match(h.fake.content(newcomer)!, /Different session/u);
+
+  // Once the owner is readable again both sessions keep their issued paths.
+  db.exec("DELETE FROM session_transcript_cold_archives");
+  db.close();
+  const recovered = await syncSessionProjections(params);
+  assert.equal(recovered.result.failed, 0);
+  assert.equal(recovered.manifest.sessions["a b"]!.documentPath, legacy);
+  assert.equal(recovered.manifest.sessions["a-b"]!.documentPath, newcomer);
+  assert.match(h.fake.content(legacy)!, /Original citation/u);
+  assert.match(h.fake.content(newcomer)!, /Different session/u);
 });

@@ -17,8 +17,9 @@ export type OutcomeLedgerPassOptions = {
     /** Must open this agent's durable memory database (People/Audit/Inside Out are agent-local). */
     workStore: WorkStore;
     intervalMinutes?: number;
+    /** 0 scans all history, subject to retention. */
     lookbackMs?: number;
-    /** History to re-score behind the watermark. 0 uses the full lookback; omitted uses up to two days. */
+    /** History to re-score behind the watermark. 0 uses the full lookback; omitted uses up to two days unless lookback is unlimited. */
     lateEvidenceRescanMs?: number;
     maxRowsPerPass?: number;
     matchWindowMs?: number;

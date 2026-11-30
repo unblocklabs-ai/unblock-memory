@@ -3,10 +3,17 @@ import { resolveAgentIdentity } from "openclaw/plugin-sdk/agent-runtime";
 import { abortable } from "./abortable.js";
 import { isInteractionCategory } from "./people-background.js";
 import { resolveDecisionCredential } from "./decision-client.js";
+export function peopleCitationLimits(options = {}) {
+    return {
+        maxCitationLines: options.maxCitationLines ?? DEFAULTS.review.maxCitationLines,
+        maxCitations: options.maxCitations ?? DEFAULTS.review.maxCitations,
+    };
+}
 /** Review every saved assertion against its own evidence, including interaction lessons. */
 export async function reviewPersonDossier(params) {
     const unavailable = (reason) => ({ status: "unavailable", needsReview: true, reason });
     const { config, runtime, active, person, dossier } = params;
+    const { maxCitationLines, maxCitations } = peopleCitationLimits(params.limits);
     if (!config.peoplePrimer.enabled || !config.decisionModel.enabled) {
         return unavailable("decision model background review is disabled; verify manually before saving");
     }
@@ -27,13 +34,14 @@ export async function reviewPersonDossier(params) {
             if (!match)
                 return unavailable("Every assertion needs exact qmd://path#Lstart-Lend evidence or explicit manual verification");
             const from = Number(match[2]), end = Number(match[3] ?? match[2]);
-            if (!Number.isSafeInteger(from) || !Number.isSafeInteger(end) || end < from || end - from >= DEFAULTS.review.maxCitationLines)
-                return unavailable(`Evidence ranges must contain 1–${DEFAULTS.review.maxCitationLines} lines`);
+            if (!Number.isSafeInteger(from) || !Number.isSafeInteger(end) || end < from || end - from >= maxCitationLines)
+                return unavailable(`Evidence ranges must contain 1–${maxCitationLines} lines`);
             const citation = { path: match[1], from, lines: end - from + 1 };
             citations.set(JSON.stringify(citation), citation);
         }
-        if (!citations.size || citations.size > 3)
-            return unavailable("Each assertion needs 1–3 distinct indexed evidence ranges or manual verification");
+        if (!citations.size || (maxCitations > 0 && citations.size > maxCitations)) {
+            return unavailable(`Each assertion needs ${maxCitations > 0 ? `1–${maxCitations}` : "at least one"} distinct indexed evidence range${maxCitations === 1 ? "" : "s"} or manual verification`);
+        }
         const review = { statement: check.statement, kind: check.kind, inferred: check.inferred, citations: [...citations.values()] };
         reviews.set(JSON.stringify(review), review);
     }
