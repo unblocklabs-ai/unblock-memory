@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -20,12 +19,20 @@ import { createSessionSyncWorkerTracker, defaultSessionSyncWorkers, PROJECTOR_VE
   type SessionSyncWorkerTracker, type SnapshotWorkerData, unchangedSessionSync } from "../src/session-sync.js";
 import { compressAgentTranscripts, createAgentDatabase, insertSession } from "./helpers/session-database.js";
 import { fakeSessionIndex, sqliteSessionState } from "./helpers/session-index.js";
+import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
 
 const AGENT = { agentId: "main", agentName: "Theo", timezone: "UTC", chatTypes: ["channel"] as ("channel")[] };
 
+/** A private temp root, removed after the test's other hooks and once every default-tracked sync worker has exited. */
+async function workerRoot(t: AfterContext, prefix: string): Promise<string> {
+  const root = await tempDir(t, prefix);
+  t.after(() => defaultSessionSyncWorkers.drain());
+  return root;
+}
+
 /** A multi-MB, zstd-compressed (schema 24) window of near-incompressible turns, plus a small second window. */
-async function largeCompressedDatabase() {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-sync-worker-"));
+async function largeCompressedDatabase(t: AfterContext) {
+  const root = await workerRoot(t, "unblock-memory-sync-worker-");
   const databasePath = join(root, "agent.sqlite");
   const db = createAgentDatabase(databasePath, "main", "2026.9.2", 19);
   insertSession(db, { sessionId: "big", chatType: "channel",
@@ -66,7 +73,7 @@ function inlineProjection(databasePath: string, session: IndexedSession) {
 }
 
 test("a multi-MB compressed session projects off the gateway thread with exact inline-projector parity", async t => {
-  const h = await largeCompressedDatabase();
+  const h = await largeCompressedDatabase(t);
   t.after(h.close);
   // Reading a transcript on this thread now throws: the sync can only succeed if its snapshot ran on the worker.
   const onThread = AgentTranscriptReader.prototype.forEachActiveEvent;
@@ -96,7 +103,7 @@ test("a multi-MB compressed session projects off the gateway thread with exact i
 });
 
 test("abort terminates the session-sync worker, writes nothing, and its tracker drain waits for its exit", async t => {
-  const h = await largeCompressedDatabase();
+  const h = await largeCompressedDatabase(t);
   t.after(h.close);
   await defaultSessionSyncWorkers.drain(); // Earlier tests' workers.
   assert.equal(defaultSessionSyncWorkers.size, 0);
@@ -132,7 +139,7 @@ test("the compiled session-sync worker projects under plain Node (no tsx, no .ts
   visit(worker);
   assert.ok(seen.has(new URL("../dist/src/session-projector.js", import.meta.url).href), "the graph includes the projector");
 
-  const h = await largeCompressedDatabase();
+  const h = await largeCompressedDatabase(t);
   t.after(h.close);
   const entry = new URL("../dist/src/session-sync.js", import.meta.url).href;
   const script = join(h.root, "compiled-sync.mjs");
@@ -170,8 +177,8 @@ async function until(predicate: () => boolean): Promise<void> {
 }
 
 /** `count` small, instantly projected channel windows. */
-async function manyWindowsDatabase(count: number) {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-sync-many-"));
+async function manyWindowsDatabase(t: AfterContext, count: number) {
+  const root = await workerRoot(t, "unblock-memory-sync-many-");
   const databasePath = join(root, "agent.sqlite");
   const db = createAgentDatabase(databasePath, "main", "2026.9.2", 19);
   for (let i = 0; i < count; i++) {
@@ -188,8 +195,8 @@ function memoryState() {
 }
 
 test("the worker keeps at most one unacknowledged window in flight while the parent stalls, and aborts while blocked",
-  async () => {
-    const { databasePath } = await manyWindowsDatabase(24);
+  async t => {
+    const { databasePath } = await manyWindowsDatabase(t, 24);
     const control = new SharedArrayBuffer(4), acknowledged = new Int32Array(control);
     const workerData: SnapshotWorkerData = { control, request: { databasePath, agentId: "main", chatTypes: ["channel"],
       force: true, previousManifest: { sessions: {} }, currentProjectionKey: "test",
@@ -217,9 +224,9 @@ test("the worker keeps at most one unacknowledged window in flight while the par
     assert.ok(messages.every(message => message.type !== "done"), "an aborted pass never reports done");
   });
 
-test("maxConcurrentWorkers caps live session-sync threads process-wide; a queued pass aborts before spawning", async () => {
+test("maxConcurrentWorkers caps live session-sync threads process-wide; a queued pass aborts before spawning", async t => {
   assert.equal(DEFAULTS.sessionSync.maxConcurrentWorkers, 2, "the bundled default");
-  const { databasePath } = await manyWindowsDatabase(3);
+  const { databasePath } = await manyWindowsDatabase(t, 3);
   const workers = createSessionSyncWorkerTracker();
   let spawned = 0, peak = 0;
   const track = workers.track;
@@ -243,8 +250,8 @@ test("maxConcurrentWorkers caps live session-sync threads process-wide; a queued
 });
 
 test("a queued quiet check reads no manifest until it holds a worker slot, and none at all if aborted while queued",
-  async () => {
-    const blocked = await manyWindowsDatabase(1), quietDb = await manyWindowsDatabase(3);
+  async t => {
+    const blocked = await manyWindowsDatabase(t, 1), quietDb = await manyWindowsDatabase(t, 3);
     const workers = createSessionSyncWorkerTracker();
     // Park two occupying passes on both slots: an exclusive lock holds each worker in SQLite's busy wait.
     const lock = new DatabaseSync(blocked.databasePath);
@@ -280,8 +287,8 @@ test("a queued quiet check reads no manifest until it holds a worker slot, and n
   });
 
 test("a queued full sync reads no manifest until it holds a worker slot, and none at all if aborted while queued",
-  async () => {
-    const blocked = await manyWindowsDatabase(1), queuedDb = await manyWindowsDatabase(3);
+  async t => {
+    const blocked = await manyWindowsDatabase(t, 1), queuedDb = await manyWindowsDatabase(t, 3);
     const workers = createSessionSyncWorkerTracker();
     // Park two occupying passes on both slots: an exclusive lock holds each worker in SQLite's busy wait.
     const lock = new DatabaseSync(blocked.databasePath);
@@ -312,7 +319,7 @@ test("a queued full sync reads no manifest until it holds a worker slot, and non
   });
 
 test("maxConcurrentWorkers 0 is unlimited", async t => {
-  const { root, databasePath } = await manyWindowsDatabase(3);
+  const { root, databasePath } = await manyWindowsDatabase(t, 3);
   const overrides = join(root, "defaults.json");
   await writeFile(overrides, JSON.stringify({ sessionSync: { maxConcurrentWorkers: 0 } }));
   const script = `const m = await import(${JSON.stringify(new URL("../src/session-sync.ts", import.meta.url).href)});
@@ -336,12 +343,12 @@ test("maxConcurrentWorkers 0 is unlimited", async t => {
 });
 
 test("closing one runtime drains only its own session-sync workers, never an unrelated runtime's", async t => {
-  const h = await largeCompressedDatabase();
+  const h = await largeCompressedDatabase(t);
   t.after(h.close);
   const runtime = (root: string) => new QmdMemoryRuntime([{ name: "sessions", kind: "sessions", chatTypes: ["channel"],
     maxExpandedTokens: 500, syncIntervalMinutes: 60 }], { stateRoot: root });
-  const rootA = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-a-"));
-  const rootB = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-b-"));
+  const rootA = await workerRoot(t, "unblock-memory-runtime-a-");
+  const rootB = await workerRoot(t, "unblock-memory-runtime-b-");
   await mkdir(join(rootB, "agents", "main", "unblock-memory"), { recursive: true });
   const runtimeA = runtime(rootA), runtimeB = runtime(rootB);
   t.after(() => runtimeB.close());
@@ -364,9 +371,9 @@ test("closing one runtime drains only its own session-sync workers, never an unr
 });
 
 test("a retiring prepareReload drain resolves only once every session-sync worker thread has exited", async t => {
-  const h = await largeCompressedDatabase();
+  const h = await largeCompressedDatabase(t);
   t.after(h.close);
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-reload-"));
+  const root = await workerRoot(t, "unblock-memory-runtime-reload-");
   await mkdir(join(root, "agents", "main", "unblock-memory"), { recursive: true });
   const runtime = new QmdMemoryRuntime([{ name: "sessions", kind: "sessions", chatTypes: ["channel"],
     maxExpandedTokens: 500, syncIntervalMinutes: 60 }], { stateRoot: root });

@@ -318,13 +318,18 @@ export class QmdMemoryRuntime {
         return pending;
     }
     async #startSessionSync(params, force) {
-        const startedAt = new Date().toISOString();
         const { work, state, directory } = this.#openSessionWork(params.agentId);
         let handedOff = false;
         try {
             const key = { kind: SESSION_SYNC_WORK_KIND, scope: params.agentId };
-            const claimRun = () => work.claim({ ...key, mode: "run", owner: this.#workOwner,
-                leaseMs: DEFAULTS.sessionSync.leaseMs, ignoreDueAt: true });
+            // One clock sample per actual claim: it is both the lease row's `updated_at` (what a losing caller reports
+            // before the first receipt) and the winner's receipt/return `startedAt`, so the two can never disagree.
+            let claimedAt = 0;
+            const claimRun = () => {
+                claimedAt = Date.now();
+                return work.claim({ ...key, mode: "run", owner: this.#workOwner,
+                    leaseMs: DEFAULTS.sessionSync.leaseMs, ignoreDueAt: true, now: claimedAt });
+            };
             work.enqueue({ ...key, mode: "run" });
             let claim = claimRun();
             // Re-arm a row some other path left settled; `requeue` never steals a live lease.
@@ -332,8 +337,9 @@ export class QmdMemoryRuntime {
                 claim = claimRun();
             if (!claim) {
                 const row = work.get(key.kind, key.scope);
-                return { status: "already_running", startedAt: row ? runningStatus(row, state.readReceipt()).startedAt : startedAt };
+                return { status: "already_running", startedAt: row ? runningStatus(row, state.readReceipt()).startedAt : new Date().toISOString() };
             }
+            const startedAt = new Date(claimedAt).toISOString();
             const blocked = this.#admissionBlockedReason();
             if (blocked) {
                 work.fail(claim, { error: blocked, retryAt: 0 });

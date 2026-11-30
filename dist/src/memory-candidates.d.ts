@@ -1,9 +1,5 @@
 import type { AllowedDocumentPaths, QMDStore, VectorSearchTrace } from "@unblocklabs/qmd";
 import type { QueryLane } from "./query-contract.js";
-/** Per-lane discovery depth when a caller omits `retrieval.candidatesPerLane` (`defaults.json`; bundled 10). */
-export declare const DEFAULT_CANDIDATES_PER_LANE: number;
-/** QMD's maximum exact discovery depth; `candidatesPerLane: 0` asks for it. */
-export declare const MAX_CANDIDATES_PER_LANE = 1500;
 export type LaneCandidateOptions = {
     signal?: AbortSignal;
     allowedPaths?: AllowedDocumentPaths;

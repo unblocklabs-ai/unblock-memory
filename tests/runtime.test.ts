@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { lstatSync } from "node:fs";
-import { mkdir, mkdtemp, symlink, unlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -15,6 +13,7 @@ import { MEMORY_DATABASE } from "../src/memory-database.js";
 import { SessionSyncState } from "../src/session-sync-state.js";
 import { WorkFenceLostError, WorkStore } from "../src/work-store.js";
 import { listFiles } from "./helpers/session-index.js";
+import { tempDir } from "./helpers/temp-dir.js";
 
 const SESSION_SYNC_KIND = "session_sync";
 
@@ -71,7 +70,7 @@ const sessionCorpora = [{
 }] as const;
 
 test("closes failed startup attempts before retrying and preserves the startup error", async t => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-startup-"));
+  const root = await tempDir(t, "unblock-memory-startup-");
   const runtime = new QmdMemoryRuntime([
     { name: "memory", kind: "files", paths: ["memory/**/*.md"] },
   ], { stateRoot: root });
@@ -166,9 +165,9 @@ test("does not schedule absent or manual-only sessions", (t) => {
   }
 });
 
-test("classifies only canonical workspace memory as trusted", async () => {
-  const workspaceDir = await mkdtemp(join(tmpdir(), "unblock-memory-provenance-"));
-  const outsideDir = await mkdtemp(join(tmpdir(), "unblock-memory-provenance-outside-"));
+test("classifies only canonical workspace memory as trusted", async t => {
+  const workspaceDir = await tempDir(t, "unblock-memory-provenance-");
+  const outsideDir = await tempDir(t, "unblock-memory-provenance-outside-");
   await mkdir(join(workspaceDir, "memory", "dreaming"), { recursive: true });
   await writeFile(join(workspaceDir, "MEMORY.md"), "root memory\n");
   await writeFile(join(workspaceDir, "notes.md"), "ordinary notes\n");
@@ -211,9 +210,10 @@ test("classifies only canonical workspace memory as trusted", async () => {
   ]);
 });
 
-test("reports session sync unavailable when sessions are not configured", async () => {
-  const stateRoot = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-unavailable-"));
+test("reports session sync unavailable when sessions are not configured", async t => {
+  const stateRoot = await tempDir(t, "unblock-memory-runtime-unavailable-");
   const runtime = new QmdMemoryRuntime([], { stateRoot });
+  t.after(() => runtime.close());
   assert.deepEqual(await runtime.startSessionSync(active), {
     status: "unavailable",
     error: 'memory session sync requires a configured "sessions" corpus',
@@ -221,10 +221,11 @@ test("reports session sync unavailable when sessions are not configured", async 
   assert.deepEqual(await runtime.sessionSyncStatus(active.agentId), { status: "idle" });
 });
 
-test("shares running and completed session sync status across runtime instances", async () => {
-  const stateRoot = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-status-"));
+test("shares running and completed session sync status across runtime instances", async t => {
+  const stateRoot = await tempDir(t, "unblock-memory-runtime-status-");
   const runtime = new QmdMemoryRuntime(sessionCorpora, { stateRoot });
   const reloadedRuntime = new QmdMemoryRuntime(sessionCorpora, { stateRoot });
+  t.after(() => Promise.all([runtime.close(), reloadedRuntime.close()]));
   let releaseManager = () => {};
   const managerGate = new Promise<void>((resolve) => { releaseManager = resolve; });
   let releaseSync = () => {};
@@ -299,10 +300,11 @@ test("shares running and completed session sync status across runtime instances"
   }
 });
 
-test("shares failed session sync status and allows a retry from a new runtime", async () => {
-  const stateRoot = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-failure-"));
+test("shares failed session sync status and allows a retry from a new runtime", async t => {
+  const stateRoot = await tempDir(t, "unblock-memory-runtime-failure-");
   const runtime = new QmdMemoryRuntime(sessionCorpora, { stateRoot });
   const reloadedRuntime = new QmdMemoryRuntime(sessionCorpora, { stateRoot });
+  t.after(() => Promise.all([runtime.close(), reloadedRuntime.close()]));
   let releaseManager = () => {};
   const managerGate = new Promise<void>((resolve) => { releaseManager = resolve; });
   Object.defineProperty(runtime, "getMemorySearchManager", {
@@ -357,8 +359,8 @@ test("shares failed session sync status and allows a retry from a new runtime", 
     "retried session sync completion",
   );
 });
-test("marks a legacy running status interrupted after a Gateway restart", async () => {
-  const stateRoot = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-stale-"));
+test("marks a legacy running status interrupted after a Gateway restart", async t => {
+  const stateRoot = await tempDir(t, "unblock-memory-runtime-stale-");
   const stateDir = stateDirFor(stateRoot);
   const startedAt = "2026-08-26T12:00:00.000Z";
   await mkdir(stateDir, { recursive: true });
@@ -369,6 +371,7 @@ test("marks a legacy running status interrupted after a Gateway restart", async 
     startedAt,
   }));
   const runtime = new QmdMemoryRuntime(sessionCorpora, { stateRoot });
+  t.after(() => runtime.close());
 
   const failed = await runtime.sessionSyncStatus(active.agentId);
   assert.equal(failed.status, "failed");
@@ -378,23 +381,25 @@ test("marks a legacy running status interrupted after a Gateway restart", async 
   }
 });
 
-test("imports a legacy completed status receipt with the same public shape", async () => {
-  const stateRoot = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-legacy-status-"));
+test("imports a legacy completed status receipt with the same public shape", async t => {
+  const stateRoot = await tempDir(t, "unblock-memory-runtime-legacy-status-");
   const stateDir = stateDirFor(stateRoot);
   await mkdir(stateDir, { recursive: true });
   const completed = { status: "completed" as const, startedAt: "2026-08-26T12:00:00.000Z",
     completedAt: "2026-08-26T12:01:00.000Z", ...emptyResult() };
   await writeFile(join(stateDir, "session-sync-status.json"), JSON.stringify({ ...completed, pid: 42 }));
   const runtime = new QmdMemoryRuntime(sessionCorpora, { stateRoot });
+  t.after(() => runtime.close());
   assert.deepEqual(await runtime.sessionSyncStatus(active.agentId), completed);
 });
 
-test("an expired WorkStore lease reports its attempt interrupted once and persists the receipt", async () => {
-  const stateRoot = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-expired-"));
+test("an expired WorkStore lease reports its attempt interrupted once and persists the receipt", async t => {
+  const stateRoot = await tempDir(t, "unblock-memory-runtime-expired-");
   const stateDir = stateDirFor(stateRoot);
   const startedAt = "2026-11-24T12:00:00.000Z";
   seedForeignRun(stateDir, { owner: "session-sync:dead:owner", startedAt, phase: "indexing", expired: true });
   const runtime = new QmdMemoryRuntime(sessionCorpora, { stateRoot });
+  t.after(() => runtime.close());
   const failed = await runtime.sessionSyncStatus(active.agentId);
   assert.equal(failed.status, "failed");
   if (failed.status !== "failed") return;
@@ -404,8 +409,8 @@ test("an expired WorkStore lease reports its attempt interrupted once and persis
   assert.deepEqual(withWork(stateDir, (_work, state) => state.readReceipt()), failed);
 });
 
-test("interrupting a dead attempt never clobbers a receipt that superseded it", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-recovery-race-"));
+test("interrupting a dead attempt never clobbers a receipt that superseded it", async t => {
+  const root = await tempDir(t, "unblock-memory-runtime-recovery-race-");
   const completed = { status: "completed" as const, startedAt: "2026-08-26T12:00:00.000Z",
     completedAt: "2026-08-26T12:01:00.000Z", ...emptyResult() };
   withWork(root, (_work, state) => {
@@ -419,8 +424,8 @@ test("interrupting a dead attempt never clobbers a receipt that superseded it", 
   });
 });
 
-test("a crashed later attempt is recovered with that attempt's start time", async () => {
-  const stateRoot = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-second-crash-"));
+test("a crashed later attempt is recovered with that attempt's start time", async t => {
+  const stateRoot = await tempDir(t, "unblock-memory-runtime-second-crash-");
   const stateDir = stateDirFor(stateRoot);
   seedForeignRun(stateDir, { owner: "first", startedAt: "2026-11-24T12:00:00.000Z", phase: "projecting", expired: true });
   // A second process reclaimed the expired lease, then crashed too.
@@ -428,6 +433,7 @@ test("a crashed later attempt is recovered with that attempt's start time", asyn
   const second = seedForeignRun(stateDir, { owner: "second", startedAt: secondStartedAt, phase: "indexing", expired: true });
   assert.equal(second.attempt, 2);
   const runtime = new QmdMemoryRuntime(sessionCorpora, { stateRoot });
+  t.after(() => runtime.close());
   const recovered = await runtime.sessionSyncStatus(active.agentId);
   assert.equal(recovered.status, "failed");
   if (recovered.status === "failed") {
@@ -436,11 +442,12 @@ test("a crashed later attempt is recovered with that attempt's start time", asyn
   }
 });
 
-test("clears the active registry when the initial status write fails", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-write-failure-"));
+test("clears the active registry when the initial status write fails", async t => {
+  const root = await tempDir(t, "unblock-memory-runtime-write-failure-");
   const stateRoot = join(root, "state");
   await writeFile(stateRoot, "not a directory");
   const runtime = new QmdMemoryRuntime(sessionCorpora, { stateRoot });
+  t.after(() => runtime.close());
   await assert.rejects(runtime.startSessionSync(active), /ENOTDIR/);
 
   await unlink(stateRoot);
@@ -456,7 +463,7 @@ test("clears the active registry when the initial status write fails", async () 
 });
 
 test("a live WorkStore lease blocks duplicates across processes; a crashed owner's lease is reclaimed", async (t) => {
-  const stateRoot = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-xproc-lease-"));
+  const stateRoot = await tempDir(t, "unblock-memory-runtime-xproc-lease-");
   const stateDir = stateDirFor(stateRoot);
   const startedAt = "2026-11-24T12:00:00.000Z";
   seedForeignRun(stateDir, { owner: "session-sync:other-process", startedAt, phase: "indexing" });
@@ -499,7 +506,7 @@ test("a live WorkStore lease blocks duplicates across processes; a crashed owner
 });
 
 test("concurrent contenders reclaiming an expired WorkStore lease admit strictly one owner", async (t) => {
-  const stateRoot = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-lease-race-"));
+  const stateRoot = await tempDir(t, "unblock-memory-runtime-lease-race-");
   const stateDir = stateDirFor(stateRoot);
   seedForeignRun(stateDir, { owner: "session-sync:dead", startedAt: "2026-11-24T12:00:00.000Z", phase: "indexing", expired: true });
 
@@ -551,14 +558,21 @@ test("concurrent contenders reclaiming an expired WorkStore lease admit strictly
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, TSX_DISABLE_CACHE: "1" },
     });
-    t.after(() => {
+    // Subscribe to `exit` synchronously, before any event-loop turn: EventEmitter never replays a missed exit, and
+    // the loser may exit long before the parent awaits it.
+    const exited = new Promise<number | null>((resolve) => { child.once("exit", (code) => resolve(code)); });
+    // Kill a contender still running when the test ends, and wait for it to exit before the stateRoot is removed.
+    t.after(async () => {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await exited;
     });
     let stderr = "";
     child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
     let buffer = "";
     const lines: string[] = [];
-    const waiters: Array<(line: string) => void> = [];
+    const waiters: Array<{ resolve: (line: string) => void; reject: (error: Error) => void }> = [];
+    // `close` fires only after the child exited and its stdio drained, so no line can arrive after it.
+    let closed: Error | undefined;
     child.stdout.on("data", (chunk: Buffer) => {
       buffer += chunk.toString("utf8");
       for (;;) {
@@ -567,25 +581,21 @@ test("concurrent contenders reclaiming an expired WorkStore lease admit strictly
         const line = buffer.slice(0, newline).trim();
         buffer = buffer.slice(newline + 1);
         const waiter = waiters.shift();
-        if (waiter) waiter(line);
+        if (waiter) waiter.resolve(line);
         else lines.push(line);
       }
+    });
+    child.once("close", (code, signal) => {
+      closed = new Error(`contender closed its output (code=${code}, signal=${signal}): ${stderr}`);
+      for (const waiter of waiters.splice(0)) waiter.reject(closed);
     });
     const nextLine = (): Promise<string> => {
       const buffered = lines.shift();
       if (buffered !== undefined) return Promise.resolve(buffered);
-      return new Promise((resolve, reject) => {
-        const onExit = (code: number | null) => {
-          reject(new Error(`contender exited early (code=${code}): ${stderr}`));
-        };
-        child.once("exit", onExit);
-        waiters.push((line) => {
-          child.off("exit", onExit);
-          resolve(line);
-        });
-      });
+      if (closed) return Promise.reject(closed);
+      return new Promise((resolve, reject) => { waiters.push({ resolve, reject }); });
     };
-    return { child, nextLine, getStderr: () => stderr };
+    return { child, exited, nextLine, getStderr: () => stderr };
   };
 
   const contenderA = spawnContender();
@@ -609,12 +619,9 @@ test("concurrent contenders reclaiming an expired WorkStore lease admit strictly
 
   contenderA.child.stdin.write("RELEASE\n");
   contenderB.child.stdin.write("RELEASE\n");
-  const [exitA, exitB] = await Promise.all([
-    once(contenderA.child, "exit"),
-    once(contenderB.child, "exit"),
-  ]);
-  assert.equal(exitA[0], 0, contenderA.getStderr());
-  assert.equal(exitB[0], 0, contenderB.getStderr());
+  const [exitA, exitB] = await Promise.all([contenderA.exited, contenderB.exited]);
+  assert.equal(exitA, 0, contenderA.getStderr());
+  assert.equal(exitB, 0, contenderB.getStderr());
 
   assert.equal(sessionSyncRow(stateDir)?.owner, null);
   const observer = new QmdMemoryRuntime(sessionCorpora, { stateRoot });
@@ -622,8 +629,8 @@ test("concurrent contenders reclaiming an expired WorkStore lease admit strictly
   assert.equal((await observer.sessionSyncStatus(active.agentId)).status, "completed");
 });
 
-test("gateway_stop releases the session-sync lease at once with 0 strikes and fences the drained run", async () => {
-  const stateRoot = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-drain-"));
+test("gateway_stop releases the session-sync lease at once with 0 strikes and fences the drained run", async t => {
+  const stateRoot = await tempDir(t, "unblock-memory-runtime-drain-");
   const stateDir = stateDirFor(stateRoot);
   const runtime = new QmdMemoryRuntime(sessionCorpora, { stateRoot });
   const events: string[] = [];
@@ -738,7 +745,7 @@ test("concurrent closeMemorySearchManager and getMemorySearchManager serialize c
 });
 
 test("a fenced-out attempt (lease taken over) never publishes and the next sync recovers without restart", async (t) => {
-  const stateRoot = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-fence-lost-"));
+  const stateRoot = await tempDir(t, "unblock-memory-runtime-fence-lost-");
   const stateDir = stateDirFor(stateRoot);
   const runtime = new QmdMemoryRuntime(sessionCorpora, { stateRoot });
   t.after(() => runtime.close());
@@ -779,7 +786,7 @@ test("a fenced-out attempt (lease taken over) never publishes and the next sync 
 });
 
 test("retires legacy Markdown, manifest, lock and status sidecars after the first SQLite-backed sync", async (t) => {
-  const stateRoot = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-legacy-retire-"));
+  const stateRoot = await tempDir(t, "unblock-memory-runtime-legacy-retire-");
   const stateDir = stateDirFor(stateRoot);
   await mkdir(join(stateDir, "sessions", "slack", "channel"), { recursive: true });
   await writeFile(join(stateDir, "sessions", "slack", "channel", "old.md"), "# Transcript\n\nplaintext\n");
@@ -810,7 +817,7 @@ test("retires legacy Markdown, manifest, lock and status sidecars after the firs
 });
 
 test("a fence lost mid-sync aborts the signal at the very next QMD write probe, before any heartbeat", async (t) => {
-  const stateRoot = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-fence-probe-"));
+  const stateRoot = await tempDir(t, "unblock-memory-runtime-fence-probe-");
   const stateDir = stateDirFor(stateRoot);
   const runtime = new QmdMemoryRuntime(sessionCorpora, { stateRoot });
   t.after(() => runtime.close());
@@ -839,7 +846,7 @@ test("a fence lost mid-sync aborts the signal at the very next QMD write probe, 
 });
 
 test("legacy sidecars retire after a certified partial sync unless a failing window still has its disk projection", async (t) => {
-  const stateRoot = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-legacy-partial-"));
+  const stateRoot = await tempDir(t, "unblock-memory-runtime-legacy-partial-");
   const stateDir = stateDirFor(stateRoot);
   const projection = join(stateDir, "sessions", "slack", "channel", "frozen.md");
   await mkdir(join(stateDir, "sessions", "slack", "channel"), { recursive: true });
@@ -877,7 +884,7 @@ test("legacy sidecars retire after a certified partial sync unless a failing win
 });
 
 test("prepareReload fences admissions, drains managers/syncs with error reporting, and resumes only if retained", async (t) => {
-  const stateRoot = await mkdtemp(join(tmpdir(), "unblock-memory-runtime-prepare-reload-"));
+  const stateRoot = await tempDir(t, "unblock-memory-runtime-prepare-reload-");
   const runtime = new QmdMemoryRuntime(sessionCorpora, { stateRoot });
   t.after(() => runtime.close());
 

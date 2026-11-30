@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
-import { chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -17,6 +16,7 @@ import {
   readClusters,
   runAnalysisWorker,
 } from "../src/analysis.js";
+import { tempDir } from "./helpers/temp-dir.js";
 
 type AnalysisDatabase = QMDStore["internal"]["db"];
 
@@ -54,8 +54,8 @@ function insertRun(db: AnalysisDatabase, id = "run", completedAt = "2026-08-24T1
     .run(id, completedAt, completedAt);
 }
 
-test("creates only the clean analysis schema", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-schema-"));
+test("creates only the clean analysis schema", async (t) => {
+  const root = await tempDir(t, "unblock-memory-schema-");
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   try {
     const db = store.internal.db;
@@ -105,8 +105,8 @@ test("creates only the clean analysis schema", async () => {
   }
 });
 
-test("reads the latest analysis collection allowlist", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-collections-"));
+test("reads the latest analysis collection allowlist", async (t) => {
+  const root = await tempDir(t, "unblock-memory-analysis-collections-");
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   try {
     ensureMemoryAnalysisSchema(store.internal.db);
@@ -121,8 +121,8 @@ test("reads the latest analysis collection allowlist", async () => {
   }
 });
 
-test("rejects an incomplete latest run for summary, list, and fetch reads", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-invalid-analysis-"));
+test("rejects an incomplete latest run for summary, list, and fetch reads", async (t) => {
+  const root = await tempDir(t, "unblock-memory-invalid-analysis-");
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   try {
     const db = store.internal.db;
@@ -140,8 +140,8 @@ test("rejects an incomplete latest run for summary, list, and fetch reads", asyn
   }
 });
 
-test("excludes inactive QMD documents from cluster members and availability", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-inactive-analysis-"));
+test("excludes inactive QMD documents from cluster members and availability", async (t) => {
+  const root = await tempDir(t, "unblock-memory-inactive-analysis-");
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   try {
     const db = store.internal.db;
@@ -179,8 +179,8 @@ test("excludes inactive QMD documents from cluster members and availability", as
   }
 });
 
-test("lists short cluster references and fetches representative and noise members in order", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-read-analysis-"));
+test("lists short cluster references and fetches representative and noise members in order", async (t) => {
+  const root = await tempDir(t, "unblock-memory-read-analysis-");
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   try {
     const db = store.internal.db;
@@ -265,8 +265,8 @@ test("lists short cluster references and fetches representative and noise member
   }
 });
 
-test("pages clusters past the 50-row list cap with offset and nextOffset", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-page-clusters-"));
+test("pages clusters past the 50-row list cap with offset and nextOffset", async (t) => {
+  const root = await tempDir(t, "unblock-memory-page-clusters-");
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   try {
     const db = store.internal.db;
@@ -290,8 +290,8 @@ test("pages clusters past the 50-row list cap with offset and nextOffset", async
   }
 });
 
-test("sorts by resolved event time while labeling modified-time fallbacks", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-event-time-"));
+test("sorts by resolved event time while labeling modified-time fallbacks", async (t) => {
+  const root = await tempDir(t, "unblock-memory-event-time-");
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   try {
     const db = store.internal.db;
@@ -334,8 +334,8 @@ test("sorts by resolved event time while labeling modified-time fallbacks", asyn
   }
 });
 
-test("sorts timezone-offset dates and candidate aliases by actual instant", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-offset-time-"));
+test("sorts timezone-offset dates and candidate aliases by actual instant", async (t) => {
+  const root = await tempDir(t, "unblock-memory-offset-time-");
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   try {
     const db = store.internal.db;
@@ -361,8 +361,8 @@ test("sorts timezone-offset dates and candidate aliases by actual instant", asyn
   }
 });
 
-test("uses stable score ties and shares excerpt and alias budgets across full pages", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-page-"));
+test("uses stable score ties and shares excerpt and alias budgets across full pages", async (t) => {
+  const root = await tempDir(t, "unblock-memory-analysis-page-");
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   try {
     const db = store.internal.db;
@@ -390,8 +390,8 @@ test("uses stable score ties and shares excerpt and alias budgets across full pa
   }
 });
 
-test("retains stale memberships when QMD content disappears and reports availableSize", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-stale-read-"));
+test("retains stale memberships when QMD content disappears and reports availableSize", async (t) => {
+  const root = await tempDir(t, "unblock-memory-stale-read-");
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   try {
     const db = store.internal.db;
@@ -430,8 +430,8 @@ test("retains stale memberships when QMD content disappears and reports availabl
   }
 });
 
-test("cluster references are deterministic within a run and rejected after a new run", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-cluster-reference-"));
+test("cluster references are deterministic within a run and rejected after a new run", async (t) => {
+  const root = await tempDir(t, "unblock-memory-cluster-reference-");
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   try {
     const db = store.internal.db;
@@ -456,8 +456,8 @@ test("cluster references are deterministic within a run and rejected after a new
   }
 });
 
-test("spawns the configured executable with fixed database and optional config arguments", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-worker-"));
+test("spawns the configured executable with fixed database and optional config arguments", async (t) => {
+  const root = await tempDir(t, "unblock-memory-worker-");
   const executable = join(root, "worker with spaces");
   const capture = join(root, "args.txt");
   await writeFile(executable, `#!/bin/sh\nprintf '%s\\n' "$@" > '${capture}'\n`);
@@ -482,8 +482,8 @@ test("spawns the configured executable with fixed database and optional config a
   );
 });
 
-test("rejects with arbitrary reasons without spawning an already-aborted worker", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-worker-pre-abort-"));
+test("rejects with arbitrary reasons without spawning an already-aborted worker", async (t) => {
+  const root = await tempDir(t, "unblock-memory-worker-pre-abort-");
   const executable = join(root, "does-not-exist");
   for (const reason of [
     undefined,
@@ -510,8 +510,8 @@ test("rejects with arbitrary reasons without spawning an already-aborted worker"
   }
 });
 
-test("settles once when spawning the worker emits an error and close", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-worker-error-"));
+test("settles once when spawning the worker emits an error and close", async (t) => {
+  const root = await tempDir(t, "unblock-memory-worker-error-");
   const controller = new AbortController();
   const pending = runAnalysisWorker({
     executable: join(root, "does-not-exist"),
@@ -523,8 +523,8 @@ test("settles once when spawning the worker emits an error and close", async () 
   assert.equal(getEventListeners(controller.signal, "abort").length, 0);
 });
 
-test("aborting reclustering force-kills a worker that ignores SIGTERM", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-worker-abort-"));
+test("aborting reclustering force-kills a worker that ignores SIGTERM", async (t) => {
+  const root = await tempDir(t, "unblock-memory-worker-abort-");
   const executable = join(root, "worker");
   const ready = join(root, "ready.txt");
   const stopped = join(root, "stopped.txt");
@@ -556,8 +556,8 @@ setInterval(() => {}, 1_000);
   assert.equal(getEventListeners(controller.signal, "abort").length, listenerCount);
 });
 
-test("pages member keys before hydrating documents, preserving every sort order", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-prehydrate-"));
+test("pages member keys before hydrating documents, preserving every sort order", async (t) => {
+  const root = await tempDir(t, "unblock-memory-analysis-prehydrate-");
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   try {
     const db = store.internal.db;
@@ -605,8 +605,8 @@ test("pages member keys before hydrating documents, preserving every sort order"
   }
 });
 
-test("alias display caps are configurable and allSourcePaths stays uncapped", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-aliases-"));
+test("alias display caps are configurable and allSourcePaths stays uncapped", async (t) => {
+  const root = await tempDir(t, "unblock-memory-analysis-aliases-");
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   try {
     const db = store.internal.db;
@@ -657,8 +657,8 @@ function seedLargeCluster(db: AnalysisDatabase, size: number, clusterId = 7): vo
 const pageKeys = (from: number, count: number) =>
   JSON.stringify(Array.from({ length: count }, (_, index) => [`large-${String(from + index).padStart(6, "0")}`, 0]));
 
-test("member hydration is key-first: json_each drives primary-key probes of memberships", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-plan-"));
+test("member hydration is key-first: json_each drives primary-key probes of memberships", async (t) => {
+  const root = await tempDir(t, "unblock-memory-analysis-plan-");
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   try {
     const db = store.internal.db;
@@ -684,8 +684,8 @@ test("member hydration is key-first: json_each drives primary-key probes of memb
   }
 });
 
-test("hydrating one 50-row page of a 16k-member cluster stays fast without ANALYZE statistics", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-scale-"));
+test("hydrating one 50-row page of a 16k-member cluster stays fast without ANALYZE statistics", async (t) => {
+  const root = await tempDir(t, "unblock-memory-analysis-scale-");
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   try {
     const db = store.internal.db;
@@ -708,8 +708,8 @@ test("hydrating one 50-row page of a 16k-member cluster stays fast without ANALY
   }
 });
 
-test("a cluster page reads count, keys, hydration and aliases from one snapshot", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-snapshot-"));
+test("a cluster page reads count, keys, hydration and aliases from one snapshot", async (t) => {
+  const root = await tempDir(t, "unblock-memory-analysis-snapshot-");
   const dbPath = join(root, "index.sqlite");
   const store = await createStore({ dbPath, config: { collections: {} } });
   const writer = new DatabaseSync(dbPath);
@@ -748,8 +748,8 @@ test("a cluster page reads count, keys, hydration and aliases from one snapshot"
   }
 });
 
-test("cluster page snapshot rolls back on failure and joins an outer transaction", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-rollback-"));
+test("cluster page snapshot rolls back on failure and joins an outer transaction", async (t) => {
+  const root = await tempDir(t, "unblock-memory-analysis-rollback-");
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   try {
     const db = store.internal.db;

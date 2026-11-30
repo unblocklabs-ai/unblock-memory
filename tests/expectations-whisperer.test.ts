@@ -10,41 +10,12 @@ import {
   type ExpectationsQuery,
   type ExpectationsWhispererConfig,
 } from "../src/expectations-whisperer.js";
+import { ensureExpectationsSchema } from "../src/expectations-store.js";
 
 const HOUR = 3_600_000;
 const NOW = Date.UTC(2026, 10, 27, 13);
 const AGENT = "bill";
 const lifecycle = { on() {} };
-
-// The storage contract, independent of the writer/migration landing in another track.
-const schema = `
-  CREATE TABLE expectations (
-    id TEXT PRIMARY KEY,
-    agent_id TEXT NOT NULL,
-    dedup_key TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK(kind IN ('commitment', 'prediction', 'blocker', 'decision_outcome', 'todo')),
-    source_kind TEXT NOT NULL CHECK(source_kind IN ('captains_log', 'people_todo', 'session_steward', 'manual')),
-    source_ref TEXT NOT NULL,
-    audience_key TEXT NOT NULL,
-    chat_type TEXT NOT NULL CHECK(chat_type IN ('channel', 'group', 'direct', 'workspace')),
-    subject_person_id TEXT,
-    subject_label TEXT,
-    channel TEXT,
-    summary TEXT NOT NULL,
-    expected_state TEXT NOT NULL,
-    due_at_ms INTEGER,
-    trigger_spec_json TEXT NOT NULL CHECK(json_valid(trigger_spec_json)),
-    evidence_json TEXT NOT NULL CHECK(json_valid(evidence_json)),
-    status TEXT NOT NULL CHECK(status IN ('open', 'kept', 'broken', 'right', 'wrong', 'expired', 'dismissed')),
-    surprise_score REAL CHECK(surprise_score IS NULL OR (surprise_score >= 0.0 AND surprise_score <= 1.0)),
-    resolution_note TEXT,
-    resolution_evidence_json TEXT CHECK(resolution_evidence_json IS NULL OR json_valid(resolution_evidence_json)),
-    created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL,
-    resolved_at_ms INTEGER,
-    UNIQUE(agent_id, dedup_key)
-  ) STRICT;
-`;
 
 type Seed = {
   id: string;
@@ -85,7 +56,7 @@ function fixture(t: TestContext, storage: "file" | "memory" = "memory") {
   const path = dir ? join(dir.path, "unblock-memory.sqlite") : ":memory:";
   const db = new DatabaseSync(path);
   t.after(() => { db.close(); dir?.remove(); });
-  db.exec(schema);
+  ensureExpectationsSchema(db); // The writer's own schema, so the reader is tested against what production creates.
   return { db, whisper: (config?: Partial<ExpectationsWhispererConfig>) =>
     createExpectationsWhisperer(lifecycle, () => path, config) };
 }

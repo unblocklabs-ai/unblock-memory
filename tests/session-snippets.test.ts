@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseSessionMessageSpans, projectSession, projectSessionDocument, sessionContextSpans,
+import { parseSessionMessageSpans, projectSessionDocument, sessionContextSpans,
   sessionSnippetMessages } from "../src/session-projector.js";
 
 const identity = { agentId: "main", agentName: "Bill" };
@@ -12,9 +12,7 @@ function project(bodies: string[]) {
       } }),
     })),
   };
-  const projection = projectSessionDocument(input)!;
-  assert.equal(projection.content, projectSession(input));
-  return projection;
+  return projectSessionDocument(input)!;
 }
 
 test("structured snippets preserve message bodies and do not split literal transcript headings", () => {

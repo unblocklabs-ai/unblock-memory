@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { OpenClawConfig, OpenClawPluginApi, OpenClawPluginService, OpenClawPluginToolFactory } from "openclaw/plugin-sdk/plugin-entry";
 import { Value } from "typebox/value";
@@ -19,6 +18,7 @@ import { record } from "../src/guards.js";
 import { jsonHash } from "../src/json-hash.js";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { tempDirSync, type AfterContext } from "./helpers/temp-dir.js";
 
 // SDK-backed fixtures keep cron mutation and persisted message shapes honest.
 // These private imports are test-only and requalified with the pinned host SDK.
@@ -212,7 +212,7 @@ test("stewardOwnsPublishing disables every people-learning cron with a marker, n
 });
 
 test("registerPeopleLearning evaluates stewardOwnsPublishing against the live config on every reconcile", async t => {
-  const root = mkdtempSync(join(tmpdir(), "people-steward-"));
+  const root = tempDirSync(t, "people-steward-");
   const stores = new PeopleStores({ stateRoot: root, maxOpenTodos: 10, maxBlurbChars: 1200 }); t.after(() => stores.closeAll());
   const hostConfig: OpenClawConfig = { agents: { entries: { alpha: {} } } };
   const h = hostCron();
@@ -240,8 +240,8 @@ test("registerPeopleLearning evaluates stewardOwnsPublishing against the live co
   await service!.stop!({ config: hostConfig, stateDir: root, logger: api.logger });
 });
 
-function fixture() {
-  const root = mkdtempSync(join(tmpdir(), "people-learning-"));
+function fixture(t: AfterContext) {
+  const root = tempDirSync(t, "people-learning-");
   const stores = new PeopleStores({ stateRoot: root, maxOpenTodos: 10, maxBlurbChars: 1200 });
   const people = stores.get("alpha");
   const a = people.upsertIdentity({ provider: "slack", accountScope: "workspace", externalId: "U1", displayName: "Same Name", isBot: false });
@@ -280,7 +280,7 @@ function fixture() {
 }
 
 test("native inventory covers full reused DM/group/channel exchanges, exact account identities, compressed transcripts and all weekly statements", t => {
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
   f.add("dm", "workspace", "direct"); f.add("channel", "workspace", "channel"); f.add("group", "other", "group");
   const failure = { type: "message", message: { role: "toolResult", toolName: "edit", isError: true, content: "Write failed" } };
   f.db.prepare("INSERT INTO transcript_events VALUES(?,?,?,?)").run("dm", 5, JSON.stringify(failure), Date.parse("2026-11-15T12:01:00Z"));
@@ -317,7 +317,7 @@ function receiptFor(manifest: ReviewManifest): LearningReceipt {
 }
 
 test("pending or stale native projections stay incomplete until the host rebuilds them", t => {
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
   f.add("pending", "workspace", "direct");
   f.db.exec(`CREATE TABLE session_transcript_index_state (session_id TEXT PRIMARY KEY, indexed_seq INTEGER, needs_rebuild INTEGER);
     INSERT INTO session_transcript_index_state VALUES ('pending',4,1);
@@ -331,7 +331,7 @@ test("pending or stale native projections stay incomplete until the host rebuild
 });
 
 test("a failed export records its session gap without suppressing later catalog entries", t => {
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
   f.add("first", "workspace", "direct");
   f.add("later", "workspace", "direct");
   const [first, later] = f.inventory().sessions;
@@ -349,7 +349,7 @@ test("a failed export records its session gap without suppressing later catalog 
 });
 
 test("inventory checks the review window before imposing transcript limits", t => {
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
   f.add("current", "workspace", "direct"); f.add("outside", "workspace", "direct");
   f.db.prepare("UPDATE transcript_events SET created_at=created_at-86400000 WHERE session_id='outside'").run();
   f.db.prepare("UPDATE transcript_events SET event_json=? WHERE session_id='outside' AND seq=1")
@@ -366,7 +366,7 @@ test("inventory checks the review window before imposing transcript limits", t =
 });
 
 test("inventory streams each session instead of collecting the decoded transcript", t => {
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
   f.add("big", "workspace", "direct");
   const blob = "x".repeat(1 << 20);
   for (let i = 0; i < 8; i++) {
@@ -382,11 +382,13 @@ test("inventory streams each session instead of collecting the decoded transcrip
   const file = readFileSync(exported!.file, "utf8");
   assert.ok(file.length < 16_384, "non-text payloads are dropped during the visit, never exported");
   assert.equal(JSON.parse(file).messages[0].text, "Please explain, no edits.");
-  assert.ok(manifest.sourceGaps.every(g => /Non-text tool result/u.test(g.reason)));
+  assert.deepEqual(manifest.sourceGaps.map(g => [g.sessionId, g.reason]),
+    Array.from({ length: 8 }, (_, i) => ["big", `Non-text tool result requires original-source review at event ${5 + i}`]),
+    "every seeded non-text event (seq 5-12) is visited and recorded as a gap for session big");
 });
 
 test("a streamed session that turns out unreadable reports only the snapshot gap, not per-event gaps", t => {
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
   f.add("broken", "workspace", "direct", "U-unmapped");
   compressAgentTranscripts(f.db);
   // Rows 1-3 (an unmapped identity) are visited before the corrupt tail is discovered.
@@ -395,7 +397,7 @@ test("a streamed session that turns out unreadable reports only the snapshot gap
 });
 
 test("multimodal requests retain a source gap rather than pretending their text is the whole request", t => {
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
   f.add("image", "workspace", "direct");
   const row = f.db.prepare("SELECT event_json FROM transcript_events WHERE session_id='image' AND seq=1").get()!;
   const event = JSON.parse(String(row.event_json));
@@ -407,7 +409,7 @@ test("multimodal requests retain a source gap rather than pretending their text 
 });
 
 test("stored external-user metadata preserves attachment gaps and fences excluded exchanges", t => {
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); }); f.add("dm", "workspace", "direct");
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); }); f.add("dm", "workspace", "direct");
   const replace = (seq: number, message: unknown) => f.db.prepare("UPDATE transcript_events SET event_json=? WHERE session_id='dm' AND seq=?")
     .run(JSON.stringify({ type: "message", message }), seq);
   const externalUser = (content: string, { senderId = "U1", accountId = "workspace", withAttachment = false } = {}) => sdkUser.o({
@@ -464,7 +466,7 @@ test("stored external-user metadata preserves attachment gaps and fences exclude
 });
 
 test("legacy blurbs without structured preferences still require full bootstrap", t => {
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
   const legacy = f.people.upsertIdentity({ provider: "slack", accountScope: "workspace", externalId: "LEGACY", isBot: false }).person;
   f.people.replaceDossier(legacy.id, "Legacy prose", { schemaVersion: 1, blurb: "Pat is a teammate. Always keep updates brief for Pat.", sections: [] });
   const manifest = f.inventory();
@@ -473,7 +475,7 @@ test("legacy blurbs without structured preferences still require full bootstrap"
 });
 
 test("recovered inventories expand the backlog and preserve the original snapshot", t => {
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
   f.add("recovered", "workspace", "direct");
   const outage = inventoryPeople({ agentId: "alpha", kind: "nightly", timezone: "UTC", now: Date.parse("2026-11-16T03:10:00Z"),
     people: f.people, databasePath: join(f.root, "absent.sqlite"), exportRoot: join(f.root, "private") });
@@ -504,7 +506,7 @@ test("recovered inventories expand the backlog and preserve the original snapsho
 });
 
 test("rejected checkpoint IDs do not poison valid progress or erase rejected-attempt history", t => {
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); }); f.add("dm", "workspace", "direct");
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); }); f.add("dm", "workspace", "direct");
   const manifest = f.inventory("weekly"), receipt = receiptFor(manifest), now = Date.parse("2026-11-16T05:00:00Z");
   const ledger = new PeopleLearningStore(join(f.root, "checkpoint.sqlite"), "alpha"); t.after(() => ledger.close()); ledger.begin(manifest);
   ledger.checkpoint(manifest.id, { ...receipt, assertionReviews: receipt.assertionReviews.slice(0, 1) }, now);
@@ -519,7 +521,7 @@ test("rejected checkpoint IDs do not poison valid progress or erase rejected-att
 });
 
 test("verification failures remain durable backlog until verification succeeds", t => {
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
   const ledger = new PeopleLearningStore(join(f.root, "verification.sqlite"), "alpha"); t.after(() => ledger.close());
   const manifest = f.inventory("weekly"); ledger.begin(manifest);
   const receipt = receiptFor(manifest), now = Date.parse("2026-11-16T05:00:00Z");
@@ -546,7 +548,7 @@ test("verification failures remain durable backlog until verification succeeds",
 });
 
 test("verified resolution of all source gaps permits an honest no-interactions disposition", t => {
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
   const manifest = inventoryPeople({ agentId: "alpha", kind: "nightly", timezone: "UTC", now: Date.parse("2026-11-16T03:10:00Z"),
     people: f.people, databasePath: join(f.root, "absent.sqlite"), exportRoot: join(f.root, "private") });
   const receipt = receiptFor(manifest);
@@ -556,7 +558,7 @@ test("verified resolution of all source gaps permits an honest no-interactions d
 });
 
 test("coverage and durable checkpoints cannot hide omitted assertions, sessions, unknown identities, outages or earlier backlog", t => {
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
   f.add("dm", "workspace", "direct");
   const manifest = f.inventory("weekly"), receipt = receiptFor(manifest);
   const now = Date.parse("2026-11-16T05:00:00Z");
@@ -594,7 +596,7 @@ test("coverage and durable checkpoints cannot hide omitted assertions, sessions,
 });
 
 test("registered service reconciles after startup/reload and only exposes private review tools in exact owned cron sessions", async t => {
-  const root = mkdtempSync(join(tmpdir(), "people-service-"));
+  const root = tempDirSync(t, "people-service-");
   const workspace = join(root, "workspace"); mkdirSync(workspace);
   const legacyRoot = join(workspace, "logs/people-reflection"); mkdirSync(legacyRoot, { recursive: true });
   writeFileSync(join(legacyRoot, "backlog.json"), JSON.stringify({ bootstrapRequired: true, unresolved: ["Original evidence outage"] }));
@@ -690,7 +692,7 @@ test("registered service reconciles after startup/reload and only exposes privat
 test("weekly checkpoints discover every statement in a newly saved participant dossier", async t => {
   let now = Date.parse("2026-11-16T05:00:00Z");
   t.mock.method(Date, "now", () => now);
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
   f.add("dm", "workspace", "direct");
   f.people.deleteDossier(f.a, "No saved dossier when weekly review begins");
   const workspace = join(f.root, "workspace"); mkdirSync(workspace);
@@ -775,9 +777,9 @@ test("weekly checkpoints discover every statement in a newly saved participant d
   await service!.stop!({ config: hostConfig, stateDir: f.root, logger: api.logger });
 });
 
-test("startup inspection deferral coalesces boot hooks quietly, retries quickly, and escalates persistent errors", async () => {
-  const root = mkdtempSync(join(tmpdir(), "people-learning-startup-"));
-  const stores = new PeopleStores({ stateRoot: root, maxOpenTodos: 10, maxBlurbChars: 1200 });
+test("startup inspection deferral coalesces boot hooks quietly, retries quickly, and escalates persistent errors", async t => {
+  const root = tempDirSync(t, "people-learning-startup-");
+  const stores = new PeopleStores({ stateRoot: root, maxOpenTodos: 10, maxBlurbChars: 1200 }); t.after(() => stores.closeAll());
   const hostConfig: OpenClawConfig = { agents: { defaults: { userTimezone: "UTC" }, entries: { alpha: {} } } };
   const h = hostCron();
   let mode: "prep" | "ok" | "fatal" = "prep";
@@ -873,7 +875,7 @@ test("startup inspection deferral coalesces boot hooks quietly, retries quickly,
 test("stale receipt patches after manifest refresh are rejected in store, verifier, and runtime tool", async t => {
   let now = Date.parse("2026-11-16T05:00:00Z");
   t.mock.method(Date, "now", () => now);
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
   f.add("dm", "workspace", "direct");
   const setImage = (data: string) => {
     const event = JSON.parse(String(f.db.prepare("SELECT event_json FROM transcript_events WHERE session_id='dm' AND seq=1").get()!.event_json));
@@ -989,7 +991,7 @@ test("stale receipt patches after manifest refresh are rejected in store, verifi
 test("older in-flight analysis cannot overwrite or regress a newer analysis result or basis", async t => {
   let now = Date.parse("2026-11-16T05:00:00Z");
   t.mock.method(Date, "now", () => now);
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
   f.add("dm", "workspace", "direct");
 
   // Store-level fencing: startedAt, manifest revision, and equal-timestamp status regression checks.
@@ -1096,7 +1098,7 @@ test("older in-flight analysis cannot overwrite or regress a newer analysis resu
 });
 
 test("private artifacts publish atomically, replace truncated files, reject symlinks, and precede ledger commits", async t => {
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
   const artifactRoot = join(f.root, "private-artifacts");
   mkdirSync(artifactRoot, { recursive: true, mode: 0o700 });
 
@@ -1179,7 +1181,7 @@ test("private artifacts publish atomically, replace truncated files, reject syml
 });
 
 test("missing or throwing getCron schedules retries and transient reconcile failures preserve cron recognition separately from authorization", async t => {
-  const root = mkdtempSync(join(tmpdir(), "people-learning-cron-auth-"));
+  const root = tempDirSync(t, "people-learning-cron-auth-");
   const stores = new PeopleStores({ stateRoot: root, maxOpenTodos: 10, maxBlurbChars: 1200 });
   t.after(() => stores.closeAll());
   const hostConfig: OpenClawConfig = { agents: { defaults: { userTimezone: "UTC" }, entries: { alpha: {}, beta: {} } } };
@@ -1281,7 +1283,7 @@ test("missing or throwing getCron schedules retries and transient reconcile fail
 });
 
 test("service reload (stop -> start) with transient getCron or cron.list failures preserves recognizedJobs", async t => {
-  const root = mkdtempSync(join(tmpdir(), "people-learning-stop-retain-"));
+  const root = tempDirSync(t, "people-learning-stop-retain-");
   const stores = new PeopleStores({ stateRoot: root, maxOpenTodos: 10, maxBlurbChars: 1200 });
   t.after(() => stores.closeAll());
   const hostConfig: OpenClawConfig = { agents: { defaults: { userTimezone: "UTC" }, entries: { alpha: {} } } };
@@ -1360,7 +1362,7 @@ test("service reload (stop -> start) with transient getCron or cron.list failure
 });
 
 test("exact agent-scoped legacy cron jobs and duplicates are recognized before any scheduler mutation", async t => {
-  const root = mkdtempSync(join(tmpdir(), "people-learning-legacy-recognize-"));
+  const root = tempDirSync(t, "people-learning-legacy-recognize-");
   const stores = new PeopleStores({ stateRoot: root, maxOpenTodos: 10, maxBlurbChars: 1200 });
   t.after(() => stores.closeAll());
   const pluginConfig = {
@@ -1470,7 +1472,7 @@ test("exact agent-scoped legacy cron jobs and duplicates are recognized before a
 test("pre-checkpoint manifest refresh rejects stale/unversioned receipts and concurrent refresh before assertion expansion preserves new sessions without bogus sourceGaps", async t => {
   let now = Date.parse("2026-11-16T05:00:00Z");
   t.mock.method(Date, "now", () => now);
-  const f = fixture(); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
   f.add("dm", "workspace", "direct");
   const setImage = (data: string) => {
     const event = JSON.parse(String(f.db.prepare("SELECT event_json FROM transcript_events WHERE session_id='dm' AND seq=1").get()!.event_json));
@@ -1610,7 +1612,7 @@ test("pre-checkpoint manifest refresh rejects stale/unversioned receipts and con
 
 test("finalization commits staged-revision check, all dossier verifications, and receipt completion atomically", async t => {
   const setupRuntime = async (nowRef: { value: number }) => {
-    const f = fixture();
+    const f = fixture(t);
     t.after(() => { f.db.close(); f.stores.closeAll(); });
     // Mark only the two active people (f.a, f.b) unverified; keep f.inactive verified.
     const storePath = join(f.root, "agents/alpha/unblock-memory/unblock-memory.sqlite");
@@ -1753,8 +1755,7 @@ test("finalization commits staged-revision check, all dossier verifications, and
 });
 
 test("private review state and configured corpora never overlap in either direction, through symlinks", t => {
-  const base = mkdtempSync(join(tmpdir(), "people-overlap-"));
-  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const base = tempDirSync(t, "people-overlap-");
   const workspace = join(base, "workspace"); mkdirSync(workspace);
   const real = join(base, "real"); mkdirSync(real);
   const link = join(base, "link"); symlinkSync(real, link);

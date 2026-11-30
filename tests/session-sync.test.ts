@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -11,16 +10,17 @@ import { MEMORY_DATABASE, openMemoryDatabase } from "../src/memory-database.js";
 import { SessionSyncState } from "../src/session-sync-state.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
 import { fakeSessionIndex, listFiles, sqliteSessionState } from "./helpers/session-index.js";
+import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
 
-async function harness(prefix: string, legacy = false) {
-  const root = await mkdtemp(join(tmpdir(), prefix));
+async function harness(t: AfterContext, prefix: string, legacy = false) {
+  const root = await tempDir(t, prefix);
   const sqlite = sqliteSessionState(join(root, MEMORY_DATABASE), "main", legacy ? root : undefined);
   const fake = fakeSessionIndex();
   return { root, ...sqlite, fake };
 }
 
 test("refresh retains compressed active history and preserves projections when history goes cold or corrupt", async (t) => {
-  const h = await harness("unblock-memory-storage-evolution-");
+  const h = await harness(t, "unblock-memory-storage-evolution-");
   t.after(h.close);
   const databasePath = join(h.root, "agent.sqlite");
   const params = { databasePath, state: h.store, index: h.fake.index,
@@ -68,7 +68,7 @@ test("refresh retains compressed active history and preserves projections when h
 });
 
 test("incrementally projects only configured active sessions straight into QMD", async (t) => {
-  const h = await harness("unblock-memory-sessions-");
+  const h = await harness(t, "unblock-memory-sessions-");
   t.after(h.close);
   const databasePath = join(h.root, "openclaw-agent.sqlite");
   const db = createAgentDatabase(databasePath);
@@ -173,7 +173,7 @@ test("incrementally projects only configured active sessions straight into QMD",
 });
 
 test("never writes Markdown transport, manifest, lock or status sidecars", async (t) => {
-  const h = await harness("unblock-memory-no-sidecars-");
+  const h = await harness(t, "unblock-memory-no-sidecars-");
   t.after(h.close);
   const databasePath = join(h.root, "openclaw-agent.sqlite");
   const db = createAgentDatabase(databasePath);
@@ -192,7 +192,7 @@ test("never writes Markdown transport, manifest, lock or status sidecars", async
 });
 
 test("imports a legacy sessions-manifest.json once, then reconciles the collection via a full replace", async (t) => {
-  const h = await harness("unblock-memory-legacy-import-", true);
+  const h = await harness(t, "unblock-memory-legacy-import-", true);
   t.after(h.close);
   const databasePath = join(h.root, "openclaw-agent.sqlite");
   const db = createAgentDatabase(databasePath);
@@ -234,7 +234,7 @@ test("imports a legacy sessions-manifest.json once, then reconciles the collecti
 });
 
 test("a collection changed behind the manifest reconciles and restores retracted documents", async (t) => {
-  const h = await harness("unblock-memory-reconcile-");
+  const h = await harness(t, "unblock-memory-reconcile-");
   t.after(h.close);
   const databasePath = join(h.root, "openclaw-agent.sqlite");
   const db = createAgentDatabase(databasePath);
@@ -254,7 +254,7 @@ test("a collection changed behind the manifest reconciles and restores retracted
 
 test("a v9 manifest reprojects on upgrade to v10, replacing the stale pre-dedup document", async (t) => {
   assert.equal(PROJECTOR_VERSION, 10, "the Loggie dedup fix ships as projector v10");
-  const h = await harness("unblock-memory-projector-v9-");
+  const h = await harness(t, "unblock-memory-projector-v9-");
   t.after(h.close);
   const databasePath = join(h.root, "openclaw-agent.sqlite");
   const db = createAgentDatabase(databasePath);
@@ -278,7 +278,7 @@ test("a v9 manifest reprojects on upgrade to v10, replacing the stale pre-dedup 
 });
 
 test("upgrading a v5 projection reindexes cleaned content without editing raw events", async (t) => {
-  const h = await harness("unblock-memory-noise-migration-");
+  const h = await harness(t, "unblock-memory-noise-migration-");
   t.after(h.close);
   const databasePath = join(h.root, "openclaw-agent.sqlite");
   const body = '<file name="decision.txt" mime="text/plain">\n\n<<<EXTERNAL_UNTRUSTED_CONTENT id="abc123">>>\nSource: External\nDecision: ship Friday.\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="abc123">>>\n</file>';
@@ -314,7 +314,7 @@ test("upgrading a v5 projection reindexes cleaned content without editing raw ev
 });
 
 test("rejects manifest document paths that are not collection-relative", async (t) => {
-  const h = await harness("unblock-memory-session-path-");
+  const h = await harness(t, "unblock-memory-session-path-");
   t.after(h.close);
   const databasePath = join(h.root, "openclaw-agent.sqlite");
   createAgentDatabase(databasePath).close();
@@ -329,13 +329,13 @@ test("rejects manifest document paths that are not collection-relative", async (
   assert.deepEqual(h.fake.stats, { upserts: 0, retracts: 0, replaces: 0, embeds: 0 });
 });
 
-test("accepts the tested OpenClaw schema 17 through 19 contract", async () => {
+test("accepts the tested OpenClaw schema 17 through 19 contract", async (t) => {
   for (const { appVersion, schemaVersion } of [
     { appVersion: "2026.8.1-beta.3", schemaVersion: 17 },
     { appVersion: "2026.8.1", schemaVersion: 18 },
     { appVersion: "2026.8.1", schemaVersion: 19 },
   ]) {
-    const h = await harness("unblock-memory-session-schema-");
+    const h = await harness(t, "unblock-memory-session-schema-");
     const databasePath = join(h.root, "openclaw-agent.sqlite");
     createAgentDatabase(databasePath, "main", appVersion, schemaVersion).close();
     try {
@@ -349,7 +349,7 @@ test("accepts the tested OpenClaw schema 17 through 19 contract", async () => {
 });
 
 test("schema and malformed-event failures preserve prior projections", async (t) => {
-  const h = await harness("unblock-memory-session-errors-");
+  const h = await harness(t, "unblock-memory-session-errors-");
   t.after(h.close);
   const databasePath = join(h.root, "openclaw-agent.sqlite");
   const db = createAgentDatabase(databasePath);
@@ -392,7 +392,7 @@ test("schema and malformed-event failures preserve prior projections", async (t)
 });
 
 test("a cold window keeps its document across a projection config change, stays quiet, and reprojects once restored", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-partial-config-change-"));
+  const root = await tempDir(t, "unblock-memory-partial-config-change-");
   const indexPath = join(root, "index.sqlite");
   const sqlite = sqliteSessionState(join(root, MEMORY_DATABASE));
   t.after(sqlite.close);
@@ -480,7 +480,7 @@ test("a cold window keeps its document across a projection config change, stays 
 });
 
 test("a never-projected cold window is skipped (not failed), stays quiet, and projects once the host restores it", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-failed-sessions-"));
+  const root = await tempDir(t, "unblock-memory-failed-sessions-");
   const indexPath = join(root, "index.sqlite");
   const sqlite = sqliteSessionState(join(root, MEMORY_DATABASE));
   t.after(sqlite.close);
@@ -566,7 +566,7 @@ async function coldCapableDatabase(databasePath: string, sessions: Record<string
 }
 
 test("a reconcile with a permanently cold window keeps its document, sweeps true strays and stays incremental", async (t) => {
-  const h = await harness("unblock-memory-partial-reconcile-");
+  const h = await harness(t, "unblock-memory-partial-reconcile-");
   t.after(h.close);
   const databasePath = join(h.root, "agent.sqlite");
   const db = await coldCapableDatabase(databasePath, { healthy: "Healthy window", frozen: "Frozen window" });
@@ -619,8 +619,8 @@ test("a reconcile with a permanently cold window keeps its document, sweeps true
 });
 
 /** QMD accepts `fresh`'s projection, the manifest write is interrupted, then the host archives the window. */
-async function interruptedColdPreserve(t: { after(fn: () => unknown): void }, prefix: string) {
-  const h = await harness(prefix);
+async function interruptedColdPreserve(t: AfterContext, prefix: string) {
+  const h = await harness(t, prefix);
   t.after(h.close);
   const databasePath = join(h.root, "agent.sqlite");
   const db = await coldCapableDatabase(databasePath, { fresh: "Fresh window" });
@@ -754,7 +754,7 @@ test("an unrecorded cold window restored hot at a different path retracts its pr
  * What 0.23.5 persisted after QMD accepted `fresh`'s projection and the manifest write was interrupted: the retry
  * recorded the window in `failedSessions` with a matching generation, but recorded no path for its document.
  */
-async function legacyUnownedFailed(t: { after(fn: () => unknown): void }, prefix: string) {
+async function legacyUnownedFailed(t: AfterContext, prefix: string) {
   const setup = await interruptedColdPreserve(t, prefix);
   const { coldSessions, preservedSessionPaths: _owned, indexSignature: _signature, ...manifest } = setup.h.state.readManifest();
   setup.h.state.writeManifest({ ...manifest, failedSessions: { fresh: coldSessions!.fresh! } });
@@ -809,7 +809,7 @@ test("a legacy manifest's unowned cold window refuses the quiet check and reconc
 });
 
 test("an unrecorded window keeps its issued document path when its conversation gains a native channel id", async (t) => {
-  const h = await harness("unblock-memory-cold-unrecorded-rechannel-");
+  const h = await harness(t, "unblock-memory-cold-unrecorded-rechannel-");
   t.after(h.close);
   const databasePath = join(h.root, "agent.sqlite");
   const db = await coldCapableDatabase(databasePath, { fresh: "Fresh window" });
@@ -844,7 +844,7 @@ test("an unrecorded window keeps its issued document path when its conversation 
 });
 
 test("a window restored hot after its document was lost while archived re-upserts even with an identical hash", async (t) => {
-  const h = await harness("unblock-memory-cold-lost-doc-");
+  const h = await harness(t, "unblock-memory-cold-lost-doc-");
   t.after(h.close);
   const databasePath = join(h.root, "agent.sqlite");
   const db = await coldCapableDatabase(databasePath, { lost: "Lost window" });
@@ -877,7 +877,7 @@ test("a window restored hot after its document was lost while archived re-upsert
 });
 
 test("upgrading from a manifest that recorded archived windows as failed clears them and certifies the quiet check", async (t) => {
-  const h = await harness("unblock-memory-cold-upgrade-");
+  const h = await harness(t, "unblock-memory-cold-upgrade-");
   t.after(h.close);
   const databasePath = join(h.root, "agent.sqlite");
   const db = await coldCapableDatabase(databasePath, { healthy: "Healthy window", frozen: "Frozen window" });
@@ -902,7 +902,7 @@ test("upgrading from a manifest that recorded archived windows as failed clears 
 });
 
 test("a fenced-out sync never mutates QMD and the reconcile replace receives the abort signal", async (t) => {
-  const h = await harness("unblock-memory-fenced-sync-");
+  const h = await harness(t, "unblock-memory-fenced-sync-");
   t.after(h.close);
   const databasePath = join(h.root, "agent.sqlite");
   const db = createAgentDatabase(databasePath);
@@ -949,7 +949,7 @@ test("a fenced-out sync never mutates QMD and the reconcile replace receives the
 });
 
 test("an indexed host's never-written window is ready-empty, not an endless failure; real index gaps still fail", async (t) => {
-  const h = await harness("unblock-memory-empty-indexed-");
+  const h = await harness(t, "unblock-memory-empty-indexed-");
   t.after(h.close);
   const databasePath = join(h.root, "agent.sqlite");
   const db = createAgentDatabase(databasePath);
@@ -982,8 +982,8 @@ test("an indexed host's never-written window is ready-empty, not an endless fail
   db.close();
 });
 
-test("manifest revision is a scalar lookup: receipt-only rows read 0, each manifest write bumps it", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-revision-"));
+test("manifest revision is a scalar lookup: receipt-only rows read 0, each manifest write bumps it", async (t) => {
+  const root = await tempDir(t, "unblock-memory-revision-");
   const db = openMemoryDatabase(join(root, MEMORY_DATABASE));
   try {
     const state = new SessionSyncState(db, "main");
@@ -999,7 +999,7 @@ test("manifest revision is a scalar lookup: receipt-only rows read 0, each manif
 });
 
 test("failed windows keep their exact reason in diagnostics; transcripts are unlimited unless a limit is configured", async (t) => {
-  const h = await harness("unblock-memory-unavailable-reasons-");
+  const h = await harness(t, "unblock-memory-unavailable-reasons-");
   t.after(h.close);
   const databasePath = join(h.root, "agent.sqlite");
   const db = await coldCapableDatabase(databasePath, { healthy: "Healthy window", frozen: "Frozen window", big: "x".repeat(4096) });
@@ -1021,7 +1021,7 @@ test("failed windows keep their exact reason in diagnostics; transcripts are unl
 });
 
 test("streams a ~96 MB transcript through the projector without the collecting read()", async (t) => {
-  const h = await harness("unblock-memory-streaming-sync-");
+  const h = await harness(t, "unblock-memory-streaming-sync-");
   t.after(h.close);
   const databasePath = join(h.root, "agent.sqlite");
   const db = createAgentDatabase(databasePath);
@@ -1062,7 +1062,7 @@ test("streams a ~96 MB transcript through the projector without the collecting r
 });
 
 test("keeps a pre-upgrade document path (stable qmd:// citations) reserved for its owner, even while it is cold", async (t) => {
-  const h = await harness("unblock-memory-legacy-paths-");
+  const h = await harness(t, "unblock-memory-legacy-paths-");
   t.after(h.close);
   const databasePath = join(h.root, "agent.sqlite");
   const db = createAgentDatabase(databasePath);

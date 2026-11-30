@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdtempDisposable } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -21,6 +20,7 @@ import { QmdMemoryManager } from "../src/manager.js";
 import { resolveSource } from "../src/sources.js";
 import { extractionSessions } from "../src/extraction-source.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
+import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
 
 const session: ExtractionSession = { sessionId: "s1", sessionKey: "agent:main:slack:channel:test", chatType: "channel", startedAt: 1 };
 const messages: ExtractionMessage[] = [{ id: "m1", speaker: "Bek", role: "user", text: "My favorite color is red.", timestamp: 1000 }];
@@ -42,8 +42,8 @@ function withoutEmbedding(qmd: QMDStore): Pick<QMDStore, "syncProjectedCollectio
     qmd.syncProjectedCollection(collection, documents, { ...options, embed: false }) };
 }
 
-async function fixture() {
-  const dir = await mkdtemp(join(tmpdir(), "extracted-memory-test-"));
+async function fixture(t: AfterContext) {
+  const dir = await tempDir(t, "extracted-memory-test-");
   return { dir, storePath: join(dir, "unblock-memory.sqlite") };
 }
 function page(cursor: string, entries = messages): ExtractionPage {
@@ -67,7 +67,7 @@ test("extraction defaults off; approval must be a configured session subset", ()
 });
 
 test("the worker validates four verbatim d1.2 proposals with one dated transcript and no host LLM", async t => {
-  const f = await fixture();
+  const f = await fixture(t);
   const cfg = config({ decisionModel: { apiKey: "test-key", endpoint: "https://decisions.example/v1/decisions", model: "liquid/d1.2" } });
   const quotes = ["My favorite color is *red*.", "I drink dark roast coffee.", "I prefer rain to snow.", "I start work at six."];
   const source = quotes.map((quote, i) => ({ ...messages[0]!, id: `m${i + 1}`, timestamp: (i + 1) * 1000,
@@ -211,8 +211,8 @@ test("citations preserve source formatting; separated spans must be separate quo
   assert.equal(calls, 1);
 });
 
-test("search-path extracted lookups are read-only: no file creation, no DDL, narrow allowlist keys", async () => {
-  const f = await fixture();
+test("search-path extracted lookups are read-only: no file creation, no DDL, narrow allowlist keys", async t => {
+  const f = await fixture(t);
   assert.deepEqual(readExtractedRecords(f.storePath), []);
   assert.deepEqual(readExtractedKeys(f.storePath), []);
   assert.equal(existsSync(f.storePath), false, "a missing store is never created by search");
@@ -233,8 +233,8 @@ test("search-path extracted lookups are read-only: no file creation, no DDL, nar
   } finally { store.close(); }
 });
 
-test("commit deduplicates retries and is fenced by checkpoint and lease", async () => {
-  const f = await fixture(), store = new ExtractionStore(f.storePath);
+test("commit deduplicates retries and is fenced by checkpoint and lease", async t => {
+  const f = await fixture(t), store = new ExtractionStore(f.storePath);
   try {
     const owner = store.claim(false, 0)!; assert.ok(owner); assert.equal(store.claim(false, 0), undefined);
     store.checkpoint(session, owner);
@@ -248,9 +248,9 @@ test("commit deduplicates retries and is fenced by checkpoint and lease", async 
   } finally { store.close(); }
 });
 
-test("legacy and new digests deduplicate the same evidence, not the same text", async () => {
-  await using root = await mkdtempDisposable(join(tmpdir(), "extraction-legacy-digest-"));
-  const store = new ExtractionStore(join(root.path, "memory.sqlite"));
+test("legacy and new digests deduplicate the same evidence, not the same text", async t => {
+  const root = await tempDir(t, "extraction-legacy-digest-");
+  const store = new ExtractionStore(join(root, "memory.sqlite"));
   try {
     const owner = store.claim(false, 0)!;
     store.checkpoint(session, owner);
@@ -270,8 +270,8 @@ test("legacy and new digests deduplicate the same evidence, not the same text", 
   } finally { store.close(); }
 });
 
-test("missing decision model key and disabled extraction do not open storage or call models", async () => {
-  const f = await fixture();
+test("missing decision model key and disabled extraction do not open storage or call models", async t => {
+  const f = await fixture(t);
   for (const cfg of [config({ decisionModel: { apiKeyFile: join(f.dir, "absent") } }), resolveConfig(undefined)]) {
     const result = await runExtraction({ config: cfg, storePath: f.storePath, agentId: "main", agentName: "Bill",
       sessions: () => { assert.fail("must not scan source"); }, signal: signal() });
@@ -279,8 +279,8 @@ test("missing decision model key and disabled extraction do not open storage or 
   }
 });
 
-test("scheduled cadence survives reopening the store, while manual runs remain possible", async () => {
-  const f = await fixture(), first = new ExtractionStore(f.storePath);
+test("scheduled cadence survives reopening the store, while manual runs remain possible", async t => {
+  const f = await fixture(t), first = new ExtractionStore(f.storePath);
   const owner = first.claim(true, 3_600_000)!; assert.ok(owner); first.release(owner); first.close();
   const reopened = new ExtractionStore(f.storePath);
   try {
@@ -289,8 +289,8 @@ test("scheduled cadence survives reopening the store, while manual runs remain p
   } finally { reopened.close(); }
 });
 
-test("maxBatches zero drains pending batches across and within sessions", async () => {
-  const f = await fixture();
+test("maxBatches zero drains pending batches across and within sessions", async t => {
+  const f = await fixture(t);
   const large = { ...messages[0]!, id: "large", text: " ordinary".repeat(EXTRACTION_INPUT_TARGET * 2) };
   const result = await runExtraction({
     config: config({ extraction: { enabled: true, chatTypes: ["channel"], maxBatches: 0, historyMessages: 0 } }),
@@ -307,8 +307,8 @@ test("maxBatches zero drains pending batches across and within sessions", async 
   finally { store.close(); }
 });
 
-test("incremental worker skips unchanged pages, retries failures and never loses its cursor", async () => {
-  const f = await fixture(); let calls = 0, fail = true;
+test("incremental worker skips unchanged pages, retries failures and never loses its cursor", async t => {
+  const f = await fixture(t); let calls = 0, fail = true;
   const opts = { config: config(), storePath: f.storePath, agentId: "main", agentName: "Bill", sessions: () => [session], since: 0, signal: signal(),
     readPage: async (_id: string, _name: string, _s: ExtractionSession, cursor: string | null) => cursor === "c1" ? page("c1", []) : page("c1"),
     extract: async () => { calls++; if (fail) throw new Error("private source must never leak into status"); return [proposal]; },
@@ -328,7 +328,7 @@ test("incremental worker skips unchanged pages, retries failures and never loses
 });
 
 test("completed source revisions skip delta reads, while appends, resets and broader backfills remain discoverable", async t => {
-  const f = await fixture(), sourcePath = join(f.dir, "agent.sqlite"), db = createAgentDatabase(sourcePath);
+  const f = await fixture(t), sourcePath = join(f.dir, "agent.sqlite"), db = createAgentDatabase(sourcePath);
   t.after(() => db.close());
   insertSession(db, { sessionId: "s1", chatType: "channel", message: { type: "message", message: { role: "user", content: messages[0]!.text } } });
   db.exec("ALTER TABLE session_windows ADD COLUMN updated_at INTEGER; ALTER TABLE session_windows ADD COLUMN transcript_updated_at INTEGER");
@@ -360,8 +360,8 @@ test("completed source revisions skip delta reads, while appends, resets and bro
   assert.equal(extractions, 4, "broader explicit backfill invalidates the completed revision");
 });
 
-test("rewrite during inference withdraws old evidence and discards the stale completion", async () => {
-  const f = await fixture();
+test("rewrite during inference withdraws old evidence and discards the stale completion", async t => {
+  const f = await fixture(t);
   const result = await runExtraction({ config: config(), storePath: f.storePath, agentId: "main", agentName: "Bill", sessions: () => [session], since: 0, signal: signal(),
     readPage: async (_id, _name, _s, cursor) => cursor === "c1" ? { kind: "reset", cursor: "new-generation" } : page("c1"),
     extract: async () => [proposal], validate: acceptAll });
@@ -369,8 +369,8 @@ test("rewrite during inference withdraws old evidence and discards the stale com
   const store = new ExtractionStore(f.storePath); assert.deepEqual(store.records(), []); assert.equal(store.readCheckpoint(session.sessionId)?.cursor, "new-generation"); store.close();
 });
 
-test("single-session run does not withdraw another eligible session's memories", async () => {
-  const f = await fixture(), store = new ExtractionStore(f.storePath), other = { ...session, sessionId: "s2" };
+test("single-session run does not withdraw another eligible session's memories", async t => {
+  const f = await fixture(t), store = new ExtractionStore(f.storePath), other = { ...session, sessionId: "s2" };
   const owner = store.claim(false, 0)!; store.checkpoint(other, owner);
   store.commit({ session: other, expected: null, cursor: "c1", context: [], accepted: [{ proposal, observedAt: 1000, judgment: {} }], owner, version: "test" });
   store.release(owner); store.close();
@@ -379,8 +379,8 @@ test("single-session run does not withdraw another eligible session's memories",
   const reopened = new ExtractionStore(f.storePath); assert.equal(reopened.records("s2").length, 1); reopened.close();
 });
 
-test("scheduled run resumes an approved historical backfill rather than skipping unfinished history", async () => {
-  const f = await fixture(); let calls = 0;
+test("scheduled run resumes an approved historical backfill rather than skipping unfinished history", async t => {
+  const f = await fixture(t); let calls = 0;
   const opts = { config: config(), storePath: f.storePath, agentId: "main", agentName: "Bill", sessions: () => [session], signal: signal(),
     readPage: async (_id: string, _name: string, _s: ExtractionSession, cursor: string | null) =>
       cursor === null ? page("c1", [{ ...messages[0]!, id: "context", text: "Hello" }]) : cursor === "c1" ? page("c2") : page("c2", []),
@@ -393,7 +393,7 @@ test("scheduled run resumes an approved historical backfill rather than skipping
 });
 
 test("QMD projection and authoritative reads reject withdrawn versions without a Markdown file", async t => {
-  const f = await fixture(), store = new ExtractionStore(f.storePath), owner = store.claim(false, 0)!;
+  const f = await fixture(t), store = new ExtractionStore(f.storePath), owner = store.claim(false, 0)!;
   store.checkpoint(session, owner);
   store.commit({ session, expected: null, cursor: "c1", context: messages, accepted: [{ proposal, observedAt: 1000, judgment: {} }], owner, version: "test" });
   const qmd = await createStore({ dbPath: join(f.dir, "index.sqlite"), config: { collections: { [EXTRACTED_COLLECTION]: { projected: true } } } });
@@ -425,8 +425,8 @@ test("QMD projection and authoritative reads reject withdrawn versions without a
   } finally { store.close(); await manager.close(); }
 });
 
-test("extracted facts survive manager startup and ordinary file sync", async () => {
-  const f = await fixture(), store = new ExtractionStore(f.storePath), owner = store.claim(false, 0)!;
+test("extracted facts survive manager startup and ordinary file sync", async t => {
+  const f = await fixture(t), store = new ExtractionStore(f.storePath), owner = store.claim(false, 0)!;
   const dbPath = join(f.dir, "index.sqlite");
   store.checkpoint(session, owner);
   store.commit({ session, expected: null, cursor: "c1", context: [], accepted: [{ proposal, observedAt: 1000, judgment: {} }], owner, version: "test" });
@@ -449,13 +449,13 @@ test("extracted facts survive manager startup and ordinary file sync", async () 
   } finally { await manager.close(); store.close(); }
 });
 
-test("an extracted fact cursor resumes its active revision but cannot read withdrawn text", async () => {
-  await using root = await mkdtempDisposable(join(tmpdir(), "extracted-memory-read-"));
-  const storePath = join(root.path, "unblock-memory.sqlite");
+test("an extracted fact cursor resumes its active revision but cannot read withdrawn text", async t => {
+  const root = await tempDir(t, "extracted-memory-read-");
+  const storePath = join(root, "unblock-memory.sqlite");
   const store = new ExtractionStore(storePath);
-  const manager = new QmdMemoryManager({ dbPath: join(root.path, "index.sqlite"),
-    curationPath: storePath, workspaceDir: root.path,
-    sources: [resolveSource(root.path, "memory", "memory")], extraction: { ...config().extraction, publish: true } });
+  const manager = new QmdMemoryManager({ dbPath: join(root, "index.sqlite"),
+    curationPath: storePath, workspaceDir: root,
+    sources: [resolveSource(root, "memory", "memory")], extraction: { ...config().extraction, publish: true } });
   try {
     const owner = store.claim(false, 0)!;
     const text = "🌈".repeat(DEFAULTS.memoryWhisperer.memoryGetMaxChars);
@@ -478,8 +478,8 @@ test("an extracted fact cursor resumes its active revision but cannot read withd
   } finally { await manager.close(); store.close(); }
 });
 
-test("lost-lease fencing rejects checkpoint, error, and empty-page completion writes", async () => {
-  const f = await fixture(), store = new ExtractionStore(f.storePath);
+test("lost-lease fencing rejects checkpoint, error, and empty-page completion writes", async t => {
+  const f = await fixture(t), store = new ExtractionStore(f.storePath);
   try {
     const owner1 = store.claim(false, 0)!;
     store.checkpoint(session, owner1);
@@ -526,8 +526,8 @@ test("lost-lease fencing rejects checkpoint, error, and empty-page completion wr
   } finally { verify.close(); }
 });
 
-test("empty-page completion clears a prior session error and updates complete_revision", async () => {
-  const f = await fixture();
+test("empty-page completion clears a prior session error and updates complete_revision", async t => {
+  const f = await fixture(t);
   const s = { ...session, sourceRevision: '["g1",1]' };
   // First run fails with source_unavailable, setting session error.
   const first = await runExtraction({
@@ -569,8 +569,8 @@ test("empty-page completion clears a prior session error and updates complete_re
   assert.equal(reads, 1);
 });
 
-test("policy and prompt version changes invalidate complete_revision and re-scan cleanly", async () => {
-  const f = await fixture();
+test("policy and prompt version changes invalidate complete_revision and re-scan cleanly", async t => {
+  const f = await fixture(t);
   const s = { ...session, sourceRevision: '["g1",1]' };
   const m2: ExtractionMessage = { id: "m2", speaker: "Bek", role: "user", text: "I prefer dark roast coffee.", timestamp: 2000 };
   const p2: MemoryProposal = { text: "Bek prefers dark roast coffee.", replaces: null, evidence: [{ messageId: "m2", quote: m2.text }] };
@@ -632,7 +632,7 @@ test("policy and prompt version changes invalidate complete_revision and re-scan
 });
 
 test("later corrections and restatements append dated observations without replacement calls", async t => {
-  const f = await fixture();
+  const f = await fixture(t);
   const quotes = ["I love Adidas.", "I only wear Yeezys now.", "I love Adidas."];
   let turn = 0;
   const calls: string[][] = [];
@@ -731,9 +731,8 @@ test("extraction-runtime gateway_stop aborts and drains in-flight RPC runs befor
 });
 
 test("the extractor only checkpoints visible evidence, not synthetic wake-only pages", async t => {
-  const root = await mkdtempDisposable(join(tmpdir(), "extraction-synthetic-"));
-  t.after(() => root.remove());
-  const storePath = join(root.path, "memory.sqlite");
+  const root = await tempDir(t, "extraction-synthetic-");
+  const storePath = join(root, "memory.sqlite");
   const entries = [{ entryId: "wake", message: { role: "user", content: "Continue the OpenClaw runtime event." },
     createdAt: "2026-11-27T00:00:00Z" }];
   const readPage: typeof readExtractionPage = (agentId, agentName, source, cursor, _read, abort) =>
@@ -795,8 +794,8 @@ test("entry-size retry has no plugin ceiling by default and honors an explicit b
     /67108865 bytes.*OpenClaw SDK's 64 MiB read capacity/);
 });
 
-test("each proposal limit override invalidates a completed extraction policy", async () => {
-  const { storePath } = await fixture();
+test("each proposal limit override invalidates a completed extraction policy", async t => {
+  const { storePath } = await fixture(t);
   const source = { ...session, sourceRevision: '["g1",1]' };
   const cfg = config();
   const run = (limits: Partial<typeof cfg.extraction> = {}) => runExtraction({
@@ -814,7 +813,7 @@ test("each proposal limit override invalidates a completed extraction policy", a
 });
 
 test("unlimited quotes that cannot fit validation are rejected without wedging extraction", async t => {
-  const { storePath } = await fixture();
+  const { storePath } = await fixture(t);
   const cfg = config({ extraction: { enabled: true, chatTypes: ["channel"], maxQuoteChars: 0 } });
   const source = { ...session, sourceRevision: '["g1",2]' };
   // Low token count, but >120 KB in UTF-8: transcript + exact quote cannot fit in one validation state.
@@ -848,8 +847,8 @@ test("unlimited quotes that cannot fit validation are rejected without wedging e
   assert.equal((await run()).unchanged, 1, "cursor and completion revision advance");
 });
 
-test("policy change and unversioned legacy partial cursors rewind before processing or certifying completion", async () => {
-  const f = await fixture();
+test("policy change and unversioned legacy partial cursors rewind before processing or certifying completion", async t => {
+  const f = await fixture(t);
   const s = { ...session, sourceRevision: '["g1",2]' };
   const m1: ExtractionMessage = { id: "m1", speaker: "Bek", role: "user", text: "I prefer dark roast coffee.", timestamp: 1000 };
   const pad: ExtractionMessage = { id: "pad", speaker: "Bek", role: "user", text: " project".repeat(EXTRACTION_INPUT_TARGET), timestamp: 1500 };
@@ -942,7 +941,7 @@ test("policy change and unversioned legacy partial cursors rewind before process
   assert.equal(observedCursors.length, readsBeforeSkip);
 
   // Legacy pre-migration database with an unversioned partial cursor (no policy_fingerprint column) migrates and rewinds.
-  const legacy = await fixture();
+  const legacy = await fixture(t);
   const raw = new DatabaseSync(legacy.storePath);
   try {
     raw.exec(`
@@ -1040,8 +1039,8 @@ test("extraction-runtime gateway_stop then gateway_start with extraction disable
   assert.deepEqual(await invoke(), { ok: true, data: { status: "disabled" }, err: undefined });
 });
 
-test("upgrading a v0.15.x node is forward-only: same policy fingerprint, no cursor rewind, no resurrected rows", async () => {
-  const f = await fixture();
+test("upgrading a v0.15.x node is forward-only: same policy fingerprint, no cursor rewind, no resurrected rows", async t => {
+  const f = await fixture(t);
   const cfg = config();
   assert.equal(EXTRACTION_VERSION, DEFAULTS.extraction.version, "the prompt version is unchanged");
   // The exact v0.15.3 fingerprint recipe, computed independently of extractionPolicyFingerprint.
@@ -1096,8 +1095,8 @@ test("an intentional rewind verifies the stored cursor first, so a rewritten sou
     ["broader backfill", { since: 0, config: config() }],
     ["policy change", { since: undefined, config: config({ extraction: { enabled: true, chatTypes: ["channel"], intervalMinutes: 0, minSupport: 0.8 } }) }],
   ] as const) {
-    await t.test(name, async () => {
-      const f = await fixture();
+    await t.test(name, async t => {
+      const f = await fixture(t);
       const store = new ExtractionStore(f.storePath), owner = store.claim(false, 0)!;
       store.checkpoint(session, owner, 5000);
       store.commit({ session, expected: null, cursor: "g1:1", context: [], accepted: [{ proposal, observedAt: 1000, judgment: {} }], owner, version: "test" });
@@ -1122,8 +1121,8 @@ test("an intentional rewind verifies the stored cursor first, so a rewritten sou
       } finally { reopened.close(); }
     });
   }
-  await t.test("an unavailable source keeps the cursor for the next verification", async () => {
-    const f = await fixture();
+  await t.test("an unavailable source keeps the cursor for the next verification", async t => {
+    const f = await fixture(t);
     const store = new ExtractionStore(f.storePath), owner = store.claim(false, 0)!;
     store.checkpoint(session, owner, 5000);
     store.commit({ session, expected: null, cursor: "g1:1", context: [], accepted: [{ proposal, observedAt: 1000, judgment: {} }], owner, version: "test" });
@@ -1182,9 +1181,8 @@ test("scheduled extraction failures log a sanitized agent/error summary instead 
 });
 
 test("extraction sessions fail closed when the conversation kind disagrees with the window chat type", async t => {
-  const root = await mkdtempDisposable(join(tmpdir(), "extraction-chat-kind-"));
-  t.after(() => root.remove());
-  const path = join(root.path, "agent.sqlite"), db = createAgentDatabase(path);
+  const root = await tempDir(t, "extraction-chat-kind-");
+  const path = join(root, "agent.sqlite"), db = createAgentDatabase(path);
   t.after(() => db.close());
   insertSession(db, { sessionId: "agree", chatType: "channel" });
   insertSession(db, { sessionId: "disagree", chatType: "channel" });

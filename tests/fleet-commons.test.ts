@@ -440,7 +440,7 @@ test("a stale in-flight fetch cannot overwrite a newer sync committed by another
     });
     try {
       await requested.promise;
-      await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
+      await promisify(execFile)(process.execPath, ["--import", "tsx", "--eval", `
         import { createStore } from "@unblocklabs/qmd";
         import { resolveFleetCommonsConfig, syncFleetCommons } from "./src/fleet-commons.ts";
         const [storePath, indexPath, feedPath] = process.argv.slice(1);

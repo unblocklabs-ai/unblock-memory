@@ -13,7 +13,7 @@ test("triage prioritizes evidence-preserving repairs, keeps ambiguity and does n
   assert.equal(qualityTriage(0.99, 0.5), "context_review");
   assert.equal(qualityTriage(0.1, 0.99), "context_review");
   assert.equal(qualityTriage(0.1, 0.99, true), "preserve_evidence_repair");
-  const f = await reviewFixture(); t.after(f.close);
+  const f = await reviewFixture(t); t.after(f.close);
   const note = await f.insert("valuable evidence buried in a wrapper");
   const base = { type: "quality_review" as const, corpus: "memory", collection: f.source.collection, path: note.path, reason: "possible_ingestion_noise" };
   const low = f.curation.addTask({ ...base, contentFingerprint: "old", detail: JSON.stringify({ noise: 0.99, evidence: 0.01 }) });
@@ -41,7 +41,7 @@ test("diagnostic snapshots are isolated, bounded and detached from live counters
 });
 
 test("maintenance listings read one document, retain UTF-16 offsets and refresh after mutations", async t => {
-  const f = await reviewFixture(); t.after(() => f.curation.close());
+  const f = await reviewFixture(t); t.after(() => f.curation.close());
   const manager = new QmdMemoryManager({ dbPath: join(f.source.root, "index.sqlite"),
     curationPath: f.curationPath, workspaceDir: f.source.root, sources: [f.source], storeFactory: async () => f.store });
   t.after(() => manager.close());

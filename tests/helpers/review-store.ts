@@ -1,19 +1,25 @@
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStore, type QMDStore } from "@unblocklabs/qmd";
 import { resolveSource, type ResolvedSource } from "../../src/sources.js";
 import { CurationStore } from "../../src/curation.js";
 import { ensureMemoryAnalysisSchema, clusterReference } from "../../src/analysis.js";
+import { tempDir, type AfterContext } from "./temp-dir.js";
 
-export async function reviewFixture(): Promise<{
+/**
+ * A review store under a private temp directory. With a test context the directory is removed after every other
+ * after-hook of that test (so managers or stores opened over it later close first); without one, `close()` removes it
+ * right after closing the fixture's own stores.
+ */
+export async function reviewFixture(t?: AfterContext): Promise<{
   db: QMDStore["internal"]["db"]; store: QMDStore; source: ResolvedSource; curation: CurationStore; curationPath: string;
   insert(text: string, collection?: string): Promise<{ hash: string; path: string; uri: string; text: string }>;
   cluster(hashes: string[]): string;
   params: { db: QMDStore["internal"]["db"]; sources: ResolvedSource[]; apiKey: string; timeoutMs: number; signal: AbortSignal };
   close(): Promise<void>;
 }> {
-  const root = await mkdtemp(join(tmpdir(), "unblock-review-"));
+  const root = t ? await tempDir(t, "unblock-review-") : await mkdtemp(join(tmpdir(), "unblock-review-"));
   const source = resolveSource(root, "memory/**/*.md", "memory");
   await mkdir(source.root, { recursive: true });
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
@@ -41,6 +47,9 @@ export async function reviewFixture(): Promise<{
   };
   return { db, store, source, curation, curationPath, insert, cluster,
     params: { db, sources: [source], apiKey: "fake-secret", timeoutMs: 1000, signal: new AbortController().signal },
-    close: async () => { curation.close(); await store.close(); },
+    close: async () => {
+      curation.close(); await store.close();
+      if (!t) await rm(root, { recursive: true, force: true });
+    },
   };
 }

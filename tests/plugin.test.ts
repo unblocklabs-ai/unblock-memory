@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
@@ -17,6 +15,7 @@ import { registerUnblockMemory, resolveFlushPlan } from "../src/plugin.js";
 import type { QmdMemoryRuntime } from "../src/runtime.js";
 import { runExpectationsPass } from "../src/steward-expectations.js";
 import { WorkStore } from "../src/work-store.js";
+import { tempDir } from "./helpers/temp-dir.js";
 
 test("cold plugin loading does not start the QMD backend", () => {
   const entry = new URL("../index.ts", import.meta.url).href;
@@ -44,8 +43,8 @@ function parseJsonResult(result: unknown): Record<string, unknown> {
   return JSON.parse(content?.[0]?.text ?? "") as Record<string, unknown>;
 }
 
-test("quality audit is inert when disabled or an explicit key file is absent", async () => {
-  const root = await mkdtemp(join(tmpdir(), "quality-key-gate-"));
+test("quality audit is inert when disabled or an explicit key file is absent", async t => {
+  const root = await tempDir(t, "quality-key-gate-");
   for (const enabled of [false, true]) {
     let auditFactory: ((ctx: OpenClawPluginToolContext) => Tool | null) | undefined;
     const api = {
@@ -150,13 +149,6 @@ test("registers exactly the clean memory tool contract and validates every tool 
       "memory_review_cluster",
       "deep_thought",
     ],
-  );
-  assert.ok(
-    !registrations.some((registration) =>
-      registration.names.some((name) =>
-        ["memory_analyze", "memory_clusters", "memory_cluster"].includes(name),
-      ),
-    ),
   );
   // A default install has no skills corpus and Memory Whisperer is opt-in; the only conversation-access hook is the
   // default-on, read-only Expectations Whisperer (non-bundled plugins need hooks.allowConversationAccess=true for it).
@@ -426,7 +418,7 @@ test("explicit memory search honors configured defaults and ceilings without an 
   }
 });
 
-test("session sync tools accept and report status without awaiting cold initialization", async () => {
+test("session sync tools accept and report status without awaiting cold initialization", async t => {
   const registrations = new Map<string, (ctx: OpenClawPluginToolContext) => Tool | null>();
   const hooks: string[] = [];
   let runtime: QmdMemoryRuntime | undefined;
@@ -452,7 +444,7 @@ test("session sync tools accept and report status without awaiting cold initiali
     },
   } as unknown as OpenClawPluginApi;
   const previousStateDir = process.env.OPENCLAW_STATE_DIR;
-  process.env.OPENCLAW_STATE_DIR = await mkdtemp(join(tmpdir(), "unblock-memory-plugin-status-"));
+  process.env.OPENCLAW_STATE_DIR = await tempDir(t, "unblock-memory-plugin-status-");
   try {
     registerUnblockMemory(api);
   } finally {
@@ -460,6 +452,9 @@ test("session sync tools accept and report status without awaiting cold initiali
     else process.env.OPENCLAW_STATE_DIR = previousStateDir;
   }
   assert.ok(runtime);
+  // Drain the accepted session sync (and its WorkStore) before the state dir is removed.
+  const started = runtime;
+  t.after(() => started.close());
   assert.ok(hooks.includes("gateway_start") && hooks.includes("gateway_stop"));
 
   let releaseManager = () => {};
@@ -577,7 +572,7 @@ test("steward: memory-steward CLI always registers; deep_thought and the shadow 
     "the background Steward loop adds exactly one gateway_start hook");
 });
 
-test("deep_thought gets a per-agent durable store and live QMD generations; gateway_stop closes the store", async () => {
+test("deep_thought gets a per-agent durable store and live QMD generations; gateway_stop closes the store", async t => {
   const registrations = new Map<string, (ctx: OpenClawPluginToolContext) => Tool | null>();
   const handlers = new Map<string, (() => unknown)[]>();
   let runtime: QmdMemoryRuntime | undefined;
@@ -592,11 +587,13 @@ test("deep_thought gets a per-agent durable store and live QMD generations; gate
     logger: { warn() {}, info() {}, debug() {}, error() {} },
   } as unknown as OpenClawPluginApi;
   const previousStateDir = process.env.OPENCLAW_STATE_DIR;
-  process.env.OPENCLAW_STATE_DIR = await mkdtemp(join(tmpdir(), "unblock-memory-plugin-deep-thought-"));
+  process.env.OPENCLAW_STATE_DIR = await tempDir(t, "unblock-memory-plugin-deep-thought-");
   try { registerUnblockMemory(api); } finally {
     if (previousStateDir === undefined) delete process.env.OPENCLAW_STATE_DIR;
     else process.env.OPENCLAW_STATE_DIR = previousStateDir;
   }
+  // The store reopened after the mid-test stop (and the runtime) close again before the state dir is removed.
+  t.after(async () => { for (const handler of handlers.get("gateway_stop") ?? []) await handler(); });
   let generation = 3;
   const generationRequests: (readonly string[])[] = [];
   Object.defineProperty(runtime!, "getMemorySearchManager", {
@@ -659,7 +656,7 @@ type Hook = (event: unknown, context: unknown) => unknown;
 /** The real plugin over a temp state dir; host registration and the QMD manager are the only fakes. */
 async function integrationPlugin(t: TestContext, pluginConfig: Record<string, unknown>) {
   const previousStateDir = process.env.OPENCLAW_STATE_DIR;
-  const stateDir = await mkdtemp(join(tmpdir(), "unblock-memory-option-a-"));
+  const stateDir = await tempDir(t, "unblock-memory-option-a-");
   process.env.OPENCLAW_STATE_DIR = stateDir;
   const hooks = new Map<string, Hook[]>();
   const tools = new Map<string, (ctx: OpenClawPluginToolContext) => Tool | null>();
@@ -688,7 +685,6 @@ async function integrationPlugin(t: TestContext, pluginConfig: Record<string, un
     await stop();
     if (previousStateDir === undefined) delete process.env.OPENCLAW_STATE_DIR;
     else process.env.OPENCLAW_STATE_DIR = previousStateDir;
-    await rm(stateDir, { recursive: true, force: true });
   });
   const prompt = async (event: unknown, context: unknown) => {
     const handlers = hooks.get("before_prompt_build") ?? [];

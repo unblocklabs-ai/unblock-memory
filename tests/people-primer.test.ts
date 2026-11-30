@@ -246,6 +246,9 @@ test("aborted retrieval cannot later send evidence; unknown and bot people do no
 });
 
 test("tool gates disabled and missing credentials before accessing stores or retrieval", async () => {
+  // The tool's catch turns thrown errors into `unavailable`, so a throwing mock alone cannot prove the gate:
+  // count accesses outside the catch and pin the credential gate's own reason (distinct from the catch-all).
+  let retrievalCalls = 0, storeCalls = 0;
   for (const enabled of [false, true]) {
     let tool: { execute(id: string, args: unknown): Promise<unknown> } | undefined;
     const cfg = resolveConfig({ people: { enabled: true }, peoplePrimer: { enabled, corpora: ["memory"] },
@@ -253,10 +256,13 @@ test("tool gates disabled and missing credentials before accessing stores or ret
     registerPeoplePrimerTool({ registerTool(factory: (ctx: OpenClawPluginToolContext) => typeof tool) {
       tool = factory({ agentId: "bill", config: {} } as OpenClawPluginToolContext);
     } } as unknown as OpenClawPluginApi,
-    { getMemorySearchManager() { assert.fail("no retrieval"); } } as unknown as QmdMemoryRuntime,
-    { get() { assert.fail("no store"); } } as unknown as PeopleStores, cfg);
+    { getMemorySearchManager() { retrievalCalls++; throw new Error("no retrieval"); } } as unknown as QmdMemoryRuntime,
+    { get() { storeCalls++; throw new Error("no store"); } } as unknown as PeopleStores, cfg);
     const result = await tool!.execute("id", { personId: "p" }) as { content: { text: string }[] };
-    assert.equal(JSON.parse(result.content[0].text).status, enabled ? "unavailable" : "disabled");
+    assert.deepEqual(JSON.parse(result.content[0].text),
+      enabled ? { status: "unavailable", reason: "Decision model API key not configured" } : { status: "disabled" });
+    assert.equal(retrievalCalls, 0, `retrieval accessed with enabled=${enabled}`);
+    assert.equal(storeCalls, 0, `store accessed with enabled=${enabled}`);
   }
 });
 

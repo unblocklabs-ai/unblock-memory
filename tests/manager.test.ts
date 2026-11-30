@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, mkdtempDisposable, readFile, realpath, symlink, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtempDisposable, readFile, realpath, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -22,6 +22,7 @@ import { resolveConfiguredSkillPath, resolveSessionSource, resolveSource, resolv
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
 import { reviewFixture } from "./helpers/review-store.js";
 import { listFiles, sqliteSessionState } from "./helpers/session-index.js";
+import { tempDir } from "./helpers/temp-dir.js";
 import { projectSessionDocument } from "../src/session-projector.js";
 import { MEMORY_DATABASE } from "../src/memory-database.js";
 import type { SessionManifest } from "../src/session-sync-state.js";
@@ -97,7 +98,7 @@ function deferred<T>() {
 }
 
 test("closes an unassigned QMD store when early schema setup fails", async t => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-store-init-"));
+  const root = await tempDir(t, "unblock-memory-store-init-");
   const dbPath = join(root, "index.sqlite");
   const seed = await createStore({ dbPath, config: { collections: {} } });
   seed.internal.db.exec("CREATE TABLE memory_analysis_memberships (broken TEXT)");
@@ -130,7 +131,7 @@ function reviewResponse(kind: "claim" | "cluster") {
 
 for (const kind of ["claim", "cluster"] as const) {
   test(`${kind} inference does not block searches; final verification waits for mutations`, { timeout: 5000 }, async t => {
-    const f = await reviewFixture(); t.after(f.close);
+    const f = await reviewFixture(t); t.after(f.close);
     const note = await f.insert("Ava approved staging.");
     const mutationStarted = deferred<void>(), finishMutation = deferred<void>();
     const manager = new QmdMemoryManager({ dbPath: join(f.source.root, "manager.sqlite"), workspaceDir: f.source.root,
@@ -168,7 +169,7 @@ for (const kind of ["claim", "cluster"] as const) {
   });
 
   test(`${kind} review cancels while queued and closes without waiting for the provider`, { timeout: 5000 }, async t => {
-    const f = await reviewFixture(); t.after(f.close);
+    const f = await reviewFixture(t); t.after(f.close);
     const note = await f.insert("Ava approved staging.");
     const mutationStarted = deferred<void>(), finishMutation = deferred<void>();
     const manager = new QmdMemoryManager({ dbPath: join(f.source.root, "manager.sqlite"), workspaceDir: f.source.root,
@@ -304,8 +305,8 @@ test("expands a session leaf to the largest complete context within the token li
   });
 });
 
-test("initializes semantic chunking before collection-scoped embeds", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-semantic-init-"));
+test("initializes semantic chunking before collection-scoped embeds", async t => {
+  const workspace = await tempDir(t, "unblock-memory-semantic-init-");
   const dbPath = join(workspace, "index.sqlite");
   const manager = new QmdMemoryManager({
     dbPath,
@@ -326,8 +327,8 @@ test("initializes semantic chunking before collection-scoped embeds", async () =
   }
 });
 
-test("fails sync when QMD reports embedding errors", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-embed-errors-"));
+test("fails sync when QMD reports embedding errors", async t => {
+  const workspace = await tempDir(t, "unblock-memory-embed-errors-");
   const source = resolveSource(workspace, "MEMORY.md");
   const manager = new QmdMemoryManager({
     dbPath: join(workspace, "index.sqlite"),
@@ -344,7 +345,7 @@ test("fails sync when QMD reports embedding errors", async () => {
 });
 
 test("watches modified and new Markdown, retries failed refreshes, and stops on close", async t => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-watch-"));
+  const workspace = await tempDir(t, "unblock-memory-watch-");
   const memoryDir = join(workspace, "memory");
   const existing = join(memoryDir, "today.md");
   await mkdir(memoryDir);
@@ -419,7 +420,7 @@ test("watches modified and new Markdown, retries failed refreshes, and stops on 
 });
 
 test("reports dirty and vector unavailable when a watch event arrives during status refresh", async t => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-watch-status-"));
+  const workspace = await tempDir(t, "unblock-memory-watch-status-");
   const path = join(workspace, "MEMORY.md");
   await writeFile(path, "initial\n");
   const watch = chokidar.watch;
@@ -462,8 +463,8 @@ test("reports dirty and vector unavailable when a watch event arrives during sta
   assert.equal(manager.status().vector?.available, true);
 });
 
-test("purges documents and plaintext from collections removed from configuration", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-stale-"));
+test("purges documents and plaintext from collections removed from configuration", async t => {
+  const root = await tempDir(t, "unblock-memory-stale-");
   const sourceDir = join(root, "old");
   const dbPath = join(root, "index.sqlite");
   await mkdir(sourceDir);
@@ -504,8 +505,8 @@ test("purges documents and plaintext from collections removed from configuration
   await assertMarkerAbsent(dbPath, marker);
 });
 
-test("purges plaintext after an indexed Markdown file is deleted", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-deleted-"));
+test("purges plaintext after an indexed Markdown file is deleted", async t => {
+  const root = await tempDir(t, "unblock-memory-deleted-");
   const sourceDir = join(root, "memory");
   const memoryFile = join(sourceDir, "deleted.md");
   await mkdir(sourceDir);
@@ -536,8 +537,8 @@ test("purges plaintext after an indexed Markdown file is deleted", async () => {
   await assertMarkerAbsent(dbPath, marker);
 });
 
-test("purges replaced plaintext after an indexed Markdown file is edited", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-edited-"));
+test("purges replaced plaintext after an indexed Markdown file is edited", async t => {
+  const root = await tempDir(t, "unblock-memory-edited-");
   const sourceDir = join(root, "memory");
   const memoryFile = join(sourceDir, "edited.md");
   const marker = "oldeditplaintextmarkerz";
@@ -568,8 +569,8 @@ test("purges replaced plaintext after an indexed Markdown file is edited", async
   await assertMarkerAbsent(dbPath, marker);
 });
 
-test("scopes vector search to named corpora and labels results", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-search-corpora-"));
+test("scopes vector search to named corpora and labels results", async t => {
+  const workspace = await tempDir(t, "unblock-memory-search-corpora-");
   await mkdir(join(workspace, "projects"));
   await writeFile(join(workspace, "MEMORY.md"), "memory body\n");
   await writeFile(join(workspace, "projects", "note.md"), "projects body\n");
@@ -781,8 +782,8 @@ test("lists YAML skill metadata in source order and refreshes it without opening
   }
 });
 
-test("keeps skills out of QMD while direct skill search watches frontmatter", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-search-skills-"));
+test("keeps skills out of QMD while direct skill search watches frontmatter", async t => {
+  const workspace = await tempDir(t, "unblock-memory-search-skills-");
   const dbPath = join(workspace, "index.sqlite");
   await mkdir(join(workspace, "skills", "deploy"), { recursive: true });
   await mkdir(join(workspace, "global-skills"));
@@ -891,8 +892,8 @@ test("keeps skills out of QMD while direct skill search watches frontmatter", as
   }
 });
 
-test("syncs a skill edit when the changed path also matches regular memory", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-overlapping-sources-"));
+test("syncs a skill edit when the changed path also matches regular memory", async t => {
+  const workspace = await tempDir(t, "unblock-memory-overlapping-sources-");
   const skillPath = join(workspace, "skills", "deploy", "SKILL.md");
   await mkdir(join(skillPath, ".."), { recursive: true });
   await writeFile(skillPath, "---\nname: deploy\n---\n");
@@ -924,8 +925,8 @@ test("syncs a skill edit when the changed path also matches regular memory", asy
   }
 });
 
-test("a failed stale skill-index build cannot clear the replacement snapshot", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-skill-index-snapshot-"));
+test("a failed stale skill-index build cannot clear the replacement snapshot", async t => {
+  const workspace = await tempDir(t, "unblock-memory-skill-index-snapshot-");
   const skillPath = join(workspace, "skills", "deploy", "SKILL.md");
   await mkdir(join(skillPath, ".."), { recursive: true });
   await writeFile(skillPath, "---\nname: old-skill\ndescription: deploy\n---\n");
@@ -986,8 +987,8 @@ test("a failed stale skill-index build cannot clear the replacement snapshot", a
   }
 });
 
-test("prunes obsolete QMD skill collections instead of configuring them", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-prune-derived-skills-"));
+test("prunes obsolete QMD skill collections instead of configuring them", async t => {
+  const workspace = await tempDir(t, "unblock-memory-prune-derived-skills-");
   const dbPath = join(workspace, "index.sqlite");
   const skillDir = join(workspace, "skills", "deploy");
   await mkdir(skillDir, { recursive: true });
@@ -1029,8 +1030,8 @@ test("prunes obsolete QMD skill collections instead of configuring them", async 
   await assertMarkerAbsent(dbPath, marker);
 });
 
-test("passes only non-skill collections to memory analysis", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-skills-"));
+test("passes only non-skill collections to memory analysis", async t => {
+  const workspace = await tempDir(t, "unblock-memory-analysis-skills-");
   const backing = await createStore({ dbPath: join(workspace, "index.sqlite"), config: { collections: {} } });
   const memory = resolveSource(workspace, "MEMORY.md", "memory");
   const [skills] = resolveSources(workspace, [{
@@ -1064,8 +1065,8 @@ test("passes only non-skill collections to memory analysis", async () => {
   }
 });
 
-test("marks analysis stale when a configured collection becomes skills-only", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-reclassified-skill-"));
+test("marks analysis stale when a configured collection becomes skills-only", async t => {
+  const workspace = await tempDir(t, "unblock-memory-analysis-reclassified-skill-");
   const backing = await createStore({ dbPath: join(workspace, "index.sqlite"), config: { collections: {} } });
   ensureMemoryAnalysisSchema(backing.internal.db);
   const memory = resolveSource(workspace, "MEMORY.md", "memory");
@@ -1095,8 +1096,8 @@ test("marks analysis stale when a configured collection becomes skills-only", as
   }
 });
 
-test("skill-only indexing changes do not invalidate memory analysis", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-skill-refresh-"));
+test("skill-only indexing changes do not invalidate memory analysis", async t => {
+  const workspace = await tempDir(t, "unblock-memory-analysis-skill-refresh-");
   const backing = await createStore({ dbPath: join(workspace, "index.sqlite"), config: { collections: {} } });
   const memory = resolveSource(workspace, "MEMORY.md", "memory");
   const [skills] = resolveSources(workspace, [{
@@ -1143,7 +1144,7 @@ test("skill-only indexing changes do not invalidate memory analysis", async () =
 });
 
 test("session search retains matched evidence within hint budgets without changing ordinary search", async t => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-search-sessions-"));
+  const root = await tempDir(t, "unblock-memory-search-sessions-");
   const sessionsDir = join(root, "sessions");
   const documentPath = "slack/channel/workspace/C123/2026-08-25T14-00-00Z--session-1.md";
   const source = resolveSessionSource(sessionsDir, ["channel", "group"]);
@@ -1283,8 +1284,8 @@ test("session search retains matched evidence within hint budgets without changi
   }
 });
 
-test("filters session paths without restricting file corpora", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-filter-sessions-"));
+test("filters session paths without restricting file corpora", async t => {
+  const root = await tempDir(t, "unblock-memory-filter-sessions-");
   const sessionsDir = join(root, "sessions");
   const memory = resolveSource(root, "MEMORY.md", "memory");
   const sessions = resolveSessionSource(sessionsDir, ["channel", "group"]);
@@ -1403,8 +1404,8 @@ test("filters session paths without restricting file corpora", async () => {
   }
 });
 
-test("keeps analysis fresh for a no-op manual session sync", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-session-noop-"));
+test("keeps analysis fresh for a no-op manual session sync", async t => {
+  const root = await tempDir(t, "unblock-memory-session-noop-");
   const databasePath = join(root, "openclaw-agent.sqlite");
   const sessionsDir = join(root, "sessions");
   const source = resolveSessionSource(sessionsDir, ["channel", "group"]);
@@ -1456,8 +1457,8 @@ test("keeps analysis fresh for a no-op manual session sync", async () => {
   }
 });
 
-test("the analysis worker waits for in-flight QMD writes before it starts", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-serialize-analysis-"));
+test("the analysis worker waits for in-flight QMD writes before it starts", async t => {
+  const root = await tempDir(t, "unblock-memory-serialize-analysis-");
   const backing = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   const events: string[] = [];
   let active = 0;
@@ -1511,8 +1512,8 @@ test("the analysis worker waits for in-flight QMD writes before it starts", asyn
   }
 });
 
-test("a running recluster worker never blocks foreground search; reclusters serialize with each other", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-recluster-nonblocking-"));
+test("a running recluster worker never blocks foreground search; reclusters serialize with each other", async t => {
+  const root = await tempDir(t, "unblock-memory-recluster-nonblocking-");
   const backing = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   const source = resolveSource(root, "MEMORY.md");
   let updates = 0;
@@ -1583,8 +1584,8 @@ test("a running recluster worker never blocks foreground search; reclusters seri
   }
 });
 
-test("analysis failure does not disable ordinary memory search", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-failure-"));
+test("analysis failure does not disable ordinary memory search", async t => {
+  const root = await tempDir(t, "unblock-memory-analysis-failure-");
   const backing = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   const source = resolveSource(root, "MEMORY.md");
   const store = createManagerStore({
@@ -1612,8 +1613,8 @@ test("analysis failure does not disable ordinary memory search", async () => {
   }
 });
 
-test("queues ambiguous chronology once and applies a durable agent annotation", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-maintenance-"));
+test("queues ambiguous chronology once and applies a durable agent annotation", async t => {
+  const root = await tempDir(t, "unblock-memory-maintenance-");
   const sourcePath = join(root, "archive.md");
   await writeFile(sourcePath, "ambiguous memory");
   const source = resolveSource(root, sourcePath);
@@ -1669,8 +1670,8 @@ test("queues ambiguous chronology once and applies a durable agent annotation", 
   }
 });
 
-test("queues duplicate proposals only for the fetched page and excludes sessions", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-duplicate-proposals-"));
+test("queues duplicate proposals only for the fetched page and excludes sessions", async t => {
+  const root = await tempDir(t, "unblock-memory-duplicate-proposals-");
   const source = resolveSource(root, root);
   const sessionSource = resolveSessionSource(join(root, "sessions"), ["channel"]);
   const backing = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
@@ -1733,8 +1734,8 @@ test("queues duplicate proposals only for the fetched page and excludes sessions
   }
 });
 
-test("analysis is unavailable until an explicit worker is configured", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-disabled-"));
+test("analysis is unavailable until an explicit worker is configured", async t => {
+  const root = await tempDir(t, "unblock-memory-analysis-disabled-");
   const backing = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   const manager = new QmdMemoryManager({
     dbPath: backing.dbPath,
@@ -1752,8 +1753,8 @@ test("analysis is unavailable until an explicit worker is configured", async () 
   }
 });
 
-test("refuses reclustering while QMD reports chunks needing embedding", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-needs-embedding-"));
+test("refuses reclustering while QMD reports chunks needing embedding", async t => {
+  const root = await tempDir(t, "unblock-memory-analysis-needs-embedding-");
   const backing = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   let workerCalled = false;
   const store = createManagerStore({
@@ -1781,8 +1782,8 @@ test("refuses reclustering while QMD reports chunks needing embedding", async ()
   }
 });
 
-test("listClusters forwards offset so callers can page past the first cluster page", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-cluster-pages-"));
+test("listClusters forwards offset so callers can page past the first cluster page", async t => {
+  const root = await tempDir(t, "unblock-memory-cluster-pages-");
   const backing = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   const store = createManagerStore({
     internal: backing.internal,
@@ -1821,8 +1822,8 @@ test("listClusters forwards offset so callers can page past the first cluster pa
   }
 });
 
-test("keeps analysis fresh for a no-op sync and marks it stale before embedding changed inputs", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-invalidation-"));
+test("keeps analysis fresh for a no-op sync and marks it stale before embedding changed inputs", async t => {
+  const root = await tempDir(t, "unblock-memory-analysis-invalidation-");
   const backing = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   let inputsChanged = false;
   const store = createManagerStore({
@@ -1871,8 +1872,8 @@ test("keeps analysis fresh for a no-op sync and marks it stale before embedding 
   }
 });
 
-test("partial collection updates invalidate analysis and purge replaced plaintext before failing", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-partial-update-"));
+test("partial collection updates invalidate analysis and purge replaced plaintext before failing", async t => {
+  const root = await tempDir(t, "unblock-memory-partial-update-");
   const sources = [resolveSource(root, "first.md", "memory"), resolveSource(root, "second.md", "knowledge")];
   const marker = "partialupdateoldplaintextmarkerz";
   await writeFile(join(root, "first.md"), marker);
@@ -1898,8 +1899,8 @@ test("partial collection updates invalidate analysis and purge replaced plaintex
   } finally { await manager.close(); await backing.close(); }
 });
 
-test("marks retained analysis stale for add, edit, delete, embedding, and forced sync", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-analysis-stale-cases-"));
+test("marks retained analysis stale for add, edit, delete, embedding, and forced sync", async t => {
+  const root = await tempDir(t, "unblock-memory-analysis-stale-cases-");
   const backing = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   let update = { collections: 0, indexed: 0, updated: 0, unchanged: 1, removed: 0, skipped: 0, needsEmbedding: 0 };
   let chunksEmbedded = 0;
@@ -1953,8 +1954,8 @@ test("marks retained analysis stale for add, edit, delete, embedding, and forced
   }
 });
 
-test("coalesces concurrent store opens, fences in-flight reads/skills against close, and rejects closed operations", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-manager-fencing-"));
+test("coalesces concurrent store opens, fences in-flight reads/skills against close, and rejects closed operations", async t => {
+  const workspace = await tempDir(t, "unblock-memory-manager-fencing-");
   const skillDir = join(workspace, "skills", "deploy");
   await mkdir(skillDir, { recursive: true });
   await writeFile(join(workspace, "MEMORY.md"), "memory body\n");
@@ -2090,7 +2091,7 @@ test("coalesces concurrent store opens, fences in-flight reads/skills against cl
 });
 
 test("syncSessions writes projected sessions straight into QMD: memory_get reads them with zero files on disk", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-session-projected-"));
+  const root = await tempDir(t, "unblock-memory-session-projected-");
   const databasePath = join(root, "openclaw-agent.sqlite");
   const sessionsDir = join(root, "sessions");
   const statePath = join(root, MEMORY_DATABASE);
@@ -2162,7 +2163,7 @@ test("syncSessions writes projected sessions straight into QMD: memory_get reads
 });
 
 test("an incremental session rewrite purges the superseded projection's plaintext from QMD content", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-session-superseded-"));
+  const root = await tempDir(t, "unblock-memory-session-superseded-");
   const databasePath = join(root, "openclaw-agent.sqlite");
   const source = resolveSessionSource(join(root, "sessions"), ["channel"]);
   const marker = "supersededsessionsecretz";
@@ -2202,8 +2203,8 @@ test("an incremental session rewrite purges the superseded projection's plaintex
   }
 });
 
-test("failed reclustering preserves stale results and successful reclustering replaces them fresh", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-recluster-lifecycle-"));
+test("failed reclustering preserves stale results and successful reclustering replaces them fresh", async t => {
+  const root = await tempDir(t, "unblock-memory-recluster-lifecycle-");
   const backing = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   let fail = true;
   let capturedOptions: unknown;
@@ -2252,8 +2253,8 @@ test("failed reclustering preserves stale results and successful reclustering re
   }
 });
 
-test("skill catalog ignores hidden dot-directories like .archive unless explicitly configured", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-skill-dotdirs-"));
+test("skill catalog ignores hidden dot-directories like .archive unless explicitly configured", async t => {
+  const root = await tempDir(t, "unblock-memory-skill-dotdirs-");
   const archived = join(root, "skills", ".archive", "triage", "20261025-patch", "SKILL.md");
   const live = join(root, "skills", "triage", "SKILL.md");
   const explicitHidden = join(root, "skills", ".custom", "special", "SKILL.md");
@@ -2339,7 +2340,7 @@ test("the recursive watcher prunes dependency and dot-directories below its root
 });
 
 test("the current sessions.chatTypes policy hides already-indexed sessions from search and memory_get before resync", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-session-chat-policy-"));
+  const root = await tempDir(t, "unblock-memory-session-chat-policy-");
   const databasePath = join(root, "openclaw-agent.sqlite");
   const statePath = join(root, MEMORY_DATABASE);
   const agent = createAgentDatabase(databasePath);
@@ -2400,8 +2401,8 @@ test("the watcher classifies a path by its deepest root, so a nested dot-directo
   }
 });
 
-test("cluster fetches and reviews enforce the current sessions.chatTypes policy on already-analyzed members", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-cluster-chat-policy-"));
+test("cluster fetches and reviews enforce the current sessions.chatTypes policy on already-analyzed members", async t => {
+  const root = await tempDir(t, "unblock-memory-cluster-chat-policy-");
   const source = resolveSource(root, root);
   const sessionSource = resolveSessionSource(join(root, "sessions"), ["channel"]);
   const databasePath = join(root, "openclaw-agent.sqlite");
@@ -2453,9 +2454,9 @@ test("cluster fetches and reviews enforce the current sessions.chatTypes policy 
   }
 });
 
-test("maxDuplicateGroups bounds exact-duplicate review tasks per page; 0 is unlimited", async () => {
+test("maxDuplicateGroups bounds exact-duplicate review tasks per page; 0 is unlimited", async t => {
   const count = async (maxDuplicateGroups: number | undefined) => {
-    const root = await mkdtemp(join(tmpdir(), "unblock-memory-duplicate-groups-"));
+    const root = await tempDir(t, "unblock-memory-duplicate-groups-");
     const source = resolveSource(root, root);
     const backing = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
     const curationPath = join(root, "curation.sqlite");

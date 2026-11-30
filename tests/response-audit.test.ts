@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdir, mkdtemp, stat } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setImmediate as nextTurn } from "node:timers/promises";
@@ -29,6 +28,7 @@ import { responseOutcome } from "../src/response-outcome.js";
 import { responseMemoryCandidates } from "../src/response-memory.js";
 import { resolveSource } from "../src/sources.js";
 import { compressAgentTranscripts, createAgentDatabase, insertSession } from "./helpers/session-database.js";
+import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
 import { ResponsePeople } from "../src/response-identity.js";
 
 const session = { sessionId: "s", accountId: "workspace", conversationId: "conversation-s", chatType: "direct" };
@@ -52,8 +52,8 @@ function payload(body: { questions: Record<string, { type: string; criteria?: un
     { type: "noul", noul: 0.05 },
   ])) };
 }
-async function fixture() {
-  const root = await mkdtemp(join(tmpdir(), "response-audit-"));
+async function fixture(t: AfterContext) {
+  const root = await tempDir(t, "response-audit-");
   const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
   insertSession(db, { sessionId: "s", chatType: "direct" });
   for (const [i, row] of basic().entries()) {
@@ -292,7 +292,7 @@ test("quality request cannot see later feedback; schema errors and provider erro
 });
 
 test("audit persists deduplicated results, skips retired active branches and reports denominators", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   let calls = 0;
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => { calls++; return Response.json(payload(JSON.parse(String(init.body)))); });
   const preview = await auditResponses({ ...options, dryRun: true });
@@ -322,7 +322,7 @@ test("audit persists deduplicated results, skips retired active branches and rep
 });
 
 test("disabled, missing key and already-running gates prevent API work", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   t.mock.method(globalThis, "fetch", async () => { assert.fail("must not call decision model"); });
   assert.equal((await auditResponses({ ...options, config: resolveConfig({}) })).status, "disabled");
   assert.equal((await auditResponses({ ...options, config: { ...config, decisionModel: { ...config.decisionModel, apiKey: undefined, apiKeyFile: "/not-found-response-key" } } })).status, "unavailable");
@@ -339,7 +339,7 @@ test("reconciliation retires whole removed branches, deleted sessions and disall
   });
   for (const mutation of ["DELETE FROM session_transcript_active_events", "DELETE FROM session_windows",
     "UPDATE session_windows SET channel='internal'"]) {
-    const { db, options } = await fixture(); t.after(() => db.close());
+    const { db, options } = await fixture(t); t.after(() => db.close());
     await auditResponses(options);
     const before = calls;
     const store = new ResponseAuditStore(options.storePath); t.after(() => store.close());
@@ -354,7 +354,7 @@ test("reconciliation retires whole removed branches, deleted sessions and disall
 });
 
 test("reconciliation verifies saved sessions beyond the inference cap without retiring valid evidence", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json(payload(JSON.parse(String(init.body)))));
   await auditResponses(options);
   for (let i = 0; i < 101; i++) {
@@ -376,7 +376,7 @@ test("reconciliation verifies saved sessions beyond the inference cap without re
 });
 
 test("oversized unseen sessions are reported and can be admitted after raising the budget", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   const small = { ...options.config.responseAudit, maxSessionBytes: 1, maxSessionEvents: 1 };
   const result = await auditResponses({ ...options, dryRun: true, config: { ...options.config, responseAudit: small } });
   assert.equal(result.coverage?.sessionsOverBudget, 1);
@@ -389,7 +389,7 @@ test("oversized unseen sessions are reported and can be admitted after raising t
 });
 
 test("raising episode and follow-up limits reopens previously extracted checkpoints", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   const reader = new ResponseTranscriptReader(options.databasePath, "main"); t.after(() => reader.close());
   const legacyRows = db.prepare("SELECT seq, event_json AS eventJson, created_at AS createdAt FROM transcript_events ORDER BY seq").all();
   const legacyRevision = jsonHash([RESPONSE_EXTRACTOR_VERSION, session, config.responseAudit.historyMessages, ["owner"], legacyRows]);
@@ -407,7 +407,7 @@ test("raising episode and follow-up limits reopens previously extracted checkpoi
 });
 
 test("oversized saved sessions defer reconciliation instead of masquerading as deleted", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json(payload(JSON.parse(String(init.body)))));
   await auditResponses(options);
   db.prepare("UPDATE transcript_events SET event_json=? WHERE seq=4").run(JSON.stringify({ type: "message", message: answer("x".repeat(2_000_001)) }));
@@ -418,7 +418,7 @@ test("oversized saved sessions defer reconciliation instead of masquerading as d
 });
 
 test("unrelated later tool appends do not discard an unchanged episode or consume retries", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   let seq = 5;
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     db.prepare("INSERT INTO transcript_events VALUES(?,?,?,?)").run("s", seq,
@@ -432,7 +432,7 @@ test("unrelated later tool appends do not discard an unchanged episode or consum
 });
 
 test("actual episode rewrites invalidate inference and immediately retry the new input", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   let changed = false;
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     if (!changed) {
@@ -448,7 +448,7 @@ test("actual episode rewrites invalidate inference and immediately retry the new
 });
 
 test("unverifiable snapshots do not permanently consume provider retry attempts", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   let makeOversized = true;
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     if (makeOversized) {
@@ -471,7 +471,7 @@ test("unverifiable snapshots do not permanently consume provider retry attempts"
 });
 
 test("transcript changes during inference reject stale judgments", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     db.prepare("DELETE FROM session_transcript_active_events WHERE active_position=3").run();
     return Response.json(payload(JSON.parse(String(init.body))));
@@ -481,7 +481,7 @@ test("transcript changes during inference reject stale judgments", async t => {
 });
 
 test("cancellation settles even with an uncooperative provider and releases the audit lease", { timeout: 2000 }, async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   const controller = new AbortController();
   let started!: () => void;
   const ready = new Promise<void>(resolve => { started = resolve; });
@@ -494,7 +494,7 @@ test("cancellation settles even with an uncooperative provider and releases the 
 });
 
 test("dry-run discovery applies the session cap only to approved senders, including compressed events", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   for (let i = 0; i < 110; i++) {
     insertSession(db, { sessionId: `a-${String(i).padStart(3, "0")}`, chatType: "direct",
       message: { type: "message", message: i % 2 ? answer("Scheduled update") :
@@ -512,7 +512,7 @@ test("dry-run discovery applies the session cap only to approved senders, includ
 });
 
 test("zero session, episode and lookback limits process eligible old history past the first page", async t => {
-  const { db, options } = await fixture();
+  const { db, options } = await fixture(t);
   t.after(() => db.close());
   for (let i = 0; i < 101; i++) {
     insertSession(db, { sessionId: `a-${String(i).padStart(3, "0")}`, chatType: "direct",
@@ -535,7 +535,7 @@ test("zero session, episode and lookback limits process eligible old history pas
 });
 
 test("reader budgets decoded UTF-8 bytes regardless of database encoding", async t => {
-  const root = await mkdtemp(join(tmpdir(), "response-encoding-"));
+  const root = await tempDir(t, "response-encoding-");
   for (const encoding of ["UTF-8", "UTF-16le"] as const) {
     const path = join(root, `${encoding}.sqlite`), db = createAgentDatabase(path, "main", "2026.8.1", 19, encoding);
     t.after(() => db.close());
@@ -549,7 +549,7 @@ test("reader budgets decoded UTF-8 bytes regardless of database encoding", async
 });
 
 test("reader discovers compressed human events, defers cold history and enforces decoded UTF-8 budgets", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   assert.throws(() => new ResponseTranscriptReader(options.databasePath, "other"), /schema or agent/);
   const original = new ResponseTranscriptReader(options.databasePath, "main");
   t.after(() => original.close());
@@ -573,7 +573,7 @@ test("reader discovers compressed human events, defers cold history and enforces
 });
 
 test("memory investigation limits to approved active whole documents before ranking", async t => {
-  const root = await mkdtemp(join(tmpdir(), "response-memory-"));
+  const root = await tempDir(t, "response-memory-");
   const path = join(root, "index.sqlite"), db = new DatabaseSync(path);
   t.after(() => db.close());
   db.exec(`CREATE TABLE documents(id INTEGER PRIMARY KEY,collection TEXT,path TEXT,hash TEXT,active INTEGER);
@@ -630,7 +630,7 @@ test("memory opportunity judgments isolate concurrent candidates and retain sour
 });
 
 test("uncertain or unassessable grades do not become score means, and retry backoff is bounded", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body));
     const result = payload(body);
@@ -689,7 +689,7 @@ test("uncertain or unassessable grades do not become score means, and retry back
 });
 
 test("performance deltas require like cohorts and per-dimension samples, with visible failure reasons", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json(payload(JSON.parse(String(init.body)))));
   const e = responseEpisodes(session, basic(), config.responseAudit).episodes[0]!;
   const judgment = await judgeResponse(e, { apiKey: "fake", timeoutMs: 1000, signal: new AbortController().signal });
@@ -736,7 +736,7 @@ test("performance deltas require like cohorts and per-dimension samples, with vi
 });
 
 test("observed outcomes exclude unknowns, preserve original grades and count reasons only for confident shortfalls", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json(payload(JSON.parse(String(init.body)))));
   const e = responseEpisodes(session, basic(), config.responseAudit).episodes[0]!;
   const params = { apiKey: "fake", timeoutMs: 1000, signal: new AbortController().signal };
@@ -812,7 +812,7 @@ test("correction evidence does not manufacture a reason or require a confident b
 });
 
 test("trend rates retain unknowns and score deltas abstain when scored coverage changes", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json(payload(JSON.parse(String(init.body)))));
   const e = responseEpisodes(session, basic(), config.responseAudit).episodes[0]!;
   const params = { apiKey: "fake", timeoutMs: 1000, signal: new AbortController().signal };
@@ -842,7 +842,7 @@ test("trend rates retain unknowns and score deltas abstain when scored coverage 
 });
 
 test("sentiment opt-out removes every emotion question and stored field without disabling quality", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   options.config = resolveConfig({ decisionModel: { apiKey: "fake" }, responseAudit: {
     enabled: true, senderIds: ["owner"], sentimentEnabled: false, intervalMinutes: 0 } });
   let calls = 0;
@@ -894,7 +894,7 @@ test("sentiment schema requires all enabled questions and validates intensity di
 });
 
 test("sentiment reporting separates mixed displeasure, overlapping emotions, intensity and unknowns from failure", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json(payload(JSON.parse(String(init.body)))));
   const e = responseEpisodes(session, basic(), config.responseAudit).episodes[0]!;
   const params = { apiKey: "fake", timeoutMs: 1000, signal: new AbortController().signal };
@@ -937,7 +937,7 @@ test("sentiment reporting separates mixed displeasure, overlapping emotions, int
 });
 
 test("sentiment trends require samples and comparable coverage, and never include unassessed as neutral", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json(payload(JSON.parse(String(init.body)))));
   const e = responseEpisodes(session, basic(), config.responseAudit).episodes[0]!;
   const params = { apiKey: "fake", timeoutMs: 1000, signal: new AbortController().signal };
@@ -964,7 +964,7 @@ test("sentiment trends require samples and comparable coverage, and never includ
 });
 
 test("exact checkpoints skip extraction; only changed follow-up stages are assessed", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   const requests: string[][] = [];
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body)); requests.push(Object.keys(body.questions)); return Response.json(payload(body));
@@ -987,7 +987,7 @@ test("exact checkpoints skip extraction; only changed follow-up stages are asses
 
 test("independent response requests overlap, persist successes, and retry only failed stages after backoff", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   let fail = true, inFlight = 0, peakInFlight = 0;
   const seen: string[] = [];
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
@@ -1024,7 +1024,7 @@ test("independent response requests overlap, persist successes, and retry only f
 });
 
 test("fair durable cursor lets another session run before a busy session backlog", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   options.config = { ...config, responseAudit: { ...config.responseAudit, maxEpisodes: 1 } };
   insertSession(db, { sessionId: "z", chatType: "direct" });
   for (const row of basic()) {
@@ -1046,7 +1046,7 @@ test("fair durable cursor lets another session run before a busy session backlog
 });
 
 test("human identities are scoped, link read-only, and report filters never mix people", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   const peoplePath = join(options.storePath, "..", "people.sqlite");
   const bootstrap = new ResponseAuditStore(options.storePath); bootstrap.close();
   const peopleDb = new DatabaseSync(peoplePath); t.after(() => peopleDb.close());
@@ -1069,7 +1069,7 @@ test("human identities are scoped, link read-only, and report filters never mix 
 });
 
 test("review tasks are idempotent, preserve decisions and become stale after source rewrite", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body)), result = payload(body);
     for (const key of ["underdelivery", "annoyance", "frustration"]) if (body.questions[key]) result.answers[key] = { type: "noul", noul: 0.99 };
@@ -1092,14 +1092,26 @@ test("review tasks are idempotent, preserve decisions and become stale after sou
   assert.equal(store.reviews.list(cohort, tasks[0]!.id)[0]!.status, "dismissed");
   db.exec("DELETE FROM session_transcript_active_events");
   await auditResponses(options);
-  assert.ok(store.reviews.list(cohort).every(x => x.evidenceStatus === "stale"));
+  // The exact same two tasks survive the source rewrite (never vacuously), each with stale evidence and its decision intact.
+  const ids = tasks.map(x => x.id).sort();
+  assert.equal(new Set(ids).size, 2, "two distinct review tasks");
+  const rewritten = store.reviews.list(cohort);
+  assert.deepEqual(rewritten.map(x => x.id).sort(), ids);
+  assert.deepEqual(rewritten.map(x => x.evidenceStatus), ["stale", "stale"]);
+  const decided = rewritten.find(x => x.id === tasks[0]!.id)!, untouched = rewritten.find(x => x.id === tasks[1]!.id)!;
+  assert.deepEqual({ status: decided.status, reviewerKind: decided.reviewerKind, resolutionNote: decided.resolutionNote },
+    { status: "dismissed", reviewerKind: "human", resolutionNote: "Reviewed evidence; no preference change warranted." });
+  assert.deepEqual(store.reviews.decisions(tasks[0]!.id).map(x => ({ status: x.status, reviewerKind: x.reviewerKind, note: x.note })),
+    [{ status: "dismissed", reviewerKind: "human", note: "Reviewed evidence; no preference change warranted." }]);
+  assert.equal(untouched.status, tasks[1]!.status, "the undecided task keeps its original status");
+  assert.deepEqual(store.reviews.decisions(tasks[1]!.id), []);
   assert.throws(() => store.reviews.decide("unapproved-cohort", tasks[0]!.id, "resolved", "agent", "No"), /Unknown/);
   const annotation = store.reviews.annotate(Date.UTC(2026, 8, 18), "prompt", "Operator-recorded prompt update; not a causal claim.");
   assert.equal(store.reviews.annotations(Date.UTC(2026, 8, 18), Date.UTC(2026, 8, 19))[0]!.id, annotation);
 });
 
 test("restored ineligible sessions reactivate exact evidence without re-inference", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   let calls = 0;
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     calls++; const body = JSON.parse(String(init.body)), result = payload(body);
@@ -1123,7 +1135,7 @@ test("restored ineligible sessions reactivate exact evidence without re-inferenc
 });
 
 test("a rewritten human never inherits a different person's dismissed task", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   options.config = { ...config, responseAudit: { ...config.responseAudit, senderIds: ["owner", "other"] } };
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body)), result = payload(body);
@@ -1169,7 +1181,7 @@ test("sentiment cache cannot overwrite independently refreshed feedback labels w
 });
 
 test("review policy uses grouped intensity and attribution probabilities and refreshes cached results without inference", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   let calls = 0;
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     calls++; const body = JSON.parse(String(init.body)), result = payload(body);
@@ -1198,7 +1210,7 @@ test("review policy uses grouped intensity and attribution probabilities and ref
 test("ok episodes with unavailable memory automatically retry only memory after backoff and clear unresolvedWork", async t => {
   const start = Date.UTC(2026, 8, 20, 12, 0, 0);
   t.mock.timers.enable({ apis: ["Date"], now: start });
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   const root = join(options.storePath, "..");
   const source = resolveSource(root, "memory/**/*.md");
   const indexDb = new DatabaseSync(options.indexPath); t.after(() => indexDb.close());
@@ -1279,7 +1291,7 @@ test("ok episodes with unavailable memory automatically retry only memory after 
 test("memory failures before stage-key creation respect retry bounds and retryFailed resets cleanly", async t => {
   const start = Date.UTC(2026, 8, 20, 12, 0, 0);
   t.mock.timers.enable({ apis: ["Date"], now: start });
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   const root = join(options.storePath, "..");
   const source = resolveSource(root, "memory/**/*.md");
   const memConfig = resolveConfig({
@@ -1485,7 +1497,7 @@ test("later non-terminal assistant events preserve current.final and errored nex
 test("corrupted persisted ok stage rows are invalidated and recomputed across all stages while preserving valid siblings", async t => {
   const start = Date.UTC(2026, 8, 22, 12, 0, 0);
   t.mock.timers.enable({ apis: ["Date"], now: start });
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   const root = join(options.storePath, "..");
   const source = resolveSource(root, "memory/**/*.md");
   const indexDb = new DatabaseSync(options.indexPath); t.after(() => indexDb.close());
@@ -1665,7 +1677,7 @@ test("corrupted persisted ok stage rows are invalidated and recomputed across al
 
 test("upgrading RESPONSE_EXTRACTOR_VERSION to 7 re-extracts unchanged v6 checkpoints cleanly without mixing v6 and v7 verdicts", async t => {
   assert.equal(RESPONSE_EXTRACTOR_VERSION, 7);
-  const root = await mkdtemp(join(tmpdir(), "response-upgrade-v7-"));
+  const root = await tempDir(t, "response-upgrade-v7-");
   const databasePath = join(root, "agent.sqlite");
   const db = createAgentDatabase(databasePath); t.after(() => db.close());
   insertSession(db, { sessionId: "s", chatType: "direct" });
@@ -1773,7 +1785,7 @@ test("upgrading RESPONSE_EXTRACTOR_VERSION to 7 re-extracts unchanged v6 checkpo
 });
 
 test("retryFailed resets legacy status=ok rows lacking $.memory.status when linked stages are failed", async t => {
-  const root = await mkdtemp(join(tmpdir(), "response-retry-legacy-"));
+  const root = await tempDir(t, "response-retry-legacy-");
   const storePath = join(root, "response.sqlite");
   const store = new ResponseAuditStore(storePath); t.after(() => store.close());
   const rawDb = new DatabaseSync(storePath); t.after(() => rawDb.close());
@@ -1826,7 +1838,7 @@ test("retryFailed resets legacy status=ok rows lacking $.memory.status when link
 test("cached retrospective complete-with-null-judgment and mismatched memory candidates are evicted and recomputed", async t => {
   const start = Date.UTC(2026, 8, 23, 12, 0, 0);
   t.mock.timers.enable({ apis: ["Date"], now: start });
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   const root = join(options.storePath, "..");
   const source = resolveSource(root, "memory/**/*.md");
   const indexDb = new DatabaseSync(options.indexPath); t.after(() => indexDb.close());
@@ -1974,7 +1986,7 @@ test("cached retrospective complete-with-null-judgment and mismatched memory can
 });
 
 test("review decisions reject stale or superseded evidence and record exact cohort and evidence revisions", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   options.config = { ...config, responseAudit: { ...config.responseAudit, senderIds: ["owner", "other"] } };
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body)), result = payload(body);
@@ -2080,7 +2092,7 @@ test("review decisions reject stale or superseded evidence and record exact coho
 });
 
 test("report trends group by stratum in linear time and pair exact previous periods across weeks and strata", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json(payload(JSON.parse(String(init.body)))));
   const e = responseEpisodes(session, basic(), config.responseAudit).episodes[0]!;
   const params = { apiKey: "fake", timeoutMs: 1000, signal: new AbortController().signal };
@@ -2141,7 +2153,7 @@ test("report trends group by stratum in linear time and pair exact previous peri
 });
 
 test("memory-responses review CLI requires --evidence-hash and rejects stale evidence hashes after evidence replacement", async t => {
-  const root = await mkdtemp(join(tmpdir(), "response-cli-review-"));
+  const root = await tempDir(t, "response-cli-review-");
   const agentDir = join(root, "agents/main/agent");
   await mkdir(agentDir, { recursive: true });
   const previousStateDir = process.env.OPENCLAW_STATE_DIR;
@@ -2277,7 +2289,7 @@ test("memory-responses review CLI requires --evidence-hash and rejects stale evi
 });
 
 test("cancellation refunds the episode and in-flight stage attempts so gateway restarts cannot exhaust retries", { timeout: 10_000 }, async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   const attempts = () => {
     const store = new DatabaseSync(options.storePath, { readOnly: true });
     try {
@@ -2321,7 +2333,7 @@ test("cancellation refunds the episode and in-flight stage attempts so gateway r
 });
 
 test("cancellation never refunds a stage that already settled with its own provider failure", { timeout: 10_000 }, async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   const controller = new AbortController();
   let feedbackFailed!: () => void;
   const settled = new Promise<void>(resolve => { feedbackFailed = resolve; });
@@ -2358,7 +2370,7 @@ test("cancellation never refunds a stage that already settled with its own provi
 });
 
 test("genuine provider failures still consume the bounded retry budget", async t => {
-  const { db, options } = await fixture(); t.after(() => db.close());
+  const { db, options } = await fixture(t); t.after(() => db.close());
   t.mock.method(globalThis, "fetch", async () => new Response("upstream down", { status: 503 }));
   const result = await auditResponses(options);
   assert.equal(result.coverage?.failed, 1);

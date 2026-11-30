@@ -22,14 +22,18 @@ function tools(config: ReturnType<typeof resolveConfig>, runtime: QmdMemoryRunti
 }
 
 test("review tools gate missing keys and disabled features before accessing memory", async () => {
-  const runtime = { getMemorySearchManager() { assert.fail("must not access memory"); } } as unknown as QmdMemoryRuntime;
+  // Production catches thrown errors into `unavailable`, so a throwing mock alone cannot prove the gate:
+  // count accesses outside the catch and pin the gate's own reason (distinct from the catch-all reason).
+  let managerCalls = 0;
+  const runtime = { getMemorySearchManager() { managerCalls++; throw new Error("must not access memory"); } } as unknown as QmdMemoryRuntime;
   for (const enabled of [false, true]) {
     const call = tools(resolveConfig({ decisionModel: { apiKeyFile: "/nonexistent/unblock-review-key.env" },
       qualityAudit: { enabled, corpora: ["memory"] }, evidenceReview: { enabled, corpora: ["memory"] } }), runtime);
     const claim = await call("memory_review_claim", { claim: "Fact", citations: [{ path: "qmd://memory/note.md", from: 1, lines: 1 }] });
     const cluster = await call("memory_review_cluster", { clusterId: "0123456789" });
-    assert.equal(claim.status, enabled ? "unavailable" : "disabled");
-    assert.equal(cluster.status, enabled ? "unavailable" : "disabled");
+    assert.deepEqual(claim, enabled ? { status: "unavailable", reason: "Decision model API key not configured" } : { status: "disabled" });
+    assert.deepEqual(cluster, enabled ? { status: "unavailable", reason: "Decision model API key not configured" } : { status: "disabled" });
+    assert.equal(managerCalls, 0, `memory accessed with enabled=${enabled}`);
   }
 });
 

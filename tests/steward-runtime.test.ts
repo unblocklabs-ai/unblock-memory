@@ -844,14 +844,33 @@ test("fleet-telemetry / fleet-brief export --agent-alias (default \"default\"), 
 });
 
 test("a jittered gateway_start defers the first tick, and gateway_stop cancels the pending start", async t => {
-  const timers = t.mock.method(globalThis, "setInterval");
-  const h = harness(t, { ...OTHER_PASSES_OFF, skills: { enabled: true, intervalMinutes: 5 } }, () => ({ startupJitterMaxMs: 60_000 }));
-  h.handlers.get("gateway_start")!();
-  assert.equal(timers.mock.callCount(), 0, "no timer or tick until the subsystem's jitter elapses");
-  await h.runtime.stop();
-  await new Promise(resolve => setTimeout(resolve, 20));
-  assert.equal(timers.mock.callCount(), 0, "a stopped gateway never starts the scheduler");
-  assert.equal(h.runnerRequests(), 0);
+  // A controlled clock drives the jittered start (a setTimeout inside a 60s window); setInterval is spied to observe it.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const intervals = t.mock.method(globalThis, "setInterval");
+  const steward = { ...OTHER_PASSES_OFF, skills: { enabled: true, intervalMinutes: 5 } };
+  const jitter = () => ({ startupJitterMaxMs: 60_000 });
+
+  const stopped = harness(t, steward, jitter);
+  stopped.handlers.get("gateway_start")!();
+  assert.equal(intervals.mock.callCount(), 0, "no timer or tick until the subsystem's jitter elapses");
+  assert.equal(stopped.runnerRequests(), 0);
+  await stopped.handlers.get("gateway_stop")!();
+  t.mock.timers.tick(60_000);
+  assert.equal(intervals.mock.callCount(), 0, "a stopped gateway never starts the scheduler, even after the whole window");
+  assert.equal(stopped.runnerRequests(), 0);
+
+  // Control: the same start, not cancelled, does start the scheduler once the same window elapses.
+  const control = harness(t, steward, jitter);
+  control.handlers.get("gateway_start")!();
+  assert.equal(intervals.mock.callCount(), 0, "no timer or tick until the subsystem's jitter elapses");
+  assert.equal(control.runnerRequests(), 0);
+  t.mock.timers.tick(60_000);
+  assert.equal(intervals.mock.callCount(), 1, "the uncancelled start schedules the interval");
+  assert.equal(intervals.mock.calls[0]!.arguments[1], 5 * 60_000);
+  assert.equal(control.runnerRequests(), 1, "the deferred start runs the first tick immediately");
+  assert.equal(stopped.runnerRequests(), 0);
+  t.mock.timers.reset(); // Real timers for shutdown's grace/drain path.
+  await control.handlers.get("gateway_stop")!();
 });
 
 test("a 30-day skills interval never reaches setInterval as-is (32-bit overflow would fire every 1 ms)", async t => {

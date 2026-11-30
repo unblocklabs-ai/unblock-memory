@@ -19,15 +19,17 @@ test('coverage rejects omitted claims, skipped sessions and unverified evidence;
     writeFileSync(join(root, 'receipt.json'), JSON.stringify(value));
     const result = spawnSync(process.execPath, [new URL('../scripts/people-review-coverage.mjs', import.meta.url).pathname,
       join(root, 'manifest.json'), join(root, 'receipt.json')], { encoding: 'utf8' });
-    return JSON.parse(result.stdout);
+    // Exit-code contract: 0 only for complete coverage; partial and invalid both fail the gate with 1.
+    return { status: JSON.parse(result.stdout).status, exit: result.status, signal: result.signal };
   };
-  assert.equal(run().status, 'complete');
-  assert.equal(run({ ...receipt, assertionReviews: receipt.assertionReviews.slice(0,1) }).status, 'invalid');
-  assert.equal(run({ ...receipt, peopleReviews: [{ ...receipt.peopleReviews[0], sessionIds: [] }] }).status, 'invalid');
-  assert.equal(run({ ...receipt, assertionReviews: receipt.assertionReviews.map(c => ({ ...c, sourceRefs: [] })) }).status, 'invalid');
-  assert.equal(run({ ...receipt, assertionReviews: receipt.assertionReviews.map(c => ({ ...c, disposition: 'unresolved' })) }).status, 'partial');
+  const ok = status => ({ status, exit: status === 'complete' ? 0 : 1, signal: null });
+  assert.deepEqual(run(), ok('complete'));
+  assert.deepEqual(run({ ...receipt, assertionReviews: receipt.assertionReviews.slice(0,1) }), ok('invalid'));
+  assert.deepEqual(run({ ...receipt, peopleReviews: [{ ...receipt.peopleReviews[0], sessionIds: [] }] }), ok('invalid'));
+  assert.deepEqual(run({ ...receipt, assertionReviews: receipt.assertionReviews.map(c => ({ ...c, sourceRefs: [] })) }), ok('invalid'));
+  assert.deepEqual(run({ ...receipt, assertionReviews: receipt.assertionReviews.map(c => ({ ...c, disposition: 'unresolved' })) }), ok('partial'));
   manifest.sourceGaps.push({ id: 'gap-1', reason: 'cold transcript' });
-  assert.equal(run().status, 'partial');
-  assert.equal(run({ ...receipt, sourceGapReviews: [{ sourceGapId: 'gap-1', status: 'resolved',
-    sourceRefs: ['Supported native session read event 1'], reason: 'Read and verified original archived exchange' }] }).status, 'complete');
+  assert.deepEqual(run(), ok('partial'));
+  assert.deepEqual(run({ ...receipt, sourceGapReviews: [{ sourceGapId: 'gap-1', status: 'resolved',
+    sourceRefs: ['Supported native session read event 1'], reason: 'Read and verified original archived exchange' }] }), ok('complete'));
 });

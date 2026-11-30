@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
 import { normalizeToolParameterSchema } from "@openclaw/ai/internal/tool-schema";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -18,6 +16,7 @@ import { PeopleStores } from "../src/people-store.js";
 import { createOpenClawSlackDirectory, type SlackDirectoryReader } from "../src/slack-directory.js";
 import { reviewIndexedClaim } from "../src/evidence-review.js";
 import { reviewFixture } from "./helpers/review-store.js";
+import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
 
 const peopleConfig: UnblockMemoryConfig["people"] = {
   learning: { enabled: false },
@@ -52,6 +51,7 @@ function resultJson(result: {
 }
 
 async function harness(
+  t: AfterContext,
   reader: SlackDirectoryReader = {
     async listUsers() {
       return { entries: [], nextCursor: null };
@@ -59,7 +59,7 @@ async function harness(
   },
   optionsOverride: { config?: UnblockMemoryConfig; runtime?: QmdMemoryRuntime } = {},
 ) {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-people-tools-"));
+  const root = await tempDir(t, "unblock-memory-people-tools-");
   const cfg = {} as OpenClawConfig;
   const stores = new PeopleStores({ stateRoot: root, maxOpenTodos: 10, maxBlurbChars: 1200 });
   const factories = new Map<string, OpenClawPluginToolFactory>();
@@ -141,7 +141,7 @@ test("reviews every preference and stored role assertion, even when the identity
 });
 
 async function writeHarness(t: test.TestContext) {
-  const f = await reviewFixture(); t.after(f.close);
+  const f = await reviewFixture(t); t.after(f.close);
   const note = await f.insert("# Mira\nMira is the founder of ExampleCo.");
   const config = resolveConfig({ people: peopleConfig, decisionModel: { apiKey: "test-key" },
     peoplePrimer: { enabled: true, corpora: ["memory"] } });
@@ -152,7 +152,7 @@ async function writeHarness(t: test.TestContext) {
       return reviewIndexedClaim({ ...f.params, ...params });
     },
   } }; } } as unknown as QmdMemoryRuntime;
-  const h = await harness(undefined, { config, runtime }); t.after(() => h.stores.closeAll());
+  const h = await harness(t, undefined, { config, runtime }); t.after(() => h.stores.closeAll());
   const store = h.stores.get("bill");
   const person = store.upsertIdentity({ provider: "slack", accountScope: "workspace", externalId: "U123", displayName: "Mira" }).person;
   store.replaceDossier(person.id, "Original", dossier);
@@ -371,8 +371,8 @@ test("cancelled reviews never save, including explicit manual writes", async t =
   assert.equal(h.store.listDossierChanges(h.person.id).length, 1);
 });
 
-test("people tools let the agent inspect and update dossiers without owner gating", async () => {
-  const testHarness = await harness();
+test("people tools let the agent inspect and update dossiers without owner gating", async t => {
+  const testHarness = await harness(t);
   try {
     assert.deepEqual(
       [...testHarness.options.values()].map((entry) => entry.optional),
@@ -493,8 +493,8 @@ test("people tools let the agent inspect and update dossiers without owner gatin
   }
 });
 
-test("person selectors survive OpenClaw model schema normalization", async () => {
-  const testHarness = await harness();
+test("person selectors survive OpenClaw model schema normalization", async t => {
+  const testHarness = await harness(t);
   try {
     const inspect = testHarness.tool("memory_people_inspect");
     const normalized = normalizeToolParameterSchema(inspect.parameters) as ObjectSchema;
@@ -566,8 +566,8 @@ test("person selectors survive OpenClaw model schema normalization", async () =>
   }
 });
 
-test("People inspection paginates actionable todos", async () => {
-  const h = await harness();
+test("People inspection paginates actionable todos", async t => {
+  const h = await harness(t);
   try {
     const store = h.stores.get("bill");
     const ids = ["first", "second"].map(deduplicationKey => store.upsertTodo({ deduplicationKey, kind: "missing_identity" }).id);
@@ -583,8 +583,8 @@ test("People inspection paginates actionable todos", async () => {
   }
 });
 
-test("agents can list a bounded set of active people without full dossiers", async () => {
-  const testHarness = await harness();
+test("agents can list a bounded set of active people without full dossiers", async t => {
+  const testHarness = await harness(t);
   try {
     const store = testHarness.stores.get("bill");
     const older = store.upsertIdentity({
@@ -644,8 +644,8 @@ test("agents can list a bounded set of active people without full dossiers", asy
   }
 });
 
-test("agents can restore a soft-deleted person without re-enabling injection", async () => {
-  const testHarness = await harness();
+test("agents can restore a soft-deleted person without re-enabling injection", async t => {
+  const testHarness = await harness(t);
   try {
     const store = testHarness.stores.get("bill");
     const { person } = store.upsertIdentity({
@@ -675,7 +675,7 @@ test("agents can restore a soft-deleted person without re-enabling injection", a
   }
 });
 
-test("manual Slack sync is ungated, idempotent, normalized, and preserves the canonical name", async () => {
+test("manual Slack sync is ungated, idempotent, normalized, and preserves the canonical name", async t => {
   let reads = 0;
   const reader: SlackDirectoryReader = {
     async listUsers() {
@@ -691,7 +691,7 @@ test("manual Slack sync is ungated, idempotent, normalized, and preserves the ca
       ], nextCursor: null };
     },
   };
-  const testHarness = await harness(reader);
+  const testHarness = await harness(t, reader);
   try {
     const store = testHarness.stores.get("bill");
     const existing = store.upsertIdentity({
@@ -758,7 +758,7 @@ test("manual Slack sync is ungated, idempotent, normalized, and preserves the ca
   }
 });
 
-test("Slack sync resumes at member 201 or follows every page with an unlimited run", async () => {
+test("Slack sync resumes at member 201 or follows every page with an unlimited run", async t => {
   const cursor = "next+/page==";
   const requests: Array<{ cursor: string | null; limit: string | null }> = [];
   const reader = createOpenClawSlackDirectory({
@@ -777,7 +777,7 @@ test("Slack sync resumes at member 201 or follows every page with an unlimited r
     },
   });
   for (const maxEntriesPerRun of [200, 0]) {
-    const h = await harness(reader, { config: resolveConfig({ people: maxEntriesPerRun
+    const h = await harness(t, reader, { config: resolveConfig({ people: maxEntriesPerRun
       ? { enabled: true } : { enabled: true, slackDirectory: { maxEntriesPerRun } } }) });
     try {
       const sync = async (input: Record<string, unknown>) => resultJson(await h.tool("memory_people_sync").execute("sync",
@@ -797,7 +797,7 @@ test("Slack sync resumes at member 201 or follows every page with an unlimited r
         assert.equal(all.nextCursor, null);
       }
       assert.ok(store.findIdentity("slack", "workspace", "U201"));
-    } finally { h.stores.closeAll(); await rm(h.root, { recursive: true, force: true }); }
+    } finally { h.stores.closeAll(); }
   }
   assert.deepEqual(requests, [{ cursor: null, limit: "200" }, { cursor, limit: "200" },
     { cursor: null, limit: "200" }, { cursor, limit: "200" }]);

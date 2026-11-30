@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -9,6 +7,7 @@ import { DEFAULTS } from "../src/defaults.js";
 import { primePersonDossier } from "../src/people-primer.js";
 import { PeopleStore } from "../src/people-store.js";
 import { createOpenClawSlackDirectory, syncSlackDirectory } from "../src/slack-directory.js";
+import { tempDir } from "./helpers/temp-dir.js";
 
 test("reads Slack users in-process from the active resolved account", async () => {
   const runtimeConfig = { channels: { slack: {} } };
@@ -98,9 +97,9 @@ test("does not echo a Slack credential from a failed request or response", async
 });
 
 test("skips invalid Slack member IDs and omits invalid metadata; only display names are cropped", async t => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-slack-values-"));
+  const root = await tempDir(t, "unblock-memory-slack-values-");
   const store = new PeopleStore(join(root, "people.sqlite"), { maxOpenTodos: 10, maxBlurbChars: 1200 });
-  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  t.after(() => store.close());
   const validId = "U".repeat(DEFAULTS.people.slackIdMaxChars);
   const validName = "a".repeat(DEFAULTS.people.slackDisplayNameMaxChars - 1);
   const reader = createOpenClawSlackDirectory({
@@ -138,9 +137,9 @@ test("skips invalid Slack member IDs and omits invalid metadata; only display na
 });
 
 test("Slack sync refuses malformed, oversized, and repeated cursors before writing the page that returned them", async t => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-slack-cursors-"));
+  const root = await tempDir(t, "unblock-memory-slack-cursors-");
   const store = new PeopleStore(join(root, "people.sqlite"), { maxOpenTodos: 10, maxBlurbChars: 1200 });
-  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  t.after(() => store.close());
   const validCursor = "a+b/c==";
   for (const [cursor, error] of [
     [123, /invalid cursor/],
@@ -176,10 +175,18 @@ test("Slack sync refuses malformed, oversized, and repeated cursors before writi
 });
 
 test("an unlimited Slack sync writes page by page, yields between pages, and stops cleanly when cancelled", async t => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-slack-stream-"));
+  const root = await tempDir(t, "unblock-memory-slack-stream-");
   const store = new PeopleStore(join(root, "people.sqlite"), { maxOpenTodos: 10, maxBlurbChars: 1200 });
-  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  t.after(() => store.close());
   const controller = new AbortController();
+  // Cancel from another task only once page 2's last row has actually landed (a slow write may legally yield mid-page,
+  // so aborting at fetch time could beat U2-b): the yield between pages then lets the abort fire before page 3.
+  const writeIdentity = store.upsertIdentity.bind(store);
+  const pageWrites = t.mock.method(store, "upsertIdentity", (input: Parameters<typeof writeIdentity>[0]) => {
+    const result = writeIdentity(input);
+    if (input.externalId === "U2-b") setImmediate(() => controller.abort());
+    return result;
+  });
   let requests = 0;
   const reader = createOpenClawSlackDirectory({
     getConfig: () => ({}),
@@ -189,8 +196,6 @@ test("an unlimited Slack sync writes page by page, yields between pages, and sto
       const page = requests;
       // Page 1 is already in the store by the time page 2 is requested: nothing is buffered whole.
       if (page === 2) assert.ok(store.findIdentity("slack", "default", "U1-a"), "page 1 was written before page 2 was fetched");
-      // Cancel from another task while page 2 is being delivered: the yield between pages lets it land.
-      if (page === 2) setImmediate(() => controller.abort());
       return { ok: true, status: 200, json: async () => ({ ok: true,
         members: [{ id: `U${page}-a` }, { id: `U${page}-b` }], response_metadata: { next_cursor: `cursor-${page}` } }) };
     },
@@ -200,6 +205,8 @@ test("an unlimited Slack sync writes page by page, yields between pages, and sto
   assert.equal(requests, 2, "no page is fetched after cancellation");
   assert.ok(store.findIdentity("slack", "default", "U2-b"), "pages written before cancellation are kept");
   assert.equal(store.findIdentity("slack", "default", "U3-a"), undefined);
+  assert.equal(pageWrites.mock.callCount(), 4, "both rows of both pages were written, nothing after the abort");
+  pageWrites.mock.restore();
 
   // Cancellation is also checked inside a page's write loop.
   const midPage = new AbortController();
@@ -220,7 +227,7 @@ test("an unlimited Slack sync writes page by page, yields between pages, and sto
 });
 
 test("directory sync repairs already-enriched ID names and primer searches the human name", async t => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-slack-name-"));
+  const root = await tempDir(t, "unblock-memory-slack-name-");
   const path = join(root, "people.sqlite");
   const store = new PeopleStore(path, { maxOpenTodos: 10, maxBlurbChars: 1200 });
   t.after(() => store.close());
@@ -248,7 +255,7 @@ test("directory sync repairs already-enriched ID names and primer searches the h
 });
 
 test("preserves Slack flags through ingestion and excludes bots and deactivated people from primer", async t => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-slack-flags-"));
+  const root = await tempDir(t, "unblock-memory-slack-flags-");
   const store = new PeopleStore(join(root, "people.sqlite"), { maxOpenTodos: 10, maxBlurbChars: 1200 });
   t.after(() => store.close());
   let members: Record<string, unknown>[] = [
@@ -291,7 +298,7 @@ test("preserves Slack flags through ingestion and excludes bots and deactivated 
 });
 
 test("Slack deactivation preserves the existing person-wide policy for linked identities", async t => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-slack-linked-"));
+  const root = await tempDir(t, "unblock-memory-slack-linked-");
   const path = join(root, "people.sqlite");
   const store = new PeopleStore(path, { maxOpenTodos: 10, maxBlurbChars: 1200 });
   t.after(() => store.close());
@@ -310,8 +317,8 @@ test("Slack deactivation preserves the existing person-wide policy for linked id
   assert.equal(store.getPerson(slack.person.id)?.injectionEnabled, false);
 });
 
-test("skips changed directory metadata for an unavailable person without mutation", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-slack-directory-"));
+test("skips changed directory metadata for an unavailable person without mutation", async t => {
+  const root = await tempDir(t, "unblock-memory-slack-directory-");
   const store = new PeopleStore(join(root, "people.sqlite"), {
     maxOpenTodos: 10,
     maxBlurbChars: 1200,

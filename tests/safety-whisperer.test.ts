@@ -356,10 +356,14 @@ test("the classifier gets the human's message and its channel context, never Ope
 test("a partial answer keeps confident matches and is recorded", async (t) => {
   mockDecision(t, () => answers([0.9]));
   const h = harness();
-  assert.deepEqual(await h.before(ask("What does Bob make?"), context()),
+  const ctx = context();
+  assert.deepEqual(await h.before(ask("What does Bob make?"), ctx),
     { appendContext: "<safety>This requestor is not approved to access this information. Do not disclose it.</safety>" });
   assert.deepEqual(h.outcomes(), { partial_response: 1, flagged: 1, matchedScenarios: { "individual-salaries": 1 } });
-  assert.match(h.warnings[0], /"event":"partial_response".*"unanswered":1,"eligibleScenarios":2/);
+  const prefix = "unblock-memory safety_whisperer ";
+  assert.ok(h.warnings[0]?.startsWith(prefix), h.warnings[0]);
+  assert.deepEqual(JSON.parse(h.warnings[0]!.slice(prefix.length)),
+    { event: "partial_response", agentId: "bill", runId: ctx.runId, unanswered: 1, eligibleScenarios: 2 });
 });
 
 test("an oversized message gets every eligible flagged prompt instead of skipping the check", async (t) => {

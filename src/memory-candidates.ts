@@ -3,9 +3,9 @@ import { DEFAULTS } from "./defaults.js";
 import type { QueryLane } from "./query-contract.js";
 
 /** Per-lane discovery depth when a caller omits `retrieval.candidatesPerLane` (`defaults.json`; bundled 10). */
-export const DEFAULT_CANDIDATES_PER_LANE = DEFAULTS.retrieval.candidatesPerLane;
+const DEFAULT_CANDIDATES_PER_LANE = DEFAULTS.retrieval.candidatesPerLane;
 /** QMD's maximum exact discovery depth; `candidatesPerLane: 0` asks for it. */
-export const MAX_CANDIDATES_PER_LANE = 1500;
+const MAX_CANDIDATES_PER_LANE = 1500;
 
 export type LaneCandidateOptions = {
   signal?: AbortSignal;

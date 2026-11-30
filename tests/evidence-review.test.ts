@@ -21,12 +21,14 @@ test("evidence review requires separate explicit corpus approval", () => {
 });
 
 test("claim review loads indexed evidence, returns provenance and uncertainty, and never writes", async t => {
-  const f = await reviewFixture(); t.after(f.close);
+  const f = await reviewFixture(t); t.after(f.close);
   const note = await f.insert("# Decision\nAva approved Atlas staging on September 18. Production is not approved.");
   const citations = [{ path: note.uri, from: 2, lines: 1 }];
   let choice = "supports", confidence = 0.99;
+  const sentClaims: unknown[] = [];
   t.mock.method(globalThis, "fetch", async (...[_url, init]: Parameters<typeof fetch>) => {
     const request = JSON.parse(String(init?.body));
+    sentClaims.push(request.state[0].claim);
     assert.deepEqual(request.state[0].evidence, [note.text.split("\n")[1]]);
     assert.match(JSON.stringify(request.questions), /person\/entity, date, scope, negation and certainty/);
     assert.equal(init?.redirect, "error");
@@ -39,7 +41,9 @@ test("claim review loads indexed evidence, returns provenance and uncertainty, a
     ["Ava prefers weekly releases.", "insufficient_evidence"],
   ]) {
     choice = verdict;
+    const sent = sentClaims.length;
     const result = await reviewIndexedClaim({ ...f.params, claim, citations });
+    assert.deepEqual(sentClaims.slice(sent), [claim], "exactly this row's claim is sent to the provider");
     assert.equal(result.status, "ok");
     if (result.status !== "ok") assert.fail();
     assert.equal(result.verdict, verdict);
@@ -50,12 +54,14 @@ test("claim review loads indexed evidence, returns provenance and uncertainty, a
   }
   choice = "supports"; confidence = 0.55;
   assert.equal((await reviewIndexedClaim({ ...f.params, claim: "Ava approved staging", citations })).needsReview, true);
+  assert.equal(sentClaims.at(-1), "Ava approved staging");
+  assert.equal(sentClaims.length, 4);
   assert.deepEqual(f.db.prepare("SELECT * FROM content").all(), before);
   assert.equal(f.curation.listTasks().length, 0);
 });
 
 test("missing, oversized or unapproved evidence never reaches the provider", async t => {
-  const f = await reviewFixture(); t.after(f.close);
+  const f = await reviewFixture(t); t.after(f.close);
   const note = await f.insert("Useful evidence");
   const huge = await f.insert("x".repeat(6001));
   const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("must not call"); });
@@ -68,7 +74,7 @@ test("missing, oversized or unapproved evidence never reaches the provider", asy
 });
 
 test("citation count and path length follow DEFAULTS.review limits before any evidence is read", async t => {
-  const f = await reviewFixture(); t.after(f.close);
+  const f = await reviewFixture(t); t.after(f.close);
   const note = await f.insert("Useful evidence");
   const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("must not call"); });
   const cite = { path: note.uri, from: 1, lines: 1 };
@@ -82,7 +88,7 @@ test("citation count and path length follow DEFAULTS.review limits before any ev
 });
 
 test("evidence mutation, invalid answers and cancellation cannot verify a claim", async t => {
-  const f = await reviewFixture(); t.after(f.close);
+  const f = await reviewFixture(t); t.after(f.close);
   const note = await f.insert("Original evidence");
   const params = { ...f.params, claim: "Original evidence", citations: [{ path: note.uri, from: 1, lines: 1 }] };
   const fetch = t.mock.method(globalThis, "fetch", async () => {
@@ -99,7 +105,7 @@ test("evidence mutation, invalid answers and cancellation cannot verify a claim"
 });
 
 test("background review requires support and background eligibility, with approved indexed provenance", async t => {
-  const f = await reviewFixture(); t.after(f.close);
+  const f = await reviewFixture(t); t.after(f.close);
   const note = await f.insert("Mira is ExampleCo's founder. Atlas is her AI counterpart.");
   const params = { ...f.params, claim: note.text, citations: [{ path: note.uri, from: 1, lines: 1 }],
     personBackground: { name: "Mira", agentName: "Atlas" } };

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { QMDStore } from "@unblocklabs/qmd";
-import { DEFAULT_CANDIDATES_PER_LANE, discoverLaneCandidates, MAX_CANDIDATES_PER_LANE } from "../src/memory-candidates.js";
+import { discoverLaneCandidates } from "../src/memory-candidates.js";
 
 test("lane discovery depth defaults to 10, is configurable, and 0 asks for the backend maximum", async () => {
   const limits: number[] = [];
@@ -14,6 +14,7 @@ test("lane discovery depth defaults to 10, is configurable, and 0 asks for the b
   await discoverLaneCandidates(qmd, "q", "m", "lex", { candidatesPerLane: 25 });
   await discoverLaneCandidates(qmd, "q", "m", "lex", { candidatesPerLane: 0 });
   await discoverLaneCandidates(qmd, "q", "m", "lex", { candidatesPerLane: 10_000 });
-  assert.deepEqual(limits, [DEFAULT_CANDIDATES_PER_LANE, 25, MAX_CANDIDATES_PER_LANE, MAX_CANDIDATES_PER_LANE]);
+  // Literal contract: default 10, explicit 25, and both 0 and oversized requests resolve to the 1500 backend maximum.
+  assert.deepEqual(limits, [10, 25, 1500, 1500]);
   await assert.rejects(discoverLaneCandidates(qmd, "q", "m", "lex", { candidatesPerLane: -1 }), RangeError);
 });

@@ -2,9 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { resolveConfig } from "../src/config.js";
@@ -17,11 +16,12 @@ import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
 import { runInsideOut, reportInsideOut, refreshInsideOutBaselines, reportInsideOutBaselines, linkInsideOutPeople,
   purgeInsideOutPerson, refreshInsideOutBaselinesAsync, reportInsideOutBaselineOverview, reportInsideOutDrift } from "../src/inside-out.js";
 import { openInsideOutStore, refreshWithFingerprint } from "../src/inside-out-store.js";
+import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
 
 // Owns the persisted statistical contract: real PeopleSQL identities, transcript grading,
 // snapshot refresh, operator export and immutable historical comparisons. Only the decision model is offline.
 test("person-relative grading uses preceding weeks and preserves comparisons across backfill and identity changes", async t => {
-  const root = await mkdtemp(join(tmpdir(), "emotion-baselines-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "emotion-baselines-"), sessionsDir = join(root, "sessions");
   await mkdir(sessionsDir);
   const path = join(root, "unblock-memory.sqlite"), firstWeek = Date.UTC(2026, 8, 7), week = 7 * 86400_000;
   let now = firstWeek + 2 * week + 86400_000;
@@ -201,7 +201,7 @@ test("person-relative grading uses preceding weeks and preserves comparisons acr
 });
 
 test("new grades use history linked since the preceding grading run", async t => {
-  const root = await mkdtemp(join(tmpdir(), "emotion-late-identity-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "emotion-late-identity-"), sessionsDir = join(root, "sessions");
   await mkdir(sessionsDir);
   const storePath = join(root, "unblock-memory.sqlite"), week = 7 * 86400_000, firstWeek = Date.UTC(2026, 8, 7);
   t.mock.method(Date, "now", () => firstWeek + 2 * week);
@@ -243,8 +243,8 @@ test("new grades use history linked since the preceding grading run", async t =>
 const WEEK = 7 * 86400_000, FIRST_WEEK = Date.UTC(2026, 0, 5);
 const EMOTIONS = ["joy", "sadness", "fear", "anger", "disgust", "surprise"] as const;
 /** Linked grades written straight to the store: statistics need neither transcripts nor the decision model. */
-async function gradedStore(people: { account: string; grades: number; weeks: number }[]) {
-  const root = await mkdtemp(join(tmpdir(), "emotion-store-")), path = join(root, "unblock-memory.sqlite");
+async function gradedStore(t: AfterContext, people: { account: string; grades: number; weeks: number }[]) {
+  const root = await tempDir(t, "emotion-store-"), path = join(root, "unblock-memory.sqlite");
   const store = new PeopleStore(path, { maxOpenTodos: 100, maxBlurbChars: 1000 });
   const ids = people.map(p => store.upsertIdentity({ provider: "slack", accountScope: p.account, externalId: "u" }).person.id);
   store.close();
@@ -266,7 +266,7 @@ async function gradedStore(people: { account: string; grades: number; weeks: num
 }
 
 test("snapshots stay bounded, are replaced rather than duplicated, and commit in short batches", async t => {
-  const { path, ids: [person], now } = await gradedStore([{ account: "one", grades: 3000, weeks: 30 }]);
+  const { path, ids: [person], now } = await gradedStore(t, [{ account: "one", grades: 3000, weeks: 30 }]);
   const exec = DatabaseSync.prototype.exec;
   let transactions = 0;
   t.mock.method(DatabaseSync.prototype, "exec", function(this: DatabaseSync, sql: string) {
@@ -312,7 +312,7 @@ test("snapshots stay bounded, are replaced rather than duplicated, and commit in
 });
 
 test("a refresh never writes back a person purged after it read their grades", async t => {
-  const { path, ids: [one, two], now } = await gradedStore([{ account: "one", grades: 60, weeks: 3 }, { account: "two", grades: 60, weeks: 3 }]);
+  const { path, ids: [one, two], now } = await gradedStore(t, [{ account: "one", grades: 60, weeks: 3 }, { account: "two", grades: 60, weeks: 3 }]);
   purgeInsideOutPerson(path, "nobody");
   const db = openInsideOutStore(path);
   t.after(() => db.close());
@@ -331,16 +331,16 @@ test("a refresh never writes back a person purged after it read their grades", a
   assert.equal(db.prepare("SELECT count(*) n FROM person_emotion_baselines WHERE person_id=?").get(two)?.n, 3);
 });
 
-test("purging grades first links replies whose identity arrived after the last refresh", async () => {
-  const { path, ids: [one] } = await gradedStore([{ account: "one", grades: 60, weeks: 3 }]);
+test("purging grades first links replies whose identity arrived after the last refresh", async t => {
+  const { path, ids: [one] } = await gradedStore(t, [{ account: "one", grades: 60, weeks: 3 }]);
   const db = new DatabaseSync(path);
   db.exec("UPDATE inside_out SET person_id=NULL WHERE rowid % 2 = 0");
   db.close();
   assert.equal(purgeInsideOutPerson(path, one!, { grades: true }).grades, 60);
 });
 
-test("the refresh fingerprint changes with every input a refresh reads", async () => {
-  const { path, ids: [one], now } = await gradedStore([{ account: "one", grades: 60, weeks: 3 }]);
+test("the refresh fingerprint changes with every input a refresh reads", async t => {
+  const { path, ids: [one], now } = await gradedStore(t, [{ account: "one", grades: 60, weeks: 3 }]);
   refreshInsideOutBaselines(path, { now });
   const db = openInsideOutStore(path);
   const print = (overrides: { now?: number; minInteractions?: number } = {}) => baselineFingerprint(db, { minInteractions: 20, now, ...overrides });
@@ -361,7 +361,7 @@ test("the refresh fingerprint changes with every input a refresh reads", async (
   changed("DELETE FROM person_emotion_baselines WHERE person_id=? AND week_start=?", one!, FIRST_WEEK);
   db.close();
   // In-process async refreshes skip unchanged inputs; explicit re-comparison never skips.
-  const fresh = await gradedStore([{ account: "one", grades: 60, weeks: 3 }]);
+  const fresh = await gradedStore(t, [{ account: "one", grades: 60, weeks: 3 }]);
   assert.deepEqual(await refreshInsideOutBaselinesAsync(fresh.path, { now: fresh.now }), { snapshots: 3, comparisons: 60 });
   assert.deepEqual(await refreshInsideOutBaselinesAsync(fresh.path, { now: fresh.now }), { snapshots: 0, comparisons: 0 });
   assert.deepEqual(await refreshInsideOutBaselinesAsync(fresh.path, { now: fresh.now, minInteractions: 61, recompare: true }),
@@ -389,8 +389,8 @@ test("the baseline worker's import graph stays free of openclaw", () => {
   assert.ok([...visited].some(href => href.endsWith("/src/json-hash.ts")), "followed the worker's transitive imports");
 });
 
-test("terminating a worker mid-transaction rolls back and releases the shared store", async () => {
-  const path = join(await mkdtemp(join(tmpdir(), "emotion-terminate-")), "store.sqlite");
+test("terminating a worker mid-transaction rolls back and releases the shared store", async t => {
+  const path = join(await tempDir(t, "emotion-terminate-"), "store.sqlite");
   const db = new DatabaseSync(path);
   db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x)");
   const worker = new Worker(`
@@ -409,8 +409,8 @@ test("terminating a worker mid-transaction rolls back and releases the shared st
   db.close();
 });
 
-test("purging without grades removes derived history; the next refresh rebuilds only from current links", async () => {
-  const { path, ids: [one, two], now } = await gradedStore([{ account: "one", grades: 60, weeks: 3 }, { account: "two", grades: 60, weeks: 3 }]);
+test("purging without grades removes derived history; the next refresh rebuilds only from current links", async t => {
+  const { path, ids: [one, two], now } = await gradedStore(t, [{ account: "one", grades: 60, weeks: 3 }, { account: "two", grades: 60, weeks: 3 }]);
   refreshInsideOutBaselines(path, { now });
   assert.deepEqual(purgeInsideOutPerson(path, one!), { baselines: 3, assessments: 60, grades: 0, captainsLogEntries: 0, outcomes: 0 });
   assert.equal(reportInsideOutBaselines(path, { personId: one }).length, 0);
@@ -418,7 +418,7 @@ test("purging without grades removes derived history; the next refresh rebuilds 
   assert.deepEqual(refreshInsideOutBaselines(path, { now }), { snapshots: 3, comparisons: 60 }, "grades remain, so statistics return");
   assert.deepEqual(purgeInsideOutPerson(path, "unknown-person", { grades: true }), { baselines: 0, assessments: 0, grades: 0, captainsLogEntries: 0, outcomes: 0 });
   assert.throws(() => purgeInsideOutPerson(path, " "), /person ID is required/);
-  const empty = join(await mkdtemp(join(tmpdir(), "emotion-empty-")), "unblock-memory.sqlite");
+  const empty = join(await tempDir(t, "emotion-empty-"), "unblock-memory.sqlite");
   new PeopleStore(empty, { maxOpenTodos: 100, maxBlurbChars: 1000 }).close();
   assert.deepEqual(purgeInsideOutPerson(empty, one!), { baselines: 0, assessments: 0, grades: 0, captainsLogEntries: 0, outcomes: 0 });
   const probe = new DatabaseSync(empty, { readOnly: true });
@@ -426,8 +426,8 @@ test("purging without grades removes derived history; the next refresh rebuilds 
   probe.close();
 });
 
-test("aborting a baseline refresh skips queued work, terminates the worker and leaves the store writable", async () => {
-  const { path, now } = await gradedStore([{ account: "one", grades: 2000, weeks: 20 }]);
+test("aborting a baseline refresh skips queued work, terminates the worker and leaves the store writable", async t => {
+  const { path, now } = await gradedStore(t, [{ account: "one", grades: 2000, weeks: 20 }]);
   const before = new AbortController();
   before.abort();
   await assert.rejects(refreshInsideOutBaselinesAsync(path, { now }, before.signal), { name: "AbortError" });
@@ -444,8 +444,8 @@ test("aborting a baseline refresh skips queued work, terminates the worker and l
   assert.equal(resumed.comparisons, 2000);
 });
 
-test("unreleased v1 baseline tables are rebuilt as bounded v2 storage", async () => {
-  const { path, now } = await gradedStore([{ account: "one", grades: 40, weeks: 2 }]);
+test("unreleased v1 baseline tables are rebuilt as bounded v2 storage", async t => {
+  const { path, now } = await gradedStore(t, [{ account: "one", grades: 40, weeks: 2 }]);
   const db = new DatabaseSync(path);
   db.exec(`CREATE TABLE person_emotion_baselines (id TEXT PRIMARY KEY, cumulative_json TEXT) STRICT;
     CREATE TABLE inside_out_deviations (id TEXT PRIMARY KEY, baseline_id TEXT REFERENCES person_emotion_baselines(id)) STRICT;
@@ -460,7 +460,7 @@ test("unreleased v1 baseline tables are rebuilt as bounded v2 storage", async ()
 });
 
 test("a failed baseline refresh never turns a saved grading run into a failure", async t => {
-  const root = await mkdtemp(join(tmpdir(), "emotion-refresh-failure-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "emotion-refresh-failure-"), sessionsDir = join(root, "sessions");
   await mkdir(sessionsDir);
   const storePath = join(root, "unblock-memory.sqlite");
   t.mock.method(globalThis, "fetch", async () => Response.json({ model: "liquid/d1.2-ultra-20261116",
@@ -478,7 +478,7 @@ test("a failed baseline refresh never turns a saved grading run into a failure",
   assert.equal(reportInsideOut(storePath).length, 1, "the grade stays saved");
 });
 
-test("the compiled baseline worker runs under plain Node and never imports the OpenClaw SDK", async () => {
+test("the compiled baseline worker runs under plain Node and never imports the OpenClaw SDK", async t => {
   const entry = new URL("../dist/src/inside-out-store.js", import.meta.url), seen = new Set<string>();
   const visit = (url: URL) => {
     if (seen.has(url.href)) return;
@@ -490,7 +490,7 @@ test("the compiled baseline worker runs under plain Node and never imports the O
   };
   visit(entry);
   assert.ok(seen.size >= 3, "the worker graph includes the store, database and statistics modules");
-  const { root, path, now } = await gradedStore([{ account: "one", grades: 40, weeks: 2 }]);
+  const { root, path, now } = await gradedStore(t, [{ account: "one", grades: 40, weeks: 2 }]);
   // No tsx: the worker must load compiled JavaScript exactly as an installed plugin does.
   const script = join(root, "compiled-worker.mjs");
   await writeFile(script, `const m = await import(${JSON.stringify(entry.href)});
@@ -500,7 +500,7 @@ test("the compiled baseline worker runs under plain Node and never imports the O
 });
 
 test("an input change arriving mid-refresh prevents false fingerprint certification and forces another refresh pass", async t => {
-  const { path, ids: [one], now } = await gradedStore([{ account: "one", grades: 60, weeks: 3 }]);
+  const { path, ids: [one], now } = await gradedStore(t, [{ account: "one", grades: 60, weeks: 3 }]);
   // Initialize baseline schema v2 beforehand so the first BEGIN IMMEDIATE occurs at the write batch after reads.
   purgeInsideOutPerson(path, "nobody");
   const exec = DatabaseSync.prototype.exec;
@@ -540,7 +540,7 @@ test("an input change arriving mid-refresh prevents false fingerprint certificat
 });
 
 test("population drop is fenced against concurrent relinks and failing workers release SQLite before settling", async t => {
-  const { path, ids: [one, two], now } = await gradedStore([
+  const { path, ids: [one, two], now } = await gradedStore(t, [
     { account: "one", grades: 40, weeks: 2 },
     { account: "two", grades: 40, weeks: 2 },
   ]);
@@ -572,7 +572,7 @@ test("population drop is fenced against concurrent relinks and failing workers r
   assert.equal(db.prepare("SELECT count(*) n FROM person_emotion_baselines WHERE person_id=?").get(one!)?.n, 2);
 
   // Worker error settles only on exit so the store is immediately unlocked and a subsequent refresh succeeds.
-  const errorStore = await gradedStore([{ account: "one", grades: 40, weeks: 2 }]);
+  const errorStore = await gradedStore(t, [{ account: "one", grades: 40, weeks: 2 }]);
   const blocker = openInsideOutStore(errorStore.path);
   blocker.exec("INSERT INTO memory_schema VALUES ('emotion-baselines',99)");
   blocker.close();
@@ -590,7 +590,7 @@ test("population drop is fenced against concurrent relinks and failing workers r
 test("post-pass fingerprint certification runs in one read snapshot and never certifies unprocessed mutations", async t => {
   // Case 1: a grade committed right after refreshEmotionBaselines finishes (before the post-pass snapshot starts)
   // invalidates certification instead of being folded into a cached fingerprint.
-  const firstStore = await gradedStore([{ account: "one", grades: 40, weeks: 2 }]);
+  const firstStore = await gradedStore(t, [{ account: "one", grades: 40, weeks: 2 }]);
   purgeInsideOutPerson(firstStore.path, "nobody");
   const exec = DatabaseSync.prototype.exec;
   let sawWriteBatch = false;
@@ -621,7 +621,7 @@ test("post-pass fingerprint certification runs in one read snapshot and never ce
   // Case 2: a grade committed mid-snapshot during post-pass certificate creation (between scanning inputs and
   // counting derived tables) is invisible to the consistent snapshot, so the returned certificate only covers
   // the pre-mutation state and the next refresh still processes the new grade.
-  const secondStore = await gradedStore([{ account: "one", grades: 40, weeks: 2 }]);
+  const secondStore = await gradedStore(t, [{ account: "one", grades: 40, weeks: 2 }]);
   purgeInsideOutPerson(secondStore.path, "nobody");
   const prepare = DatabaseSync.prototype.prepare;
   let injectedMidSnapshot = false;
@@ -652,7 +652,7 @@ test("post-pass fingerprint certification runs in one read snapshot and never ce
 });
 
 test("analytics-only purge during an in-flight refresh prevents restoring purged baselines or deviations", async t => {
-  const { path, ids: [one, two], now } = await gradedStore([
+  const { path, ids: [one, two], now } = await gradedStore(t, [
     { account: "one", grades: 60, weeks: 3 },
     { account: "two", grades: 60, weeks: 3 },
   ]);
@@ -708,7 +708,7 @@ test("analytics-only purge during an in-flight refresh prevents restoring purged
 test("earlier week grade mutation during an in-flight refresh fences out later week deviations from phantom or stale baselines", async t => {
   // Part A: Week 0 grade unlinks mid-refresh before Week 0 baseline commits -> Week 1 deviations must not
   // commit against the phantom Week 0 baseline ID.
-  const storeA = await gradedStore([{ account: "one", grades: 40, weeks: 2 }]);
+  const storeA = await gradedStore(t, [{ account: "one", grades: 40, weeks: 2 }]);
   purgeInsideOutPerson(storeA.path, "nobody");
   const exec = DatabaseSync.prototype.exec;
   let racedA = false;
@@ -745,7 +745,7 @@ test("earlier week grade mutation during an in-flight refresh fences out later w
 
   // Part B: Week 0 baseline already exists; a new Week 1 grade arrives while a Week 0 grade changes mid-refresh ->
   // Week 1 deviation must not commit against the stale replaced Week 0 baseline ID.
-  const storeB = await gradedStore([{ account: "one", grades: 20, weeks: 1 }]);
+  const storeB = await gradedStore(t, [{ account: "one", grades: 20, weeks: 1 }]);
   const nowB = FIRST_WEEK + 2 * WEEK + 86400_000;
   refreshInsideOutBaselines(storeB.path, { now: nowB, link: false });
   const dbB = new DatabaseSync(storeB.path);
@@ -787,7 +787,7 @@ test("earlier week grade mutation during an in-flight refresh fences out later w
 test("analytics-only purge between pre-pass snapshot and refreshEmotionBaselines is fenced out", async t => {
   // Part A: refreshWithFingerprint (no `unless`) — purge commits immediately after pre-pass readSnapshot COMMIT,
   // before refreshEmotionBaselines starts.
-  const storeA = await gradedStore([
+  const storeA = await gradedStore(t, [
     { account: "one", grades: 40, weeks: 2 },
     { account: "two", grades: 40, weeks: 2 },
   ]);
@@ -821,7 +821,7 @@ test("analytics-only purge between pre-pass snapshot and refreshEmotionBaselines
   assert.equal(checkA.prepare("SELECT count(*) n FROM person_emotion_baselines WHERE person_id=?").get(twoA!)?.n, 2);
 
   // Part B: refreshWithFingerprint (with stale `unless` using baselineFingerprints) — same pre-pass race window.
-  const storeB = await gradedStore([
+  const storeB = await gradedStore(t, [
     { account: "one", grades: 40, weeks: 2 },
     { account: "two", grades: 40, weeks: 2 },
   ]);
@@ -847,7 +847,7 @@ test("analytics-only purge between pre-pass snapshot and refreshEmotionBaselines
   assert.equal(checkB.prepare("SELECT count(*) n FROM inside_out_deviations WHERE person_id=?").get(twoB!)?.n, 40);
 
   // Part C: direct baselineInputSnapshot -> concurrent purge on second connection -> refreshEmotionBaselines(..., { expectedGenerations }).
-  const storeC = await gradedStore([
+  const storeC = await gradedStore(t, [
     { account: "one", grades: 40, weeks: 2 },
     { account: "two", grades: 40, weeks: 2 },
   ]);
@@ -872,8 +872,8 @@ test("analytics-only purge between pre-pass snapshot and refreshEmotionBaselines
 
 type DriftGrade = { person: string; at: number; joy?: number; sadness?: number; anger?: number; intensity?: number | null; session?: string };
 
-async function driftStore(people: string[]) {
-  const root = await mkdtemp(join(tmpdir(), "emotion-drift-")), path = join(root, "unblock-memory.sqlite");
+async function driftStore(t: AfterContext, people: string[]) {
+  const root = await tempDir(t, "emotion-drift-"), path = join(root, "unblock-memory.sqlite");
   const store = new PeopleStore(path, { maxOpenTodos: 100, maxBlurbChars: 1000 });
   const ids = Object.fromEntries(people.map(name => [name, store.upsertIdentity({ provider: "slack", accountScope: name, externalId: "u" }).person.id]));
   store.close();
@@ -896,7 +896,7 @@ const find = (reports: SentimentDriftReport[], personId: string, metric: Sentime
   reports.find(report => report.personId === personId && report.metric === metric)!;
 
 test("relative intensity is one-sided and person-relative, while absolute intensity is always kept", async t => {
-  const { path, db, ids, add } = await driftStore(["stoic", "expressive"]);
+  const { path, db, ids, add } = await driftStore(t, ["stoic", "expressive"]);
   t.after(() => db.close());
   for (let i = 0; i < 25; i++) {
     add({ person: "stoic", at: FIRST_WEEK + i * 3_600_000, intensity: 0.1 + (i % 3) * 0.1 });
@@ -937,7 +937,7 @@ test("relative intensity is one-sided and person-relative, while absolute intens
 });
 
 test("boiling-frog drift: slow weekly frustration creep is flagged against the anchored start even when week-over-week change is tiny", async t => {
-  const { path, db, ids, add } = await driftStore(["frog", "steady", "chronic", "quiet"]);
+  const { path, db, ids, add } = await driftStore(t, ["frog", "steady", "chronic", "quiet"]);
   t.after(() => db.close());
   const weeks = 12, now = FIRST_WEEK + weeks * WEEK - 1;
   for (let week = 0; week < weeks; week++) {
@@ -1024,7 +1024,7 @@ test("boiling-frog drift: slow weekly frustration creep is flagged against the a
 });
 
 test("purging a person's grades clears intensity, valence and every drift input; purge without grades keeps raw drift inputs", async t => {
-  const { path, db, ids, add } = await driftStore(["one", "two"]);
+  const { path, db, ids, add } = await driftStore(t, ["one", "two"]);
   t.after(() => db.close());
   for (let week = 0; week < 8; week++) {
     for (let i = 0; i < 4; i++) {
@@ -1051,7 +1051,7 @@ test("purging a person's grades clears intensity, valence and every drift input;
 });
 
 test("purging Bob in a shared session never hands his frustration to Alice, and scrubs derived emotion ledgers", async t => {
-  const { path, db, ids, add } = await driftStore(["alice", "bob"]);
+  const { path, db, ids, add } = await driftStore(t, ["alice", "bob"]);
   t.after(() => db.close());
   for (let week = 0; week < 8; week++) {
     for (let i = 0; i < 4; i++) {
@@ -1111,8 +1111,8 @@ test("purging Bob in a shared session never hands his frustration to Alice, and 
   assert.deepEqual(JSON.parse(String(stored("elsewhere").signals_json)), JSON.parse(outcomeSignals), "other sessions are untouched");
 });
 
-test("legacy per-rubric purge tombstones backfill the rubric-independent (session, message) tombstone table", async () => {
-  const db = openInsideOutStore(join(await mkdtemp(join(tmpdir(), "purge-backfill-")), "unblock-memory.sqlite"));
+test("legacy per-rubric purge tombstones backfill the rubric-independent (session, message) tombstone table", async t => {
+  const db = openInsideOutStore(join(await tempDir(t, "purge-backfill-"), "unblock-memory.sqlite"));
   try {
     db.prepare(`INSERT INTO inside_out (interaction_id,rubric,session_id,message_id,assistant_id,human_key,sender_id,channel,source,
       reviewed_at,model,context_trimmed,error) VALUES ('i1','old-rubric','s1','m1','a1','h','u','slack','src',1,'m',0,'Purged by operator'),

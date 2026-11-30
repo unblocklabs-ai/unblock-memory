@@ -10,7 +10,7 @@ function answer(defect: Awaited<ReturnType<typeof reviewClusterDefects>>[number]
 }
 
 test("cluster review samples center and edge, excludes unapproved members and preserves useful minorities", async t => {
-  const f = await reviewFixture(); t.after(f.close);
+  const f = await reviewFixture(t); t.after(f.close);
   const notes = [];
   for (let i = 0; i < 10; i++) notes.push(await f.insert(i === 9 ? "Useful decision" : `Wrapper ${i}`, i === 8 ? "private" : f.source.collection));
   const clusterId = f.cluster(notes.map(note => note.hash));
@@ -39,7 +39,7 @@ test("cluster review samples center and edge, excludes unapproved members and pr
 });
 
 test("stale clusters and changed evidence cannot produce actionable review results", async t => {
-  const f = await reviewFixture(); t.after(f.close);
+  const f = await reviewFixture(t); t.after(f.close);
   const note = await f.insert("Wrapper");
   const clusterId = f.cluster([note.hash]);
   const fetch = t.mock.method(globalThis, "fetch", async () => {
@@ -59,7 +59,7 @@ test("stale clusters and changed evidence cannot produce actionable review resul
 });
 
 test("oversized members are skipped whole; malformed/provider failures do not become cluster labels", async t => {
-  const f = await reviewFixture(); t.after(f.close);
+  const f = await reviewFixture(t); t.after(f.close);
   const huge = await f.insert("x".repeat(2001));
   const clusterId = f.cluster([huge.hash]);
   const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ answers: {} }));
@@ -73,7 +73,7 @@ test("oversized members are skipped whole; malformed/provider failures do not be
 });
 
 test("an approved alias past the 5-alias display cap still authorizes the member", async t => {
-  const f = await reviewFixture(); t.after(f.close);
+  const f = await reviewFixture(t); t.after(f.close);
   const note = await f.insert("Approved wrapper");
   // Five unapproved aliases sort before the approved collection, so it is alias #6 and absent from display.
   for (let i = 1; i <= 5; i++) {
