@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -10,6 +9,7 @@ import { registerPeopleHooks, renderPeopleWhisper } from "../src/people-hooks.js
 import { PeopleStores, type PeopleStore } from "../src/people-store.js";
 import { registerPeopleTools } from "../src/people-tools.js";
 import type { QmdMemoryRuntime } from "../src/runtime.js";
+import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
 
 type MessageReceived = (
   event: {
@@ -63,9 +63,9 @@ function saveVerified(store: PeopleStore, ...args: Parameters<PeopleStore["repla
   return result;
 }
 
-async function harness(config = peopleConfig, existingStateRoot?: string) {
+async function harness(t: AfterContext, config = peopleConfig, existingStateRoot?: string) {
   const stateRoot =
-    existingStateRoot ?? (await mkdtemp(join(tmpdir(), "unblock-memory-people-hooks-")));
+    existingStateRoot ?? (await tempDir(t, "unblock-memory-people-hooks-"));
   const stores = new PeopleStores({ stateRoot, maxOpenTodos: 10, maxBlurbChars: 1200 });
   const hooks = new Map<string, unknown>();
   const warnings: string[] = [];
@@ -111,8 +111,8 @@ function promptContext(senderId: string, runId: string, sessionKey = slackContex
   };
 }
 
-test("injects a saved interaction correction on the next turn of the same thread", async () => {
-  const h = await harness({ ...peopleConfig, whisperer: { enabled: true, maxChars: 1200 } });
+test("injects a saved interaction correction on the next turn of the same thread", async t => {
+  const h = await harness(t, { ...peopleConfig, whisperer: { enabled: true, maxChars: 1200 } });
   try {
     const store = h.stores.get("bill");
     const person = store.upsertIdentity({ provider: "slack", accountScope: "workspace-a", externalId: "U123" }).person;
@@ -131,9 +131,9 @@ test("injects a saved interaction correction on the next turn of the same thread
   } finally { h.stores.closeAll(); }
 });
 
-test("default learning withholds legacy preferences until a complete source-verified save", async () => {
+test("default learning withholds legacy preferences until a complete source-verified save", async t => {
   const config = resolveConfig({ people: { enabled: true, whisperer: { enabled: true } } });
-  const h = await harness(config.people);
+  const h = await harness(t, config.people);
   try {
     const store = h.stores.get("bill");
     const person = store.upsertIdentity({ provider: "slack", accountScope: "workspace-a", externalId: "U123" }).person;
@@ -159,8 +159,8 @@ test("default learning withholds legacy preferences until a complete source-veri
   } finally { h.stores.closeAll(); }
 });
 
-test("observes exact Slack identities under the canonical session owner", async () => {
-  const testHarness = await harness();
+test("observes exact Slack identities under the canonical session owner", async t => {
+  const testHarness = await harness(t);
   try {
     testHarness.received(
       {
@@ -204,8 +204,8 @@ test("observes exact Slack identities under the canonical session owner", async 
   }
 });
 
-test("ignores non-Slack and noncanonical sessions without opening a store", async () => {
-  const testHarness = await harness();
+test("ignores non-Slack and noncanonical sessions without opening a store", async t => {
+  const testHarness = await harness(t);
   const path = join(testHarness.stateRoot, "agents", "bill", "unblock-memory", "unblock-memory.sqlite");
   testHarness.received(
     { from: "discord:user", content: "ignored" },
@@ -219,8 +219,8 @@ test("ignores non-Slack and noncanonical sessions without opening a store", asyn
   testHarness.stores.closeAll();
 });
 
-test("deduplicates incomplete Slack identities without retaining message content", async () => {
-  const testHarness = await harness();
+test("deduplicates incomplete Slack identities without retaining message content", async t => {
+  const testHarness = await harness(t);
   try {
     const context = { ...slackContext, senderId: undefined };
     testHarness.received({ from: "slack:C123", content: "SECRET_ONE" }, context);
@@ -241,8 +241,8 @@ test("deduplicates incomplete Slack identities without retaining message content
   }
 });
 
-test("refreshes every turn in an existing thread and preserves the snapshot on same-run retries", async () => {
-  const testHarness = await harness();
+test("refreshes every turn in an existing thread and preserves the snapshot on same-run retries", async t => {
+  const testHarness = await harness(t);
   try {
     const store = testHarness.stores.get("bill");
     const { person } = store.upsertIdentity({
@@ -312,8 +312,8 @@ test("refreshes every turn in an existing thread and preserves the snapshot on s
   }
 });
 
-test("People receipt keeps raw text but escapes closing tags on first output and replay", async () => {
-  const testHarness = await harness({ ...peopleConfig, whisperer: { enabled: true, maxChars: 200 } });
+test("People receipt keeps raw text but escapes closing tags on first output and replay", async t => {
+  const testHarness = await harness(t, { ...peopleConfig, whisperer: { enabled: true, maxChars: 200 } });
   try {
     const store = testHarness.stores.get("bill");
     const { person } = store.upsertIdentity({ provider: "slack", accountScope: "workspace-a", externalId: "U123" });
@@ -338,7 +338,7 @@ test("People whispers and receipts omit an over-budget scoped claim rather than 
   const whole = `${prefix} [Scope: ${scope}]`;
   for (const [budget, expected] of [[prefix.length, blurb], [whole.length, whole]] as const) {
     await t.test(`budget ${budget}`, async () => {
-      const h = await harness({ ...peopleConfig, whisperer: { enabled: true, maxChars: budget } });
+      const h = await harness(t, { ...peopleConfig, whisperer: { enabled: true, maxChars: budget } });
       try {
         const store = h.stores.get("bill");
         const { person } = store.upsertIdentity({ provider: "slack", accountScope: "workspace-a", externalId: "U123" });
@@ -355,8 +355,8 @@ test("People whispers and receipts omit an over-budget scoped claim rather than 
   }
 });
 
-test("injects three different people once each in one Slack thread", async () => {
-  const testHarness = await harness();
+test("injects three different people once each in one Slack thread", async t => {
+  const testHarness = await harness(t);
   try {
     const store = testHarness.stores.get("bill");
     const people = [
@@ -399,8 +399,8 @@ test("injects three different people once each in one Slack thread", async () =>
   }
 });
 
-test("keeps pending thread correlation isolated by session and sender", async () => {
-  const testHarness = await harness();
+test("keeps pending thread correlation isolated by session and sender", async t => {
+  const testHarness = await harness(t);
   try {
     const store = testHarness.stores.get("bill");
     for (const [externalId, blurb] of [
@@ -445,8 +445,8 @@ test("keeps pending thread correlation isolated by session and sender", async ()
   }
 });
 
-test("fails closed when run-less messages from one sender overlap across threads", async () => {
-  const testHarness = await harness();
+test("fails closed when run-less messages from one sender overlap across threads", async t => {
+  const testHarness = await harness(t);
   try {
     const store = testHarness.stores.get("bill");
     const { person } = store.upsertIdentity({
@@ -501,8 +501,8 @@ test("fails closed when run-less messages from one sender overlap across threads
   }
 });
 
-test("an exact run mapping does not consume a later run-less message", async () => {
-  const testHarness = await harness();
+test("an exact run mapping does not consume a later run-less message", async t => {
+  const testHarness = await harness(t);
   try {
     const store = testHarness.stores.get("bill");
     const { person } = store.upsertIdentity({
@@ -544,8 +544,8 @@ test("an exact run mapping does not consume a later run-less message", async () 
   }
 });
 
-test("a later exact run does not discard an earlier run-less message", async () => {
-  const testHarness = await harness();
+test("a later exact run does not discard an earlier run-less message", async t => {
+  const testHarness = await harness(t);
   try {
     const store = testHarness.stores.get("bill");
     const { person } = store.upsertIdentity({
@@ -587,8 +587,8 @@ test("a later exact run does not discard an earlier run-less message", async () 
   }
 });
 
-test("durable receipts survive hook and store restart", async () => {
-  const firstHarness = await harness();
+test("durable receipts survive hook and store restart", async t => {
+  const firstHarness = await harness(t);
   const store = firstHarness.stores.get("bill");
   const { person } = store.upsertIdentity({
     provider: "slack",
@@ -613,7 +613,7 @@ test("durable receipts survive hook and store restart", async () => {
   );
   firstHarness.stores.closeAll();
 
-  const restarted = await harness(peopleConfig, firstHarness.stateRoot);
+  const restarted = await harness(t, peopleConfig, firstHarness.stateRoot);
   try {
     restarted.received(
       {
@@ -636,8 +636,8 @@ test("durable receipts survive hook and store restart", async () => {
   }
 });
 
-test("uses the OpenClaw session for unthreaded Slack DMs across DM scopes", async () => {
-  const testHarness = await harness();
+test("uses the OpenClaw session for unthreaded Slack DMs across DM scopes", async t => {
+  const testHarness = await harness(t);
   try {
     const store = testHarness.stores.get("bill");
     const { person } = store.upsertIdentity({
@@ -692,8 +692,8 @@ test("uses the OpenClaw session for unthreaded Slack DMs across DM scopes", asyn
   }
 });
 
-test("deduplicates a Slack DM root and reply when only replyToId survives", async () => {
-  const testHarness = await harness();
+test("deduplicates a Slack DM root and reply when only replyToId survives", async t => {
+  const testHarness = await harness(t);
   try {
     const store = testHarness.stores.get("bill");
     const { person } = store.upsertIdentity({
@@ -742,8 +742,8 @@ test("deduplicates a Slack DM root and reply when only replyToId survives", asyn
   }
 });
 
-test("unknown, dossierless, and disabled people create no receipt", async () => {
-  const testHarness = await harness();
+test("unknown, dossierless, and disabled people create no receipt", async t => {
+  const testHarness = await harness(t);
   try {
     const store = testHarness.stores.get("bill");
     const { person: dossierless } = store.upsertIdentity({
@@ -807,8 +807,8 @@ test("unknown, dossierless, and disabled people create no receipt", async () => 
   }
 });
 
-test("registers only observation when People Whisperer is disabled", async () => {
-  const testHarness = await harness({
+test("registers only observation when People Whisperer is disabled", async t => {
+  const testHarness = await harness(t, {
     ...peopleConfig,
     whisperer: { ...peopleConfig.whisperer, enabled: false },
   });
@@ -819,8 +819,8 @@ test("registers only observation when People Whisperer is disabled", async () =>
   testHarness.stores.closeAll();
 });
 
-test("gateway_stop clears both run-mapped and pending thread correlation maps", async () => {
-  const testHarness = await harness();
+test("gateway_stop clears both run-mapped and pending thread correlation maps", async t => {
+  const testHarness = await harness(t);
   try {
     const store = testHarness.stores.get("bill");
     for (const [externalId, blurb] of [
@@ -867,7 +867,7 @@ test("gateway_stop clears both run-mapped and pending thread correlation maps", 
 });
 
 test("clears stale pending correlation on direct runId match and bounds correlation maps", async t => {
-  const testHarness = await harness();
+  const testHarness = await harness(t);
   try {
     const store = testHarness.stores.get("bill");
     const { person } = store.upsertIdentity({
@@ -958,8 +958,8 @@ test("clears stale pending correlation on direct runId match and bounds correlat
   }
 });
 
-test("withholds prompt injection when an unverified dossier replaces a verified one", async () => {
-  const testHarness = await harness();
+test("withholds prompt injection when an unverified dossier replaces a verified one", async t => {
+  const testHarness = await harness(t);
   try {
     const store = testHarness.stores.get("bill");
     const { person } = store.upsertIdentity({
@@ -1022,8 +1022,8 @@ test("withholds prompt injection when an unverified dossier replaces a verified 
   }
 });
 
-test("mapped Slack turn in the same thread does not consume another queued message's pending correlation", async () => {
-  const testHarness = await harness();
+test("mapped Slack turn in the same thread does not consume another queued message's pending correlation", async t => {
+  const testHarness = await harness(t);
   try {
     const store = testHarness.stores.get("bill");
     const { person } = store.upsertIdentity({
@@ -1146,8 +1146,8 @@ test("mapped Slack turn in the same thread does not consume another queued messa
   }
 });
 
-test("queues multiple run-less Slack messages in the same thread while failing closed across threads", async () => {
-  const testHarness = await harness();
+test("queues multiple run-less Slack messages in the same thread while failing closed across threads", async t => {
+  const testHarness = await harness(t);
   try {
     const store = testHarness.stores.get("bill");
     const { person } = store.upsertIdentity({
@@ -1269,8 +1269,8 @@ test("renders only the bounded stored blurb", () => {
   assert.equal(renderPeopleWhisper("   ", 8), undefined);
 });
 
-test("inbound observations fail fast on a held write lock and coalesce repeat sightings", async () => {
-  const testHarness = await harness();
+test("inbound observations fail fast on a held write lock and coalesce repeat sightings", async t => {
+  const testHarness = await harness(t);
   try {
     const store = testHarness.stores.get("bill");
     const path = join(testHarness.stateRoot, "agents", "bill", "unblock-memory", "unblock-memory.sqlite");
@@ -1302,7 +1302,7 @@ test("inbound observations fail fast on a held write lock and coalesce repeat si
 });
 
 test("cold-start store opens from the message and prompt hooks carry the hot-path lock timeout", async t => {
-  const testHarness = await harness();
+  const testHarness = await harness(t);
   const get = t.mock.method(testHarness.stores, "get");
   try {
     testHarness.received({ from: "slack:C123", content: "hi", metadata: { senderName: "Bek" } }, slackContext);

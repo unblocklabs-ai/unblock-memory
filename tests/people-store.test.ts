@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, stat } from "node:fs/promises";
+import { access, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -12,11 +12,12 @@ import {
   isRenderableInteractionClaim,
   renderPeopleDossier,
 } from "../src/people-background.js";
+import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
 
 const options = { maxOpenTodos: 2, maxBlurbChars: 1200 };
 
-test("persists scoped preferences, expires provisional lessons, and rejects unbounded inferred claims", async () => {
-  const store = new PeopleStore(await temporaryPath(), options);
+test("persists scoped preferences, expires provisional lessons, and rejects unbounded inferred claims", async t => {
+  const store = new PeopleStore(await temporaryPath(t), options);
   try {
     const person = store.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U123" }).person;
     const dossier: import("../src/people-store.js").PersonDossier = {
@@ -51,13 +52,13 @@ test("persists scoped preferences, expires provisional lessons, and rejects unbo
   } finally { store.close(); }
 });
 
-async function temporaryPath(name = "people.sqlite"): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-people-"));
+async function temporaryPath(t: AfterContext, name = "people.sqlite"): Promise<string> {
+  const root = await tempDir(t, "unblock-memory-people-");
   return join(root, name);
 }
 
-test("creates version-4 people tables with component metadata and secure SQLite settings", async () => {
-  const path = await temporaryPath();
+test("creates version-4 people tables with component metadata and secure SQLite settings", async t => {
+  const path = await temporaryPath(t);
   const store = new PeopleStore(path, options);
   store.close();
 
@@ -98,8 +99,8 @@ test("creates version-4 people tables with component metadata and secure SQLite 
   reopened.close();
 });
 
-test("opens one store lazily per agent and preserves it across reopen", async () => {
-  const stateRoot = await mkdtemp(join(tmpdir(), "unblock-memory-people-owner-"));
+test("opens one store lazily per agent and preserves it across reopen", async t => {
+  const stateRoot = await tempDir(t, "unblock-memory-people-owner-");
   const path = join(stateRoot, "agents", "bill", "unblock-memory", "unblock-memory.sqlite");
   const stores = new PeopleStores({ stateRoot, ...options });
   await assert.rejects(access(path));
@@ -126,8 +127,8 @@ test("opens one store lazily per agent and preserves it across reopen", async ()
   reopened.closeAll();
 });
 
-test("primer cache retains the newest 2000 judgments across reopen", async () => {
-  const path = await temporaryPath();
+test("primer cache retains the newest 2000 judgments across reopen", async t => {
+  const path = await temporaryPath(t);
   const store = new PeopleStore(path, options);
   try {
     const person = store.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U123" }).person;
@@ -149,8 +150,8 @@ test("primer cache retains the newest 2000 judgments across reopen", async () =>
   } finally { reopened.close(); }
 });
 
-test("existing people stores gain indexed per-person identity lookups without changing their records", async () => {
-  const path = await temporaryPath();
+test("existing people stores gain indexed per-person identity lookups without changing their records", async t => {
+  const path = await temporaryPath(t);
   const original = new PeopleStore(path, options);
   const saved = original.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U123" });
   original.close();
@@ -169,8 +170,8 @@ test("existing people stores gain indexed per-person identity lookups without ch
   } finally { db.close(); }
 });
 
-test("rejects agent ids that could escape the state root", async () => {
-  const stateRoot = await mkdtemp(join(tmpdir(), "unblock-memory-people-owner-"));
+test("rejects agent ids that could escape the state root", async t => {
+  const stateRoot = await tempDir(t, "unblock-memory-people-owner-");
   const stores = new PeopleStores({ stateRoot, ...options });
   try {
     assert.throws(() => stores.get("../../outside"), /invalid agent id/);
@@ -179,8 +180,8 @@ test("rejects agent ids that could escape the state root", async () => {
   }
 });
 
-test("deduplicates exact identities and enables injection for new people", async () => {
-  const store = new PeopleStore(await temporaryPath(), options);
+test("deduplicates exact identities and enables injection for new people", async t => {
+  const store = new PeopleStore(await temporaryPath(t), options);
   try {
     const first = store.upsertIdentity({
       provider: "slack",
@@ -212,8 +213,8 @@ test("deduplicates exact identities and enables injection for new people", async
   }
 });
 
-test("directory enrichment repairs an ID placeholder but leaves its todo open", async () => {
-  const store = new PeopleStore(await temporaryPath(), options);
+test("directory enrichment repairs an ID placeholder but leaves its todo open", async t => {
+  const store = new PeopleStore(await temporaryPath(t), options);
   try {
     const initial = store.upsertIdentity({
       provider: "slack",
@@ -240,7 +241,7 @@ test("directory enrichment repairs an ID placeholder but leaves its todo open", 
 });
 
 test("observation repairs only unpreferred active placeholders with a non-placeholder name", async t => {
-  const path = await temporaryPath();
+  const path = await temporaryPath(t);
   const store = new PeopleStore(path, options);
   t.after(() => store.close());
   const identity = { provider: "slack", accountScope: "default", externalId: "U123" };
@@ -275,8 +276,8 @@ test("observation repairs only unpreferred active placeholders with a non-placeh
   assert.equal(skipped.displayName, "U789");
 });
 
-test("does not update identities after a person becomes unavailable", async () => {
-  const store = new PeopleStore(await temporaryPath(), options);
+test("does not update identities after a person becomes unavailable", async t => {
+  const store = new PeopleStore(await temporaryPath(t), options);
   try {
     const first = store.upsertIdentity({
       provider: "slack",
@@ -303,8 +304,8 @@ test("does not update identities after a person becomes unavailable", async () =
   }
 });
 
-test("deduplicates todos and caps open rows with one overflow counter", async () => {
-  const store = new PeopleStore(await temporaryPath(), options);
+test("deduplicates todos and caps open rows with one overflow counter", async t => {
+  const store = new PeopleStore(await temporaryPath(t), options);
   try {
     store.upsertTodo({
       deduplicationKey: "missing:a",
@@ -331,8 +332,8 @@ test("deduplicates todos and caps open rows with one overflow counter", async ()
   }
 });
 
-test("reopens a recurring resolved todo", async () => {
-  const store = new PeopleStore(await temporaryPath(), options);
+test("reopens a recurring resolved todo", async t => {
+  const store = new PeopleStore(await temporaryPath(t), options);
   try {
     store.upsertTodo({ deduplicationKey: "missing:a", kind: "missing_identity" });
     store.resolveTodoByKey("missing:a", "fixed");
@@ -347,8 +348,8 @@ test("reopens a recurring resolved todo", async () => {
   }
 });
 
-test("lists actionable todos before applying the requested limit", async () => {
-  const store = new PeopleStore(await temporaryPath(), { ...options, maxOpenTodos: 0 });
+test("lists actionable todos before applying the requested limit", async t => {
+  const store = new PeopleStore(await temporaryPath(t), { ...options, maxOpenTodos: 0 });
   try {
     store.upsertTodo({ deduplicationKey: "missing:resolved", kind: "missing_identity" });
     assert.equal(store.resolveTodoByKey("missing:resolved")?.status, "resolved");
@@ -367,8 +368,8 @@ test("lists actionable todos before applying the requested limit", async () => {
   }
 });
 
-test("aggregates recurring resolved todos to overflow when the open cap is full", async () => {
-  const path = await temporaryPath();
+test("aggregates recurring resolved todos to overflow when the open cap is full", async t => {
+  const path = await temporaryPath(t);
   const store = new PeopleStore(path, options);
   try {
     store.upsertTodo({ deduplicationKey: "missing:a", kind: "missing_identity" });
@@ -395,8 +396,8 @@ test("aggregates recurring resolved todos to overflow when the open cap is full"
   }
 });
 
-test("resolves each actionable todo once and reopens recurring overflow", async () => {
-  const store = new PeopleStore(await temporaryPath(), options);
+test("resolves each actionable todo once and reopens recurring overflow", async t => {
+  const store = new PeopleStore(await temporaryPath(t), options);
   try {
     store.upsertTodo({ deduplicationKey: "missing:a", kind: "missing_identity" });
     assert.equal(store.resolveTodoByKey("missing:a")?.status, "resolved");
@@ -416,8 +417,8 @@ test("resolves each actionable todo once and reopens recurring overflow", async 
   }
 });
 
-test("validates dossier storage independently of the whisperer display budget", async () => {
-  const store = new PeopleStore(await temporaryPath(), { ...options, maxBlurbChars: 20 });
+test("validates dossier storage independently of the whisperer display budget", async t => {
+  const store = new PeopleStore(await temporaryPath(t), { ...options, maxBlurbChars: 20 });
   try {
     const { person } = store.upsertIdentity({
       provider: "slack",
@@ -485,8 +486,8 @@ test("validates dossier storage independently of the whisperer display budget", 
   }
 });
 
-test("new background writes reject long blurbs, legacy categories and inferred profiles", async () => {
-  const store = new PeopleStore(await temporaryPath(), { ...options, maxBlurbChars: 1200 });
+test("new background writes reject long blurbs, legacy categories and inferred profiles", async t => {
+  const store = new PeopleStore(await temporaryPath(t), { ...options, maxBlurbChars: 1200 });
   try {
     const { person } = store.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U123" });
     const claim = { statement: "Mira is CEO.", evidence: [{ source: "manual", locator: "human correction" }], epistemicType: "reported" };
@@ -501,8 +502,8 @@ test("new background writes reject long blurbs, legacy categories and inferred p
   } finally { store.close(); }
 });
 
-test("correcting a claim at 50 evidence references preserves its new citation and history", async () => {
-  const store = new PeopleStore(await temporaryPath(), options);
+test("correcting a claim at 50 evidence references preserves its new citation and history", async t => {
+  const store = new PeopleStore(await temporaryPath(t), options);
   try {
     const { person } = store.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U123" });
     const claim = { statement: "Mira leads support.", epistemicType: "reported" as const,
@@ -520,8 +521,8 @@ test("correcting a claim at 50 evidence references preserves its new citation an
   } finally { store.close(); }
 });
 
-test("records authoritative create, replace, and delete dossier snapshots newest first", async () => {
-  const store = new PeopleStore(await temporaryPath(), options);
+test("records authoritative create, replace, and delete dossier snapshots newest first", async t => {
+  const store = new PeopleStore(await temporaryPath(t), options);
   try {
     const { person } = store.upsertIdentity({
       provider: "slack",
@@ -560,8 +561,8 @@ test("records authoritative create, replace, and delete dossier snapshots newest
   }
 });
 
-test("reads dossier metadata without parsing the dossier body", async () => {
-  const path = await temporaryPath();
+test("reads dossier metadata without parsing the dossier body", async t => {
+  const path = await temporaryPath(t);
   const store = new PeopleStore(path, options);
   try {
     const { person } = store.upsertIdentity({
@@ -588,8 +589,8 @@ test("reads dossier metadata without parsing the dossier body", async () => {
   }
 });
 
-test("can read, replace, audit, and delete dossiers written before the byte limit", async () => {
-  const path = await temporaryPath();
+test("can read, replace, audit, and delete dossiers written before the byte limit", async t => {
+  const path = await temporaryPath(t);
   const store = new PeopleStore(path, options);
   try {
     const people = ["U123", "U456"].map(
@@ -637,8 +638,8 @@ test("can read, replace, audit, and delete dossiers written before the byte limi
   }
 });
 
-test("rolls back dossier mutations when their audit insert fails", async () => {
-  const path = await temporaryPath();
+test("rolls back dossier mutations when their audit insert fails", async t => {
+  const path = await temporaryPath(t);
   const store = new PeopleStore(path, options);
   try {
     const { person } = store.upsertIdentity({
@@ -673,8 +674,8 @@ test("rolls back dossier mutations when their audit insert fails", async () => {
   }
 });
 
-test("replaceVerifiedDossier rolls back dossier and history atomically when verification write fails", async () => {
-  const path = await temporaryPath();
+test("replaceVerifiedDossier rolls back dossier and history atomically when verification write fails", async t => {
+  const path = await temporaryPath(t);
   const store = new PeopleStore(path, options);
   try {
     const existingPerson = store.upsertIdentity({
@@ -757,8 +758,8 @@ test("replaceVerifiedDossier rolls back dossier and history atomically when veri
   }
 });
 
-test("competing writes never inherit approval and getVerifiedDossier reads one consistent snapshot", async () => {
-  const path = await temporaryPath();
+test("competing writes never inherit approval and getVerifiedDossier reads one consistent snapshot", async t => {
+  const path = await temporaryPath(t);
   const store = new PeopleStore(path, options);
   try {
     const person = store.upsertIdentity({
@@ -849,8 +850,8 @@ test("competing writes never inherit approval and getVerifiedDossier reads one c
   }
 });
 
-test("deleteDossier enforces optional expectedRevision compare-and-swap", async () => {
-  const path = await temporaryPath();
+test("deleteDossier enforces optional expectedRevision compare-and-swap", async t => {
+  const path = await temporaryPath(t);
   const store = new PeopleStore(path, options);
   try {
     const person = store.upsertIdentity({
@@ -910,8 +911,8 @@ test("deleteDossier enforces optional expectedRevision compare-and-swap", async 
   }
 });
 
-test("recordDossierVerification rejects verifying a deleted dossier change ID and keeps isDossierVerified false", async () => {
-  const path = await temporaryPath();
+test("recordDossierVerification rejects verifying a deleted dossier change ID and keeps isDossierVerified false", async t => {
+  const path = await temporaryPath(t);
   const store = new PeopleStore(path, options);
   try {
     const person = store.upsertIdentity({
@@ -1009,8 +1010,8 @@ test("interaction claim helpers enforce shared categories, single timestamp chec
   );
 });
 
-test("restores an unavailable person without restoring injection or deleting related records", async () => {
-  const store = new PeopleStore(await temporaryPath(), options);
+test("restores an unavailable person without restoring injection or deleting related records", async t => {
+  const store = new PeopleStore(await temporaryPath(t), options);
   try {
     const { person } = store.upsertIdentity({
       provider: "slack",
@@ -1045,8 +1046,8 @@ test("restores an unavailable person without restoring injection or deleting rel
   }
 });
 
-test("stores one durable whisper receipt per thread and person", async () => {
-  const store = new PeopleStore(await temporaryPath(), options);
+test("stores one durable whisper receipt per thread and person", async t => {
+  const store = new PeopleStore(await temporaryPath(t), options);
   try {
     const first = store.upsertIdentity({
       provider: "slack",
@@ -1090,8 +1091,8 @@ test("stores one durable whisper receipt per thread and person", async () => {
   }
 });
 
-test("migrates version 1 people directly to version 4 agent-owned semantics", async () => {
-  const path = await temporaryPath();
+test("migrates version 1 people directly to version 4 agent-owned semantics", async t => {
+  const path = await temporaryPath(t);
   const db = new DatabaseSync(path);
   db.exec(`
     PRAGMA foreign_keys = ON;
@@ -1144,8 +1145,8 @@ test("migrates version 1 people directly to version 4 agent-owned semantics", as
   }
 });
 
-test("migrates version 2 by dropping only obsolete evidence receipts", async () => {
-  const path = await temporaryPath();
+test("migrates version 2 by dropping only obsolete evidence receipts", async t => {
+  const path = await temporaryPath(t);
   const initial = new PeopleStore(path, options);
   const person = initial.upsertIdentity({
     provider: "slack",
@@ -1211,8 +1212,8 @@ test("migrates version 2 by dropping only obsolete evidence receipts", async () 
   }
 });
 
-test("migrates version 3 to version 4 without changing existing people data", async () => {
-  const path = await temporaryPath();
+test("migrates version 3 to version 4 without changing existing people data", async t => {
+  const path = await temporaryPath(t);
   const initial = new PeopleStore(path, options);
   const person = initial.upsertIdentity({
     provider: "slack",
@@ -1258,8 +1259,8 @@ test("migrates version 3 to version 4 without changing existing people data", as
   }
 });
 
-test("observeIdentity coalesces unchanged repeat sightings without a write and keeps changes and inactive people atomic", async () => {
-  const path = await temporaryPath();
+test("observeIdentity coalesces unchanged repeat sightings without a write and keeps changes and inactive people atomic", async t => {
+  const path = await temporaryPath(t);
   const store = new PeopleStore(path, options);
   const db = new DatabaseSync(path);
   try {
@@ -1297,8 +1298,8 @@ test("observeIdentity coalesces unchanged repeat sightings without a write and k
   }
 });
 
-test("listActivePeople and the latest dossier revision are served by indexes without a temp B-tree sort", async () => {
-  const path = await temporaryPath();
+test("listActivePeople and the latest dossier revision are served by indexes without a temp B-tree sort", async t => {
+  const path = await temporaryPath(t);
   const store = new PeopleStore(path, options);
   const db = new DatabaseSync(path);
   try {
@@ -1324,8 +1325,8 @@ test("listActivePeople and the latest dossier revision are served by indexes wit
   }
 });
 
-test("a hot-path cold open fails fast behind a writer and skips the write lock once the schema is current", async () => {
-  const path = await temporaryPath();
+test("a hot-path cold open fails fast behind a writer and skips the write lock once the schema is current", async t => {
+  const path = await temporaryPath(t);
   const locker = new DatabaseSync(path);
   locker.exec("PRAGMA journal_mode=WAL; CREATE TABLE lock_probe(x); BEGIN IMMEDIATE; INSERT INTO lock_probe VALUES (0)");
   try {
@@ -1342,7 +1343,7 @@ test("a hot-path cold open fails fast behind a writer and skips the write lock o
         "a current schema opens without BEGIN IMMEDIATE and reads behind the writer");
     } finally { store.close(); }
   } finally { locker.exec("ROLLBACK"); locker.close(); }
-  const stores = new PeopleStores({ stateRoot: await mkdtemp(join(tmpdir(), "people-stores-")), ...options });
+  const stores = new PeopleStores({ stateRoot: await tempDir(t, "people-stores-"), ...options });
   try {
     const store = stores.get("main", { busyTimeoutMs: 20 });
     assert.equal(stores.get("main"), store, "cached after the cold open");

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,6 +10,7 @@ import {
   ensureMemoryCrystalsSchema, findMatchingCrystalsReadOnly, listCoreMemories, MEMORY_CRYSTALS_COMPONENT, MemoryCrystalsStore,
   recordCrystalHits, recordCrystalHitsAtPath, summarizeCrystals, type CrystalMemberInput, type UpsertCrystalInput,
 } from "../src/memory-crystals.js";
+import { compiledModule, runPlainNode } from "./helpers/plain-node.js";
 
 const NOW = Date.parse("2026-11-27T12:00:00Z");
 const HOUR = 3_600_000;
@@ -38,21 +38,15 @@ const base = (overrides: Partial<UpsertCrystalInput> = {}): UpsertCrystalInput =
 });
 
 test("plain Node loads the store without OpenClaw and registers memory_crystals v1 with the shared contract", () => {
-  execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
-    import { registerHooks } from "node:module";
-    import { DatabaseSync } from "node:sqlite";
-    registerHooks({ resolve(specifier, context, nextResolve) {
-      if (specifier === "openclaw" || specifier.startsWith("openclaw/") || specifier.startsWith("@openclaw/")) {
-        throw new Error("Unexpected host SDK import");
-      }
-      return nextResolve(specifier, context);
-    } });
-    const { MemoryCrystalsStore, findMatchingCrystalsReadOnly } = await import(${JSON.stringify(new URL("../src/memory-crystals.ts", import.meta.url).href)});
+  // Compiled dist/ under plain Node (no tsx), with the OpenClaw SDK unresolvable, on a fresh in-memory database.
+  runPlainNode(`
+    const { DatabaseSync } = await import("node:sqlite");
+    const { MemoryCrystalsStore, findMatchingCrystalsReadOnly } = await import(${JSON.stringify(compiledModule(new URL("../src/memory-crystals.ts", import.meta.url)))});
     const db = new DatabaseSync(":memory:");
     new MemoryCrystalsStore(db).close();
     findMatchingCrystalsReadOnly(db, { agentId: "main", queryText: "x y", audienceKeys: ["a"], allowedCorpora: ["memory"] });
     db.close();
-  `]);
+  `);
   const db = new DatabaseSync(":memory:");
   try {
     const store = new MemoryCrystalsStore(db);

@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { posix } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { Worker } from "node:worker_threads";
 import { AgentTranscriptReader, agentTranscriptSchemaVersion, assertAgentTranscriptIdentity, hostSessionCatalog,
   inspectTranscriptColumns, type TranscriptReadLimits } from "./agent-transcript.js";
@@ -15,7 +14,7 @@ import {
   type SessionProjectionInput,
 } from "./session-projector.js";
 import type { IndexedSession, SessionManifest } from "./session-sync-state.js";
-import { createWorkerTracker, spawnQuietWorker, type WorkerTracker } from "./worker-threads.js";
+import { createWorkerTracker, resolveWorkerSpec, spawnQuietWorker, type WorkerTracker } from "./worker-threads.js";
 
 /** v10: Loggie retry copies are deduplicated before retention, so v9 documents must reproject on upgrade. */
 export const PROJECTOR_VERSION = 10;
@@ -371,11 +370,6 @@ export function readSnapshot(params: SnapshotRequest, consume: (window: Snapshot
   }
 }
 
-const workerFile = (() => {
-  const compiled = new URL("./session-sync-worker.js", import.meta.url);
-  return existsSync(fileURLToPath(compiled)) ? compiled : new URL("./session-sync-worker.ts", import.meta.url);
-})();
-
 /** One runtime's session-sync worker threads, each tracked from spawn until its thread has actually exited. */
 export type SessionSyncWorkerTracker = WorkerTracker;
 export const createSessionSyncWorkerTracker = createWorkerTracker;
@@ -430,12 +424,13 @@ async function streamSnapshot(prepare: () => SnapshotRequest | undefined, consum
   await acquireWorkerSlot(signal);
   const shared = new SharedArrayBuffer(4), control = new Int32Array(shared);
   let request: SnapshotRequest | undefined, worker: Worker;
+  const spec = resolveWorkerSpec(new URL("./session-sync-worker.ts", import.meta.url));
   try {
     signal?.throwIfAborted();
     workers.admit(); // Checked once the slot is held: a fence raised while this pass queued still stops it.
     request = prepare();
     if (!request) { releaseWorkerSlot(); return false; }
-    worker = spawnQuietWorker(workerFile, { workerData: { request, control: shared } satisfies SnapshotWorkerData });
+    worker = spawnQuietWorker(spec, { workerData: { request, control: shared } satisfies SnapshotWorkerData });
   } catch (error) {
     releaseWorkerSlot();
     throw error;
@@ -470,7 +465,7 @@ async function streamSnapshot(prepare: () => SnapshotRequest | undefined, consum
     });
     worker.once("messageerror", error => finish(() => reject(error)));
     worker.once("error", error => finish(() => {
-      if (online || workerFile.pathname.endsWith(".js")) { reject(error); return; }
+      if (online || spec.compiled) { reject(error); return; }
       try { readSnapshot(spawnedRequest, consume); resolve(true); } catch (inlineError) { reject(inlineError); }
     }));
     worker.once("exit", code => finish(() => reject(new Error(`Session sync worker exited with code ${code}`))));

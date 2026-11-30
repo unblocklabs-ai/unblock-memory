@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +10,7 @@ import {
   withReadOnlyExpectations, type ExpectationInput,
 } from "../src/expectations-store.js";
 import { listCaptainsLogEntries, resolveCaptainsLogBlocker } from "../src/steward-captains-log.js";
+import { compiledModule, runPlainNode } from "./helpers/plain-node.js";
 
 const NOW = Date.parse("2026-11-27T12:00:00Z");
 const MINUTE = 60_000;
@@ -63,20 +63,14 @@ function addPerson(db: DatabaseSync, id: string, status = "active", injection = 
 }
 
 test("plain Node loads the store without OpenClaw and registers schema v1 with the shared contract", () => {
-  execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
-    import { registerHooks } from "node:module";
-    import { DatabaseSync } from "node:sqlite";
-    registerHooks({ resolve(specifier, context, nextResolve) {
-      if (specifier === "openclaw" || specifier.startsWith("openclaw/") || specifier.startsWith("@openclaw/")) {
-        throw new Error("Unexpected host SDK import");
-      }
-      return nextResolve(specifier, context);
-    } });
-    const { ExpectationsStore } = await import(${JSON.stringify(new URL("../src/expectations-store.ts", import.meta.url).href)});
+  // Compiled dist/ under plain Node (no tsx), with the OpenClaw SDK unresolvable, on a fresh in-memory database.
+  runPlainNode(`
+    const { DatabaseSync } = await import("node:sqlite");
+    const { ExpectationsStore } = await import(${JSON.stringify(compiledModule(new URL("../src/expectations-store.ts", import.meta.url)))});
     const db = new DatabaseSync(":memory:");
     new ExpectationsStore(db).close();
     db.close();
-  `]);
+  `);
   const db = new DatabaseSync(":memory:");
   try {
     const store = new ExpectationsStore(db);

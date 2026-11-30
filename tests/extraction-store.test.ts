@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, symlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { symlink } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { ExtractionStore, readExtractedKeys, readExtractedRecords } from "../src/extraction-store.js";
+import { tempDir } from "./helpers/temp-dir.js";
 
-test("read-only extraction readers refuse a symlinked database instead of disclosing its target", async () => {
-  const root = await mkdtemp(join(tmpdir(), "extraction-store-"));
+test("read-only extraction readers refuse a symlinked database instead of disclosing its target", async t => {
+  const root = await tempDir(t, "extraction-store-");
   const other = join(root, "other-agent.sqlite");
   new ExtractionStore(other).close();
   assert.deepEqual(readExtractedRecords(other), [], "a regular, initialized store reads normally");

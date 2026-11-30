@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { getEventListeners } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -17,8 +16,9 @@ import { responseEpisodeLimits, responseLimitOverrides, type ResponseAuditConfig
 import { RESPONSE_EXTRACTOR_VERSION, responseEpisodes, ResponseTranscriptReader, ResponseTranscriptSource,
   type ResponseSession } from "../src/response-episodes.js";
 import { QmdMemoryRuntime } from "../src/runtime.js";
-import { createWorkerTracker } from "../src/worker-threads.js";
+import { createWorkerTracker, PREBUILT_WORKERS_ENV, resolveWorkerSpec } from "../src/worker-threads.js";
 import { compressAgentTranscripts, createAgentDatabase, insertSession } from "./helpers/session-database.js";
+import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
 
 const config = resolveConfig({ decisionModel: { apiKey: "fake-secret", timeoutMs: 1000 },
   responseAudit: { enabled: true, senderIds: ["owner"], intervalMinutes: 0 } });
@@ -31,8 +31,8 @@ const user = (id: string, text: string, senderId = "owner") => ({ role: "user", 
 const answer = (text: string) => ({ role: "assistant", content: [{ type: "text", text }], model: "agent-model", stopReason: "stop" });
 
 /** Compressed (schema 24) direct Slack sessions: two audit-eligible, one over a 6-event budget, one unapproved sender. */
-async function audienceDatabase() {
-  const root = await mkdtemp(join(tmpdir(), "response-episodes-worker-"));
+async function audienceDatabase(t: AfterContext) {
+  const root = await tempDir(t, "response-episodes-worker-");
   const databasePath = join(root, "agent.sqlite");
   const db = createAgentDatabase(databasePath, "main", "2026.9.2", 19);
   const now = Date.now();
@@ -100,7 +100,7 @@ async function until(predicate: () => boolean): Promise<void> {
 }
 
 test("response discovery and episode reads run off-thread with exact inline and legacy-collecting parity", async t => {
-  const h = await audienceDatabase();
+  const h = await audienceDatabase(t);
   assert.equal(responseCohort(audit).split(":").at(-1), "858f812f9977e88e", "the bundled cohort is unchanged");
   // Expectations computed on this thread first: the legacy collecting read and the streaming inline reader.
   const inline = new ResponseTranscriptReader(h.databasePath, "main");
@@ -151,6 +151,57 @@ test("response discovery and episode reads run off-thread with exact inline and 
   assert.equal(workers.size, 0, "every request's thread exited");
 });
 
+/** Sets (or, with `undefined`, clears) the prebuilt-worker opt-in for the rest of this test. */
+function prebuiltWorkers(t: test.TestContext, value: string | undefined) {
+  const previous = process.env[PREBUILT_WORKERS_ENV];
+  if (value === undefined) delete process.env[PREBUILT_WORKERS_ENV];
+  else process.env[PREBUILT_WORKERS_ENV] = value;
+  t.after(() => {
+    if (previous === undefined) delete process.env[PREBUILT_WORKERS_ENV];
+    else process.env[PREBUILT_WORKERS_ENV] = previous;
+  });
+}
+
+test("a source checkout launches the .ts worker through tsx by default; only the opt-in starts prebuilt dist/ workers", async t => {
+  const source = new URL("../src/response-episodes-worker.ts", import.meta.url).href;
+  const prebuilt = new URL("../dist/src/response-episodes-worker.js", import.meta.url);
+  assert.ok(existsSync(prebuilt), "build emits dist/src/response-episodes-worker.js (run `npm run build` first)");
+  const spec = (entry = source) => {
+    const { file, compiled, execArgv } = resolveWorkerSpec(new URL(entry));
+    return { file: file.href, compiled, execArgv };
+  };
+  const h = await audienceDatabase(t);
+  const inline = new ResponseTranscriptReader(h.databasePath, "main");
+  const expected = structuredClone(await inline.sessions(audit, h.now));
+  inline.close();
+  const restore = forbidMainThreadReads(t);
+  const workers = createWorkerTracker();
+  const discover = () => new ResponseTranscriptSource(h.databasePath, "main", { workers }).sessions(audit, h.now);
+
+  // Default and any value but "1": the `.ts` source, started with this thread's inherited flags (`--import tsx`).
+  for (const value of [undefined, "", "0", "true"]) {
+    prebuiltWorkers(t, value);
+    assert.deepEqual(spec(), { file: source, compiled: false, execArgv: undefined }, `opt-in ${JSON.stringify(value)}`);
+  }
+  prebuiltWorkers(t, undefined);
+  assert.ok(process.execArgv.some(flag => flag.includes("tsx")) || process.env.NODE_OPTIONS?.includes("tsx"),
+    "this suite runs under tsx, so the source worker is a real tsx-loaded `.ts` launch");
+  assert.deepEqual(await discover(), expected, "the tsx-loaded `.ts` worker discovers off-thread");
+
+  // Opted in: the prebuilt `dist/` entry, with ONLY the SQLite warning flag (never the parent's tsx loader).
+  prebuiltWorkers(t, "1");
+  assert.deepEqual(spec(), { file: prebuilt.href, compiled: true, execArgv: ["--disable-warning=ExperimentalWarning"] });
+  assert.deepEqual(await discover(), expected, "the prebuilt worker discovers off-thread with identical results");
+  // A worker the build never emitted stays on its source; a compiled caller always uses its own sibling, flags inherited.
+  const neverBuilt = new URL("../src/never-built-worker.ts", import.meta.url).href;
+  assert.deepEqual(spec(neverBuilt), { file: neverBuilt, compiled: false, execArgv: undefined });
+  assert.deepEqual(spec(new URL("../dist/src/response-episodes-worker.ts", import.meta.url).href),
+    { file: prebuilt.href, compiled: true, execArgv: undefined });
+  restore();
+  await workers.drain();
+  assert.equal(workers.size, 0);
+});
+
 test("the compiled response worker runs under plain Node (no tsx, no .ts) and never imports the OpenClaw SDK", async t => {
   const worker = new URL("../dist/src/response-episodes-worker.js", import.meta.url), seen = new Set<string>();
   assert.ok(existsSync(worker), "build emits dist/src/response-episodes-worker.js");
@@ -166,7 +217,7 @@ test("the compiled response worker runs under plain Node (no tsx, no .ts) and ne
   visit(worker);
   assert.ok(seen.has(new URL("../dist/src/agent-transcript.js", import.meta.url).href), "the graph includes the reader");
 
-  const h = await audienceDatabase();
+  const h = await audienceDatabase(t);
   const inline = new ResponseTranscriptReader(h.databasePath, "main");
   t.after(() => inline.close());
   const expected = { discovered: structuredClone(await inline.sessions(limited, h.now)), alpha: inline.read(h.session("alpha"), audit) };
@@ -193,7 +244,7 @@ test("the compiled response worker runs under plain Node (no tsx, no .ts) and ne
 });
 
 test("abort terminates the in-flight response worker, removes its listener, and the tracker waits for its exit", async t => {
-  const h = await audienceDatabase();
+  const h = await audienceDatabase(t);
   const workers = createWorkerTracker();
   // An exclusive writer lock parks the worker in SQLite's busy wait (lengthened for its thread only), so the
   // terminated thread provably outlives the abort until the lock is released.
@@ -228,16 +279,16 @@ test("abort terminates the in-flight response worker, removes its listener, and 
   assert.equal(workers.size, 0);
 });
 
-async function auditRuntime(name: string) {
-  const root = await mkdtemp(join(tmpdir(), `response-runtime-${name}-`));
+async function auditRuntime(t: AfterContext, name: string) {
+  const root = await tempDir(t, `response-runtime-${name}-`);
   await mkdir(join(root, "agents", "main", "unblock-memory"), { recursive: true });
   return new QmdMemoryRuntime([{ name: "sessions", kind: "sessions", chatTypes: ["channel"],
     maxExpandedTokens: 500, syncIntervalMinutes: 60 }], { stateRoot: root });
 }
 
 test("retiring a runtime between Response Audit discovery and extraction fences the extraction read", async t => {
-  const h = await audienceDatabase();
-  const runtime = await auditRuntime("retire");
+  const h = await audienceDatabase(t);
+  const runtime = await auditRuntime(t, "retire");
   t.after(() => runtime.close());
   const workers = runtime.responseTranscriptWorkers;
   const source = new ResponseTranscriptSource(h.databasePath, "main", { workers });
@@ -256,8 +307,8 @@ test("retiring a runtime between Response Audit discovery and extraction fences 
 });
 
 test("a source holding a closed runtime's tracker is fenced; a standalone closeAll reopens it", async t => {
-  const h = await audienceDatabase();
-  const runtime = await auditRuntime("close");
+  const h = await audienceDatabase(t);
+  const runtime = await auditRuntime(t, "close");
   const workers = runtime.responseTranscriptWorkers;
   const source = new ResponseTranscriptSource(h.databasePath, "main", { workers });
   await runtime.closeAllMemorySearchManagers();
@@ -272,9 +323,9 @@ test("a source holding a closed runtime's tracker is fenced; a standalone closeA
 
 test("runtime close() and a retiring prepareReload drain wait for their own response workers, never another runtime's",
   async t => {
-    const h = await audienceDatabase();
+    const h = await audienceDatabase(t);
     const runtime = async (name: string) => {
-      const root = await mkdtemp(join(tmpdir(), `response-runtime-${name}-`));
+      const root = await tempDir(t, `response-runtime-${name}-`);
       await mkdir(join(root, "agents", "main", "unblock-memory"), { recursive: true });
       return new QmdMemoryRuntime([{ name: "sessions", kind: "sessions", chatTypes: ["channel"],
         maxExpandedTokens: 500, syncIntervalMinutes: 60 }], { stateRoot: root });

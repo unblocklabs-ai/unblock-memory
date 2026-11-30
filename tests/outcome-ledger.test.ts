@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,6 +14,7 @@ import { PeopleStore } from "../src/people-store.js";
 import { writeRecallBatch, type RecallHitRecord, type RecallLedgerEvent } from "../src/recall-ledger.js";
 import { ResponseAuditStore } from "../src/response-store.js";
 import { WorkStore } from "../src/work-store.js";
+import { compiledModule, runPlainNode } from "./helpers/plain-node.js";
 
 const day = 86_400_000;
 const base = Date.UTC(2026, 10, 20);
@@ -74,20 +74,14 @@ function auditPayload(outcome: "success" | "correction") {
 }
 
 test("plain Node loads the ledger without OpenClaw, registers v1 and supports borrowed connections", () => {
-  execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
-    import { registerHooks } from "node:module";
-    import { DatabaseSync } from "node:sqlite";
-    registerHooks({ resolve(specifier, context, nextResolve) {
-      if (specifier === "openclaw" || specifier.startsWith("openclaw/") || specifier.startsWith("@openclaw/")) {
-        throw new Error("Unexpected host SDK import");
-      }
-      return nextResolve(specifier, context);
-    } });
-    const { OutcomeLedgerStore } = await import(${JSON.stringify(new URL("../src/outcome-ledger.ts", import.meta.url).href)});
+  // Compiled dist/ under plain Node (no tsx), with the OpenClaw SDK unresolvable, on a fresh in-memory database.
+  runPlainNode(`
+    const { DatabaseSync } = await import("node:sqlite");
+    const { OutcomeLedgerStore } = await import(${JSON.stringify(compiledModule(new URL("../src/outcome-ledger.ts", import.meta.url)))});
     const db = new DatabaseSync(":memory:");
     new OutcomeLedgerStore(db).close();
     db.close();
-  `]);
+  `);
   const db = new DatabaseSync(":memory:");
   try {
     new OutcomeLedgerStore(db).close();

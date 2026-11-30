@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, mkdtempDisposable, mkdir, writeFile } from "node:fs/promises";
+import { mkdtempDisposable, mkdir, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -14,6 +14,7 @@ import { responseCohort } from "../src/response-audit.js";
 import { agentStateDir } from "../src/agent-paths.js";
 import { MEMORY_DATABASE } from "../src/memory-database.js";
 import { DatabaseSync } from "node:sqlite";
+import { tempDir } from "./helpers/temp-dir.js";
 
 test("response audit registers operator CLI even in metadata mode but schedules only with full opt-in", () => {
   for (const mode of ["cli-metadata", undefined] as const) {
@@ -63,7 +64,7 @@ test("the report CLI includes old episodes when lookbackDays is zero", async t =
 });
 
 test("scheduler waits for its interval, prevents overlap, and cancels in-flight inference on stop", { timeout: 5000 }, async t => {
-  const root = await mkdtemp(join(tmpdir(), "response-runtime-"));
+  const root = await tempDir(t, "response-runtime-");
   const agentDir = join(root, "agents/main/agent"); await mkdir(agentDir, { recursive: true });
   const previous = process.env.OPENCLAW_STATE_DIR;
   process.env.OPENCLAW_STATE_DIR = root;
@@ -104,8 +105,8 @@ test("scheduler waits for its interval, prevents overlap, and cancels in-flight 
   assert.equal(signals.length, 3);
 });
 
-test("durable schedule survives reopen, claims once, catches up once and applies cadence changes", async () => {
-  const root = await mkdtemp(join(tmpdir(), "response-schedule-"));
+test("durable schedule survives reopen, claims once, catches up once and applies cadence changes", async t => {
+  const root = await tempDir(t, "response-schedule-");
   const path = join(root, "audit.sqlite");
   let store = new ResponseAuditStore(path);
   assert.equal(store.claimScheduled(1000, 720_000), false);
@@ -127,7 +128,7 @@ test("durable schedule survives reopen, claims once, catches up once and applies
 });
 
 test("Gateway restart catches up safely without credentials; absent, empty and unreadable keys never fetch", { timeout: 5000 }, async t => {
-  const root = await mkdtemp(join(tmpdir(), "response-no-key-"));
+  const root = await tempDir(t, "response-no-key-");
   const previous = process.env.OPENCLAW_STATE_DIR;
   const previousKey = process.env.CODEX_LB_API_KEY;
   process.env.OPENCLAW_STATE_DIR = root;
@@ -180,7 +181,7 @@ test("Gateway restart catches up safely without credentials; absent, empty and u
 });
 
 test("an unwritable audit store cannot fail Gateway start/stop or starve other agents", async t => {
-  const root = await mkdtemp(join(tmpdir(), "response-schedule-error-"));
+  const root = await tempDir(t, "response-schedule-error-");
   await mkdir(join(root, "agents/broken"), { recursive: true });
   await writeFile(join(root, "agents/broken/unblock-memory"), "not a directory");
   const previous = process.env.OPENCLAW_STATE_DIR;

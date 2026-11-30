@@ -666,11 +666,20 @@ test("member hydration is key-first: json_each drives primary-key probes of memb
     seedLargeCluster(db, 200);
     const plan = db.prepare(`EXPLAIN QUERY PLAN ${MEMBER_HYDRATION_SQL}`)
       .all<{ detail: string }>(pageKeys(0, 50), "run", 7, "").map(row => row.detail);
+    // The membership primary key, as SQLite reports it (never its auto-generated index name spelled out here).
+    const primaryKey = db.prepare("SELECT name FROM pragma_index_list('memory_analysis_memberships') WHERE origin='pk'")
+      .get<{ name: string }>()?.name;
+    assert.ok(primaryKey, "memberships have a primary-key index");
+    const keyColumns = db.prepare("SELECT name FROM pragma_index_info(?) ORDER BY seqno").all<{ name: string }>(primaryKey)
+      .map(row => row.name);
     const membershipAccess = plan.filter(detail => /^(SCAN|SEARCH) m\b/u.test(detail));
     assert.ok(membershipAccess.length > 0, plan.join("\n"));
+    assert.ok(!membershipAccess.some(detail => detail.startsWith("SCAN")), `no broad membership scan:\n${plan.join("\n")}`);
     for (const detail of membershipAccess) {
-      assert.match(detail, /^SEARCH m USING INDEX sqlite_autoindex_memory_analysis_memberships_1 \(run_id=\? AND hash=\? AND seq=\?\)$/u,
-        plan.join("\n"));
+      // An indexed point lookup: the primary key, every one of its columns bound by equality.
+      assert.ok(detail.includes(` INDEX ${primaryKey} `), plan.join("\n"));
+      const bound = /\((.*)\)$/u.exec(detail)?.[1]?.split(" AND ") ?? [];
+      assert.deepEqual(bound, keyColumns.map(column => `${column}=?`), plan.join("\n"));
     }
     // Every membership probe is preceded by the json_each scan that drives it.
     let lastKeyScan = -1;

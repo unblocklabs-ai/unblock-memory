@@ -63,6 +63,11 @@ async function fixture(t: AfterContext) {
   return { db, options: { agentId: "main", config, databasePath, storePath: join(root, "audit/response.sqlite"), indexPath: join(root, "absent.sqlite"), sources: [] } };
 }
 
+/** A fresh, private report store path: report and trend cases seed the store directly and never read a transcript. */
+async function reportStorePath(t: AfterContext) {
+  return join(await tempDir(t, "response-report-"), "audit/response.sqlite");
+}
+
 test("response audit config is separately opted in and explicitly scopes humans and evidence", () => {
   assert.equal(resolveConfig({}).responseAudit.enabled, false);
   assert.equal(resolveConfig(undefined).responseAudit.enabled, false);
@@ -353,11 +358,19 @@ test("reconciliation retires whole removed branches, deleted sessions and disall
   }
 });
 
+test("the bundled per-pass session cap is 100 (and the pass cap is not part of the cohort)", () => {
+  assert.equal(DEFAULTS.responseAudit.maxSessionsPerPass, 100);
+  assert.equal(config.responseAudit.maxSessionsPerPass, 100);
+  assert.equal(responseCohort({ ...config.responseAudit, maxSessionsPerPass: 2 }), responseCohort(config.responseAudit));
+});
+
 test("reconciliation verifies saved sessions beyond the inference cap without retiring valid evidence", async t => {
   const { db, options } = await fixture(t); t.after(() => db.close());
+  // The cap is configurable: a cap of 2 with 3 competing sessions is the same boundary as the bundled 100 with 101.
+  const capped = { ...options, config: { ...config, responseAudit: { ...config.responseAudit, maxSessionsPerPass: 2 } } };
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json(payload(JSON.parse(String(init.body)))));
-  await auditResponses(options);
-  for (let i = 0; i < 101; i++) {
+  await auditResponses(capped);
+  for (let i = 0; i < 3; i++) {
     const id = `new-${i}`;
     insertSession(db, { sessionId: id, chatType: "direct" });
     db.prepare("INSERT INTO transcript_events VALUES(?,?,?,?)").run(id, 1,
@@ -365,13 +378,13 @@ test("reconciliation verifies saved sessions beyond the inference cap without re
     db.prepare("INSERT INTO session_transcript_active_events VALUES(?,?,?,?)").run(id, 0, 1, 0);
   }
   t.mock.method(globalThis, "fetch", async () => { assert.fail("no new eligible answers"); });
-  const result = await auditResponses(options);
+  const result = await auditResponses(capped);
   assert.equal(result.coverage?.sessionLimitReached, true);
-  assert.equal(result.coverage?.sessions, 100);
+  assert.equal(result.coverage?.sessions, 2);
   const store = new ResponseAuditStore(options.storePath); t.after(() => store.close());
   assert.equal(store.report(responseCohort(config.responseAudit), 0).stored, 1);
   db.prepare("DELETE FROM session_transcript_active_events WHERE session_id='s'").run();
-  await auditResponses(options);
+  await auditResponses(capped);
   assert.equal(store.report(responseCohort(config.responseAudit), 0).stored, 0);
 });
 
@@ -689,12 +702,12 @@ test("uncertain or unassessable grades do not become score means, and retry back
 });
 
 test("performance deltas require like cohorts and per-dimension samples, with visible failure reasons", async t => {
-  const { db, options } = await fixture(t); t.after(() => db.close());
+  const storePath = await reportStorePath(t);
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json(payload(JSON.parse(String(init.body)))));
   const e = responseEpisodes(session, basic(), config.responseAudit).episodes[0]!;
   const judgment = await judgeResponse(e, { apiKey: "fake", timeoutMs: 1000, signal: new AbortController().signal });
   const retrospective = await judgeResponseFollowup(e, { apiKey: "fake", timeoutMs: 1000, signal: new AbortController().signal });
-  const store = new ResponseAuditStore(options.storePath); t.after(() => store.close());
+  const store = new ResponseAuditStore(storePath); t.after(() => store.close());
   const cohort = responseCohort(config.responseAudit);
   const episodes = Array.from({ length: 40 }, (_, i) => ({ ...e, id: `trend-${i}`, inputHash: `hash-${i}`,
     timestamp: Date.UTC(2026, 8, i < 20 ? 7 : 14) }));
@@ -736,13 +749,13 @@ test("performance deltas require like cohorts and per-dimension samples, with vi
 });
 
 test("observed outcomes exclude unknowns, preserve original grades and count reasons only for confident shortfalls", async t => {
-  const { db, options } = await fixture(t); t.after(() => db.close());
+  const storePath = await reportStorePath(t);
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json(payload(JSON.parse(String(init.body)))));
   const e = responseEpisodes(session, basic(), config.responseAudit).episodes[0]!;
   const params = { apiKey: "fake", timeoutMs: 1000, signal: new AbortController().signal };
   const judgment = await judgeResponse(e, params);
   const retrospective = await judgeResponseFollowup(e, params);
-  const store = new ResponseAuditStore(options.storePath); t.after(() => store.close());
+  const store = new ResponseAuditStore(storePath); t.after(() => store.close());
   const cohort = responseCohort(config.responseAudit);
   const episodes = Array.from({ length: 4 }, (_, i) => ({ ...e, id: `outcome-${i}` }));
   store.observe(cohort, "s", episodes);
@@ -812,12 +825,12 @@ test("correction evidence does not manufacture a reason or require a confident b
 });
 
 test("trend rates retain unknowns and score deltas abstain when scored coverage changes", async t => {
-  const { db, options } = await fixture(t); t.after(() => db.close());
+  const storePath = await reportStorePath(t);
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json(payload(JSON.parse(String(init.body)))));
   const e = responseEpisodes(session, basic(), config.responseAudit).episodes[0]!;
   const params = { apiKey: "fake", timeoutMs: 1000, signal: new AbortController().signal };
   const judgment = await judgeResponse(e, params), retrospective = await judgeResponseFollowup(e, params);
-  const store = new ResponseAuditStore(options.storePath); t.after(() => store.close());
+  const store = new ResponseAuditStore(storePath); t.after(() => store.close());
   const episodes = Array.from({ length: 50 }, (_, i) => ({ ...e, id: `coverage-${i}`,
     timestamp: Date.UTC(2026, 8, i < 25 ? 7 : 14) }));
   store.observe("fixed", "s", episodes);
@@ -894,12 +907,12 @@ test("sentiment schema requires all enabled questions and validates intensity di
 });
 
 test("sentiment reporting separates mixed displeasure, overlapping emotions, intensity and unknowns from failure", async t => {
-  const { db, options } = await fixture(t); t.after(() => db.close());
+  const storePath = await reportStorePath(t);
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json(payload(JSON.parse(String(init.body)))));
   const e = responseEpisodes(session, basic(), config.responseAudit).episodes[0]!;
   const params = { apiKey: "fake", timeoutMs: 1000, signal: new AbortController().signal };
   const judgment = await judgeResponse(e, params), retrospective = await judgeResponseFollowup(e, params);
-  const store = new ResponseAuditStore(options.storePath); t.after(() => store.close());
+  const store = new ResponseAuditStore(storePath); t.after(() => store.close());
   const episodes = Array.from({ length: 6 }, (_, i) => ({ ...e, id: `sentiment-${i}` }));
   store.observe("fixed", "s", episodes);
   for (const [i, episode] of episodes.entries()) {
@@ -937,12 +950,12 @@ test("sentiment reporting separates mixed displeasure, overlapping emotions, int
 });
 
 test("sentiment trends require samples and comparable coverage, and never include unassessed as neutral", async t => {
-  const { db, options } = await fixture(t); t.after(() => db.close());
+  const storePath = await reportStorePath(t);
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json(payload(JSON.parse(String(init.body)))));
   const e = responseEpisodes(session, basic(), config.responseAudit).episodes[0]!;
   const params = { apiKey: "fake", timeoutMs: 1000, signal: new AbortController().signal };
   const judgment = await judgeResponse(e, params), retrospective = await judgeResponseFollowup(e, params);
-  const store = new ResponseAuditStore(options.storePath); t.after(() => store.close());
+  const store = new ResponseAuditStore(storePath); t.after(() => store.close());
   const episodes = Array.from({ length: 65 }, (_, i) => ({ ...e, id: `sentiment-trend-${i}`,
     timestamp: Date.UTC(2026, 8, i < 20 ? 7 : i < 40 ? 14 : 21) }));
   store.observe("fixed", "s", episodes);
@@ -2092,13 +2105,13 @@ test("review decisions reject stale or superseded evidence and record exact coho
 });
 
 test("report trends group by stratum in linear time and pair exact previous periods across weeks and strata", async t => {
-  const { db, options } = await fixture(t); t.after(() => db.close());
+  const storePath = await reportStorePath(t);
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json(payload(JSON.parse(String(init.body)))));
   const e = responseEpisodes(session, basic(), config.responseAudit).episodes[0]!;
   const params = { apiKey: "fake", timeoutMs: 1000, signal: new AbortController().signal };
   const judgment = await judgeResponse(e, params);
   const retrospective = await judgeResponseFollowup(e, params);
-  const store = new ResponseAuditStore(options.storePath); t.after(() => store.close());
+  const store = new ResponseAuditStore(storePath); t.after(() => store.close());
   const cohort = responseCohort(config.responseAudit);
 
   const weeks = [Date.UTC(2026, 8, 7), Date.UTC(2026, 8, 14), Date.UTC(2026, 8, 21)];

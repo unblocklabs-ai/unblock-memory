@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { Tiktoken } from "js-tiktoken/lite";
 import o200kBase from "js-tiktoken/ranks/o200k_base";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { o200kTokenCount } from "../src/o200k.js";
 import { queryConversation } from "../src/query-generator.js";
 import { prepareQueryConversation, queryTokenIds, serializeQueryConversation, QUERY_CONTRACT } from "../src/query-contract.js";
+import { tempDirSync } from "./helpers/temp-dir.js";
 
 test("query budgets use o200k_base and encode special-token spellings as ordinary user text", () => {
   // o200k_base token IDs from the OpenAI cookbook's encoding comparison.
@@ -127,8 +127,8 @@ test("the query contract budget comes from DEFAULTS.queryContract", () => {
   assert.equal(QUERY_CONTRACT.conversationTokens, 8192);
 });
 
-test("a 0 query contract budget keeps the whole conversation (0 = unlimited)", () => {
-  const file = join(mkdtempSync(join(tmpdir(), "query-contract-")), "defaults.json");
+test("a 0 query contract budget keeps the whole conversation (0 = unlimited)", t => {
+  const file = join(tempDirSync(t, "query-contract-"), "defaults.json");
   writeFileSync(file, JSON.stringify({ queryContract: { conversationBytes: 0, conversationTokens: 0 } }));
   const run = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
     import { prepareQueryConversation } from "./src/query-contract.ts";

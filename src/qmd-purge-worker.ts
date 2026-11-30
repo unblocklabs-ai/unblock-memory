@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
+import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import type { QMDStore } from "@unblocklabs/qmd";
+import { resolveWorkerSpec, spawnWorker } from "./worker-threads.js";
 
 /**
  * Secure QMD purge maintenance (inactive/orphan cleanup, FTS optimize, VACUUM, verified WAL truncate). On a 100+ MiB index the
@@ -119,18 +119,14 @@ function runMaintenance(store: MaintenanceStore, task: Pick<PurgeTask, "mode" | 
     : cleanupSupersededContent(store, task.retry);
 }
 
-/** Published code runs the compiled `.js` sibling; under tsx only the `.ts` source exists. */
-function workerEntry(): { url: URL; source: boolean } {
-  const compiled = new URL("./qmd-purge-worker.js", import.meta.url);
-  if (existsSync(fileURLToPath(compiled))) return { url: compiled, source: false };
-  return { url: new URL("./qmd-purge-worker.ts", import.meta.url), source: true };
-}
+/** Published code runs the compiled `.js` sibling; under tsx only the `.ts` source exists (see `resolveWorkerSpec`). */
+const workerEntry = () => resolveWorkerSpec(new URL("./qmd-purge-worker.ts", import.meta.url));
 
 function spawnPurge(task: PurgeTask): Promise<{ reply?: PurgeReply; failure?: Error }> {
   return new Promise(resolve => {
     let reply: PurgeReply | undefined;
     let failure: Error | undefined;
-    const worker = new Worker(workerEntry().url, { workerData: task });
+    const worker = spawnWorker(workerEntry(), { workerData: task });
     worker.once("message", (message: PurgeReply) => { reply = message; });
     worker.once("error", error => { failure = error; });
     worker.once("exit", code => resolve(reply ? { reply } : {
@@ -159,7 +155,7 @@ export function purgeQmdStore(store: MaintenanceStore, mode: QmdPurgeMode, chang
     const { reply, failure } = await spawnPurge({ kind: TASK_KIND, dbPath, ...task });
     if (reply && "outcome" in reply) return reply.outcome;
     if (reply) throw new Error(reply.error);
-    if (workerEntry().source) return runMaintenance(store, task);
+    if (!workerEntry().compiled) return runMaintenance(store, task);
     throw failure!;
   };
   const previous = chains.get(dbPath) ?? Promise.resolve();

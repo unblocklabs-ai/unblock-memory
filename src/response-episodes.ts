@@ -1,16 +1,14 @@
 import { DEFAULTS } from "./defaults.js";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import { AgentTranscriptReader } from "./agent-transcript.js";
 import { responseEpisodeLimits, responseLimitOverrides, responseLookbackStart, type ResponseAuditConfig } from "./response-config.js";
 import { messageText } from "./whisperer-context.js";
 import { responseUserText } from "./response-text.js";
 import { jsonHash } from "./json-hash.js";
 import { detachString, record } from "./guards.js";
-import { createWorkerTracker, spawnQuietWorker, type WorkerTracker } from "./worker-threads.js";
+import { createWorkerTracker, resolveWorkerSpec, spawnQuietWorker, type WorkerTracker } from "./worker-threads.js";
 
 // Loaded by `response-episodes-worker` under plain Node: keep this module's import graph free of `openclaw`.
 
@@ -351,11 +349,6 @@ export async function runResponseTranscriptRequest({ databasePath, agentId, requ
   } finally { reader.close(); }
 }
 
-const workerFile = (() => {
-  const compiled = new URL("./response-episodes-worker.js", import.meta.url);
-  return existsSync(fileURLToPath(compiled)) ? compiled : new URL("./response-episodes-worker.ts", import.meta.url);
-})();
-
 /** Tracker for audits run outside a runtime (CLI, tests); each runtime drains its own. */
 const defaultResponseTranscriptWorkers = createWorkerTracker();
 
@@ -392,7 +385,8 @@ export class ResponseTranscriptSource {
     return new Promise((resolve, reject) => {
       let settled = false, online = false;
       this.#workers.admit(); // A retired or closed runtime's tracker rejects here, before any thread exists.
-      const worker = spawnQuietWorker(workerFile, { workerData });
+      const spec = resolveWorkerSpec(new URL("./response-episodes-worker.ts", import.meta.url));
+      const worker = spawnQuietWorker(spec, { workerData });
       const exited = new Promise<void>(done => worker.once("exit", () => done()));
       this.#workers.track(exited);
       const finish = (settle: () => void) => {
@@ -410,7 +404,7 @@ export class ResponseTranscriptSource {
         finish(() => message.ok ? resolve(message.value) : reject(new Error(message.error))));
       worker.once("messageerror", error => finish(() => reject(error)));
       worker.once("error", error => finish(() => {
-        if (online || workerFile.pathname.endsWith(".js")) { reject(error); return; }
+        if (online || spec.compiled) { reject(error); return; }
         runResponseTranscriptRequest(workerData, signal).then(resolve, reject);
       }));
       worker.once("exit", code => finish(() => reject(new Error(`Response transcript worker exited with code ${code}`))));

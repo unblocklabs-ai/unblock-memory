@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { QmdMemoryManager } from "../src/manager.js";
 import { RetrievalTelemetry } from "../src/retrieval-telemetry.js";
 import { WhispererDiagnostics } from "../src/diagnostics.js";
+import { tempDir } from "./helpers/temp-dir.js";
 
 test("hot upgrades replace legacy v2/v4 shared telemetry and retain degraded measurements", () => {
   const scope = globalThis as typeof globalThis & { [key: symbol]: unknown };
@@ -80,8 +79,8 @@ test("snapshots are detached and operations remain isolated", () => {
   assert.equal(telemetry.snapshot().operations.memoryWhisperer.calls, 1);
 });
 
-test("manager search telemetry is exposed through diagnostics", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-telemetry-"));
+test("manager search telemetry is exposed through diagnostics", async t => {
+  const root = await tempDir(t, "unblock-memory-telemetry-");
   const manager = new QmdMemoryManager({ dbPath: join(root, "index.sqlite"), workspaceDir: root, sources: [] });
   try {
     assert.deepEqual(await manager.search("empty"), []);

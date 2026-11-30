@@ -25,3 +25,19 @@ export function tempDirSync(t: AfterContext, prefix: string): string {
   t.after(() => { t.after(() => rmSync(dir, { recursive: true, force: true })); });
   return dir;
 }
+
+/**
+ * A private directory shared by every test of one file, for an immutable fixture built once: created by the file-level
+ * `before()` and removed by its `after()`, which node:test runs only once every test of the file, with all of its own
+ * after-hooks (closing stores, draining workers), has finished. Call at module top level with node:test's hooks.
+ */
+export function suiteTempDir(hooks: { before(fn: () => unknown): void; after(fn: () => unknown): void }, prefix: string):
+  () => string {
+  let dir: string | undefined;
+  hooks.before(async () => { dir = await mkdtemp(join(tmpdir(), prefix)); });
+  hooks.after(() => dir && rm(dir, { recursive: true, force: true }));
+  return () => {
+    if (dir === undefined) throw new Error(`suite temp dir ${prefix} is only available while the file's tests run`);
+    return dir;
+  };
+}

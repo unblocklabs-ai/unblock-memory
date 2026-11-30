@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, realpath, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import {
@@ -10,9 +9,10 @@ import {
   resolveSources,
   sourceMatchesPath,
 } from "../src/sources.js";
+import { tempDir } from "./helpers/temp-dir.js";
 
-test("resolves exact files, directories, and globs deterministically", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-paths-"));
+test("resolves exact files, directories, and globs deterministically", async (t) => {
+  const workspace = await tempDir(t, "unblock-memory-paths-");
   await mkdir(join(workspace, "memory"));
   await writeFile(join(workspace, "MEMORY.md"), "# Memory\n");
   const file = resolveSource(workspace, "MEMORY.md");
@@ -25,23 +25,23 @@ test("resolves exact files, directories, and globs deterministically", async () 
   assert.equal(resolveSource(workspace, "MEMORY.md").collection, file.collection);
 });
 
-test("matches changed paths against source roots and patterns", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-source-match-"));
+test("matches changed paths against source roots and patterns", async (t) => {
+  const workspace = await tempDir(t, "unblock-memory-source-match-");
   const source = resolveSource(workspace, "memory/**/SKILL.md");
   assert.equal(sourceMatchesPath(source, join(workspace, "memory", "deploy", "SKILL.md")), true);
   assert.equal(sourceMatchesPath(source, join(workspace, "memory", "deploy", "notes.md")), false);
   assert.equal(sourceMatchesPath(source, join(workspace, "outside", "SKILL.md")), false);
 });
 
-test("treats a not-yet-created non-Markdown path as a directory", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-future-dir-"));
+test("treats a not-yet-created non-Markdown path as a directory", async (t) => {
+  const workspace = await tempDir(t, "unblock-memory-future-dir-");
   const source = resolveSource(workspace, "notes");
   assert.equal(source.root, join(workspace, "notes"));
   assert.equal(source.pattern, "**/*.md");
 });
 
-test("assigns corpus identity without changing physical collection identity", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-corpora-"));
+test("assigns corpus identity without changing physical collection identity", async (t) => {
+  const workspace = await tempDir(t, "unblock-memory-corpora-");
   await mkdir(join(workspace, "memory"));
   const memory = resolveSource(workspace, "memory", "memory");
   const projects = resolveSource(workspace, "memory", "projects");
@@ -56,8 +56,8 @@ test("assigns corpus identity without changing physical collection identity", as
   ]), /duplicates/);
 });
 
-test("recognizes only configured skill files for read tracking", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-skill-path-"));
+test("recognizes only configured skill files for read tracking", async (t) => {
+  const workspace = await tempDir(t, "unblock-memory-skill-path-");
   const skill = join(workspace, "skills", "deploy", "SKILL.md");
   const other = join(workspace, "skills", "deploy", "notes.md");
   await mkdir(join(skill, ".."), { recursive: true });
@@ -85,8 +85,8 @@ test("recognizes only configured skill files for read tracking", async () => {
   assert.equal(resolveConfiguredSkillPath(workspace, "plugin-skills/deploy/SKILL.md", linkedSources), canonicalSkill);
 });
 
-test("virtual reads reject traversal and accept exact in-root markdown", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-safe-"));
+test("virtual reads reject traversal and accept exact in-root markdown", async (t) => {
+  const workspace = await tempDir(t, "unblock-memory-safe-");
   await mkdir(join(workspace, "memory"));
   await writeFile(join(workspace, "memory", "today.md"), "hello\n");
   const source = resolveSource(workspace, "memory/**/*.md");
@@ -97,8 +97,8 @@ test("virtual reads reject traversal and accept exact in-root markdown", async (
   assert.equal(parseSafeVirtualPath("qmd://unknown/today.md", sources), undefined);
 });
 
-test("virtual reads enforce exact-file and glob source masks", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-mask-"));
+test("virtual reads enforce exact-file and glob source masks", async (t) => {
+  const workspace = await tempDir(t, "unblock-memory-mask-");
   const memoryDir = join(workspace, "memory");
   await mkdir(join(memoryDir, "daily"), { recursive: true });
   await writeFile(join(workspace, "MEMORY.md"), "allowed\n");
@@ -117,9 +117,9 @@ test("virtual reads enforce exact-file and glob source masks", async () => {
   assert.equal(parseSafeVirtualPath(`qmd://${glob.collection}/private.md`, globSources), undefined);
 });
 
-test("virtual reads reject an in-root symlink whose target escapes the source", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-read-symlink-"));
-  const outside = await mkdtemp(join(tmpdir(), "unblock-memory-read-outside-"));
+test("virtual reads reject an in-root symlink whose target escapes the source", async (t) => {
+  const workspace = await tempDir(t, "unblock-memory-read-symlink-");
+  const outside = await tempDir(t, "unblock-memory-read-outside-");
   const memoryDir = join(workspace, "memory");
   await mkdir(memoryDir);
   await writeFile(join(outside, "secret.md"), "outside\n");
@@ -130,9 +130,9 @@ test("virtual reads reject an in-root symlink whose target escapes the source", 
   assert.equal(parseSafeVirtualPath(`qmd://${source.collection}/linked.md`, sources), undefined);
 });
 
-test("rejects workspace-relative glob roots that traverse a directory symlink", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "unblock-memory-symlink-workspace-"));
-  const outside = await mkdtemp(join(tmpdir(), "unblock-memory-symlink-outside-"));
+test("rejects workspace-relative glob roots that traverse a directory symlink", async (t) => {
+  const workspace = await tempDir(t, "unblock-memory-symlink-workspace-");
+  const outside = await tempDir(t, "unblock-memory-symlink-outside-");
   await writeFile(join(outside, "secret.md"), "outside\n");
   await symlink(outside, join(workspace, "memory"));
   assert.throws(

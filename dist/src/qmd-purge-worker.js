@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
+import { isMainThread, parentPort, workerData } from "node:worker_threads";
+import { resolveWorkerSpec, spawnWorker } from "./worker-threads.js";
 const TASK_KIND = "unblock-memory:qmd-purge";
 const ORPHAN_VECTORS_SQL = `SELECT COUNT(*) AS n FROM content_vectors cv
   WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = cv.hash AND d.active = 1)`;
@@ -93,18 +93,13 @@ function runMaintenance(store, task) {
     return task.mode === "removed" ? cleanupRemovedDocuments(store, task.changedDocuments, task.retry)
         : cleanupSupersededContent(store, task.retry);
 }
-/** Published code runs the compiled `.js` sibling; under tsx only the `.ts` source exists. */
-function workerEntry() {
-    const compiled = new URL("./qmd-purge-worker.js", import.meta.url);
-    if (existsSync(fileURLToPath(compiled)))
-        return { url: compiled, source: false };
-    return { url: new URL("./qmd-purge-worker.ts", import.meta.url), source: true };
-}
+/** Published code runs the compiled `.js` sibling; under tsx only the `.ts` source exists (see `resolveWorkerSpec`). */
+const workerEntry = () => resolveWorkerSpec(new URL("./qmd-purge-worker.ts", import.meta.url));
 function spawnPurge(task) {
     return new Promise(resolve => {
         let reply;
         let failure;
-        const worker = new Worker(workerEntry().url, { workerData: task });
+        const worker = spawnWorker(workerEntry(), { workerData: task });
         worker.once("message", (message) => { reply = message; });
         worker.once("error", error => { failure = error; });
         worker.once("exit", code => resolve(reply ? { reply } : {
@@ -132,7 +127,7 @@ export function purgeQmdStore(store, mode, changedDocuments = 0, retry = false) 
             return reply.outcome;
         if (reply)
             throw new Error(reply.error);
-        if (workerEntry().source)
+        if (!workerEntry().compiled)
             return runMaintenance(store, task);
         throw failure;
     };

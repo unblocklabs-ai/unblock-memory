@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, stat, unlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { createStore, type QMDStore } from "@unblocklabs/qmd";
 import { purgeQmdStore } from "../src/qmd-purge-worker.js";
+import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
 
 async function markerIn(dbPath: string, marker: string): Promise<boolean> {
   for (const suffix of ["", "-wal", "-shm"]) {
@@ -22,8 +22,8 @@ function mainThreadForbidden(store: QMDStore): Pick<QMDStore, "internal"> {
   }) };
 }
 
-async function deletedFixture(marker: string) {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-purge-worker-"));
+async function deletedFixture(t: AfterContext, marker: string) {
+  const root = await tempDir(t, "unblock-memory-purge-worker-");
   const sourceDir = join(root, "memory");
   await mkdir(sourceDir);
   const file = join(sourceDir, "gone.md");
@@ -38,9 +38,9 @@ async function deletedFixture(marker: string) {
   return { dbPath, store, changed: update.updated + update.removed };
 }
 
-test("file-backed purge runs VACUUM off the main thread and removes deleted plaintext from disk", async () => {
+test("file-backed purge runs VACUUM off the main thread and removes deleted plaintext from disk", async (t) => {
   const marker = "offthreadpurgemarkerqq";
-  const { dbPath, store, changed } = await deletedFixture(marker);
+  const { dbPath, store, changed } = await deletedFixture(t, marker);
   try {
     let ticks = 0;
     const timer = setInterval(() => { ticks += 1; }, 1);
@@ -58,8 +58,8 @@ test("file-backed purge runs VACUUM off the main thread and removes deleted plai
   }
 });
 
-test("purges of one database serialize and the superseded mode runs off-thread too", async () => {
-  const { store, changed } = await deletedFixture("serializedpurgemarker");
+test("purges of one database serialize and the superseded mode runs off-thread too", async (t) => {
+  const { store, changed } = await deletedFixture(t, "serializedpurgemarker");
   try {
     const forbidden = mainThreadForbidden(store);
     const results = await Promise.all([purgeQmdStore(forbidden, "removed", changed), purgeQmdStore(forbidden, "superseded"),
@@ -86,8 +86,8 @@ test("in-memory stores purge inline on the caller's connection", async () => {
   }
 });
 
-test("maintenance failures inside the worker propagate to the caller", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-purge-worker-bad-"));
+test("maintenance failures inside the worker propagate to the caller", async (t) => {
+  const root = await tempDir(t, "unblock-memory-purge-worker-bad-");
   const dbPath = join(root, "not-sqlite.sqlite");
   await writeFile(dbPath, "this is not a sqlite database at all, not even close".repeat(100));
   const fake = { internal: { dbPath } } as unknown as Pick<QMDStore, "internal">;

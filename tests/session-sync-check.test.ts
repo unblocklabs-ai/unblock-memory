@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, unlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -10,9 +9,10 @@ import { MEMORY_DATABASE } from "../src/memory-database.js";
 import { QmdMemoryRuntime } from "../src/runtime.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
 import { fakeSessionIndex, sqliteSessionState } from "./helpers/session-index.js";
+import { tempDir } from "./helpers/temp-dir.js";
 
 async function fixture(t: test.TestContext) {
-  const root = await mkdtemp(join(tmpdir(), "session-change-check-"));
+  const root = await tempDir(t, "session-change-check-");
   const state = join(root, "agents", "main", "unblock-memory");
   await mkdir(state, { recursive: true });
   const indexPath = join(state, "index.sqlite");

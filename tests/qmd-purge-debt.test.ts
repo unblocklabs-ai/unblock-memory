@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, unlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -12,12 +11,13 @@ import { EXTRACTED_COLLECTION, syncExtractedIndex } from "../src/extraction-inde
 import type { ExtractedRecord } from "../src/extraction-store.js";
 import { resolveSessionSource } from "../src/sources.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
+import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
 
 // Every connection (this thread's and each purge worker's) gives up on a blocked checkpoint fast instead of after 120 s.
 process.env.QMD_SQLITE_BUSY_TIMEOUT = "50";
 
-async function deletedFixture(marker: string) {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-purge-debt-"));
+async function deletedFixture(t: AfterContext, marker: string) {
+  const root = await tempDir(t, "unblock-memory-purge-debt-");
   const sourceDir = join(root, "memory");
   await mkdir(sourceDir);
   const file = join(sourceDir, "gone.md");
@@ -42,8 +42,8 @@ function holdReader(store: QMDStore): () => void {
   return () => store.internal.db.exec("COMMIT");
 }
 
-test("a busy WAL checkpoint never certifies a purge, in either mode", async () => {
-  const { store, changed } = await deletedFixture("walbusypurgemarker");
+test("a busy WAL checkpoint never certifies a purge, in either mode", async (t) => {
+  const { store, changed } = await deletedFixture(t, "walbusypurgemarker");
   const release = holdReader(store);
   try {
     const removed = await purgeQmdStore(store, "removed", changed);
@@ -63,8 +63,8 @@ test("a busy WAL checkpoint never certifies a purge, in either mode", async () =
   }
 });
 
-test("busy WAL keeps durable purge debt; it survives a reopen and clears only after a verified purge", async () => {
-  const { dbPath, store, changed } = await deletedFixture("walbusydebtmarker");
+test("busy WAL keeps durable purge debt; it survives a reopen and clears only after a verified purge", async (t) => {
+  const { dbPath, store, changed } = await deletedFixture(t, "walbusydebtmarker");
   recordPurgeDebt(store.internal.db, "removed");
   const release = holdReader(store);
   try {
@@ -86,8 +86,8 @@ test("busy WAL keeps durable purge debt; it survives a reopen and clears only af
   }
 });
 
-test("orphan vectors that the worker's connection cannot clean fail the purge as incomplete", async () => {
-  const { store } = await deletedFixture("orphanvectormarker");
+test("orphan vectors that the worker's connection cannot clean fail the purge as incomplete", async (t) => {
+  const { store } = await deletedFixture(t, "orphanvectormarker");
   try {
     // No `vectors_vec` table on this index, so QMD's `cleanupOrphanedVectors` degrades to a no-op exactly as it does
     // when sqlite-vec is missing on the worker connection: the orphan row survives.
@@ -104,8 +104,8 @@ test("orphan vectors that the worker's connection cannot clean fail the purge as
   }
 });
 
-test("a clean store with no persisted debt never spawns the purge worker", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-purge-clean-"));
+test("a clean store with no persisted debt never spawns the purge worker", async (t) => {
+  const root = await tempDir(t, "unblock-memory-purge-clean-");
   const badPath = join(root, "not-sqlite.sqlite");
   await writeFile(badPath, "a purge worker opening this file would fail loudly".repeat(100));
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
@@ -124,7 +124,7 @@ test("a clean store with no persisted debt never spawns the purge worker", async
 });
 
 async function sessionFixture(t: import("node:test").TestContext) {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-purge-fence-"));
+  const root = await tempDir(t, "unblock-memory-purge-fence-");
   const databasePath = join(root, "openclaw-agent.sqlite");
   const source = resolveSessionSource(join(root, "sessions"), ["channel"]);
   const agent = createAgentDatabase(databasePath);
@@ -201,8 +201,8 @@ test("a session sync verifies and clears persisted purge debt", async (t) => {
 const tombstones = (store: QMDStore) =>
   Number((store.internal.db.prepare("SELECT COUNT(*) n FROM documents WHERE active = 0").get() as { n: number }).n);
 
-test("an inactive tombstone escalates any purge to removed and blocks certification until it is gone", async () => {
-  const { store } = await deletedFixture("tombstoneescalationmarker");
+test("an inactive tombstone escalates any purge to removed and blocks certification until it is gone", async (t) => {
+  const { store } = await deletedFixture(t, "tombstoneescalationmarker");
   try {
     assert.ok(tombstones(store) > 0, "the deleted file left an inactive tombstone");
     // A crash before debt was recorded: no debt, caller only asks for the superseded purge.
@@ -277,8 +277,8 @@ test("session retraction and full reconcile record removed debt before mutating 
   }
 });
 
-test("the native file update owes removed debt before QMD commits, so a crash right after it still purges the old FTS plaintext", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-update-debt-"));
+test("the native file update owes removed debt before QMD commits, so a crash right after it still purges the old FTS plaintext", async (t) => {
+  const root = await tempDir(t, "unblock-memory-update-debt-");
   const sourceDir = join(root, "memory");
   await mkdir(sourceDir);
   const note = join(sourceDir, "note.md");
@@ -314,8 +314,8 @@ test("the native file update owes removed debt before QMD commits, so a crash ri
   }
 });
 
-test("per-mutation debt: Writer A's no-op releases only its own token, never Writer B's concurrent rewrite debt", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-debt-writers-"));
+test("per-mutation debt: Writer A's no-op releases only its own token, never Writer B's concurrent rewrite debt", async (t) => {
+  const root = await tempDir(t, "unblock-memory-debt-writers-");
   const sourceDir = join(root, "memory");
   await mkdir(sourceDir);
   const note = join(sourceDir, "note.md");
@@ -418,8 +418,8 @@ const DEAD_OWNER = "2147483646:crashed-boot";
 const debtStates = (db: QMDStore["internal"]["db"]) =>
   (db.prepare("SELECT state FROM unblock_memory_purge_debt ORDER BY state").all() as { state: string }[]).map(row => row.state);
 
-test("Purge B never certifies Writer A's pending debt: A rewriting after B's snapshot and dying still leaves debt that recovery purges", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-debt-inflight-"));
+test("Purge B never certifies Writer A's pending debt: A rewriting after B's snapshot and dying still leaves debt that recovery purges", async (t) => {
+  const root = await tempDir(t, "unblock-memory-debt-inflight-");
   const sourceDir = join(root, "memory");
   await mkdir(sourceDir);
   const note = join(sourceDir, "note.md");
@@ -503,8 +503,8 @@ test("a projected batch write owes its own pending token: a purge between batch 
   }
 });
 
-test("syncExtractedIndex(store, []) owes and runs the removed purge: a withdrawn extraction leaves no FTS block residue", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-extracted-withdraw-"));
+test("syncExtractedIndex(store, []) owes and runs the removed purge: a withdrawn extraction leaves no FTS block residue", async (t) => {
+  const root = await tempDir(t, "unblock-memory-extracted-withdraw-");
   const qmd = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: { [EXTRACTED_COLLECTION]: { projected: true } } } });
   const { db } = qmd.internal;
   // The real projected collection, without downloading an embedding model.
@@ -528,8 +528,8 @@ test("syncExtractedIndex(store, []) owes and runs the removed purge: a withdrawn
 });
 
 /** A real projected extraction store (no embedding model) plus an FTS-block residue probe for `token`. */
-async function extractedFixture(token: string) {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-extracted-cleanup-"));
+async function extractedFixture(t: AfterContext, token: string) {
+  const root = await tempDir(t, "unblock-memory-extracted-cleanup-");
   const qmd = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: { [EXTRACTED_COLLECTION]: { projected: true } } } });
   const { db } = qmd.internal;
   const sync = ((name, docs, options) => qmd.syncProjectedCollection(name, docs, { ...options, embed: false })) as QMDStore["syncProjectedCollection"];
@@ -540,8 +540,8 @@ async function extractedFixture(token: string) {
   return { qmd, db, sync, residue, count, record };
 }
 
-test("a cleanup-only projection withdrawal (already-inactive extraction, zero debt) keeps its debt and purges FTS residue", async () => {
-  const { qmd, db, sync, residue, count, record } = await extractedFixture("zqxcleanuponlytoken");
+test("a cleanup-only projection withdrawal (already-inactive extraction, zero debt) keeps its debt and purges FTS residue", async (t) => {
+  const { qmd, db, sync, residue, count, record } = await extractedFixture(t, "zqxcleanuponlytoken");
   try {
     await syncExtractedIndex({ internal: qmd.internal, syncProjectedCollection: sync }, [record]);
     // The extraction is withdrawn without cleanup (an older build, or a crash before purge debt existed): an inactive
@@ -565,8 +565,8 @@ test("a cleanup-only projection withdrawal (already-inactive extraction, zero de
   }
 });
 
-test("a projected-sync adapter without purge capability is rejected before it can mutate the projection", async () => {
-  const { qmd, db, sync, residue, count, record } = await extractedFixture("zqxnopurgeadaptertoken");
+test("a projected-sync adapter without purge capability is rejected before it can mutate the projection", async (t) => {
+  const { qmd, db, sync, residue, count, record } = await extractedFixture(t, "zqxnopurgeadaptertoken");
   try {
     await syncExtractedIndex({ internal: qmd.internal, syncProjectedCollection: sync }, [record]);
     let calls = 0;

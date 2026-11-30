@@ -513,33 +513,54 @@ test("description digests cover each skill's own evidence, so new unrelated prom
   assert.deepEqual(drafted, ["deploy", "rollback"], "nothing is re-asked without new evidence of its own");
 });
 
-test("each pass loads replay prompts with ONE grouped recall_queries query (no per-run N+1)", async t => {
-  const f = fixture(t);
-  seedMissedActivations(f);
-  f.route("hurt-1", "rk1", [f.skillPath]);
-  f.outcome("o1", f.skillPath, "hurt", "rk1");
-  f.outcome("o2", f.skillPath, "hurt", "rk1");
-  const prepare = f.db.prepare.bind(f.db);
-  // Count executions (not just prepares): a per-run `.get()` on one prepared statement is still N+1.
-  const executions: string[] = [];
-  Object.assign(f.db, { prepare: (sql: string) => {
-    const statement = prepare(sql);
-    if (!/FROM recall_queries/u.test(sql)) return statement;
-    for (const method of ["get", "all", "iterate"] as const) {
-      const original = statement[method].bind(statement) as (...args: unknown[]) => unknown;
-      Object.assign(statement, { [method]: (...args: unknown[]) => { executions.push(sql); return original(...args); } });
+test("each pass loads replay prompts in a bounded number of grouped ledger reads as runs grow (no per-run N+1)", async t => {
+  /** One pass over `extraMisses` more missed-activation runs: its ledger reads and the requests the drafter was shown. */
+  const measure = async (extraMisses: number) => {
+    const f = fixture(t);
+    seedMissedActivations(f);
+    const missed = Array.from({ length: 6 }, (_, i) => `how do I ship release ${i} to production`);
+    for (let i = 0; i < extraMisses; i++) {
+      missed.push(`how do I ship hotfix ${i} to production`);
+      f.query(`more-${i}`, missed.at(-1)!);
+      f.open(`more-${i}`, f.skillPath, false);
     }
-    return statement;
-  } });
-  t.after(() => { Object.assign(f.db, { prepare }); });
-  const { runner } = fakeRunner({ description: decline, pitfall: () => ({ shouldPatch: false, rationale: "r", pitfalls: [] }) });
-  const result = await runStewardSkillsPass(f.options({ runner, scoreCatalog: keywordScorer, enableDescriptionOptimizer: true, enablePitfallPatches: true }));
-  assert.equal(result.modelCalls, 2);
+    f.route("hurt-1", "rk1", [f.skillPath]);
+    f.outcome("o1", f.skillPath, "hurt", "rk1");
+    f.outcome("o2", f.skillPath, "hurt", "rk1");
+    const prepare = f.db.prepare.bind(f.db);
+    // Count executions (not just prepares) of every statement reading recall_queries: a per-run `.get()` on one prepared
+    // statement is still N+1.
+    const executions: string[] = [];
+    Object.assign(f.db, { prepare: (sql: string) => {
+      const statement = prepare(sql);
+      if (!/\bFROM recall_queries\b/u.test(sql)) return statement;
+      for (const method of ["get", "all", "iterate"] as const) {
+        const original = statement[method].bind(statement) as (...args: unknown[]) => unknown;
+        Object.assign(statement, { [method]: (...args: unknown[]) => { executions.push(sql); return original(...args); } });
+      }
+      return statement;
+    } });
+    t.after(() => { Object.assign(f.db, { prepare }); });
+    const { runner, calls } = fakeRunner({ description: decline,
+      pitfall: () => ({ shouldPatch: false, rationale: "r", pitfalls: [] }) });
+    const result = await runStewardSkillsPass(f.options({ runner, scoreCatalog: keywordScorer, enableDescriptionOptimizer: true,
+      enablePitfallPatches: true }));
+    assert.equal(result.modelCalls, 2);
+    const description = calls.find(call => call.purpose.endsWith(":description"))!;
+    const shown = (JSON.parse(description.userPrompt) as { missedRequests: string[] }).missedRequests;
+    assert.deepEqual([...shown].sort(), [...missed].sort(), "every missed run's own prompt is replayed to the drafter");
+    return executions;
+  };
+  const small = await measure(0), grown = await measure(6);
   // One grouped read per ledger: the recall_queries pass, plus the routing pass whose candidate-run subquery names
-  // recall_queries too. Each runs exactly once, never once per run.
-  assert.equal(executions.length, 2, executions.join("\n---\n"));
-  assert.equal(new Set(executions).size, 2, "no statement is re-executed per run");
-  assert.equal(executions.filter(sql => /FROM skill_routing_events WHERE agent_id=:agent AND run_id IN/u.test(sql)).length, 1);
+  // recall_queries too. Each runs exactly once, never once per run, whatever the number of runs.
+  for (const executions of [small, grown]) {
+    assert.equal(executions.length, 2, executions.join("\n---\n"));
+    assert.equal(new Set(executions).size, 2, "no statement is re-executed per run");
+    assert.deepEqual(executions.map(sql => /\bFROM (recall_queries|skill_routing_events) WHERE\b/u.exec(sql)?.[1]),
+      ["recall_queries", "skill_routing_events"]);
+  }
+  assert.equal(grown.length, small.length, "doubling the missed runs adds no ledger read");
 });
 
 test("rows without a chat_type infer it from the session key; untyped keys stay unknown (excluded by default)", async t => {

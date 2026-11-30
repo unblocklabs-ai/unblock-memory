@@ -29,6 +29,9 @@ const hostReply = (text: string): Awaited<ReturnType<Host>> => ({ text, provider
 type Wire = { input: Array<Record<string, unknown>>; instructions: string; tools: Array<{ name: string; parameters: typeof schema }>;
   stream: boolean; store: boolean; reasoning?: { effort: string }; include?: string[]; text?: unknown; tool_choice?: unknown };
 function scripted(...responses: Response[]) {
+  return scriptedWith(deps, ...responses);
+}
+function scriptedWith(runnerDeps: Omit<Deps, "fetch">, ...responses: Response[]) {
   const sent: Wire[] = [];
   const fetch: typeof globalThis.fetch = async (_url, init) => {
     sent.push(JSON.parse(String(init?.body)));
@@ -36,7 +39,7 @@ function scripted(...responses: Response[]) {
     if (!reply) throw new Error("Unexpected extra request");
     return reply;
   };
-  return { runner: createStewardRunner({ ...deps, fetch }), sent };
+  return { runner: createStewardRunner({ ...runnerDeps, fetch }), sent };
 }
 
 test("config defaults, nested overrides and strict boundaries", () => {
@@ -574,6 +577,9 @@ test("complete() defaults to the direct Responses path even when a host runtime 
 });
 
 test("complete() retries transient 408/429/5xx and connection resets, never 400/401/403 or context overflow", async () => {
+  // Retry classification only: no exponential backoff between attempts (backoff, deadline and Retry-After have their own tests).
+  const instant = { ...deps, config: { ...config, provider: { ...config.provider, retryBaseMs: 0 } } };
+  const scripted = (...responses: Response[]) => scriptedWith(instant, ...responses);
   for (const status of [408, 429, 500, 502, 503, 504]) {
     const { runner, sent } = scripted(Response.json({}, { status, headers: { "Retry-After": "0" } }), collected(message('{"answer":"ok"}')));
     const result = await runner.complete(complete);
@@ -582,7 +588,7 @@ test("complete() retries transient 408/429/5xx and connection resets, never 400/
     assert.equal(sent.length, 2);
   }
   let resets = 0;
-  const reset = await createStewardRunner({ ...deps, fetch: async () => {
+  const reset = await createStewardRunner({ ...instant, fetch: async () => {
     if (resets++ < 2) throw new TypeError("ECONNRESET");
     return collected(message('{"answer":"ok"}'));
   } }).complete(complete);

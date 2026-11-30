@@ -1,14 +1,13 @@
 import { createHash } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
-import { Worker } from "node:worker_threads";
 import { AgentTranscriptReader } from "./agent-transcript.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
 import { detachString, record } from "./guards.js";
 import { liveTranscriptMessageId } from "./inside-out-sources.js";
 import { classifySyntheticInput, isSyntheticEvidence, syntheticFamilyEnabled } from "./synthetic-input.js";
+import { resolveWorkerSpec, spawnWorker } from "./worker-threads.js";
 /**
  * The page reader's exact rule for what a session still owes in `[from, to]` past its consumed sequence `seen`, shared
  * with the publication-boundary verifier so both agree:
@@ -184,10 +183,6 @@ export function verifySweepSnapshotUnchanged(options) {
         db.close();
     }
 }
-const workerFile = (() => {
-    const compiled = new URL("./steward-transcript-worker.js", import.meta.url);
-    return existsSync(fileURLToPath(compiled)) ? compiled : new URL("./steward-transcript-worker.ts", import.meta.url);
-})();
 /** Every spawned transcript worker until its thread has actually exited (including ones terminated after abort). */
 const liveWorkers = new Set();
 /**
@@ -213,7 +208,8 @@ export function runStewardExcerptRead(pass, input, signal, inline) {
         return Promise.reject(signal.reason);
     return new Promise((resolve, reject) => {
         let settled = false, online = false;
-        const worker = new Worker(workerFile, { workerData: { pass, input } });
+        const spec = resolveWorkerSpec(new URL("./steward-transcript-worker.ts", import.meta.url));
+        const worker = spawnWorker(spec, { workerData: { pass, input } });
         const exited = new Promise(done => worker.once("exit", () => done()));
         liveWorkers.add(exited);
         void exited.then(() => liveWorkers.delete(exited));
@@ -230,7 +226,7 @@ export function runStewardExcerptRead(pass, input, signal, inline) {
         worker.once("online", () => { online = true; });
         worker.once("message", (message) => finish(() => message.ok ? resolve(message.value) : reject(new Error(message.error))));
         worker.once("error", error => finish(() => {
-            if (online || workerFile.pathname.endsWith(".js")) {
+            if (online || spec.compiled) {
                 reject(error);
                 return;
             }

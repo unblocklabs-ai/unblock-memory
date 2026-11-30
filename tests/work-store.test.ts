@@ -1,17 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, readFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { openMemoryDatabase } from "../src/memory-database.js";
 import { WorkFenceLostError, WorkStore, isSqliteBusy, startWorkHeartbeat, type WorkClaim } from "../src/work-store.js";
+import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
 
 const KIND = "people_shadow";
 
-async function storePath() {
-  return join(await mkdtemp(join(tmpdir(), "work-store-")), "unblock-memory.sqlite");
+async function storePath(t: AfterContext) {
+  return join(await tempDir(t, "work-store-"), "unblock-memory.sqlite");
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000) {
@@ -23,7 +23,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3000) {
 }
 
 test("work store registers schema v1 with a STRICT, JSON-checked work_items table on a shared or owned connection", async t => {
-  const path = await storePath();
+  const path = await storePath(t);
   const db = openMemoryDatabase(path);
   t.after(() => db.close());
   const shared = new WorkStore(db);
@@ -66,7 +66,7 @@ test("work-store.ts and its local imports stay free of openclaw so plain-Node wo
 });
 
 test("acceptance: a paused worker whose lease expired is fenced out after another worker reclaims and commits (exactly one write)", async t => {
-  const path = await storePath();
+  const path = await storePath(t);
   // Two independent connections, as two gateways or a gateway and a CLI would have.
   const a = new WorkStore(path), b = new WorkStore(path);
   t.after(() => { a.close(); b.close(); });
@@ -113,7 +113,7 @@ test("acceptance: a paused worker whose lease expired is fenced out after anothe
 });
 
 test("a domain failure inside commitWithDomain rolls back both the domain write and the work transition", async t => {
-  const store = new WorkStore(await storePath());
+  const store = new WorkStore(await storePath(t));
   t.after(() => store.close());
   store.db.exec("CREATE TABLE destination (id TEXT PRIMARY KEY) STRICT");
   store.enqueue({ kind: KIND, scope: "s", mode: "item", now: 0 });
@@ -128,7 +128,7 @@ test("a domain failure inside commitWithDomain rolls back both the domain write 
 });
 
 test("clock jumps never abort a healthy attempt: renew, stage and commit are fenced on attempt only", async t => {
-  const store = new WorkStore(await storePath());
+  const store = new WorkStore(await storePath(t));
   t.after(() => store.close());
   store.db.exec("CREATE TABLE destination (id TEXT PRIMARY KEY) STRICT");
   store.enqueue({ kind: KIND, scope: "s", mode: "item", now: 0 });
@@ -151,7 +151,7 @@ test("clock jumps never abort a healthy attempt: renew, stage and commit are fen
 });
 
 test("strikes: graceful stops add none, expired no-progress leases quarantine items, run singletons never quarantine", async t => {
-  const store = new WorkStore(await storePath());
+  const store = new WorkStore(await storePath(t));
   t.after(() => store.close());
   // Three graceful gateway stops.
   store.enqueue({ kind: KIND, scope: "graceful", mode: "item", now: 0 });
@@ -198,7 +198,7 @@ test("strikes: graceful stops add none, expired no-progress leases quarantine it
 });
 
 test("maxStrikes 0 disables automatic quarantine for expired leases and deterministic failures", async t => {
-  const store = new WorkStore(await storePath());
+  const store = new WorkStore(await storePath(t));
   t.after(() => store.close());
   store.enqueue({ kind: KIND, scope: "lease", mode: "item", now: 0 });
   let now = 0;
@@ -220,7 +220,7 @@ test("maxStrikes 0 disables automatic quarantine for expired leases and determin
 });
 
 test("stage progress resets strikes and the next attempt resumes from the saved artifact", async t => {
-  const store = new WorkStore(await storePath());
+  const store = new WorkStore(await storePath(t));
   t.after(() => store.close());
   store.enqueue({ kind: KIND, scope: "s", mode: "item", now: 0 });
   store.claim({ kind: KIND, owner: "c1", leaseMs: 10, now: 0 });
@@ -247,7 +247,7 @@ test("stage progress resets strikes and the next attempt resumes from the saved 
 });
 
 test("fail(): transient failures requeue at retryAt with 0 strikes; deterministic failures quarantine items at maxStrikes", async t => {
-  const store = new WorkStore(await storePath());
+  const store = new WorkStore(await storePath(t));
   t.after(() => store.close());
   store.enqueue({ kind: KIND, scope: "s", mode: "item", now: 0 });
   let claim = store.claim({ kind: KIND, owner: "w", leaseMs: 1000, now: 0 })!;
@@ -273,7 +273,7 @@ test("fail(): transient failures requeue at retryAt with 0 strikes; deterministi
 });
 
 test("enqueue resets only on a new input revision or recipe, superseding in-flight attempts", async t => {
-  const store = new WorkStore(await storePath());
+  const store = new WorkStore(await storePath(t));
   t.after(() => store.close());
   assert.equal(store.enqueue({ kind: KIND, scope: "s", mode: "item", inputRevision: "r1", recipeHash: "h1", now: 0 }), true);
   let claim = store.claim({ kind: KIND, owner: "w", leaseMs: 1000, now: 0 })!;
@@ -300,7 +300,7 @@ test("enqueue resets only on a new input revision or recipe, superseding in-flig
 });
 
 test("claim ordering, scope/mode filters, due times, explicit early claims and re-arming via nextDueAt", async t => {
-  const store = new WorkStore(await storePath());
+  const store = new WorkStore(await storePath(t));
   t.after(() => store.close());
   store.enqueue({ kind: KIND, scope: "late", mode: "item", dueAt: 300, now: 0 });
   store.enqueue({ kind: KIND, scope: "early", mode: "item", dueAt: 100, now: 0 });
@@ -325,7 +325,7 @@ test("claim ordering, scope/mode filters, due times, explicit early claims and r
 });
 
 test("interruptOwner only releases the stopping owner's running rows, synchronously", async t => {
-  const store = new WorkStore(await storePath());
+  const store = new WorkStore(await storePath(t));
   t.after(() => store.close());
   for (const scope of ["a", "b", "c"]) store.enqueue({ kind: KIND, scope, mode: "item", now: 0 });
   const a = store.claim({ kind: KIND, scope: "a", owner: "gw-1", leaseMs: 1000, now: 0 })!;
@@ -339,7 +339,7 @@ test("interruptOwner only releases the stopping owner's running rows, synchronou
 });
 
 test("heartbeat renews, skips SQLITE_BUSY beats without losing the fence, and reports fence loss exactly once", async t => {
-  const path = await storePath();
+  const path = await storePath(t);
   const store = new WorkStore(path);
   t.after(() => store.close());
   store.enqueue({ kind: KIND, scope: "s", mode: "item" });
@@ -375,7 +375,7 @@ test("heartbeat renews, skips SQLITE_BUSY beats without losing the fence, and re
 });
 
 test("interruptOwner and requeue bump attempt: a released worker can never write, even before anyone reclaims", async t => {
-  const store = new WorkStore(await storePath());
+  const store = new WorkStore(await storePath(t));
   t.after(() => store.close());
   store.db.exec("CREATE TABLE destination (id TEXT PRIMARY KEY) STRICT");
   store.enqueue({ kind: KIND, scope: "s", mode: "item", now: 0 });
@@ -404,7 +404,7 @@ test("interruptOwner and requeue bump attempt: a released worker can never write
 });
 
 test("fenced writes require status='running': a 'staged' row at the same attempt is never accepted", async t => {
-  const store = new WorkStore(await storePath());
+  const store = new WorkStore(await storePath(t));
   t.after(() => store.close());
   store.enqueue({ kind: KIND, scope: "s", mode: "item", now: 0 });
   const claim = store.claim({ kind: KIND, owner: "w", leaseMs: 1000, now: 0 })!;
@@ -421,7 +421,7 @@ test("fenced writes require status='running': a 'staged' row at the same attempt
 });
 
 test("progressed_attempt: a staged row whose resumed attempts keep crashing still strikes and quarantines", async t => {
-  const store = new WorkStore(await storePath());
+  const store = new WorkStore(await storePath(t));
   t.after(() => store.close());
   store.enqueue({ kind: KIND, scope: "s", mode: "item", now: 0 });
   const first = store.claim({ kind: KIND, owner: "c1", leaseMs: 10, now: 0 })!;
@@ -440,7 +440,7 @@ test("progressed_attempt: a staged row whose resumed attempts keep crashing stil
 });
 
 test("claim honors expectedInputRevision / expectedRecipeHash so a worker never claims inputs that advanced", async t => {
-  const store = new WorkStore(await storePath());
+  const store = new WorkStore(await storePath(t));
   t.after(() => store.close());
   store.enqueue({ kind: KIND, scope: "s", mode: "item", inputRevision: "r1", recipeHash: "h1", now: 0 });
   store.enqueue({ kind: KIND, scope: "s", mode: "item", inputRevision: "r2", recipeHash: "h1", now: 1 });
@@ -453,7 +453,7 @@ test("claim honors expectedInputRevision / expectedRecipeHash so a worker never 
 });
 
 test("an existing v1 work_items table without progressed_attempt gains the column additively (schema stays v1)", async t => {
-  const path = await storePath();
+  const path = await storePath(t);
   const db = openMemoryDatabase(path);
   t.after(() => { if (db.isOpen) db.close(); });
   db.exec(`CREATE TABLE work_items (kind TEXT NOT NULL, scope TEXT NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('run','item')),
@@ -472,7 +472,7 @@ test("an existing v1 work_items table without progressed_attempt gains the colum
 });
 
 test("interruptOwner waits at most ~200ms on a held write lock and restores the connection's busy timeout", async t => {
-  const path = await storePath();
+  const path = await storePath(t);
   const store = new WorkStore(path);
   t.after(() => store.close());
   store.enqueue({ kind: KIND, scope: "s", mode: "item" });
@@ -493,7 +493,7 @@ test("interruptOwner waits at most ~200ms on a held write lock and restores the 
 });
 
 test("commitWithDomain/fail preserveDueAt keep the row's due time as read inside the transaction", async t => {
-  const store = new WorkStore(await storePath());
+  const store = new WorkStore(await storePath(t));
   t.after(() => store.close());
   store.enqueue({ kind: "inside_out_grade", scope: "agent", mode: "run", dueAt: 500, now: 0 });
   let claim = store.claim({ kind: "inside_out_grade", owner: "cli", leaseMs: 1000, now: 0, ignoreDueAt: true })!;
@@ -505,8 +505,8 @@ test("commitWithDomain/fail preserveDueAt keep the row's due time as read inside
   assert.equal(store.get("inside_out_grade", "agent")?.dueAt, 777);
 });
 
-test("scoped claims address one row by key and interruptOwner uses the partial running-owner index", async () => {
-  const path = join(await mkdtemp(join(tmpdir(), "unblock-memory-work-index-")), "work.sqlite");
+test("scoped claims address one row by key and interruptOwner uses the partial running-owner index", async t => {
+  const path = join(await tempDir(t, "unblock-memory-work-index-"), "work.sqlite");
   const legacy = openMemoryDatabase(path);
   // A v1 database from before the index self-heals on open.
   new WorkStore(legacy);
@@ -536,7 +536,7 @@ test("scoped claims address one row by key and interruptOwner uses the partial r
 });
 
 test("huge leases and due times clamp to safe integers so get()/list() never throw ERR_OUT_OF_RANGE", async t => {
-  const store = new WorkStore(await storePath());
+  const store = new WorkStore(await storePath(t));
   t.after(() => store.close());
   const now = 1_800_000_000_000;
   store.enqueue({ kind: KIND, scope: "lease", mode: "item", now });

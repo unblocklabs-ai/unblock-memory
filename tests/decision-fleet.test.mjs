@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, symlinkSync, realpathSync, mkdirSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, symlinkSync, realpathSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { parseEnv } from "node:util";
 import { deploy } from "../scripts/decision-fleet-remote.mjs";
 import { fleetLimits, readRows, safeReport, remoteCommand } from "../scripts/decision-fleet.mjs";
+import { tempDirSync } from "./helpers/temp-dir.js";
 
 const key = "fixture-SECRET-key#123";
 const endpoint = "https://codex.unblocklabs.ai/v1/decisions";
 const legacyKey = "typesafe";
-function fixture(settings = { [legacyKey]: { apiKey: "old-secret", model: "old-model", timeoutMs: 1234 } }) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "decision-fleet-test-")));
+function fixture(t, settings = { [legacyKey]: { apiKey: "old-secret", model: "old-model", timeoutMs: 1234 } }) {
+  const root = realpathSync(tempDirSync(t, "decision-fleet-test-"));
   const configPath = join(root, "openclaw.json");
   const entry = { enabled: true, config: { ...settings,
     responseAudit: { enabled: false, senderIds: ["approved-human"] }, skillWhisperer: { enabled: true } } };
@@ -59,8 +59,8 @@ test("CSV handles quotes, BOM, CRLF and blank rows; rejects malformed or unsafe 
   }
 });
 
-test("remote dry-run validates native patch but leaves config and secrets untouched", async () => {
-  const f = fixture(), before = readFileSync(f.configPath);
+test("remote dry-run validates native patch but leaves config and secrets untouched", async (t) => {
+  const f = fixture(t), before = readFileSync(f.configPath);
   const result = await deploy({ apiKey: key, apply: false, restart: false }, f.cli);
   assert.equal(result.status, "planned"); assert.equal(result.configChanged, true);
   assert.ok(readFileSync(f.configPath).equals(before));
@@ -68,8 +68,8 @@ test("remote dry-run validates native patch but leaves config and secrets untouc
   assert.equal(f.commands.some(args => args[1] === "patch" && !args.includes("--dry-run")), false);
 });
 
-test("apply replaces the legacy section without carrying over credentials or model, preserving approvals and timeout", async () => {
-  const f = fixture(), before = readFileSync(f.configPath);
+test("apply replaces the legacy section without carrying over credentials or model, preserving approvals and timeout", async (t) => {
+  const f = fixture(t), before = readFileSync(f.configPath);
   const result = await deploy({ apiKey: key, apply: true, restart: true }, f.cli);
   assert.equal(result.status, "configured"); assert.equal(result.restart, "restarted");
   assert.deepEqual(f.entry.config.decisionModel, {
@@ -91,8 +91,8 @@ test("apply replaces the legacy section without carrying over credentials or mod
   assert.equal(f.commands.some(args => args[1] === "restart"), false);
 });
 
-test("an upgraded host validates a private replacement before repairing the rejected legacy section", async () => {
-  const f = fixture(), before = readFileSync(f.configPath);
+test("an upgraded host validates a private replacement before repairing the rejected legacy section", async (t) => {
+  const f = fixture(t), before = readFileSync(f.configPath);
   const candidatePaths = [];
   let acceptCandidate = false;
   const cli = (args, input, env) => {
@@ -130,8 +130,8 @@ test("an upgraded host validates a private replacement before repairing the reje
   assert.equal(statSync(f.configPath).mode & 0o777, 0o600);
 });
 
-test("failed preflight, symlink and disabled plugin never write; patch failure reports a partial key write without leaking errors", async () => {
-  const f = fixture();
+test("failed preflight, symlink and disabled plugin never write; patch failure reports a partial key write without leaking errors", async (t) => {
+  const f = fixture(t);
   let result = await deploy({ apiKey: key, apply: true, restart: false }, (args, input) => {
     if (args[1] === "patch") throw new Error(key);
     return f.cli(args, input);
@@ -150,12 +150,12 @@ test("failed preflight, symlink and disabled plugin never write; patch failure r
   });
   assert.equal(result.stage, "configure"); assert.equal(result.keyChanged, true);
   assert.equal(result.status, "failed"); assert.equal(result.restart, "required");
-  const g = fixture(); symlinkSync(f.root, join(g.root, "secrets"));
+  const g = fixture(t); symlinkSync(f.root, join(g.root, "secrets"));
   assert.equal((await deploy({ apiKey: key, apply: true }, g.cli)).status, "failed");
 });
 
-test("verification uses private authored paths, tolerates CLI log prefixes, and still rejects a wrong saved path", async () => {
-  const f = fixture();
+test("verification uses private authored paths, tolerates CLI log prefixes, and still rejects a wrong saved path", async (t) => {
+  const f = fixture(t);
   const result = await deploy({ apiKey: key, apply: true, restart: true }, (args, input) => {
     assert.notEqual(args[1], "get", "redacted CLI config must not drive credential comparisons");
     const output = f.cli(args, input);
@@ -163,7 +163,7 @@ test("verification uses private authored paths, tolerates CLI log prefixes, and 
   });
   assert.equal(result.status, "configured");
   assert.equal((await deploy({ apiKey: key, apply: true, restart: true }, f.cli)).status, "unchanged");
-  const g = fixture();
+  const g = fixture(t);
   const wrong = await deploy({ apiKey: key, apply: true }, (args, input) => {
     const output = g.cli(args, input);
     if (args[1] === "patch" && !args.includes("--dry-run")) {
@@ -175,8 +175,8 @@ test("verification uses private authored paths, tolerates CLI log prefixes, and 
   assert.equal(wrong.status, "failed"); assert.equal(wrong.stage, "verify");
 });
 
-test("concurrent config changes abort writes and restart failures stay visible", async () => {
-  const f = fixture();
+test("concurrent config changes abort writes and restart failures stay visible", async (t) => {
+  const f = fixture(t);
   const result = await deploy({ apiKey: key, apply: true }, (args, input) => {
     const output = f.cli(args, input);
     if (args.includes("--dry-run")) writeFileSync(f.configPath, "changed externally");
@@ -184,7 +184,7 @@ test("concurrent config changes abort writes and restart failures stay visible",
   });
   assert.equal(result.stage, "write_key"); assert.equal(result.status, "failed");
   assert.equal(existsSync(join(f.root, "secrets")), false);
-  const g = fixture();
+  const g = fixture(t);
   const failed = await deploy({ apiKey: key, apply: true, restart: true }, (args, input) => {
     if (args[1] === "restart" && !args.includes("--help")) throw new Error("busy");
     return g.cli(args, input);
@@ -202,8 +202,8 @@ test("reports whitelist fields and remote bootstrap accepts stdin without embedd
   assert.equal(child.stdout.includes(key), false); assert.equal(child.stderr.includes(key), false);
 });
 
-test("local CLI rejects public CSV and duplicate endpoints, skips blanks, and sends key only through SSH stdin", () => {
-  const f = fixture(), bin = join(f.root, "bin"); mkdirSync(bin);
+test("local CLI rejects public CSV and duplicate endpoints, skips blanks, and sends key only through SSH stdin", (t) => {
+  const f = fixture(t), bin = join(f.root, "bin"); mkdirSync(bin);
   const log = join(f.root, "calls.jsonl");
   writeFileSync(join(bin, "ssh"), `#!${process.execPath}\nimport fs from 'node:fs';\nconst a=process.argv.slice(2);fs.appendFileSync(process.env.FLEET_TEST_LOG,JSON.stringify(a)+'\\n');
 if(a[0]==='-G'){console.log('hostname '+(process.env.FLEET_TEST_DUP ? 'same' : a[1])+'\\nuser fixture\\nport 22');}
@@ -225,10 +225,10 @@ else{let s='';for await(const c of process.stdin)s+=c;const p=JSON.parse(s);if(!
   assert.equal(spawnSync(process.execPath, [resolve("scripts/decision-fleet.mjs"), publicFile], { env, encoding: "utf8" }).status, 1);
 });
 
-test("deployment preserves an existing Codex model pin and clears a cross-endpoint pin", async () => {
+test("deployment preserves an existing Codex model pin and clears a cross-endpoint pin", async (t) => {
   const other = "https://other.example/decisions";
   for (const currentEndpoint of [undefined, endpoint, `${endpoint}/`, other]) {
-    const f = fixture({ decisionModel: { apiKey: "old-secret", timeoutMs: 1240, model: "pinned-model", endpoint: currentEndpoint } });
+    const f = fixture(t, { decisionModel: { apiKey: "old-secret", timeoutMs: 1240, model: "pinned-model", endpoint: currentEndpoint } });
     assert.equal((await deploy({ apiKey: key, apply: true }, f.cli)).status, "configured");
     assert.equal(f.entry.config.decisionModel.model, currentEndpoint === other ? undefined : "pinned-model");
     assert.equal(f.entry.config.decisionModel.endpoint, endpoint);
@@ -237,13 +237,13 @@ test("deployment preserves an existing Codex model pin and clears a cross-endpoi
   }
 });
 
-test("legacy timeouts up to the 60 s decisions ceiling migrate; larger ones and invalid limits never do", async () => {
+test("legacy timeouts up to the 60 s decisions ceiling migrate; larger ones and invalid limits never do", async (t) => {
   for (const [timeoutMs, migrated] of [[10_001, true], [60_000, true], [60_001, false]]) {
-    const f = fixture({ [legacyKey]: { apiKey: "old-secret", timeoutMs } });
+    const f = fixture(t, { [legacyKey]: { apiKey: "old-secret", timeoutMs } });
     assert.equal((await deploy({ apiKey: key, apply: true, restart: false }, f.cli)).status, "configured");
     assert.equal(f.entry.config.decisionModel.timeoutMs, migrated ? timeoutMs : undefined, String(timeoutMs));
   }
-  const f = fixture();
+  const f = fixture(t);
   assert.equal((await deploy({ apiKey: key, apply: false, restart: false, commandTimeoutMs: -1 }, f.cli)).status, "failed");
   assert.equal((await deploy({ apiKey: key, apply: false, restart: false, commandTimeoutMs: 0, maxBufferBytes: 0 }, f.cli)).status,
     "planned", "0 = no command timeout / unlimited output");

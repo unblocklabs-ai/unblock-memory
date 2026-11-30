@@ -3,10 +3,9 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { posix } from "node:path";
-import { fileURLToPath } from "node:url";
 import { AgentTranscriptReader, agentTranscriptSchemaVersion, assertAgentTranscriptIdentity, hostSessionCatalog, inspectTranscriptColumns } from "./agent-transcript.js";
 import { createSessionProjector, sessionDocumentPath, } from "./session-projector.js";
-import { createWorkerTracker, spawnQuietWorker } from "./worker-threads.js";
+import { createWorkerTracker, resolveWorkerSpec, spawnQuietWorker } from "./worker-threads.js";
 /** v10: Loggie retry copies are deduplicated before retention, so v9 documents must reproject on upgrade. */
 export const PROJECTOR_VERSION = 10;
 // Source lives in src/, published code in dist/src/. Read our own pinned dependency
@@ -261,10 +260,6 @@ export function readSnapshot(params, consume) {
         db.close();
     }
 }
-const workerFile = (() => {
-    const compiled = new URL("./session-sync-worker.js", import.meta.url);
-    return existsSync(fileURLToPath(compiled)) ? compiled : new URL("./session-sync-worker.ts", import.meta.url);
-})();
 export const createSessionSyncWorkerTracker = createWorkerTracker;
 /** Tracker for direct callers outside a runtime (each runtime owns its own). */
 export const defaultSessionSyncWorkers = createSessionSyncWorkerTracker();
@@ -308,6 +303,7 @@ async function streamSnapshot(prepare, consume, signal, workers) {
     await acquireWorkerSlot(signal);
     const shared = new SharedArrayBuffer(4), control = new Int32Array(shared);
     let request, worker;
+    const spec = resolveWorkerSpec(new URL("./session-sync-worker.ts", import.meta.url));
     try {
         signal?.throwIfAborted();
         workers.admit(); // Checked once the slot is held: a fence raised while this pass queued still stops it.
@@ -316,7 +312,7 @@ async function streamSnapshot(prepare, consume, signal, workers) {
             releaseWorkerSlot();
             return false;
         }
-        worker = spawnQuietWorker(workerFile, { workerData: { request, control: shared } });
+        worker = spawnQuietWorker(spec, { workerData: { request, control: shared } });
     }
     catch (error) {
         releaseWorkerSlot();
@@ -364,7 +360,7 @@ async function streamSnapshot(prepare, consume, signal, workers) {
         });
         worker.once("messageerror", error => finish(() => reject(error)));
         worker.once("error", error => finish(() => {
-            if (online || workerFile.pathname.endsWith(".js")) {
+            if (online || spec.compiled) {
                 reject(error);
                 return;
             }

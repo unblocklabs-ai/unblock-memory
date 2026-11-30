@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, stat, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -12,10 +11,11 @@ import { PeopleStore } from "../src/people-store.js";
 import { ResponseAuditStore } from "../src/response-store.js";
 import { ResponsePeople } from "../src/response-identity.js";
 import type { ResponseEpisode } from "../src/response-episodes.js";
+import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
 
 const peopleOptions = { maxOpenTodos: 10, maxBlurbChars: 1200 };
 const command = promisify(execFile);
-const temp = () => mkdtemp(join(tmpdir(), "memory-consolidation-"));
+const temp = (t: AfterContext) => tempDir(t, "memory-consolidation-");
 const tableNames = (db: DatabaseSync) => db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
   .all().map(row => String(row.name));
 
@@ -57,8 +57,8 @@ async function legacyFixture(root: string) {
   return person;
 }
 
-test("imports all legacy values and schemas, including live WAL; preserves files, QMD and audit privacy", async () => {
-  const root = await temp(), person = await legacyFixture(root), path = join(root, MEMORY_DATABASE);
+test("imports all legacy values and schemas, including live WAL; preserves files, QMD and audit privacy", async t => {
+  const root = await temp(t), person = await legacyFixture(root), path = join(root, MEMORY_DATABASE);
   const index = join(root, "index.sqlite"); await writeFile(index, "QMD sentinel");
   const legacyPeople = new DatabaseSync(join(root, "people.sqlite"));
   legacyPeople.exec("PRAGMA wal_autocheckpoint=0; UPDATE people SET preferred_name='WAL-only name'");
@@ -108,15 +108,15 @@ test("imports all legacy values and schemas, including live WAL; preserves files
   reopened.close();
 });
 
-test("fresh/partial installations share one database without implying response history", async () => {
-  const root = await temp(), path = join(root, MEMORY_DATABASE);
+test("fresh/partial installations share one database without implying response history", async t => {
+  const root = await temp(t), path = join(root, MEMORY_DATABASE);
   assert.equal(hasMemoryTable(path, "response_results"), false);
   new PeopleStore(path, peopleOptions).close();
   assert.equal(hasMemoryTable(path, "response_results"), false);
   new CurationStore(path).close();
   new ResponseAuditStore(path).close();
   assert.equal(hasMemoryTable(path, "response_results"), true);
-  const partial = await temp();
+  const partial = await temp(t);
   const legacy = new CurationStore(join(partial, "curation.sqlite"));
   legacy.cacheQualityJudgment("key", { noise: 0, evidence: 1 }); legacy.close();
   const db = new DatabaseSync(join(partial, "curation.sqlite")); db.exec("DROP TABLE memory_schema"); db.close();
@@ -124,8 +124,8 @@ test("fresh/partial installations share one database without implying response h
   assert.equal(migrated.qualityJudgment("key")?.evidence, 1); migrated.close();
 });
 
-test("failed import rolls back every copied table and retries without duplication", async () => {
-  const root = await temp(); await legacyFixture(root);
+test("failed import rolls back every copied table and retries without duplication", async t => {
+  const root = await temp(t); await legacyFixture(root);
   const path = join(root, MEMORY_DATABASE), legacy = new DatabaseSync(join(root, "response-audit.sqlite"));
   legacy.exec("CREATE TABLE unknown_future_schema (id TEXT)");
   assert.throws(() => openMemoryDatabase(path), /Unsupported legacy responses/);
@@ -138,9 +138,9 @@ test("failed import rolls back every copied table and retries without duplicatio
   openMemoryDatabase(path).close();
 });
 
-test("refuses unsupported versions, corrupt/incomplete sources, broken references and unmarked populated targets", async () => {
+test("refuses unsupported versions, corrupt/incomplete sources, broken references and unmarked populated targets", async t => {
   for (const failure of ["version", "corrupt", "incomplete", "foreign-key", "target"] as const) {
-    const root = await temp(); await legacyFixture(root);
+    const root = await temp(t); await legacyFixture(root);
     const path = join(root, MEMORY_DATABASE);
     if (failure === "corrupt") await writeFile(join(root, "response-audit.sqlite"), "not sqlite");
     else if (failure === "target") {
@@ -158,9 +158,9 @@ test("refuses unsupported versions, corrupt/incomplete sources, broken reference
   }
 });
 
-test("consolidates PeopleSQL versions 1–3 before applying their existing upgrades", async () => {
+test("consolidates PeopleSQL versions 1–3 before applying their existing upgrades", async t => {
   for (const version of [1, 2, 3]) {
-    const root = await temp(), person = await legacyFixture(root);
+    const root = await temp(t), person = await legacyFixture(root);
     const legacy = new DatabaseSync(join(root, "people.sqlite"));
     legacy.exec(`DROP TABLE person_dossier_changes; PRAGMA user_version=${version}`);
     if (version === 1) legacy.exec(`DROP TABLE person_whisper_receipts;
@@ -179,7 +179,7 @@ test("consolidates PeopleSQL versions 1–3 before applying their existing upgra
 });
 
 test("retries busy WAL transitions but preserves other SQLite errors", async t => {
-  const root = await temp();
+  const root = await temp(t);
   const originalExec = DatabaseSync.prototype.exec;
   let attempts = 0;
   let fault = Object.assign(new Error("database is locked"), { errcode: 5 });
@@ -197,8 +197,8 @@ test("retries busy WAL transitions but preserves other SQLite errors", async t =
   assert.equal(attempts, 1);
 });
 
-test("simultaneous first opens import only once, then independent stores write safely", async () => {
-  const root = await temp(); await legacyFixture(root);
+test("simultaneous first opens import only once, then independent stores write safely", async t => {
+  const root = await temp(t); await legacyFixture(root);
   const path = join(root, MEMORY_DATABASE), module = new URL("../src/memory-database.ts", import.meta.url).href;
   const run = (key: string) => command(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
     `import {openMemoryDatabase} from ${JSON.stringify(module)};
@@ -210,8 +210,8 @@ test("simultaneous first opens import only once, then independent stores write s
   assert.equal(db.prepare("SELECT count(*) n FROM quality_judgments").get()?.n, 4); db.close();
 });
 
-test("terminated uncommitted work is rolled back before migration retries", async () => {
-  const root = await temp(); await legacyFixture(root);
+test("terminated uncommitted work is rolled back before migration retries", async t => {
+  const root = await temp(t); await legacyFixture(root);
   const path = join(root, MEMORY_DATABASE);
   await command(process.execPath, ["--input-type=module", "-e", `import {DatabaseSync} from 'node:sqlite';
     const db=new DatabaseSync(${JSON.stringify(path)});
@@ -222,21 +222,21 @@ test("terminated uncommitted work is rolled back before migration retries", asyn
   assert.equal(db.prepare("SELECT id FROM people WHERE id='partial'").get(), undefined); db.close();
 });
 
-test("rejects database symlinks instead of overwriting their targets", async () => {
-  const root = await temp(), target = join(root, "unrelated"); await writeFile(target, "untouched");
+test("rejects database symlinks instead of overwriting their targets", async t => {
+  const root = await temp(t), target = join(root, "unrelated"); await writeFile(target, "untouched");
   await symlink(target, join(root, MEMORY_DATABASE));
   assert.throws(() => openMemoryDatabase(join(root, MEMORY_DATABASE)), /regular file/);
   assert.equal(await readFile(target, "utf8"), "untouched");
-  const dangling = await temp();
+  const dangling = await temp(t);
   await symlink(join(dangling, "absent"), join(dangling, MEMORY_DATABASE));
   assert.throws(() => openMemoryDatabase(join(dangling, MEMORY_DATABASE)), /regular file/);
-  const legacyLink = await temp();
+  const legacyLink = await temp(t);
   await symlink(join(legacyLink, "absent"), join(legacyLink, "people.sqlite"));
   assert.throws(() => openMemoryDatabase(join(legacyLink, MEMORY_DATABASE)), /regular file/);
 });
 
-test("connections use WAL with durable synchronous=FULL (power-loss safe) and hot-path busy timeouts restore the connection default", async () => {
-  const path = join(await mkdtemp(join(tmpdir(), "unblock-memory-pragmas-")), MEMORY_DATABASE);
+test("connections use WAL with durable synchronous=FULL (power-loss safe) and hot-path busy timeouts restore the connection default", async t => {
+  const path = join(await tempDir(t, "unblock-memory-pragmas-"), MEMORY_DATABASE);
   const db = openMemoryDatabase(path);
   try {
     assert.equal(db.prepare("PRAGMA journal_mode").get()?.journal_mode, "wal");

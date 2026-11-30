@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import test from "node:test";
+import test, { after, before } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
@@ -19,7 +19,7 @@ import { createSessionSyncWorkerTracker, defaultSessionSyncWorkers, PROJECTOR_VE
   type SessionSyncWorkerTracker, type SnapshotWorkerData, unchangedSessionSync } from "../src/session-sync.js";
 import { compressAgentTranscripts, createAgentDatabase, insertSession } from "./helpers/session-database.js";
 import { fakeSessionIndex, sqliteSessionState } from "./helpers/session-index.js";
-import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
+import { suiteTempDir, tempDir, type AfterContext } from "./helpers/temp-dir.js";
 
 const AGENT = { agentId: "main", agentName: "Theo", timezone: "UTC", chatTypes: ["channel"] as ("channel")[] };
 
@@ -30,29 +30,44 @@ async function workerRoot(t: AfterContext, prefix: string): Promise<string> {
   return root;
 }
 
-/** A multi-MB, zstd-compressed (schema 24) window of near-incompressible turns, plus a small second window. */
+const sharedSourceRoot = suiteTempDir({ before, after }, "unblock-memory-sync-source-");
+let sharedSource: Promise<string> | undefined;
+
+/**
+ * A multi-MB, zstd-compressed (schema 24) window of near-incompressible turns, plus a small second window. Built once per
+ * file (by the first case that needs it) and then made read-only: every sync, worker and inline projection only reads it.
+ */
+function largeCompressedSource(): Promise<string> {
+  return sharedSource ??= (async () => {
+    const databasePath = join(sharedSourceRoot(), "agent.sqlite");
+    const db = createAgentDatabase(databasePath, "main", "2026.9.2", 19);
+    insertSession(db, { sessionId: "big", chatType: "channel",
+      message: { type: "message", message: { role: "user", content: "Kick off the quarterly review" } } });
+    insertSession(db, { sessionId: "small", chatType: "channel",
+      message: { type: "message", message: { role: "user", content: "Quick follow-up" } } });
+    const insert = db.prepare("INSERT INTO transcript_events VALUES ('big', ?, ?, ?)");
+    const active = db.prepare("INSERT INTO session_transcript_active_events VALUES ('big', ?, ?, ?)");
+    db.exec("BEGIN");
+    for (let seq = 2; seq <= 240; seq++) {
+      const role = seq % 2 ? "assistant" : "user";
+      const text = `Turn ${seq}: ${randomBytes(12 * 1024).toString("base64")}`;
+      insert.run(seq, JSON.stringify({ type: "message", message: { role, content: text } }), 3000 + seq);
+      active.run(seq - 1, seq, seq - 1);
+    }
+    db.exec("COMMIT");
+    compressAgentTranscripts(db);
+    const compressed = Number(db.prepare("SELECT SUM(length(event_zstd)) n FROM transcript_events").get()!.n);
+    assert.ok(compressed > 2 * 1024 * 1024, `multi-MB compressed fixture (${compressed} bytes)`);
+    db.close();
+    await chmod(databasePath, 0o444); // Any write by a case would now fail loudly instead of leaking into the next one.
+    return databasePath;
+  })();
+}
+
+/** One case's view of the shared source: its own private root, writable sync-state database and fake index. */
 async function largeCompressedDatabase(t: AfterContext) {
+  const databasePath = await largeCompressedSource();
   const root = await workerRoot(t, "unblock-memory-sync-worker-");
-  const databasePath = join(root, "agent.sqlite");
-  const db = createAgentDatabase(databasePath, "main", "2026.9.2", 19);
-  insertSession(db, { sessionId: "big", chatType: "channel",
-    message: { type: "message", message: { role: "user", content: "Kick off the quarterly review" } } });
-  insertSession(db, { sessionId: "small", chatType: "channel",
-    message: { type: "message", message: { role: "user", content: "Quick follow-up" } } });
-  const insert = db.prepare("INSERT INTO transcript_events VALUES ('big', ?, ?, ?)");
-  const active = db.prepare("INSERT INTO session_transcript_active_events VALUES ('big', ?, ?, ?)");
-  db.exec("BEGIN");
-  for (let seq = 2; seq <= 240; seq++) {
-    const role = seq % 2 ? "assistant" : "user";
-    const text = `Turn ${seq}: ${randomBytes(12 * 1024).toString("base64")}`;
-    insert.run(seq, JSON.stringify({ type: "message", message: { role, content: text } }), 3000 + seq);
-    active.run(seq - 1, seq, seq - 1);
-  }
-  db.exec("COMMIT");
-  compressAgentTranscripts(db);
-  const compressed = Number(db.prepare("SELECT SUM(length(event_zstd)) n FROM transcript_events").get()!.n);
-  assert.ok(compressed > 2 * 1024 * 1024, `multi-MB compressed fixture (${compressed} bytes)`);
-  db.close();
   const sqlite = sqliteSessionState(join(root, MEMORY_DATABASE));
   return { root, databasePath, ...sqlite, fake: fakeSessionIndex() };
 }

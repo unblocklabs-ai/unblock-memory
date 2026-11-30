@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createStore } from "@unblocklabs/qmd";
@@ -17,9 +16,10 @@ import { MEMORY_DATABASE } from "../src/memory-database.js";
 import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
 import type { SessionManifest } from "../src/session-sync-state.js";
 import { sqliteSessionState } from "./helpers/session-index.js";
+import { tempDir } from "./helpers/temp-dir.js";
 
 test("fallback ranks a real vector-only top match above a full lexical candidate lane", async t => {
-  const root = await mkdtemp(join(tmpdir(), "memory-fallback-order-"));
+  const root = await tempDir(t, "memory-fallback-order-");
   const source = resolveSource(root, "*.md", "memory");
   const qmd = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {
     [source.collection]: { path: source.root, pattern: source.pattern },
@@ -112,7 +112,7 @@ test("an unlimited judge pool judges every candidate with bounded (configurable)
 });
 
 test("explicit two-query search retrieves, scopes, deduplicates and judges real indexed evidence without generation or recall gating", async t => {
-  const root = await mkdtemp(join(tmpdir(), "memory-search-e2e-"));
+  const root = await tempDir(t, "memory-search-e2e-");
   const files = resolveSource(root, "*.md", "memory");
   const sessions = resolveSessionSource(join(root, "sessions"), ["channel", "direct"]);
   const qmd = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: Object.fromEntries(

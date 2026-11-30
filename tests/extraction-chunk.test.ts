@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
 import { readExtractionPage, type ExtractionPage } from "../src/extraction-source.js";
 import { extractionHistory, readExtractionChunk } from "../src/extraction-chunk.js";
 import { EXTRACTION_INPUT_LIMIT, EXTRACTION_INPUT_TARGET, EXTRACTION_VERSION, extractionMessageTokens, extractionOverhead,
@@ -11,6 +9,7 @@ import { extractionPolicyFingerprint, ExtractionStore, type ExtractionSession } 
 import { resolveConfig } from "../src/config.js";
 import { runExtraction } from "../src/extraction-worker.js";
 import { DEFAULTS } from "../src/defaults.js";
+import { tempDir } from "./helpers/temp-dir.js";
 
 const session: ExtractionSession = { sessionId: "s1", sessionKey: "agent:main:slack:channel:test", chatType: "channel", startedAt: 1 };
 type ValidationParams = Parameters<typeof validateExtractedMemories>[0];
@@ -138,7 +137,7 @@ test("partial-page append is safe, changed pending content resets instead of sil
 });
 
 test("a later validation pack failure cannot commit earlier accepted facts or advance the chunk", async t => {
-  const dir = await mkdtemp(join(tmpdir(), "extraction-validation-retry-")), storePath = join(dir, "memory.sqlite");
+  const dir = await tempDir(t, "extraction-validation-retry-"), storePath = join(dir, "memory.sqlite");
   const config = resolveConfig({ decisionModel: { apiKey: "test" }, corpora: [
     { name: "memory", kind: "files", paths: ["memory/**/*.md"] }, { name: "sessions", kind: "sessions", chatTypes: ["channel"] },
   ], extraction: { enabled: true, chatTypes: ["channel"], intervalMinutes: 0 } });
@@ -176,8 +175,8 @@ test("a later validation pack failure cannot commit earlier accepted facts or ad
   assert.deepEqual(packSizes, [4, 2, 4, 2]);
 });
 
-test("worker retries whole chunks, isolates sessions, maps split citations, and makes zero unchanged calls", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "extraction-chunks-")), storePath = join(dir, "memory.sqlite");
+test("worker retries whole chunks, isolates sessions, maps split citations, and makes zero unchanged calls", async t => {
+  const dir = await tempDir(t, "extraction-chunks-"), storePath = join(dir, "memory.sqlite");
   const config = resolveConfig({ decisionModel: { apiKey: "test" }, corpora: [
     { name: "memory", kind: "files", paths: ["memory/**/*.md"] },
     { name: "sessions", kind: "sessions", chatTypes: ["channel"] },
@@ -206,8 +205,8 @@ test("worker retries whole chunks, isolates sessions, maps split citations, and 
   finally { store.close(); }
 });
 
-test("poisoned or mismatched fragment bookmarks rewind cleanly and recover on retry instead of looping forever", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "extraction-poisoned-bookmark-")), storePath = join(dir, "memory.sqlite");
+test("poisoned or mismatched fragment bookmarks rewind cleanly and recover on retry instead of looping forever", async t => {
+  const dir = await tempDir(t, "extraction-poisoned-bookmark-"), storePath = join(dir, "memory.sqlite");
   const config = resolveConfig({ decisionModel: { apiKey: "test" }, corpora: [
     { name: "memory", kind: "files", paths: ["memory/**/*.md"] },
     { name: "sessions", kind: "sessions", chatTypes: ["channel"] },

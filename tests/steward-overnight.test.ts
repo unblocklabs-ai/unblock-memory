@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +16,7 @@ import {
 } from "../src/steward-overnight.js";
 import type { StewardCompleteRequest, StewardCompleteResult, StewardRunner } from "../src/steward-runner.js";
 import { WorkStore } from "../src/work-store.js";
+import { compiledModule, runPlainNode } from "./helpers/plain-node.js";
 
 const MINUTE = 60_000;
 const DAY = 86_400_000;
@@ -92,21 +92,15 @@ function investigator(answerFor: (params: OvernightInvestigateParams) => Partial
 /* ───────────────────────────── Schema & read-only helpers ───────────────────────────── */
 
 test("plain Node loads the overnight steward without OpenClaw and registers STRICT schema v1", () => {
-  execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
-    import { registerHooks } from "node:module";
-    import { DatabaseSync } from "node:sqlite";
-    registerHooks({ resolve(specifier, context, nextResolve) {
-      if (specifier === "openclaw" || specifier.startsWith("openclaw/") || specifier.startsWith("@openclaw/")) {
-        throw new Error("Unexpected host SDK import");
-      }
-      return nextResolve(specifier, context);
-    } });
-    const { ensureOvernightThinkingSchema, OVERNIGHT_KIND } = await import(${JSON.stringify(new URL("../src/steward-overnight.ts", import.meta.url).href)});
+  // Compiled dist/ under plain Node (no tsx), with the OpenClaw SDK unresolvable, on a fresh in-memory database.
+  runPlainNode(`
+    const { DatabaseSync } = await import("node:sqlite");
+    const { ensureOvernightThinkingSchema, OVERNIGHT_KIND } = await import(${JSON.stringify(compiledModule(new URL("../src/steward-overnight.ts", import.meta.url)))});
     if (OVERNIGHT_KIND !== "overnight_thinking") throw new Error("kind");
     const db = new DatabaseSync(":memory:");
     ensureOvernightThinkingSchema(db);
     db.close();
-  `]);
+  `);
   const db = new DatabaseSync(":memory:");
   try {
     ensureOvernightThinkingSchema(db);

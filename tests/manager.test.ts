@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { mkdir, mkdtempDisposable, readFile, realpath, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createStore, type QMDStore } from "@unblocklabs/qmd";
-import chokidar from "chokidar";
+import chokidar, { type FSWatcher } from "chokidar";
 import {
   buildReadResult,
   cleanupRemovedDocuments,
@@ -356,10 +357,35 @@ test("watches modified and new Markdown, retries failed refreshes, and stops on 
   const knowledgeSource = resolveSource(workspace, "knowledge/**/*.md");
   const updatedCollections: string[][] = [];
 
+  // The manager's real chokidar watcher; `onDelivered` runs once the manager's own listener has handled each event.
+  const watch = chokidar.watch;
+  let managerWatcher: FSWatcher | undefined;
+  let onDelivered = (_path: string) => {};
+  t.mock.method(chokidar, "watch", (...args: Parameters<typeof watch>) => {
+    managerWatcher = watch(...args).on("all", (_event, path) => queueMicrotask(() => onDelivered(path)));
+    return managerWatcher;
+  });
+  /**
+   * Resolves once the manager's debounced refresh for the latest event (after one for `path`) has been requested: each
+   * delivery re-arms the manager's debounce timer, and this timer, armed right after it with the same delay, fires after it.
+   */
+  const refreshRequestedAfter = (path: string) => new Promise<void>(resolve => {
+    let seen = false, timer: NodeJS.Timeout | undefined;
+    onDelivered = delivered => {
+      seen ||= delivered === path;
+      if (!seen) return;
+      clearTimeout(timer);
+      timer = setTimeout(resolve, DEFAULTS.sqlite.watchDebounceMs);
+    };
+  });
+
   let activeSyncs = 0;
   let maxActiveSyncs = 0;
   let syncRuns = 0;
   let failNext = false;
+  let holdNext = false;
+  const firstEntered = deferred<void>();
+  const releaseFirst = deferred<void>();
   const store = {
     async update(options?: Parameters<ManagerStore["update"]>[0]) {
       updatedCollections.push(options?.collections ?? []);
@@ -372,13 +398,16 @@ test("watches modified and new Markdown, retries failed refreshes, and stops on 
         activeSyncs -= activeCollections;
         throw new Error("transient update failure");
       }
-      await delay(250);
+      if (holdNext) {
+        holdNext = false;
+        firstEntered.resolve();
+        await releaseFirst.promise;
+      }
       return { collections: 1, indexed: 0, updated: 0, unchanged: 1, removed: 0, skipped: 0, needsEmbedding: 0 };
     },
     async embed() {
-      await delay(250);
       activeSyncs -= 1;
-      return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 250 };
+      return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 };
     },
     async getStatus() {
       return { totalDocuments: 1, needsEmbedding: 0, hasVectorIndex: true, collections: [] };
@@ -403,10 +432,20 @@ test("watches modified and new Markdown, retries failed refreshes, and stops on 
   maxActiveSyncs = 0;
   updatedCollections.length = 0;
 
+  // The modified file's refresh enters the store and is held there, in flight.
+  holdNext = true;
   await writeFile(existing, "modified\n");
-  await waitFor(() => syncRuns === 1, "modified-file refresh");
+  await firstEntered.promise;
+  assert.equal(syncRuns, 1);
+  // A new file arrives while that refresh is active; its (failing) refresh is requested and queued behind it.
   failNext = true;
-  await writeFile(join(memoryDir, "new.md"), "new\n");
+  const added = join(memoryDir, "new.md");
+  const requested = refreshRequestedAfter(added);
+  await writeFile(added, "new\n");
+  await requested;
+  assert.equal(syncRuns, 1, "the new file's refresh waits for the active one");
+  assert.equal(activeSyncs, 1);
+  releaseFirst.resolve();
   await waitFor(() => !failNext, "failed watch refresh");
   assert.equal(manager.status().dirty, true);
   await waitFor(() => !manager.status().dirty, "automatic watch retry");
@@ -414,8 +453,16 @@ test("watches modified and new Markdown, retries failed refreshes, and stops on 
   assert.equal(maxActiveSyncs, 1);
 
   await manager.close();
+  assert.ok(managerWatcher?.closed, "close() closed the manager's watcher");
+  assert.equal(managerWatcher.listenerCount("all"), 0, "no listener remains to deliver a later event");
+  // An independent watcher proves the post-close write is a real file event; no refresh follows within a debounce of it.
+  const sentinel = watch(existing, { ignoreInitial: true, persistent: false });
+  t.after(() => sentinel.close());
+  await once(sentinel, "ready");
+  const changed = once(sentinel, "change");
   await writeFile(existing, "after close\n");
-  await delay(500);
+  await changed;
+  await delay(DEFAULTS.sqlite.watchDebounceMs);
   assert.equal(syncRuns, 3);
 });
 

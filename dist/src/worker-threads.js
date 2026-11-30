@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 export function createWorkerTracker() {
     const live = new Set();
@@ -25,17 +27,45 @@ export function createWorkerTracker() {
     };
 }
 const QUIET_SQLITE = "--disable-warning=ExperimentalWarning";
+/** Opt-in for source test runs: start already-built `dist/src/*-worker.js` entries instead of re-booting tsx per thread. */
+export const PREBUILT_WORKERS_ENV = "UNBLOCK_MEMORY_PREBUILT_WORKERS";
+/**
+ * Resolves a worker entry, given as its `.ts` source beside the calling module (`new URL("./x-worker.ts",
+ * import.meta.url)`, a form dependency analysis follows), at spawn time:
+ * - its compiled `.js` sibling whenever one exists (every published build), with the thread's inherited flags;
+ * - else, only when `UNBLOCK_MEMORY_PREBUILT_WORKERS=1` and the build emitted it, the prebuilt `dist/src/x-worker.js`,
+ *   started with ONLY the SQLite warning suppression (never the parent's `--import tsx`): source test runs skip booting
+ *   tsx in every thread;
+ * - else the `.ts` source, which a tsx checkout's threads load through the inherited loader.
+ * Unset (the default), a source checkout never runs a possibly stale `dist/` after a local `src/*.ts` edit.
+ */
+export function resolveWorkerSpec(source) {
+    const name = source.pathname.slice(source.pathname.lastIndexOf("/") + 1).replace(/\.ts$/u, "");
+    const sibling = new URL(`./${name}.js`, source);
+    if (existsSync(fileURLToPath(sibling)))
+        return { file: sibling, compiled: true };
+    if (process.env[PREBUILT_WORKERS_ENV] === "1") {
+        const prebuilt = new URL(`../dist/src/${name}.js`, source);
+        if (existsSync(fileURLToPath(prebuilt)))
+            return { file: prebuilt, compiled: true, execArgv: [QUIET_SQLITE] };
+    }
+    return { file: source, compiled: false };
+}
+/** Starts `spec` with the thread's inherited flags, unless the spec carries its own (a prebuilt worker's). */
+export function spawnWorker(spec, options) {
+    return new Worker(spec.file, spec.execArgv ? { ...options, execArgv: [...spec.execArgv] } : options);
+}
 /** Node 22 warns "SQLite is an experimental feature" in every new thread: silence it when the gateway's flags allow. */
-export function spawnQuietWorker(file, options) {
-    if (process.execArgv.includes(QUIET_SQLITE))
-        return new Worker(file, options);
+export function spawnQuietWorker(spec, options) {
+    if (spec.execArgv || process.execArgv.includes(QUIET_SQLITE))
+        return spawnWorker(spec, options);
     try {
-        return new Worker(file, { ...options, execArgv: [...process.execArgv, QUIET_SQLITE] });
+        return new Worker(spec.file, { ...options, execArgv: [...process.execArgv, QUIET_SQLITE] });
     }
     catch (error) {
         // Per-process flags (e.g. `--max-old-space-size`) are invalid in an explicit worker execArgv; inherit them instead.
         if (error.code !== "ERR_WORKER_INVALID_EXEC_ARGV")
             throw error;
-        return new Worker(file, options);
+        return new Worker(spec.file, options);
     }
 }

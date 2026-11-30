@@ -1,17 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { createStore } from "@unblocklabs/qmd";
 import { compressAgentTranscripts, createAgentDatabase, insertSession } from "./helpers/session-database.js";
+import { tempDirSync } from "./helpers/temp-dir.js";
 import { collectSearches, type SearchCase } from "../eval/memory-ranking/cases.js";
 import { blindCase, fusePassages, retrieve } from "../eval/memory-ranking/ranking.js";
 import { analyze, type Label } from "../eval/memory-ranking/analyze.js";
 
-test("extracts actual active root-chat searches with frozen pre-turn context, not tool results or later answers", () => {
-  const root = mkdtempSync(join(tmpdir(), "memory-ranking-test-")), path = join(root, "agent.sqlite");
+test("extracts actual active root-chat searches with frozen pre-turn context, not tool results or later answers", t => {
+  const root = tempDirSync(t, "memory-ranking-test-"), path = join(root, "agent.sqlite");
   const db = createAgentDatabase(path);
   try {
     insertSession(db, { sessionId: "s", chatType: "direct" });

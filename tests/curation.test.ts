@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { CurationStore, chunkFingerprint } from "../src/curation.js";
+import { tempDir } from "./helpers/temp-dir.js";
 
-test("upgrades the legacy inbox without losing decisions and persists quality judgment cache", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-quality-migration-"));
+test("upgrades the legacy inbox without losing decisions and persists quality judgment cache", async (t) => {
+  const root = await tempDir(t, "unblock-quality-migration-");
   const path = join(root, "curation.sqlite");
   const db = new DatabaseSync(path);
   db.exec(`CREATE TABLE maintenance_tasks (
@@ -41,8 +40,8 @@ test("upgrades the legacy inbox without losing decisions and persists quality ju
   } finally { store.close(); }
 });
 
-test("keeps fingerprint-specific tasks distinct without reopening reviewed work", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-curation-"));
+test("keeps fingerprint-specific tasks distinct without reopening reviewed work", async (t) => {
+  const root = await tempDir(t, "unblock-memory-curation-");
   const store = new CurationStore(join(root, "curation.sqlite"));
   try {
     const candidate = {
@@ -92,8 +91,8 @@ test("keeps fingerprint-specific tasks distinct without reopening reviewed work"
   }
 });
 
-test("resolves ambiguity with chunk or document temporal annotations", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-annotations-"));
+test("resolves ambiguity with chunk or document temporal annotations", async (t) => {
+  const root = await tempDir(t, "unblock-memory-annotations-");
   const store = new CurationStore(join(root, "curation.sqlite"));
   try {
     const add = (path: string, fingerprint: string) => store.addTask({
@@ -144,8 +143,8 @@ test("resolves ambiguity with chunk or document temporal annotations", async () 
   }
 });
 
-test("date annotations cannot be attached to duplicate proposals", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-memory-duplicate-task-"));
+test("date annotations cannot be attached to duplicate proposals", async (t) => {
+  const root = await tempDir(t, "unblock-memory-duplicate-task-");
   const store = new CurationStore(join(root, "curation.sqlite"));
   try {
     store.addTask({
@@ -171,8 +170,8 @@ test("date annotations cannot be attached to duplicate proposals", async () => {
   }
 });
 
-test("pages maintenance tasks with offset and lists every task with limit 0", async () => {
-  const root = await mkdtemp(join(tmpdir(), "unblock-curation-page-"));
+test("pages maintenance tasks with offset and lists every task with limit 0", async (t) => {
+  const root = await tempDir(t, "unblock-curation-page-");
   const store = new CurationStore(join(root, "curation.sqlite"));
   try {
     const ids = Array.from({ length: 25 }, (_, i) => store.addTask({

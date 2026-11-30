@@ -2,9 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, mkdir, realpath, rename, writeFile } from "node:fs/promises";
+import { mkdir, realpath, rename, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
@@ -19,6 +18,7 @@ import { INSIDE_OUT_PRECLASSIFIED, liveTranscriptMessageId, readInsideOutSources
 import { PeopleStore } from "../src/people-store.js";
 import type { SyntheticInputFilterConfig } from "../src/synthetic-input.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
+import { tempDir } from "./helpers/temp-dir.js";
 
 const emotions = ["joy", "sadness", "fear", "anger", "disgust", "surprise"];
 const cfg = (insideOut = {}) => resolveConfig({ decisionModel: { apiKey: "fake", timeoutMs: 1000 },
@@ -29,7 +29,7 @@ const assistant = (text: string, extra = {}) => ({ role: "assistant", content: [
 const event = (id: string, message: unknown, timestamp?: string) => ({ type: "message", id, message, timestamp });
 
 test("Inside Out judges visible replies, not replay metadata, and leaves unsafe inputs unassessed", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-visible-"));
+  const root = await tempDir(t, "inside-out-visible-");
   const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
   t.after(() => db.close());
   const decorated = (text: string, upstreamUserText: string) => {
@@ -89,7 +89,7 @@ test("Inside Out judges visible replies, not replay metadata, and leaves unsafe 
 });
 
 test("People links are stored on new reviews and backfilled on legacy rows without repeating the decision model", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-people-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "inside-out-people-"), sessionsDir = join(root, "sessions");
   await mkdir(sessionsDir);
   const storePath = join(root, "unblock-memory.sqlite");
   const people = new PeopleStore(storePath, { maxOpenTodos: 100, maxBlurbChars: 1000 });
@@ -137,7 +137,7 @@ test("People links are stored on new reviews and backfilled on legacy rows witho
 });
 
 test("legacy sender metadata links only unambiguous People identities without guessing owners or account scope", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-legacy-people-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "inside-out-legacy-people-"), sessionsDir = join(root, "sessions");
   await mkdir(sessionsDir);
   const storePath = join(root, "unblock-memory.sqlite");
   const people = new PeopleStore(storePath, { maxOpenTodos: 100, maxBlurbChars: 1000 });
@@ -190,7 +190,7 @@ test("legacy sender metadata links only unambiguous People identities without gu
 });
 
 test("session-scoped passes skip unchanged payloads and resume bounded appends, including delayed replies", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-incremental-"));
+  const root = await tempDir(t, "inside-out-incremental-");
   const databasePath = join(root, "agent.sqlite"), storePath = join(root, "unblock-memory.sqlite");
   const db = createAgentDatabase(databasePath);
   for (const sessionId of ["one", "two"]) insertSession(db, { sessionId, chatType: "direct" });
@@ -253,7 +253,7 @@ test("session-scoped passes skip unchanged payloads and resume bounded appends, 
 });
 
 test("Inside Out uses real OpenClaw storage: follow-ups, queued progress replies, archives, caching and reports", async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "inside-out-sdk-")));
+  const root = await realpath(await tempDir(t, "inside-out-sdk-"));
   const state = join(root, "state"), time = Date.UTC(2026, 9, 2, 12, 0, 0, 250);
   const childOptions = { cwd: root, timeout: 45_000, env: {
     ...process.env, OPENCLAW_HOME: root, OPENCLAW_STATE_DIR: state, OPENCLAW_CONFIG_PATH: join(root, "openclaw.json"),
@@ -485,7 +485,7 @@ test("Inside Out uses real OpenClaw storage: follow-ups, queued progress replies
 });
 
 test("legacy files keep whole messages, unknown identities, broad formatting, branches and bounded context", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-files-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "inside-out-files-"), sessionsDir = join(root, "sessions");
   await mkdir(sessionsDir);
   const events: { type: string; id?: string; parentId?: string | null; targetId?: string; message?: unknown }[] = [
     { type: "session", id: "old" }, event("a", assistant("x".repeat(3000))),
@@ -522,7 +522,7 @@ test("legacy files keep whole messages, unknown identities, broad formatting, br
 });
 
 test("opt-in, tool/automation filtering and failed-request retries through the persisted runner", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-retry-"));
+  const root = await tempDir(t, "inside-out-retry-");
   const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
   insertSession(db, { sessionId: "s", chatType: "direct" });
   const messages = [user("Q"), assistant("Progress", { channel: "commentary", content: [
@@ -580,7 +580,7 @@ test("opt-in, tool/automation filtering and failed-request retries through the p
 });
 
 test("bounded passes discover new replies before retries and leave oversized failures for explicit retry", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-forward-"));
+  const root = await tempDir(t, "inside-out-forward-");
   const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
   for (const sessionId of ["one", "two"]) insertSession(db, { sessionId, chatType: "direct" });
   const append = (sessionId: string, seq: number, message: unknown) => {
@@ -630,7 +630,7 @@ test("bounded passes discover new replies before retries and leave oversized fai
 });
 
 test("an unavailable failed copy does not reset the live transcript checkpoint", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-siblings-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "inside-out-siblings-"), sessionsDir = join(root, "sessions");
   await mkdir(sessionsDir);
   const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
   insertSession(db, { sessionId: "s", chatType: "direct" });
@@ -661,7 +661,7 @@ test("an unavailable failed copy does not reset the live transcript checkpoint",
 });
 
 test("single-session file passes ignore unrelated corruption and preserve legacy header identities", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-file-scope-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "inside-out-file-scope-"), sessionsDir = join(root, "sessions");
   await mkdir(sessionsDir);
   const events = [{ type: "session", id: "selected" }, event("a", assistant("Answer")), event("b", user("Thanks"))];
   await writeFile(join(sessionsDir, "selected.jsonl"), events.map(e => JSON.stringify(e)).join("\n"));
@@ -685,7 +685,7 @@ test("single-session file passes ignore unrelated corruption and preserve legacy
 });
 
 test("Inside Out validates payload.model without aborting and stores the requested alias for baseline continuity", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-model-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "inside-out-model-"), sessionsDir = join(root, "sessions");
   await mkdir(sessionsDir);
   await writeFile(join(sessionsDir, "s.jsonl"), [
     { type: "session", id: "s" },
@@ -728,7 +728,7 @@ test("Inside Out validates payload.model without aborting and stores the request
 });
 
 test("purging a person during in-flight retry grading cannot resurrect grades or dispatch remaining purged retries", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-purge-race-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "inside-out-purge-race-"), sessionsDir = join(root, "sessions");
   await mkdir(sessionsDir);
   const storePath = join(root, "unblock-memory.sqlite");
   const people = new PeopleStore(storePath, { maxOpenTodos: 100, maxBlurbChars: 1000 });
@@ -873,7 +873,7 @@ async function oneReplySessions(sessionsDir: string) {
 }
 
 test("hot replacement: two passes on one store contend through the fenced lease, so only one grades", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-lease-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "inside-out-lease-"), sessionsDir = join(root, "sessions");
   await oneReplySessions(sessionsDir);
   const options = { agentId: "main", databasePath: join(root, "absent.sqlite"), sessionsDir,
     storePath: join(root, "unblock-memory.sqlite"), config: cfg() };
@@ -899,7 +899,7 @@ test("hot replacement: two passes on one store contend through the fenced lease,
 });
 
 test("a pass that lost its lease cannot publish a late errored grade over the reclaimer's successful grade", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-fence-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "inside-out-fence-"), sessionsDir = join(root, "sessions");
   await oneReplySessions(sessionsDir);
   const options = { agentId: "main", databasePath: join(root, "absent.sqlite"), sessionsDir,
     storePath: join(root, "unblock-memory.sqlite"), config: cfg() };
@@ -928,7 +928,7 @@ test("a pass that lost its lease cannot publish a late errored grade over the re
 });
 
 test("an errored write never overwrites a successful grade even without a lease (e.g. a 0.16 writer)", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-overwrite-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "inside-out-overwrite-"), sessionsDir = join(root, "sessions");
   await oneReplySessions(sessionsDir);
   const options = { agentId: "main", databasePath: join(root, "absent.sqlite"), sessionsDir,
     storePath: join(root, "unblock-memory.sqlite"), config: cfg() };
@@ -970,7 +970,7 @@ function gatewayHarness(root: string) {
 }
 
 test("scheduled gateway passes respect due_at: restarts and replacements inside the interval do not re-run", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-gateway-due-"));
+  const root = await tempDir(t, "inside-out-gateway-due-");
   const previous = process.env.OPENCLAW_STATE_DIR;
   process.env.OPENCLAW_STATE_DIR = root;
   t.after(() => { if (previous === undefined) delete process.env.OPENCLAW_STATE_DIR; else process.env.OPENCLAW_STATE_DIR = previous; });
@@ -1002,7 +1002,7 @@ test("scheduled gateway passes respect due_at: restarts and replacements inside 
 });
 
 test("gateway_stop releases the lease synchronously: graceful stops add no strikes and the next start resumes", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-gateway-stop-"));
+  const root = await tempDir(t, "inside-out-gateway-stop-");
   const previous = process.env.OPENCLAW_STATE_DIR;
   process.env.OPENCLAW_STATE_DIR = root;
   t.after(() => { if (previous === undefined) delete process.env.OPENCLAW_STATE_DIR; else process.env.OPENCLAW_STATE_DIR = previous; });
@@ -1033,7 +1033,7 @@ test("gateway_stop releases the lease synchronously: graceful stops add no strik
 });
 
 test("scheduled cadence is measured from pass start, so a slow pass still runs once per interval", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-cadence-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "inside-out-cadence-"), sessionsDir = join(root, "sessions");
   await oneReplySessions(sessionsDir);
   const options = { agentId: "main", databasePath: join(root, "absent.sqlite"), sessionsDir,
     storePath: join(root, "unblock-memory.sqlite"), config: cfg({ intervalMinutes: 5 }) };
@@ -1057,7 +1057,7 @@ test("scheduled cadence is measured from pass start, so a slow pass still runs o
 });
 
 test("a manual pass keeps the row's due_at as of commit, even if the schedule moved mid-pass", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-manual-due-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "inside-out-manual-due-"), sessionsDir = join(root, "sessions");
   await oneReplySessions(sessionsDir);
   const options = { agentId: "main", databasePath: join(root, "absent.sqlite"), sessionsDir,
     storePath: join(root, "unblock-memory.sqlite"), config: cfg({ intervalMinutes: 5 }) };
@@ -1088,7 +1088,7 @@ test("interruptInsideOut is a synchronous no-op for owners without an active pas
 });
 
 test("intensity piggybacks on the presence call: mixed joy+grief keeps its weight, and missing or malformed answers stay unknown", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-intensity-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "inside-out-intensity-"), sessionsDir = join(root, "sessions");
   await mkdir(sessionsDir);
   const replies = ["Mixed", "Routine", "Missing", "Malformed"];
   await writeFile(join(sessionsDir, "s.jsonl"), [{ type: "session", id: "s" },
@@ -1142,8 +1142,8 @@ test("intensity piggybacks on the presence call: mixed joy+grief keeps its weigh
   assert.equal((exported?.personal_intensity as { absoluteIntensity: number }).absoluteIntensity, mixed.intensity);
 });
 
-test("legacy Inside Out stores gain intensity columns additively: old grades keep NULL intensity and get derived valence", async () => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-legacy-intensity-")), storePath = join(root, "unblock-memory.sqlite");
+test("legacy Inside Out stores gain intensity columns additively: old grades keep NULL intensity and get derived valence", async t => {
+  const root = await tempDir(t, "inside-out-legacy-intensity-"), storePath = join(root, "unblock-memory.sqlite");
   linkInsideOutPeople(storePath);
   const legacy = new DatabaseSync(storePath);
   // Downgrade to the previous release's table shape, before intensity and valence existed.
@@ -1165,7 +1165,7 @@ test("legacy Inside Out stores gain intensity columns additively: old grades kee
 });
 
 test("Inside Out grades exactly the human text Captain's Log sees: runtime framing is stripped, synthetic turns are skipped", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-synthetic-"));
+  const root = await tempDir(t, "inside-out-synthetic-");
   const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
   insertSession(db, { sessionId: "s", chatType: "channel" });
   const internal = "<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>\nPRIVATE_RUNTIME_CONTEXT\n<<<END_OPENCLAW_INTERNAL_CONTEXT>>>";
@@ -1192,7 +1192,7 @@ test("Inside Out grades exactly the human text Captain's Log sees: runtime frami
 });
 
 test("purged replies stay tombstoned across endpoint/rubric changes: never re-sent as targets or history", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-purge-rubric-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "inside-out-purge-rubric-"), sessionsDir = join(root, "sessions");
   await mkdir(sessionsDir);
   const storePath = join(root, "unblock-memory.sqlite");
   const people = new PeopleStore(storePath, { maxOpenTodos: 100, maxBlurbChars: 1000 });
@@ -1227,7 +1227,7 @@ test("purged replies stay tombstoned across endpoint/rubric changes: never re-se
 });
 
 test("an in-flight purge blocks a new rubric write and removes the retained reply from later requests", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-purge-in-flight-"));
+  const root = await tempDir(t, "inside-out-purge-in-flight-");
   const storePath = join(root, "unblock-memory.sqlite"), transcript = join(root, "s.jsonl");
   const people = new PeopleStore(storePath, { maxOpenTodos: 100, maxBlurbChars: 1000 });
   t.after(() => people.close());
@@ -1267,7 +1267,7 @@ test("insideOut limits are configurable: maxInteractions 0 is unlimited and cont
   assert.equal(resolved.maxInteractions, 0);
   assert.equal(resolved.maxContextTokens, 200_000);
   assert.equal(cfg({ maxInteractions: 50_000 }).insideOut.maxInteractions, 50_000);
-  const root = await mkdtemp(join(tmpdir(), "inside-out-unlimited-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "inside-out-unlimited-"), sessionsDir = join(root, "sessions");
   await mkdir(sessionsDir);
   await writeFile(join(sessionsDir, "s.jsonl"), [{ type: "session", id: "s" },
     ...[1, 2, 3].flatMap(i => [event(`a${i}`, assistant(`Answer ${i}`)), event(`r${i}`, user(`Reply ${i}`))]),
@@ -1279,7 +1279,7 @@ test("insideOut limits are configurable: maxInteractions 0 is unlimited and cont
 });
 
 test("legacy context failures without a recorded budget re-evaluate once and record it", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-context-legacy-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "inside-out-context-legacy-"), sessionsDir = join(root, "sessions");
   await mkdir(sessionsDir);
   await writeFile(join(sessionsDir, "s.jsonl"), [{ type: "session", id: "s" }, event("a", assistant("Answer")),
     event("r", user("y".repeat(100000)))].map(e => JSON.stringify(e)).join("\n"));
@@ -1324,7 +1324,7 @@ test("insideOut interval and baseline floors stay, but the former 10080 / 10000 
 });
 
 test("a configured insideOut.leaseMs sets the live work lease", async t => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-lease-config-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "inside-out-lease-config-"), sessionsDir = join(root, "sessions");
   await oneReplySessions(sessionsDir);
   const options = { agentId: "main", databasePath: join(root, "absent.sqlite"), sessionsDir,
     storePath: join(root, "unblock-memory.sqlite"), config: cfg({ leaseMs: 3_600_000, heartbeatMs: 600_000 }) };
@@ -1341,8 +1341,8 @@ test("a configured insideOut.leaseMs sets the live work lease", async t => {
   await pass;
 });
 
-test("live sources stream: only gradeable text turns are retained, with full-event ids and the true last sequence", async () => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-stream-"));
+test("live sources stream: only gradeable text turns are retained, with full-event ids and the true last sequence", async t => {
+  const root = await tempDir(t, "inside-out-stream-");
   const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
   insertSession(db, { sessionId: "big", chatType: "channel",
     message: { type: "message", id: "u1", message: { role: "user", content: "Can you run the import?", timestamp: 1000 } } });
@@ -1379,8 +1379,8 @@ test("live sources stream: only gradeable text turns are retained, with full-eve
   assert.equal(source?.events[1]?.id, liveTranscriptMessageId({ eventJson: JSON.stringify(rows[1]), seq: 3, createdAt: 4001 }));
 });
 
-test("hidden host carriers in any field are discarded during the visit, leaving only a timestamped history reset", async () => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-carrier-"));
+test("hidden host carriers in any field are discarded during the visit, leaving only a timestamped history reset", async t => {
+  const root = await tempDir(t, "inside-out-carrier-");
   const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
   insertSession(db, { sessionId: "big", chatType: "channel",
     message: { type: "message", id: "a0", message: { role: "assistant", content: "Ready.", timestamp: 1000 } } });
@@ -1421,8 +1421,8 @@ test("hidden host carriers in any field are discarded during the visit, leaving 
   assert.ok(String(unfiltered.events[1]?.message?.content).startsWith("wake "));
 });
 
-test("streaming applies grading's exact user-turn decision: cron carriers and configured prefixes retain 0 body chars", async () => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-decision-"));
+test("streaming applies grading's exact user-turn decision: cron carriers and configured prefixes retain 0 body chars", async t => {
+  const root = await tempDir(t, "inside-out-decision-");
   const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
   insertSession(db, { sessionId: "big", chatType: "channel",
     message: { type: "message", id: "a0", message: { role: "assistant", content: "Ready.", timestamp: 1000 } } });
@@ -1469,8 +1469,8 @@ test("streaming applies grading's exact user-turn decision: cron carriers and co
 
 const CRON_PROVENANCE = [{ kind: "internal_system", sourceTool: "cron_execution" }, { kind: "internal_system", sourceTool: "cron" }];
 
-test("a display:false cron carrier in message.provenance streams as a zero-body reset, exactly like inputProvenance", async () => {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-provenance-"));
+test("a display:false cron carrier in message.provenance streams as a zero-body reset, exactly like inputProvenance", async t => {
+  const root = await tempDir(t, "inside-out-provenance-");
   const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
   insertSession(db, { sessionId: "big", chatType: "channel",
     message: { type: "message", id: "a0", message: { role: "assistant", content: "Ready.", timestamp: 1000 } } });
@@ -1507,7 +1507,7 @@ test("a display:false cron carrier in message.provenance streams as a zero-body 
 
 /** Grades one raw JSONL file session (never pre-classified) and returns every decision request body. */
 async function gradeFile(t: import("node:test").TestContext, events: unknown[], config = cfg()) {
-  const root = await mkdtemp(join(tmpdir(), "inside-out-file-")), sessionsDir = join(root, "sessions");
+  const root = await tempDir(t, "inside-out-file-"), sessionsDir = join(root, "sessions");
   await mkdir(sessionsDir);
   await writeFile(join(sessionsDir, "s.jsonl"), [{ type: "session", id: "s" }, ...events].map(e => JSON.stringify(e)).join("\n"));
   const bodies: string[] = [];
@@ -1542,9 +1542,9 @@ const MASKED_CRON = (body: string) => [
     message: { ...user(body), inputProvenance: { kind: "external_user" }, provenance: CRON_PROVENANCE[0] } }],
 ] as const;
 
-test("live streaming: a cron carrier in any provenance field resets with zero body, even behind an external_user", async () => {
+test("live streaming: a cron carrier in any provenance field resets with zero body, even behind an external_user", async t => {
   for (const [field, row] of MASKED_CRON("x".repeat(1024 * 1024))) {
-    const root = await mkdtemp(join(tmpdir(), "inside-out-masked-cron-"));
+    const root = await tempDir(t, "inside-out-masked-cron-");
     const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
     insertSession(db, { sessionId: "big", chatType: "channel",
       message: { type: "message", id: "a0", message: { role: "assistant", content: "Ready.", timestamp: 1000 } } });
@@ -1578,7 +1578,7 @@ test("file grading: a cron carrier in any provenance field resets history, even 
 
 test("archive grading: a cron carrier in any provenance field resets history, even behind an external_user", async t => {
   for (const [field, row] of MASKED_CRON("CRON_TASK_BODY run the nightly digest")) {
-    const root = await mkdtemp(join(tmpdir(), "inside-out-archive-cron-"));
+    const root = await tempDir(t, "inside-out-archive-cron-");
     const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
     db.exec(`CREATE TABLE session_transcript_archives (session_id TEXT, session_key TEXT, generation INTEGER, archive_name TEXT,
       created_at INTEGER, archive_blob BLOB, encoding TEXT)`);
@@ -1625,9 +1625,9 @@ const HIDDEN_INTERSESSION = (body: string) => [
     message: { ...user(body), display: false, inputProvenance: { kind: "inter_session" } } }],
 ] as const;
 
-test("live streaming: a display:false inter_session carrier resets with zero body while internal_context is disabled", async () => {
+test("live streaming: a display:false inter_session carrier resets with zero body while internal_context is disabled", async t => {
   for (const [field, row] of HIDDEN_INTERSESSION(`INTERSESSION_BODY ${"x".repeat(1024 * 1024)}`)) {
-    const root = await mkdtemp(join(tmpdir(), "inside-out-hidden-intersession-"));
+    const root = await tempDir(t, "inside-out-hidden-intersession-");
     const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
     insertSession(db, { sessionId: "big", chatType: "channel",
       message: { type: "message", id: "a0", message: { role: "assistant", content: "Ready.", timestamp: 1000 } } });
@@ -1663,7 +1663,7 @@ test("file grading: a display:false inter_session carrier resets history while i
 
 test("archive grading: a display:false inter_session carrier resets history while internal_context is disabled", async t => {
   for (const [field, row] of HIDDEN_INTERSESSION("INTERSESSION_BODY relayed from the other session")) {
-    const root = await mkdtemp(join(tmpdir(), "inside-out-archive-hidden-intersession-"));
+    const root = await tempDir(t, "inside-out-archive-hidden-intersession-");
     const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
     db.exec(`CREATE TABLE session_transcript_archives (session_id TEXT, session_key TEXT, generation INTEGER, archive_name TEXT,
       created_at INTEGER, archive_blob BLOB, encoding TEXT)`);

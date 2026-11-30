@@ -1,8 +1,6 @@
 import { createHash } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
-import { Worker } from "node:worker_threads";
 import { AgentTranscriptReader } from "./agent-transcript.js";
 import type { ChatType } from "./config.js";
 import { DEFAULTS } from "./defaults.js";
@@ -10,6 +8,7 @@ import { redactSecrets } from "./expectations-store.js";
 import { detachString, record } from "./guards.js";
 import { liveTranscriptMessageId } from "./inside-out-sources.js";
 import { classifySyntheticInput, isSyntheticEvidence, syntheticFamilyEnabled, type SyntheticInputFilterConfig } from "./synthetic-input.js";
+import { resolveWorkerSpec, spawnWorker } from "./worker-threads.js";
 
 /**
  * Transcript mechanics shared by the Captain's Log and Expectations Steward passes. Audience admission, per-pass filters
@@ -219,11 +218,6 @@ export type StewardExcerptInput = {
 };
 export type StewardExcerptPass = "captains-log" | "expectations";
 
-const workerFile = (() => {
-  const compiled = new URL("./steward-transcript-worker.js", import.meta.url);
-  return existsSync(fileURLToPath(compiled)) ? compiled : new URL("./steward-transcript-worker.ts", import.meta.url);
-})();
-
 /** Every spawned transcript worker until its thread has actually exited (including ones terminated after abort). */
 const liveWorkers = new Set<Promise<void>>();
 
@@ -251,7 +245,8 @@ export function runStewardExcerptRead<T>(pass: StewardExcerptPass, input: Stewar
   if (signal?.aborted) return Promise.reject(signal.reason);
   return new Promise<T>((resolve, reject) => {
     let settled = false, online = false;
-    const worker = new Worker(workerFile, { workerData: { pass, input } });
+    const spec = resolveWorkerSpec(new URL("./steward-transcript-worker.ts", import.meta.url));
+    const worker = spawnWorker(spec, { workerData: { pass, input } });
     const exited = new Promise<void>(done => worker.once("exit", () => done()));
     liveWorkers.add(exited);
     void exited.then(() => liveWorkers.delete(exited));
@@ -268,7 +263,7 @@ export function runStewardExcerptRead<T>(pass: StewardExcerptPass, input: Stewar
     worker.once("message", (message: { ok: true; value: T } | { ok: false; error: string }) =>
       finish(() => message.ok ? resolve(message.value) : reject(new Error(message.error))));
     worker.once("error", error => finish(() => {
-      if (online || workerFile.pathname.endsWith(".js")) { reject(error); return; }
+      if (online || spec.compiled) { reject(error); return; }
       try { resolve(inline()); } catch (inlineError) { reject(inlineError); }
     }));
     worker.once("exit", code => finish(() => reject(new Error(`Steward transcript worker exited with code ${code}`))));
