@@ -65,7 +65,7 @@ export type SenderAttribution = { provider?: string; accountId?: string; senderI
  */
 type StoredContext = { context: TurnContext; runId?: string; sessionId?: string; sender: SenderAttribution };
 
-type Entry = { at: number; value: StoredContext | true };
+type Entry = { at: number; value: StoredContext };
 
 export type FallbackSearchTrackerOptions = {
   writer: Pick<RecallLedgerWriter, "recordTurn" | "recordFallbackSearch">;
@@ -80,9 +80,6 @@ export type FallbackSearchTrackerOptions = {
   maxEntries: number;
   now?: () => number;
 };
-
-const isStored = (value: Entry["value"] | undefined): value is StoredContext =>
-  typeof value === "object" && value !== null && "context" in value;
 
 /** Only present attribution keys, so records without a sender keep their exact shape. */
 function senderOf({ provider, accountId, senderId }: SenderAttribution): SenderAttribution {
@@ -106,20 +103,26 @@ const key = (kind: string, agentId: string, id: string | undefined) => id ? `${k
 /**
  * Joins each turn's Memory Whisperer context to the manual `memory_search` / `memory_get` calls made during it, and records
  * both to the recall ledger. Every call is synchronous, O(1) amortized and never throws into the caller; ledger I/O stays
- * on the writer's background worker. Memory is bounded by `maxEntries` (oldest first) and `ttlMs`, swept on each access.
+ * on the writer's background worker. Turn contexts are bounded by `maxEntries` (oldest first) and `ttlMs`, swept on each
+ * access; the observed-run set is bounded by `maxEntries` only, so an expired context never re-opens its run.
  */
 export class FallbackSearchTracker {
   readonly #options: FallbackSearchTrackerOptions;
   readonly #now: () => number;
   /** Insertion order is age order: every write re-inserts at the tail, so sweeps only inspect the head. */
   readonly #entries = new Map<string, Entry>();
+  /**
+   * `agentId + runId` of every observed turn, oldest first. Never expired by `ttlMs`: a late overlapping build of an
+   * already-observed run must never be recorded as a new turn, however long it was held. FIFO-bounded by `maxEntries`.
+   */
+  readonly #seenRuns = new Set<string>();
 
   constructor(options: FallbackSearchTrackerOptions) {
     this.#options = options;
     this.#now = options.now ?? Date.now;
   }
 
-  /** Current tracked entries (turn contexts and run markers); for tests and diagnostics. */
+  /** Current tracked turn-context entries (excluding the observed-run set); for tests and diagnostics. */
   get size(): number {
     return this.#entries.size;
   }
@@ -156,14 +159,23 @@ export class FallbackSearchTracker {
     if (!agentId) return undefined;
     const now = this.#now();
     const seen = key("seen", agentId, runId);
-    if (seen && this.#get(seen, now)) return this.lookup(turn);
+    // A later delivery of an observed run (an overlapping prompt rebuild) is ignored even once its context expired: it
+    // neither overwrites the recorded context nor inserts a fresh one.
+    if (seen && this.#seenRuns.has(seen)) return this.lookup(turn);
     const context: TurnContext = {
       turnSource: classifyTurnSource(turn),
       whispererState: whisperer?.whispererState ?? "not_run",
       recipeHash: this.#options.recipeHash,
       injectedPaths: [...whisperer?.injectedPaths ?? []],
     };
-    this.#set(seen, true, now);
+    if (seen) {
+      this.#seenRuns.add(seen);
+      const { maxEntries } = this.#options;
+      for (const oldest of this.#seenRuns) {
+        if (!maxEntries || this.#seenRuns.size <= maxEntries) break;
+        this.#seenRuns.delete(oldest);
+      }
+    }
     const stored: StoredContext = { context, runId, sessionId, sender: senderOf(turn) };
     for (const entryKey of [key("run", agentId, runId), key("sessionKey", agentId, sessionKey), key("sessionId", agentId, sessionId)]) {
       this.#set(entryKey, stored, now);
@@ -188,10 +200,10 @@ export class FallbackSearchTracker {
   #lookupStored({ agentId, runId, sessionKey, sessionId }: TurnIdentity): StoredContext | undefined {
     const now = this.#now();
     const byRun = this.#get(key("run", agentId, runId), now);
-    if (isStored(byRun)) return byRun;
+    if (byRun) return byRun;
     for (const entryKey of [key("sessionKey", agentId, sessionKey), key("sessionId", agentId, sessionId)]) {
       const found = this.#get(entryKey, now);
-      if (!isStored(found)) continue;
+      if (!found) continue;
       if (runId && found.runId && found.runId !== runId) continue;
       if (sessionId && found.sessionId && found.sessionId !== sessionId) continue;
       return found;

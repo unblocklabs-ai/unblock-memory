@@ -1493,3 +1493,30 @@ test("run-less rows with a conflicting provider or account survive a person purg
     assert.doesNotMatch(JSON.stringify(db.prepare("SELECT * FROM fallback_search_events").all()), /private-/u);
   } finally { db.close(); }
 });
+
+test("a run-less unattributed memory_get survives when another run's recall query in the session is not identity-matched to the person", async () => {
+  await using directory = await mkdtempDisposable(join(tmpdir(), "recall-ledger-purge-unmatched-query-"));
+  const dbPath = join(directory.path, MEMORY_DATABASE);
+  const shared = { agentId: "main", sessionKey: "agent:main:main", sessionId: "main-session" };
+  const personA = { provider: "slack", accountId: "acct-a", senderId: "UA" };
+  writeRecallBatch(dbPath, [
+    // Astra R4: run A identifies `(slack, acct-a, UA)` ...
+    { kind: "turn", record: turnRecord({ ...shared, ...personA, eventKey: "turn:main:run-a", runId: "run-a" }) },
+    // ... run B in the same session has ONLY a recall query `(slack, NULL, UA)`: consistent with A, but not matched to acct-a.
+    { kind: "query", record: sampleQuery({ ...shared, provider: "slack", accountId: undefined, senderId: "UA",
+      eventKey: "tool:run-b:c1", runId: "run-b", source: "tool" }) },
+    // A run-less unattributed memory_get in the session cannot be proven to be A's.
+    { kind: "fallback_search", record: fallbackRecord({ ...shared, eventKey: "get:runless", runId: undefined, tool: "memory_get",
+      queryPreview: "qmd://memory/runless.md" }) },
+  ]);
+  assert.deepEqual(purgeRecallPerson(dbPath, personA), { queries: 0, skillEvents: 0, turns: 1, fallbackSearches: 0 });
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    assert.equal(Number(db.prepare("SELECT count(*) AS n FROM recall_turns").get()?.n), 0, "A's turn is erased");
+    assert.deepEqual(db.prepare("SELECT event_key, provider, account_id, sender_id, run_id FROM recall_queries").all()
+      .map(row => ({ ...row })), [{ event_key: "tool:run-b:c1", provider: "slack", account_id: null, sender_id: "UA", run_id: "run-b" }],
+    "run B's query survives");
+    assert.deepEqual(db.prepare("SELECT event_key, run_id FROM fallback_search_events").all().map(row => ({ ...row })),
+      [{ event_key: "get:runless", run_id: null }], "the run-less memory_get survives: run B marks the session shared");
+  } finally { db.close(); }
+});

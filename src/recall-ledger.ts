@@ -905,6 +905,9 @@ function purgeRecallPersonInDb(
         }
       }
     }
+    // The person's own identity-matched queries are erased now (their scopes and linked fallback rows were captured above),
+    // so every recall query still left in the session below belongs to someone not proven to be this person.
+    if (hasQueries) result.queries = Number(db.prepare(`DELETE FROM recall_queries WHERE ${match}`).run(...args).changes);
     const inSession = "((:session IS NOT NULL AND session_id = :session) OR (:sessionKey IS NOT NULL AND session_key = :sessionKey))";
     // Foreign evidence: ANY non-null attribution column conflicting with the person (another provider, account or
     // sender), even with `sender_id IS NULL` (e.g. `('discord', NULL, NULL)` or `('slack', 'other-acct', NULL)`). The
@@ -919,11 +922,19 @@ function purgeRecallPersonInDb(
     // treat that session as solo.
     const foreignRuns = runBound.map(table => db.prepare(`SELECT 1 FROM ${table} WHERE agent_id = :agent AND ${inSession} AND
       run_id IS NOT NULL LIMIT 1`));
+    // Recall queries are not run-bound-erased in Pass 1, so ANY query left in the session (e.g. run B's `(slack, NULL, UA)`
+    // when purging `(slack, acct-a, UA)`: consistent, yet not identity-matched to the person) marks it shared, unless it
+    // sits on one of the person's own identity-matched runs.
+    const remainingQueries = hasQueries
+      ? db.prepare(`SELECT DISTINCT run_id FROM recall_queries WHERE agent_id = :agent AND ${inSession}`)
+      : undefined;
     const identity = { provider, sender: senderId, ...accountId ? { account: accountId } : {} };
     const isSharedWithOther = (agent: string, session: string | null, sessionKey: string | null) => {
       const params = { agent, session, sessionKey };
       return otherSenders.some(statement => statement.get({ ...params, ...identity }))
-        || foreignRuns.some(statement => statement.get(params));
+        || foreignRuns.some(statement => statement.get(params))
+        || (remainingQueries?.all(params) as { run_id: string | null }[] | undefined ?? [])
+          .some(({ run_id }) => !run_id || !runs.get(agent)?.has(run_id));
     };
     // Pass 2 (run-less rows only): erase a run-less row in the person's unshared session only when ALL of its non-null
     // attribution columns are consistent with the person (the same predicate as Pass 1), so a run-less row carrying a
@@ -947,7 +958,6 @@ function purgeRecallPersonInDb(
       }
     };
     for (const table of runBound) deleteRunlessIfUnshared(table);
-    if (hasQueries) result.queries = Number(db.prepare(`DELETE FROM recall_queries WHERE ${match}`).run(...args).changes);
   });
   return result;
 }

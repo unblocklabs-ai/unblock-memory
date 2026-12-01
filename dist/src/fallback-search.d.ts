@@ -60,12 +60,13 @@ export type FallbackSearchTrackerOptions = {
 /**
  * Joins each turn's Memory Whisperer context to the manual `memory_search` / `memory_get` calls made during it, and records
  * both to the recall ledger. Every call is synchronous, O(1) amortized and never throws into the caller; ledger I/O stays
- * on the writer's background worker. Memory is bounded by `maxEntries` (oldest first) and `ttlMs`, swept on each access.
+ * on the writer's background worker. Turn contexts are bounded by `maxEntries` (oldest first) and `ttlMs`, swept on each
+ * access; the observed-run set is bounded by `maxEntries` only, so an expired context never re-opens its run.
  */
 export declare class FallbackSearchTracker {
     #private;
     constructor(options: FallbackSearchTrackerOptions);
-    /** Current tracked entries (turn contexts and run markers); for tests and diagnostics. */
+    /** Current tracked turn-context entries (excluding the observed-run set); for tests and diagnostics. */
     get size(): number;
     /**
      * One delivered prompt build, with the Memory Whisperer outcome of exactly THAT build's finalized contribution (absent

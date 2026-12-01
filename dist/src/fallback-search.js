@@ -31,7 +31,6 @@ export function fallbackPreview(text, maxChars) {
     const points = Array.from(clean);
     return points.length > maxChars ? points.slice(0, maxChars).join("") : clean;
 }
-const isStored = (value) => typeof value === "object" && value !== null && "context" in value;
 /** Only present attribution keys, so records without a sender keep their exact shape. */
 function senderOf({ provider, accountId, senderId }) {
     return { ...provider ? { provider } : {}, ...accountId ? { accountId } : {}, ...senderId ? { senderId } : {} };
@@ -51,18 +50,24 @@ const key = (kind, agentId, id) => id ? `${kind}\u0000${agentId}\u0000${id}` : u
 /**
  * Joins each turn's Memory Whisperer context to the manual `memory_search` / `memory_get` calls made during it, and records
  * both to the recall ledger. Every call is synchronous, O(1) amortized and never throws into the caller; ledger I/O stays
- * on the writer's background worker. Memory is bounded by `maxEntries` (oldest first) and `ttlMs`, swept on each access.
+ * on the writer's background worker. Turn contexts are bounded by `maxEntries` (oldest first) and `ttlMs`, swept on each
+ * access; the observed-run set is bounded by `maxEntries` only, so an expired context never re-opens its run.
  */
 export class FallbackSearchTracker {
     #options;
     #now;
     /** Insertion order is age order: every write re-inserts at the tail, so sweeps only inspect the head. */
     #entries = new Map();
+    /**
+     * `agentId + runId` of every observed turn, oldest first. Never expired by `ttlMs`: a late overlapping build of an
+     * already-observed run must never be recorded as a new turn, however long it was held. FIFO-bounded by `maxEntries`.
+     */
+    #seenRuns = new Set();
     constructor(options) {
         this.#options = options;
         this.#now = options.now ?? Date.now;
     }
-    /** Current tracked entries (turn contexts and run markers); for tests and diagnostics. */
+    /** Current tracked turn-context entries (excluding the observed-run set); for tests and diagnostics. */
     get size() {
         return this.#entries.size;
     }
@@ -97,7 +102,9 @@ export class FallbackSearchTracker {
             return undefined;
         const now = this.#now();
         const seen = key("seen", agentId, runId);
-        if (seen && this.#get(seen, now))
+        // A later delivery of an observed run (an overlapping prompt rebuild) is ignored even once its context expired: it
+        // neither overwrites the recorded context nor inserts a fresh one.
+        if (seen && this.#seenRuns.has(seen))
             return this.lookup(turn);
         const context = {
             turnSource: classifyTurnSource(turn),
@@ -105,7 +112,15 @@ export class FallbackSearchTracker {
             recipeHash: this.#options.recipeHash,
             injectedPaths: [...whisperer?.injectedPaths ?? []],
         };
-        this.#set(seen, true, now);
+        if (seen) {
+            this.#seenRuns.add(seen);
+            const { maxEntries } = this.#options;
+            for (const oldest of this.#seenRuns) {
+                if (!maxEntries || this.#seenRuns.size <= maxEntries)
+                    break;
+                this.#seenRuns.delete(oldest);
+            }
+        }
         const stored = { context, runId, sessionId, sender: senderOf(turn) };
         for (const entryKey of [key("run", agentId, runId), key("sessionKey", agentId, sessionKey), key("sessionId", agentId, sessionId)]) {
             this.#set(entryKey, stored, now);
@@ -128,11 +143,11 @@ export class FallbackSearchTracker {
     #lookupStored({ agentId, runId, sessionKey, sessionId }) {
         const now = this.#now();
         const byRun = this.#get(key("run", agentId, runId), now);
-        if (isStored(byRun))
+        if (byRun)
             return byRun;
         for (const entryKey of [key("sessionKey", agentId, sessionKey), key("sessionId", agentId, sessionId)]) {
             const found = this.#get(entryKey, now);
-            if (!isStored(found))
+            if (!found)
                 continue;
             if (runId && found.runId && found.runId !== runId)
                 continue;

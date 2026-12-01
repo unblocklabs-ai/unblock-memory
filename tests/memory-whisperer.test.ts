@@ -1688,3 +1688,46 @@ test("an empty Memory Whisperer build held by a sibling slower than turnContextT
   h.memoryGet(ids, "get-slow", "qmd://memory/x.md");
   assert.deepEqual(h.searches.map(search => search.whispererState), ["skipped"]);
 });
+
+test("a late overlapping build of an observed run is ignored after turnContextTtlMs: A1's injected alpha.md never overwrites A2's skipped turn", async t => {
+  t.mock.method(globalThis, "fetch", async () => response(0.95));
+  const alpha = "qmd://memory/alpha.md";
+  const ttlMs = 50;
+  const heldSibling = deferred<void>();
+  let skillCalls = 0;
+  const h = deliveryHarness({
+    searchCandidates: async () => [hit("Alpha launch owner is Dana", { path: alpha })],
+    // Only build A1's sibling is held; every later build's sibling settles immediately.
+    skill: async () => { if (skillCalls++ === 0) await heldSibling.promise; return { appendContext: "<skill/>" }; },
+    ttlMs,
+  });
+  const session = { sessionId: "s-shared", sessionKey: "agent:bill:shared" };
+  const runA = { ...session, runId: "run-a" };
+
+  // Build A1: an ordinary memory hit, held on its sibling.
+  const settled = h.memorySettled();
+  const a1 = h.ask(runA);
+  await settled;
+  // Run B supersedes run A in the same session; superseded rebuild A2 then delivers FIRST with only the sibling.
+  const settledB = h.memorySettled();
+  const b = h.ask({ ...session, runId: "run-b" });
+  await settledB;
+  await b;
+  assert.doesNotMatch((await h.ask(runA))?.appendContext ?? "", /alpha/u);
+  const turnA = () => h.turns.filter(turn => turn.runId === "run-a").map(turn => [turn.whispererState, turn.injectedPaths]);
+  assert.deepEqual(turnA(), [["skipped", []]]);
+
+  // A1's sibling stalls past turnContextTtlMs, then A1 delivers alpha.md: the run was already observed, so it is ignored.
+  await new Promise(resolve => setTimeout(resolve, ttlMs * 1.5));
+  heldSibling.resolve();
+  assert.match((await a1)?.appendContext ?? "", /alpha/u);
+  assert.deepEqual(h.deliveries.filter(({ runId }) => runId === "run-a").map(({ memory }) => memory), [
+    { whispererState: "skipped", injectedPaths: [] }, { whispererState: "injected", injectedPaths: [alpha] },
+  ]);
+  assert.deepEqual(turnA(), [["skipped", []]], "recall_turns keeps A2's skipped turn; A1 is not a new turn");
+  assert.equal(h.tracker.lookup({ agentId: "bill", ...runA }), undefined, "A1 neither overwrote nor re-inserted run A's context");
+
+  // The next memory_get in run A finds the context expired: not_run, never A1's injected alpha.md.
+  h.memoryGet(runA, "get-a", alpha);
+  assert.deepEqual(h.searches.map(search => [search.whispererState, search.whispererPaths]), [["not_run", []]]);
+});

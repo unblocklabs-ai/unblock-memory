@@ -184,3 +184,26 @@ test("a tool call missing part of its sender is completed from its own run's tur
     "session-join": { senderId: "UA" },
   });
 });
+
+test("an observed run stays observed past ttlMs: a late overlapping build neither re-records the turn nor re-inserts a context", () => {
+  const { instance, turns, searches, advance } = tracker({ ttlMs: 50 });
+  const ids = { agentId: "bill", runId: "run-a", sessionKey: "agent:bill:main", sessionId: "s-a" };
+  instance.observeTurn({ ...ids, whisperer: { whispererState: "skipped", injectedPaths: [] } });
+  advance(75);
+  assert.equal(instance.lookup(ids), undefined, "the recorded context expired");
+  assert.equal(instance.observeTurn({ ...ids, whisperer: { whispererState: "injected", injectedPaths: ["qmd://memory/alpha.md"] } }),
+    undefined, "the late build of an already-observed run is ignored");
+  assert.deepEqual(turns.map(turn => [turn.runId, turn.whispererState, turn.injectedPaths]), [["run-a", "skipped", []]]);
+  assert.equal(instance.size, 0, "no fresh context was inserted");
+  instance.recordToolCall(call({ ...ids, tool: "memory_get", eventKey: "get:run-a:c1" }));
+  assert.deepEqual(searches.map(search => [search.whispererState, search.whispererPaths]), [["not_run", []]],
+    "a memory_get after expiry records not_run");
+
+  // The observed-run set is bounded by maxEntries alone (FIFO), never by ttlMs.
+  const bounded = tracker({ ttlMs: 0, maxEntries: 2 });
+  for (const runId of ["r0", "r1", "r2"]) bounded.instance.observeTurn({ agentId: "bill", runId });
+  bounded.instance.observeTurn({ agentId: "bill", runId: "r2" });
+  assert.deepEqual(bounded.turns.map(turn => turn.runId), ["r0", "r1", "r2"]);
+  bounded.instance.observeTurn({ agentId: "bill", runId: "r0" });
+  assert.deepEqual(bounded.turns.map(turn => turn.runId), ["r0", "r1", "r2", "r0"], "the oldest observed run was evicted first");
+});
