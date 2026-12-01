@@ -162,10 +162,19 @@ function prebuiltWorkers(t: test.TestContext, value: string | undefined) {
   });
 }
 
-test("a source checkout launches the .ts worker through tsx by default; only the opt-in starts prebuilt dist/ workers", async t => {
+/**
+ * True when this file runs as emitted JavaScript (CI's compiled lanes emit `src/` and `tests/` beside the sources). Then
+ * every `src/*-worker.ts` has its compiled `.js` sibling, exactly like a published build; a source checkout must not.
+ */
+const compiledLayout = import.meta.url.endsWith(".js");
+
+test("a source checkout launches the .ts worker through tsx by default (only the opt-in starts prebuilt dist/ workers); a compiled layout starts its emitted sibling", async t => {
   const source = new URL("../src/response-episodes-worker.ts", import.meta.url).href;
+  const sibling = new URL("../src/response-episodes-worker.js", import.meta.url);
   const prebuilt = new URL("../dist/src/response-episodes-worker.js", import.meta.url);
   assert.ok(existsSync(prebuilt), "build emits dist/src/response-episodes-worker.js (run `npm run build` first)");
+  assert.equal(existsSync(sibling), compiledLayout,
+    compiledLayout ? "the compiled layout emits the worker beside its source" : "a source checkout has no stray src/*.js");
   const spec = (entry = source) => {
     const { file, compiled, execArgv } = resolveWorkerSpec(new URL(entry));
     return { file: file.href, compiled, execArgv };
@@ -177,21 +186,33 @@ test("a source checkout launches the .ts worker through tsx by default; only the
   const restore = forbidMainThreadReads(t);
   const workers = createWorkerTracker();
   const discover = () => new ResponseTranscriptSource(h.databasePath, "main", { workers }).sessions(audit, h.now);
+  const tsxLoaded = process.execArgv.some(flag => flag.includes("tsx")) || process.env.NODE_OPTIONS?.includes("tsx") === true;
 
-  // Default and any value but "1": the `.ts` source, started with this thread's inherited flags (`--import tsx`).
-  for (const value of [undefined, "", "0", "true"]) {
-    prebuiltWorkers(t, value);
-    assert.deepEqual(spec(), { file: source, compiled: false, execArgv: undefined }, `opt-in ${JSON.stringify(value)}`);
+  if (compiledLayout) {
+    // Emitted beside its source (as in every published build): the sibling always wins, flags inherited, whatever the
+    // opt-in says; the threads load plain JavaScript with no tsx anywhere.
+    for (const value of [undefined, "", "0", "true", "1"]) {
+      prebuiltWorkers(t, value);
+      assert.deepEqual(spec(), { file: sibling.href, compiled: true, execArgv: undefined }, `opt-in ${JSON.stringify(value)}`);
+    }
+    prebuiltWorkers(t, undefined);
+    assert.ok(!tsxLoaded, "compiled tests run under plain Node");
+    assert.deepEqual(await discover(), expected, "the compiled sibling worker discovers off-thread");
+  } else {
+    // Default and any value but "1": the `.ts` source, started with this thread's inherited flags (`--import tsx`).
+    for (const value of [undefined, "", "0", "true"]) {
+      prebuiltWorkers(t, value);
+      assert.deepEqual(spec(), { file: source, compiled: false, execArgv: undefined }, `opt-in ${JSON.stringify(value)}`);
+    }
+    prebuiltWorkers(t, undefined);
+    assert.ok(tsxLoaded, "this suite runs under tsx, so the source worker is a real tsx-loaded `.ts` launch");
+    assert.deepEqual(await discover(), expected, "the tsx-loaded `.ts` worker discovers off-thread");
+
+    // Opted in: the prebuilt `dist/` entry, with ONLY the SQLite warning flag (never the parent's tsx loader).
+    prebuiltWorkers(t, "1");
+    assert.deepEqual(spec(), { file: prebuilt.href, compiled: true, execArgv: ["--disable-warning=ExperimentalWarning"] });
+    assert.deepEqual(await discover(), expected, "the prebuilt worker discovers off-thread with identical results");
   }
-  prebuiltWorkers(t, undefined);
-  assert.ok(process.execArgv.some(flag => flag.includes("tsx")) || process.env.NODE_OPTIONS?.includes("tsx"),
-    "this suite runs under tsx, so the source worker is a real tsx-loaded `.ts` launch");
-  assert.deepEqual(await discover(), expected, "the tsx-loaded `.ts` worker discovers off-thread");
-
-  // Opted in: the prebuilt `dist/` entry, with ONLY the SQLite warning flag (never the parent's tsx loader).
-  prebuiltWorkers(t, "1");
-  assert.deepEqual(spec(), { file: prebuilt.href, compiled: true, execArgv: ["--disable-warning=ExperimentalWarning"] });
-  assert.deepEqual(await discover(), expected, "the prebuilt worker discovers off-thread with identical results");
   // A worker the build never emitted stays on its source; a compiled caller always uses its own sibling, flags inherited.
   const neverBuilt = new URL("../src/never-built-worker.ts", import.meta.url).href;
   assert.deepEqual(spec(neverBuilt), { file: neverBuilt, compiled: false, execArgv: undefined });

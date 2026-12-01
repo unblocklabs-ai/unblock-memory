@@ -1,0 +1,210 @@
+name: Preflight
+
+# Reusable full preflight of one immutable commit (github.sha), as parallel hosted jobs. No job waits on another except
+# the fail-closed aggregate, which is the only source of the package digest returned to callers.
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Release tag (vX.Y.Z). Non-empty adds the release identity/ancestry/version gate to the static job.
+        type: string
+        default: ""
+      shard_count:
+        description: Number of ordinary test shards. Must equal the test-shards matrix length (checked fail-closed).
+        type: number
+        default: 6
+      shard_concurrency:
+        description: node --test concurrency inside each ordinary shard (0 = Node default).
+        type: number
+        default: 2
+      perf_concurrency:
+        description: node --test concurrency in the clock-sensitive perf lane.
+        type: number
+        default: 1
+      timeout_minutes:
+        description: Per-job timeout.
+        type: number
+        default: 10
+    outputs:
+      package_sha256:
+        description: sha256 of the single npm pack tarball, set only when every preflight job succeeded.
+        value: ${{ jobs.preflight-summary.outputs.package_sha256 }}
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    name: Static, dist parity and package
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    outputs:
+      package_sha256: ${{ steps.pack.outputs.package_sha256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          # Full history and tags only for releases (main ancestry + tag check); a shallow clone otherwise.
+          fetch-depth: ${{ inputs.release_tag == '' && 1 || 0 }}
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.22.1
+          cache: npm
+
+      - name: Set up npm
+        run: npm install --global npm@11.13.0
+
+      - name: Verify release identity
+        if: inputs.release_tag != ''
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$GITHUB_SHA"
+          npm run release:check
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Knip
+        run: npm run knip
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Dist parity (fresh build vs tracked dist/)
+        run: npm run dist:check
+
+      - name: Verify test partition
+        env:
+          SHARD_COUNT: ${{ inputs.shard_count }}
+        run: node scripts/ci-test-shard.mjs --verify-partition "$SHARD_COUNT"
+
+      - name: Plugin inspector
+        run: npm run plugin:inspect
+
+      - name: Plugin inspector (runtime, real SDK)
+        run: npm run plugin:inspect:runtime
+
+      - name: Pack
+        id: pack
+        run: |
+          set -euo pipefail
+          npm pack --json --pack-destination "$RUNNER_TEMP" > "$RUNNER_TEMP/pack.json"
+          package="$(jq -er 'if length == 1 then .[0].filename else error("expected exactly 1 package, got \(length)") end' "$RUNNER_TEMP/pack.json")"
+          tarball="$RUNNER_TEMP/$package"
+          test -f "$tarball"
+          shopt -s nullglob
+          tarballs=("$RUNNER_TEMP"/*.tgz)
+          test "${#tarballs[@]}" -eq 1
+          jq -r '.[0] | "\(.id): \(.entryCount) files, \(.size) bytes packed, \(.unpackedSize) unpacked"' "$RUNNER_TEMP/pack.json"
+          sha="$(sha256sum "$tarball" | cut -d' ' -f1)"
+          echo "$package sha256 $sha"
+          echo "package_sha256=$sha" >> "$GITHUB_OUTPUT"
+
+  test-perf:
+    name: Tests (perf lane)
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.22.1
+          cache: npm
+
+      - name: Set up npm
+        run: npm install --global npm@11.13.0
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run perf lane (compiled)
+        env:
+          CONCURRENCY: ${{ inputs.perf_concurrency }}
+        run: node scripts/ci-test-shard.mjs --lane perf --mode compiled --concurrency "$CONCURRENCY"
+
+  test-shards:
+    name: Tests (shard ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - name: Check matrix covers every shard
+        env:
+          JOB_TOTAL: ${{ strategy.job-total }}
+          SHARD_COUNT: ${{ inputs.shard_count }}
+        run: |
+          if [ "$JOB_TOTAL" != "$SHARD_COUNT" ]; then
+            echo "::error::test-shards matrix has $JOB_TOTAL jobs but shard_count is $SHARD_COUNT; shards would go unrun"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.22.1
+          cache: npm
+
+      - name: Set up npm
+        run: npm install --global npm@11.13.0
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run shard (compiled)
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ inputs.shard_count }}
+          CONCURRENCY: ${{ inputs.shard_concurrency }}
+        run: node scripts/ci-test-shard.mjs --shard "$SHARD/$SHARD_COUNT" --mode compiled --concurrency "$CONCURRENCY"
+
+  preflight-summary:
+    name: Preflight result
+    needs: [static, test-perf, test-shards]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    outputs:
+      package_sha256: ${{ steps.gate.outputs.package_sha256 }}
+    steps:
+      - name: Require every preflight job to succeed
+        id: gate
+        env:
+          STATIC: ${{ needs.static.result }}
+          TEST_PERF: ${{ needs.test-perf.result }}
+          TEST_SHARDS: ${{ needs.test-shards.result }}
+          PACKAGE_SHA256: ${{ needs.static.outputs.package_sha256 }}
+        run: |
+          set -euo pipefail
+          echo "static=$STATIC test-perf=$TEST_PERF test-shards=$TEST_SHARDS"
+          if [ "$STATIC" != success ] || [ "$TEST_PERF" != success ] || [ "$TEST_SHARDS" != success ]; then
+            echo "::error::preflight failed closed: every job must succeed"
+            exit 1
+          fi
+          if ! [[ "$PACKAGE_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::static job did not produce a package sha256"
+            exit 1
+          fi
+          echo "package_sha256=$PACKAGE_SHA256" >> "$GITHUB_OUTPUT"

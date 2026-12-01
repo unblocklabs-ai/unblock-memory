@@ -1,53 +1,85 @@
 name: Release
 
+# Two stages: (1) the full hosted preflight of the release commit returns the sha256 of the package it packed; (2) publish
+# re-packs the same commit from the tracked files (no install, no second preflight), requires byte-identical output, and
+# publishes that tarball with npm trusted publishing + provenance. Only publish can mint an OIDC token.
 on:
   release:
     types: [published]
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: npm-release-${{ github.event.release.tag_name }}
   cancel-in-progress: false
 
 jobs:
+  preflight:
+    uses: ./.github/workflows/preflight.yml
+    with:
+      release_tag: ${{ github.event.release.tag_name }}
+
   publish:
     name: Publish package
+    needs: preflight
+    if: github.event_name == 'release' && github.event.action == 'published' && needs.preflight.result == 'success'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - name: Checkout release tag
-        uses: actions/checkout@v6
+      - name: Checkout release commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
-          ref: ${{ github.event.release.tag_name }}
-
-      - name: Require a release from main
-        run: git merge-base --is-ancestor HEAD origin/main
+          persist-credentials: false
 
       - name: Set up Node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24.22.1
-          cache: npm
           registry-url: https://registry.npmjs.org
+          package-manager-cache: false
 
       - name: Set up npm
         run: npm install --global npm@11.13.0
 
-      - name: Verify release version
+      - name: Verify release identity
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: npm run release:check
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$GITHUB_SHA"
+          npm run release:check
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run preflight
-        run: npm run preflight
+      - name: Reproduce the verified package
+        id: pack
+        env:
+          EXPECTED_SHA256: ${{ needs.preflight.outputs.package_sha256 }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::preflight returned no package sha256"
+            exit 1
+          fi
+          npm pack --json --pack-destination "$RUNNER_TEMP" > "$RUNNER_TEMP/pack.json"
+          package="$(jq -er 'if length == 1 then .[0].filename else error("expected exactly 1 package, got \(length)") end' "$RUNNER_TEMP/pack.json")"
+          tarball="$RUNNER_TEMP/$package"
+          test -f "$tarball"
+          actual="$(sha256sum "$tarball" | cut -d' ' -f1)"
+          echo "$package sha256 $actual (preflight: $EXPECTED_SHA256)"
+          if [ "$actual" != "$EXPECTED_SHA256" ]; then
+            echo "::error::re-packed tarball differs from the preflight-verified package"
+            exit 1
+          fi
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
 
       - name: Publish to npm
         env:
+          TARBALL: ${{ steps.pack.outputs.tarball }}
           NPM_TAG: ${{ github.event.release.prerelease && 'next' || 'latest' }}
-        run: npm publish --tag "$NPM_TAG"
+        run: npm publish "$TARBALL" --tag "$NPM_TAG" --provenance --access public
