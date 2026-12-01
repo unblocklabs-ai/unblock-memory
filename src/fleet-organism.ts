@@ -476,10 +476,21 @@ export async function pushNodeSnapshot(snapshot: NodeTelemetrySnapshot | NodeBri
   signal?.throwIfAborted();
   const key = (options.apiKey ?? (apiKeyFile ? await readFile(apiKeyFile, { encoding: "utf8", signal }) : undefined))?.trim();
   if (!key && (options.apiKey !== undefined || apiKeyFile !== undefined)) throw new Error("Empty fleet hub API key");
-  const response = await fetch(endpoint, {
-    method: "POST", redirect: "error", signal, body: JSON.stringify(snapshot),
-    headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
-  });
-  await response.body?.cancel();
-  if (!response.ok) throw new Error(`Fleet hub rejected snapshot (HTTP ${response.status})`);
+  const post = async (body: NodeTelemetrySnapshot | NodeBriefSnapshot) => {
+    const response = await fetch(endpoint, {
+      method: "POST", redirect: "error", signal, body: JSON.stringify(body),
+      headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+    });
+    await response.body?.cancel();
+    return response.status;
+  };
+  let status = await post(snapshot);
+  // Rolling upgrades: a v0.23.6 hub strictly rejects the unknown optional `fallbackSearch` field with HTTP 400. Retry
+  // ONCE without it so upgraded nodes keep reporting every other metric until the hub is upgraded too.
+  if (status === 400 && "fallbackSearch" in snapshot && snapshot.fallbackSearch !== undefined) {
+    const legacy: NodeTelemetrySnapshot = { ...snapshot };
+    delete legacy.fallbackSearch;
+    status = await post(legacy);
+  }
+  if (status < 200 || status > 299) throw new Error(`Fleet hub rejected snapshot (HTTP ${status})`);
 }

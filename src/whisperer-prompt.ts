@@ -10,7 +10,9 @@ export type WhispererPrompt = (...args: [...Parameters<PromptHook>, surface?: Wh
 /**
  * One whisperer's contribution. `finalize` is an optional, synchronous re-render invoked once every admitted whisperer has
  * settled, right before the combined prompt is emitted: it returns the contribution as it may be delivered NOW (e.g.
- * without a Fleet Commons hit retired while slower siblings were still finishing), or `undefined` to drop it.
+ * without a Fleet Commons hit retired while slower siblings were still finishing), or `undefined` to drop it. It is also
+ * the whisperer's telemetry boundary: what `finalize` returns is what was delivered, and the turn observer runs only
+ * after every `finalize`, so per-turn reports reflect the final prompt rather than the pre-finalization render.
  */
 export type WhispererContribution = { appendContext: string; finalize?: () => { appendContext: string } | undefined };
 
@@ -82,6 +84,7 @@ export function registerWhispererPrompt(
         return undefined;
       }
     });
+    // After finalization, so whisperer reports describe the finalized (delivered) contributions only.
     if (observeTurn) {
       try { observeTurn(event, context, surface); }
       catch { api.logger.warn("unblock-memory turn telemetry failed"); }

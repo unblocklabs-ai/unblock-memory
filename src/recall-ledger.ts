@@ -196,6 +196,13 @@ type TurnScope = {
   turnSource: TurnSource;
   whispererState: WhispererState;
   recipeHash?: string;
+  /**
+   * Host-supplied sender of the turn / tool call (provider and account lowercased, sender verbatim), so person erasure
+   * reaches these rows directly. Local-only: never exported to telemetry.
+   */
+  provider?: string;
+  accountId?: string;
+  senderId?: string;
 };
 
 /** One agent turn (prompt build), the denominator of fallback searches per 100 turns. */
@@ -390,7 +397,10 @@ CREATE TABLE IF NOT EXISTS recall_turns (
   turn_source         TEXT NOT NULL CHECK (turn_source IN ('interactive', 'cron', 'subagent')),
   whisperer_state     TEXT NOT NULL CHECK (whisperer_state IN ('injected', 'skipped', 'not_run')),
   recipe_hash         TEXT,
-  injected_paths_json TEXT CHECK (injected_paths_json IS NULL OR json_valid(injected_paths_json))
+  injected_paths_json TEXT CHECK (injected_paths_json IS NULL OR json_valid(injected_paths_json)),
+  provider            TEXT,
+  account_id          TEXT,
+  sender_id           TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_recall_turns_agent_time ON recall_turns (agent_id, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_recall_turns_time ON recall_turns (created_at_ms);
@@ -409,7 +419,10 @@ CREATE TABLE IF NOT EXISTS fallback_search_events (
   query_preview        TEXT,
   result_count         INTEGER NOT NULL CHECK (result_count >= 0),
   whisperer_paths_json TEXT CHECK (whisperer_paths_json IS NULL OR json_valid(whisperer_paths_json)),
-  result_paths_json    TEXT CHECK (result_paths_json IS NULL OR json_valid(result_paths_json))
+  result_paths_json    TEXT CHECK (result_paths_json IS NULL OR json_valid(result_paths_json)),
+  provider             TEXT,
+  account_id           TEXT,
+  sender_id            TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_fallback_search_agent_time ON fallback_search_events (agent_id, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_fallback_search_time ON fallback_search_events (created_at_ms);
@@ -421,6 +434,9 @@ const ADDITIVE_COLUMNS = {
   recall_queries: { input_tokens: "INTEGER", output_tokens: "INTEGER", recipe_hash: RECIPE_HASH_TYPE, input_family: "TEXT" },
   skill_routing_events: { recipe_hash: RECIPE_HASH_TYPE, request_text: "TEXT", chat_type: "TEXT", provider: "TEXT", account_id: "TEXT",
     sender_id: "TEXT" },
+  // Sender attribution for person erasure; ledgers created by the first turn-telemetry build gain them on next open.
+  recall_turns: { provider: "TEXT", account_id: "TEXT", sender_id: "TEXT" },
+  fallback_search_events: { provider: "TEXT", account_id: "TEXT", sender_id: "TEXT" },
 };
 /** Indexes added after v1 shipped: an existing v1 database gains them on its next open (all `IF NOT EXISTS`). */
 // Brightness reads hits by `source_path`; retention deletes skill events by `created_at_ms` across agents.
@@ -619,15 +635,17 @@ function writeRecallBatchIntoDb(
     created_at_ms, agent_id, session_id, session_key, run_id, skill_path, tool_name, was_whispered, was_pinned
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const insertTurn = db.prepare(`INSERT INTO recall_turns (
-    event_key, created_at_ms, agent_id, session_key, session_id, run_id, turn_source, whisperer_state, recipe_hash,
-    injected_paths_json
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(event_key) DO NOTHING`);
+    event_key, created_at_ms, agent_id, session_key, session_id, run_id, provider, account_id, sender_id, turn_source,
+    whisperer_state, recipe_hash, injected_paths_json
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(event_key) DO NOTHING`);
   const insertFallback = db.prepare(`INSERT INTO fallback_search_events (
-    event_key, created_at_ms, agent_id, session_key, session_id, run_id, tool, turn_source, whisperer_state, recipe_hash,
-    query_preview, result_count, whisperer_paths_json, result_paths_json
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(event_key) DO NOTHING`);
+    event_key, created_at_ms, agent_id, session_key, session_id, run_id, provider, account_id, sender_id, tool, turn_source,
+    whisperer_state, recipe_hash, query_preview, result_count, whisperer_paths_json, result_paths_json
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(event_key) DO NOTHING`);
+  // Sender keys are normalized like the erasure keys (`recallPersonKeys`): provider and account lowercased, sender verbatim.
   const scope = (r: TurnScope) => [r.eventKey, requiredInt(r.createdAtMs, fallbackNow), r.agentId, r.sessionKey ?? null,
-    r.sessionId ?? null, r.runId ?? null] as const;
+    r.sessionId ?? null, r.runId ?? null, r.provider?.trim() ? r.provider.trim().toLowerCase() : null,
+    r.accountId?.trim() ? r.accountId.trim().toLowerCase() : null, r.senderId?.trim() ? r.senderId.trim() : null] as const;
 
   let written = 0;
   let pruned = 0;
@@ -798,7 +816,9 @@ export function summarizeFallbackSearchMetrics(db: DatabaseSync, options: {
   return { ...total, byRecipe };
 }
 
-export type RecallPurgeResult = { queries: number; skillEvents: number };
+export type RecallPurgeResult = { queries: number; skillEvents: number; turns: number; fallbackSearches: number };
+
+const emptyPurge = (): RecallPurgeResult => ({ queries: 0, skillEvents: 0, turns: 0, fallbackSearches: 0 });
 
 const recallAccountKey = (identity: RecallPersonIdentity) => identity.accountId?.trim().toLowerCase();
 
@@ -810,53 +830,75 @@ function recallPersonKeys(identity: RecallPersonIdentity, includeAccount: boolea
   return { provider, senderId, accountId };
 }
 
+type PurgeTable = "skill_routing_events" | "skill_open_events" | "recall_turns" | "fallback_search_events";
+
 function purgeRecallPersonInDb(
   db: DatabaseSync, { provider, senderId, accountId }: ReturnType<typeof recallPersonKeys>,
 ): RecallPurgeResult {
   const hasQueries = tableExists(db, "recall_queries"), hasRouting = tableExists(db, "skill_routing_events");
-  if (!hasQueries && !hasRouting) return { queries: 0, skillEvents: 0 };
-  let queries = 0, skillEvents = 0;
+  const hasTurns = tableExists(db, "recall_turns"), hasFallback = tableExists(db, "fallback_search_events");
+  if (!hasQueries && !hasRouting && !hasTurns && !hasFallback) return emptyPurge();
+  const result = emptyPurge();
   immediateTransaction(db, () => {
     const match = accountId ? "provider = ? AND account_id = ? AND sender_id = ?" : "provider = ? AND sender_id = ?";
     const args = accountId ? [provider, accountId, senderId] : [provider, senderId];
-    // Routing rows recorded with the sender are erased directly, even when no recall query exists for the session (e.g.
-    // Skill Whisperer on, Memory Whisperer off). Attributed rows are matched by identity ONLY: a shared session (e.g.
-    // `agent:main:main`) or session id never reaches another sender's rows.
-    const routingIdentity = hasRouting && ["provider", "account_id", "sender_id"].every(column =>
-      db.prepare("SELECT 1 FROM pragma_table_info('skill_routing_events') WHERE name = ?").get(column) !== undefined);
+    // Older ledgers (opened read-write by this purge, never healed) may lack the sender columns on a table.
+    const hasIdentity = (table: PurgeTable) => ["provider", "account_id", "sender_id"].every(column =>
+      db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(column) !== undefined);
+    // Routing, turn and fallback-search rows recorded with the sender are erased directly, even when no recall query
+    // exists for the session (e.g. Skill Whisperer on, Memory Whisperer off; or a `memory_get`-only run). Attributed rows
+    // are matched by identity ONLY: a shared session (e.g. `agent:main:main`) or session id never reaches another
+    // sender's rows.
+    const routingIdentity = hasRouting && hasIdentity("skill_routing_events");
+    const turnIdentity = hasTurns && hasIdentity("recall_turns");
+    const fallbackIdentity = hasFallback && hasIdentity("fallback_search_events");
+    const counter: Record<PurgeTable, "skillEvents" | "turns" | "fallbackSearches"> = {
+      skill_routing_events: "skillEvents", skill_open_events: "skillEvents", recall_turns: "turns", fallback_search_events: "fallbackSearches",
+    };
+    const identityOf: Record<PurgeTable, boolean> = {
+      skill_routing_events: routingIdentity, skill_open_events: false, recall_turns: turnIdentity, fallback_search_events: fallbackIdentity,
+    };
+    const attributed = (["skill_routing_events", "recall_turns", "fallback_search_events"] as const).filter(table => identityOf[table]);
     type Scope = { agent_id: string; session_id: string | null; session_key: string | null; run_id: string | null };
     const scopes = [
       ...hasQueries ? db.prepare(`SELECT DISTINCT agent_id, session_id, session_key, run_id FROM recall_queries WHERE ${match}`).all(...args) : [],
-      ...routingIdentity
-        ? db.prepare(`SELECT DISTINCT agent_id, session_id, session_key, run_id FROM skill_routing_events WHERE ${match}`).all(...args) : [],
+      ...attributed.flatMap(table =>
+        db.prepare(`SELECT DISTINCT agent_id, session_id, session_key, run_id FROM ${table} WHERE ${match}`).all(...args)),
     ] as Scope[];
-    if (routingIdentity) skillEvents += Number(db.prepare(`DELETE FROM skill_routing_events WHERE ${match}`).run(...args).changes);
-    // The person's runs, per agent: run-bound open events are linked to a person strictly through identity-matched runs
-    // (never via another sender's shared session or unattributed foreign runs).
+    // A `memory_search` fallback row shares its tool call's event key with that call's recall query, so it is erased with
+    // the query even when it predates sender attribution.
+    if (hasFallback && hasQueries) {
+      result.fallbackSearches += Number(db.prepare(`DELETE FROM fallback_search_events
+        WHERE event_key IN (SELECT event_key FROM recall_queries WHERE ${match})`).run(...args).changes);
+    }
+    for (const table of attributed) {
+      result[counter[table]] += Number(db.prepare(`DELETE FROM ${table} WHERE ${match}`).run(...args).changes);
+    }
+    // The person's runs, per agent: run-bound unattributed rows are linked to a person strictly through identity-matched
+    // runs (never via another sender's shared session or unattributed foreign runs).
     const runs = new Map<string, Set<string>>();
     const addRun = (agent: string, run: unknown) => {
       if (typeof run === "string" && run) (runs.get(agent) ?? runs.set(agent, new Set()).get(agent)!).add(run);
     };
     for (const scope of scopes) addRun(scope.agent_id, scope.run_id);
     const hasOpen = tableExists(db, "skill_open_events");
-    if (hasRouting) {
-      // Pass 1a (by own run): erase sender-less legacy routing rows AND account-less rows for this exact
-      // `(provider, senderId)` on the person's own runs before checking whether any foreign run remains in the session.
-      const runOwned = routingIdentity
+    const runBound = [
+      ...hasRouting ? ["skill_routing_events" as const] : [], ...hasOpen ? ["skill_open_events" as const] : [],
+      ...hasTurns ? ["recall_turns" as const] : [], ...hasFallback ? ["fallback_search_events" as const] : [],
+    ];
+    // Pass 1 (by own run): erase sender-less legacy rows AND account-less rows for this exact `(provider, senderId)` on the
+    // person's own runs before checking whether any foreign run remains in the session. Open events carry no sender.
+    for (const table of runBound) {
+      const owned = identityOf[table]
         ? "(sender_id IS NULL OR (provider = :provider AND account_id IS NULL AND sender_id = :sender))"
         : "1 = 1";
-      const removeByRun = db.prepare(`DELETE FROM skill_routing_events WHERE agent_id = :agent AND run_id = :run AND ${runOwned}`);
+      const removeByRun = db.prepare(`DELETE FROM ${table} WHERE agent_id = :agent AND run_id = :run AND ${owned}`);
       for (const [agent, agentRuns] of runs) {
         for (const run of agentRuns) {
-          const runParams: Record<string, string> = routingIdentity ? { agent, run, provider, sender: senderId } : { agent, run };
-          skillEvents += Number(removeByRun.run(runParams).changes);
+          const runParams: Record<string, string> = identityOf[table] ? { agent, run, provider, sender: senderId } : { agent, run };
+          result[counter[table]] += Number(removeByRun.run(runParams).changes);
         }
       }
-    }
-    if (hasOpen) {
-      // Pass 1b (by own run): erase run-bound open events for the person's own runs before scanning for foreign runs.
-      const byRun = db.prepare("DELETE FROM skill_open_events WHERE agent_id = ? AND run_id = ?");
-      for (const [agent, agentRuns] of runs) for (const run of agentRuns) skillEvents += Number(byRun.run(agent, run).changes);
     }
     const inSession = "((:session IS NOT NULL AND session_id = :session) OR (:sessionKey IS NOT NULL AND session_key = :sessionKey))";
     const person = accountId ? "provider = :provider AND account_id = :account AND sender_id = :sender"
@@ -864,26 +906,24 @@ function purgeRecallPersonInDb(
     const other = `sender_id IS NOT NULL AND COALESCE((${person}), 0) = 0`;
     const otherSenders = [
       ...hasQueries ? [db.prepare(`SELECT 1 FROM recall_queries WHERE agent_id = :agent AND ${inSession} AND ${other} LIMIT 1`)] : [],
-      ...routingIdentity
-        ? [db.prepare(`SELECT 1 FROM skill_routing_events WHERE agent_id = :agent AND ${inSession} AND ${other} LIMIT 1`)] : [],
+      ...attributed.map(table => db.prepare(`SELECT 1 FROM ${table} WHERE agent_id = :agent AND ${inSession} AND ${other} LIMIT 1`)),
     ];
-    // Any remaining run-bound routing or open row (not erased in Pass 1 for this person's own runs) may belong to
-    // another sender in a shared session (e.g. `agent:main:main`), so never treat that session as solo.
-    const foreignRuns = [
-      ...hasRouting ? [db.prepare(`SELECT 1 FROM skill_routing_events WHERE agent_id = :agent AND ${inSession} AND ${routingIdentity ? "sender_id IS NULL AND " : ""}run_id IS NOT NULL LIMIT 1`)] : [],
-      ...hasOpen ? [db.prepare(`SELECT 1 FROM skill_open_events WHERE agent_id = :agent AND ${inSession} AND run_id IS NOT NULL LIMIT 1`)] : [],
-    ];
+    // Any remaining unattributed run-bound row (not erased in Pass 1 for this person's own runs) may belong to another
+    // sender in a shared session (e.g. `agent:main:main`), so never treat that session as solo.
+    const foreignRuns = runBound.map(table => db.prepare(`SELECT 1 FROM ${table} WHERE agent_id = :agent AND ${inSession} AND
+      ${identityOf[table] ? "sender_id IS NULL AND " : ""}run_id IS NOT NULL LIMIT 1`));
     const identity = { provider, sender: senderId, ...accountId ? { account: accountId } : {} };
     const isSharedWithOther = (agent: string, session: string | null, sessionKey: string | null) => {
       const params = { agent, session, sessionKey };
       return otherSenders.some(statement => statement.get({ ...params, ...identity }))
         || foreignRuns.some(statement => statement.get(params));
     };
-    // Pass 2 (run-less legacy rows only): check BOTH the triggering scope and each candidate row's own
+    // Pass 2 (run-less unattributed rows only): check BOTH the triggering scope and each candidate row's own
     // `(session_id, session_key)` for foreign evidence before deleting it. Never adopt foreign `run_id`s.
-    const deleteRunlessIfUnshared = (table: "skill_routing_events" | "skill_open_events", extra: string) => {
-      const select = db.prepare(`SELECT id, session_id, session_key FROM ${table} WHERE agent_id = :agent AND ${extra} AND run_id IS NULL AND ${inSession}`);
-      const remove = db.prepare(`DELETE FROM ${table} WHERE id = ?`);
+    const deleteRunlessIfUnshared = (table: PurgeTable) => {
+      const select = db.prepare(`SELECT rowid AS id, session_id, session_key FROM ${table} WHERE agent_id = :agent AND
+        ${identityOf[table] ? "sender_id IS NULL" : "1 = 1"} AND run_id IS NULL AND ${inSession}`);
+      const remove = db.prepare(`DELETE FROM ${table} WHERE rowid = ?`);
       const seen = new Set<number>();
       for (const scope of scopes) {
         if (isSharedWithOther(scope.agent_id, scope.session_id ?? null, scope.session_key ?? null)) continue;
@@ -892,22 +932,24 @@ function purgeRecallPersonInDb(
           if (seen.has(row.id)) continue;
           seen.add(row.id);
           if (isSharedWithOther(scope.agent_id, row.session_id ?? null, row.session_key ?? null)) continue;
-          skillEvents += Number(remove.run(row.id).changes);
+          result[counter[table]] += Number(remove.run(row.id).changes);
         }
       }
     };
-    if (hasRouting) deleteRunlessIfUnshared("skill_routing_events", routingIdentity ? "sender_id IS NULL" : "1 = 1");
-    if (hasOpen) deleteRunlessIfUnshared("skill_open_events", "1 = 1");
-    if (hasQueries) queries = Number(db.prepare(`DELETE FROM recall_queries WHERE ${match}`).run(...args).changes);
+    for (const table of runBound) deleteRunlessIfUnshared(table);
+    if (hasQueries) result.queries = Number(db.prepare(`DELETE FROM recall_queries WHERE ${match}`).run(...args).changes);
   });
-  return { queries, skillEvents };
+  return result;
 }
 
-/** Operator erasure for one person's recall history (queries, hits and linked skill events); never creates tables. */
+/**
+ * Operator erasure for one person's recall history (queries, hits, linked skill events, turns and fallback searches);
+ * never creates tables.
+ */
 export function purgeRecallPerson(path: string, identity: RecallPersonIdentity): RecallPurgeResult {
   // Validate the required keys even if there is no database; account scope only matters once open.
   const keys = recallPersonKeys(identity, false);
-  if (!existsSync(path)) return { queries: 0, skillEvents: 0 };
+  if (!existsSync(path)) return emptyPurge();
   const db = openMemoryDatabase(path);
   try {
     return purgeRecallPersonInDb(db, { ...keys, accountId: recallAccountKey(identity) });
@@ -1199,7 +1241,7 @@ export class RecallLedgerWriter {
             identity: task.identity,
           });
           if (!response.ok) throw new Error(response.error);
-          task.resolve((response.result as RecallPurgeResult | null) ?? { queries: 0, skillEvents: 0 });
+          task.resolve((response.result as RecallPurgeResult | null) ?? emptyPurge());
         } catch (error) {
           this.#errors++;
           this.#onError?.(error);

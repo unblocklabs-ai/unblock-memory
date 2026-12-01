@@ -32,6 +32,15 @@ type TurnIdentity = {
     sessionKey?: string;
     sessionId?: string;
 };
+/**
+ * Host-supplied sender of a turn or tool call, normalized like recall-ledger erasure keys (provider and account lowercased,
+ * sender verbatim). Stored locally so person erasure reaches turn and fallback rows; never exported to telemetry.
+ */
+export type SenderAttribution = {
+    provider?: string;
+    accountId?: string;
+    senderId?: string;
+};
 export type FallbackSearchTrackerOptions = {
     writer: Pick<RecallLedgerWriter, "recordTurn" | "recordFallbackSearch">;
     dbPathForAgent: (agentId: string) => string;
@@ -58,17 +67,21 @@ export declare class FallbackSearchTracker {
     /** Memory Whisperer settled an admitted turn: `injected` with its emitted sources, or `skipped`. */
     noteWhisperer(outcome: WhispererTurnOutcome): void;
     /** One prompt build. Records the turn once per run (prompt rebuilds of the same run are not new turns). */
-    observeTurn(turn: TurnIdentity & {
+    observeTurn(turn: TurnIdentity & SenderAttribution & {
         trigger?: unknown;
         inputFamily?: SyntheticInputFamily;
     }): TurnContext | undefined;
-    /** The latest turn context for this run, else this session key, else this session id. */
+    /**
+     * The latest turn context for this run, else this session key, else this session id. A session-level entry is only
+     * joined when it cannot belong to another run: its recorded run id (and session id) must be absent or equal to the
+     * caller's, so an unobserved run in a shared session (e.g. `agent:main:main`) never inherits a sibling run's context.
+     */
     lookup({ agentId, runId, sessionKey, sessionId }: TurnIdentity): TurnContext | undefined;
     /**
      * One manual memory tool call. Unjoinable calls (no observed turn, or it expired) still count, attributed to the
      * session's own source cues, `not_run` and the active recipe. `query` is redacted and bounded before it is queued.
      */
-    recordToolCall(call: TurnIdentity & {
+    recordToolCall(call: TurnIdentity & SenderAttribution & {
         tool: FallbackTool;
         eventKey: string;
         createdAtMs: number;

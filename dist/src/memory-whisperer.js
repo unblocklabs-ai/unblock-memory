@@ -449,10 +449,12 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
             return maxHints > 0 ? matches.slice(0, maxHints) : matches;
         } : undefined);
         let memoryHints = [];
-        /** Derived-observation and crystal sources folded into the delivered block (raw paths come from `rawEmitted`). */
-        let foldedSources = [];
         /** Raw hits behind `memoryHints`, and the live-cache recheck for any Fleet Commons hit among them. */
         let rawEmitted = [];
+        /** Every source a rendered result actually carries (folded sources first, then raw paths), for turn telemetry. */
+        const resultSources = new WeakMap();
+        const withSources = (result, sources) => { resultSources.set(result, sources); return result; };
+        const rawPaths = (hints) => hints.map(({ hit }) => hit.path);
         let liveRaw;
         const activeRaw = (hints) => {
             if (!liveRaw || !hints.some(({ hit }) => hit.path.startsWith(FLEET_COMMONS_PREFIX)))
@@ -463,15 +465,18 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
          * `memoryHints` as they may be delivered NOW: a raw Fleet hit retired, superseded or expired (under the running
          * `allowExpired` policy) since it was rendered is dropped. The very same array when nothing changed.
          */
-        const liveMemoryHints = () => {
+        const liveRawPack = () => {
             const active = activeRaw(rawEmitted);
-            return active.length === rawEmitted.length ? memoryHints : packHints(active, memoryHint, maxPayloadChars).encoded;
+            return active.length === rawEmitted.length ? { encoded: memoryHints, emitted: rawEmitted } : packHints(active, memoryHint, maxPayloadChars);
         };
+        const liveMemoryHints = () => liveRawPack().encoded;
         const rawFleetEmitted = () => rawEmitted.some(({ hit }) => hit.path.startsWith(FLEET_COMMONS_PREFIX));
         /** The raw-only result rechecked at delivery: `normal` itself when nothing changed. */
         const liveNormal = (normal) => {
-            const hints = liveMemoryHints();
-            return hints === memoryHints ? normal : hints.length ? { appendContext: renderHints(hints) } : undefined;
+            const { encoded: hints, emitted } = liveRawPack();
+            if (hints === memoryHints)
+                return normal;
+            return hints.length ? withSources({ appendContext: renderHints(hints) }, rawPaths(emitted)) : undefined;
         };
         const run = async () => {
             const visible = visibleQueryConversation(event.prompt, event.messages, currentRequest, options.syntheticInput);
@@ -647,7 +652,7 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
             turn.measurement.results = emitted.length;
             turn.measurement.contextChars = appendContext.length;
             recordLedger("emitted", search.rankingMode, selection);
-            return { appendContext };
+            return withSources({ appendContext }, rawPaths(emitted));
         };
         let derivedEmitted = 0;
         let crystalsEmitted = 0;
@@ -672,7 +677,7 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
             const maxHints = derivedObservations?.maxHints ?? DEFAULT_DERIVED_MAX_HINTS;
             const budget = derivedObservations?.maxPayloadChars ?? maxPayloadChars;
             // Raw hints, derived observations and crystals share ONE remaining `maxInjectedChars` budget (not one each).
-            const rawHints = liveMemoryHints();
+            const { encoded: rawHints, emitted: rawLive } = liveRawPack();
             const derived = packHints(maxHints > 0 ? matches.slice(0, maxHints) : matches, derivedHint, budget, { maxChars: maxPayloadChars, used: rawHints });
             const crystal = packHints(crystalLookup.matches, crystalHint, crystals?.maxPayloadChars ?? maxPayloadChars, { maxChars: maxPayloadChars, used: [...rawHints, ...derived.encoded] });
             if (!derived.emitted.length && !crystal.emitted.length)
@@ -683,7 +688,8 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
                 recentCrystals.set(match.crystal.id, state.turn);
             derivedEmitted = derived.emitted.length;
             crystalsEmitted = crystal.emitted.length;
-            foldedSources = [...derived.emitted.map(match => derivedHint(match).source), ...crystal.emitted.map(match => crystalHint(match).source)];
+            const crystalSources = crystal.emitted.map(match => crystalHint(match).source);
+            const derivedSources = (matches) => matches.map(match => derivedHint(match).source);
             if (crystal.emitted.length) {
                 // Real hit counts feed STM→LTM promotion; best-effort and off the hook's return path.
                 const ids = crystal.emitted.map(match => match.crystal.id);
@@ -704,19 +710,27 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
             turn.measurement.outcome = "ok";
             turn.measurement.results = rawHints.length + derived.emitted.length + crystal.emitted.length;
             turn.measurement.contextChars = appendContext.length;
-            const result = { appendContext };
+            const result = withSources({ appendContext }, [...derivedSources(derived.emitted), ...crystalSources, ...rawPaths(rawLive)]);
             if (derived.emitted.length || rawFleetEmitted())
                 replayChecks.set(result, () => {
                     const active = activeDerived(derived.emitted);
-                    const raw = liveMemoryHints();
+                    const { encoded: raw, emitted: rawNow } = liveRawPack();
                     if (active.length === derived.emitted.length && raw === rawHints)
                         return result;
                     const fresh = packHints(active, derivedHint, budget, { maxChars: maxPayloadChars, used: [...raw, ...crystal.encoded] });
                     if (!fresh.emitted.length && !crystal.emitted.length)
                         return liveNormal(normal);
-                    return { appendContext: renderHints([...fresh.encoded, ...crystal.encoded, ...raw]) };
+                    return withSources({ appendContext: renderHints([...fresh.encoded, ...crystal.encoded, ...raw]) }, [...derivedSources(fresh.emitted), ...crystalSources, ...rawPaths(rawNow)]);
                 });
             return result;
+        };
+        /** Turn telemetry: `injected` with exactly the sources `result` carries, else `skipped` with none. */
+        const reportOutcome = (result) => {
+            try {
+                options.onTurnOutcome?.({ agentId, runId, state: result ? "injected" : "skipped",
+                    injectedPaths: result ? [...(resultSources.get(result) ?? [])] : [] });
+            }
+            catch { /* Telemetry must never change the whisper. */ }
         };
         // Prompt rebuilds need the same context, not another retrieval or an empty hook result.
         let delivered;
@@ -780,17 +794,32 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
                 });
                 if (signal.aborted && !derivedWaitAborted)
                     diagnostics?.record(agentId, "memory", timedOut ? "timed_out" : "cancelled");
-                try {
-                    options.onTurnOutcome?.({ agentId, runId, state: delivered ? "injected" : "skipped",
-                        injectedPaths: delivered ? [...foldedSources, ...rawEmitted.map(({ hit }) => hit.path)] : [] });
-                }
-                catch { /* Telemetry must never change the whisper. */ }
+                // Provisional: a result with a live recheck is re-reported from what its `finalize` actually delivers.
+                reportOutcome(delivered);
                 clearDeadline();
                 // Stop sibling provider/worker work after an error or an empty early result too.
                 state.controller.abort();
             }
         })();
-        return state.result.then(result => withFinalize(result));
+        // The admitted turn's final delivery boundary also settles its telemetry: a contribution whose only hit was retired
+        // before the combined prompt was emitted is reported `skipped` with no paths, never `injected` with the retired one.
+        return state.result.then(result => {
+            const check = result && replayChecks.get(result);
+            if (!result || !check)
+                return result;
+            return withFinalize(result, () => {
+                let final;
+                try {
+                    final = check();
+                }
+                catch (error) {
+                    reportOutcome(undefined);
+                    throw error;
+                }
+                reportOutcome(final);
+                return final;
+            });
+        });
     };
     sessions.attach(api);
     return beforePrompt;

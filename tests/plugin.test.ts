@@ -11,6 +11,7 @@ import type {
 import { deepThoughtAudienceKey, DeepThoughtStore } from "../src/deep-thought-store.js";
 import { MemoryCrystalsStore } from "../src/memory-crystals.js";
 import { OutcomeLedgerStore, runOutcomeLedgerPass } from "../src/outcome-ledger.js";
+import { purgeRecallPerson } from "../src/recall-ledger.js";
 import { registerUnblockMemory, resolveFlushPlan } from "../src/plugin.js";
 import type { QmdMemoryRuntime } from "../src/runtime.js";
 import { runExpectationsPass } from "../src/steward-expectations.js";
@@ -1113,4 +1114,60 @@ test("integration: memory_search / memory_get calls join their turn's source, wh
     // recall_queries keeps its own recipe contract: memory_search never carries the whisperer's brightness label.
     assert.ok(db.prepare("SELECT recipe_hash FROM recall_queries WHERE source='tool'").all().every(row => row.recipe_hash === "default"));
   } finally { db.close(); }
+});
+
+test("integration: turn and memory tool rows carry the host sender locally, so person erasure reaches them; a rejected oversized query is never kept", async t => {
+  judgeByExcerpt(t, () => 0.95);
+  const plugin = await integrationPlugin(t, {
+    corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] }],
+    decisionModel: { apiKey: "fake-secret", timeoutMs: 1000 },
+    recallLedger: { enabled: true, fallbackPreviewMaxChars: 0 },
+    memoryWhisperer: { enabled: true, corpora: ["memory"], mode: "legacy", api: { endpoint: "" } },
+    expectationsWhisperer: { enabled: false },
+  });
+  const launch = "qmd://memory/launch.md";
+  Object.defineProperty(plugin.runtime, "getMemorySearchManager", {
+    value: async () => ({ manager: {
+      async searchCandidates() {
+        return [{ path: launch, startLine: 1, endLine: 1, score: 0.5, snippet: "Mira owns the Acme launch checklist.", source: "memory",
+          corpus: "memory", citation: "memory/launch.md#L1-L1" }];
+      },
+      async readFile() { return { status: "ok", path: launch, from: 1, lines: 1, text: "Mira owns the Acme launch checklist." }; },
+    } }),
+  });
+  const ids = { sessionKey: "agent:bill:slack:direct:u-asker", sessionId: "s-asker", runId: "run-asker" };
+  await plugin.prompt({ prompt: "Who owns the Acme launch checklist?", messages: [] },
+    { trigger: "user", agentId: "bill", ...ids, messageProvider: "Slack", accountId: "Default", senderId: "U-ASKER" });
+  const tool = (name: string) => plugin.tools.get(name)!({ agentId: "bill", config: {}, ...ids, messageChannel: "slack",
+    agentAccountId: "default", requesterSenderId: "U-ASKER" } as OpenClawPluginToolContext)!;
+  await tool("memory_get").execute("call-get", { path: launch });
+  // Over the explicit-input budget: rejected before any capture, so the private text never lands in the local preview.
+  const marker = "PRIVATE-MARKER-7f3a";
+  await assert.rejects(tool("memory_search").execute("call-oversized", {
+    bm25Query: "Acme launch owner", vectorQuery: `${marker} ${"x".repeat(24_001)}` }), /exceeds context budget/u);
+  await plugin.stop(); // Flushes the recall-ledger writer.
+
+  const db = new DatabaseSync(plugin.dbPath, { readOnly: true });
+  try {
+    assert.deepEqual(db.prepare("SELECT provider, account_id, sender_id FROM recall_turns").all().map(row => ({ ...row })),
+      [{ provider: "slack", account_id: "default", sender_id: "U-ASKER" }]);
+    const events = db.prepare(`SELECT tool, provider, account_id, sender_id, query_preview FROM fallback_search_events
+      ORDER BY event_key`).all().map(row => ({ ...row }));
+    assert.deepEqual(events, [
+      { tool: "memory_get", provider: "slack", account_id: "default", sender_id: "U-ASKER", query_preview: launch },
+      { tool: "memory_search", provider: "slack", account_id: "default", sender_id: "U-ASKER", query_preview: null },
+    ], "the rejected search is still counted, without its query text");
+    for (const table of ["fallback_search_events", "recall_queries", "recall_turns"]) {
+      assert.doesNotMatch(JSON.stringify(db.prepare(`SELECT * FROM ${table}`).all()), new RegExp(marker, "u"), table);
+    }
+  } finally { db.close(); }
+
+  const purged = purgeRecallPerson(plugin.dbPath, { provider: "slack", accountId: "default", senderId: "U-ASKER" });
+  assert.deepEqual([purged.turns, purged.fallbackSearches], [1, 2]);
+  const after = new DatabaseSync(plugin.dbPath, { readOnly: true });
+  try {
+    for (const table of ["recall_turns", "fallback_search_events"]) {
+      assert.equal(Number(after.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n), 0, table);
+    }
+  } finally { after.close(); }
 });

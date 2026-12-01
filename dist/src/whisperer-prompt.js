@@ -62,6 +62,7 @@ export function registerWhispererPrompt(api, whisperers, triggers, observeTurn) 
                 return undefined;
             }
         });
+        // After finalization, so whisperer reports describe the finalized (delivered) contributions only.
         if (observeTurn) {
             try {
                 observeTurn(event, context, surface);

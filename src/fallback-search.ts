@@ -50,7 +50,16 @@ export type WhispererTurnOutcome = {
 
 type TurnIdentity = { agentId: string; runId?: string; sessionKey?: string; sessionId?: string };
 
-type Entry = { at: number; value: TurnContext | WhispererTurnOutcome | true };
+/**
+ * Host-supplied sender of a turn or tool call, normalized like recall-ledger erasure keys (provider and account lowercased,
+ * sender verbatim). Stored locally so person erasure reaches turn and fallback rows; never exported to telemetry.
+ */
+export type SenderAttribution = { provider?: string; accountId?: string; senderId?: string };
+
+/** A turn context plus the run and session it was observed in, so a session-level fallback never crosses runs. */
+type StoredContext = { context: TurnContext; runId?: string; sessionId?: string };
+
+type Entry = { at: number; value: StoredContext | WhispererTurnOutcome | true };
 
 export type FallbackSearchTrackerOptions = {
   writer: Pick<RecallLedgerWriter, "recordTurn" | "recordFallbackSearch">;
@@ -65,6 +74,14 @@ export type FallbackSearchTrackerOptions = {
   maxEntries: number;
   now?: () => number;
 };
+
+const isStored = (value: Entry["value"] | undefined): value is StoredContext =>
+  typeof value === "object" && value !== null && "context" in value;
+
+/** Only present attribution keys, so records without a sender keep their exact shape. */
+function senderOf({ provider, accountId, senderId }: SenderAttribution): SenderAttribution {
+  return { ...provider ? { provider } : {}, ...accountId ? { accountId } : {}, ...senderId ? { senderId } : {} };
+}
 
 const key = (kind: string, agentId: string, id: string | undefined) => id ? `${kind}\u0000${agentId}\u0000${id}` : undefined;
 
@@ -115,7 +132,7 @@ export class FallbackSearchTracker {
   }
 
   /** One prompt build. Records the turn once per run (prompt rebuilds of the same run are not new turns). */
-  observeTurn(turn: TurnIdentity & { trigger?: unknown; inputFamily?: SyntheticInputFamily }): TurnContext | undefined {
+  observeTurn(turn: TurnIdentity & SenderAttribution & { trigger?: unknown; inputFamily?: SyntheticInputFamily }): TurnContext | undefined {
     const { agentId, runId, sessionKey, sessionId } = turn;
     if (!agentId) return undefined;
     const now = this.#now();
@@ -130,23 +147,33 @@ export class FallbackSearchTracker {
     };
     this.#entries.delete(key("whisperer", agentId, runId) ?? "");
     this.#set(seen, true, now);
+    const stored: StoredContext = { context, runId, sessionId };
     for (const entryKey of [key("run", agentId, runId), key("sessionKey", agentId, sessionKey), key("sessionId", agentId, sessionId)]) {
-      this.#set(entryKey, context, now);
+      this.#set(entryKey, stored, now);
     }
     this.#options.writer.recordTurn(this.#options.dbPathForAgent(agentId), {
       eventKey: `turn:${agentId}:${runId ?? `${sessionId ?? sessionKey ?? "unscoped"}:${randomUUID()}`}`,
-      createdAtMs: now, agentId, sessionKey, sessionId, runId, ...context,
+      createdAtMs: now, agentId, sessionKey, sessionId, runId, ...senderOf(turn), ...context,
       injectedPaths: context.injectedPaths,
     });
     return context;
   }
 
-  /** The latest turn context for this run, else this session key, else this session id. */
+  /**
+   * The latest turn context for this run, else this session key, else this session id. A session-level entry is only
+   * joined when it cannot belong to another run: its recorded run id (and session id) must be absent or equal to the
+   * caller's, so an unobserved run in a shared session (e.g. `agent:main:main`) never inherits a sibling run's context.
+   */
   lookup({ agentId, runId, sessionKey, sessionId }: TurnIdentity): TurnContext | undefined {
     const now = this.#now();
-    for (const entryKey of [key("run", agentId, runId), key("sessionKey", agentId, sessionKey), key("sessionId", agentId, sessionId)]) {
+    const byRun = this.#get(key("run", agentId, runId), now);
+    if (isStored(byRun)) return byRun.context;
+    for (const entryKey of [key("sessionKey", agentId, sessionKey), key("sessionId", agentId, sessionId)]) {
       const found = this.#get(entryKey, now);
-      if (found && typeof found === "object" && "turnSource" in found) return found;
+      if (!isStored(found)) continue;
+      if (runId && found.runId && found.runId !== runId) continue;
+      if (sessionId && found.sessionId && found.sessionId !== sessionId) continue;
+      return found.context;
     }
     return undefined;
   }
@@ -155,7 +182,7 @@ export class FallbackSearchTracker {
    * One manual memory tool call. Unjoinable calls (no observed turn, or it expired) still count, attributed to the
    * session's own source cues, `not_run` and the active recipe. `query` is redacted and bounded before it is queued.
    */
-  recordToolCall(call: TurnIdentity & {
+  recordToolCall(call: TurnIdentity & SenderAttribution & {
     tool: FallbackTool; eventKey: string; createdAtMs: number; query?: string; resultCount: number; resultPaths?: readonly string[];
   }): void {
     const context = this.lookup(call) ?? {
@@ -164,7 +191,7 @@ export class FallbackSearchTracker {
     } satisfies TurnContext;
     this.#options.writer.recordFallbackSearch(this.#options.dbPathForAgent(call.agentId), {
       eventKey: call.eventKey, createdAtMs: call.createdAtMs, agentId: call.agentId,
-      sessionKey: call.sessionKey, sessionId: call.sessionId, runId: call.runId,
+      sessionKey: call.sessionKey, sessionId: call.sessionId, runId: call.runId, ...senderOf(call),
       tool: call.tool, turnSource: context.turnSource, whispererState: context.whispererState, recipeHash: context.recipeHash,
       queryPreview: fallbackPreview(call.query, this.#options.previewMaxChars),
       resultCount: call.resultCount, whispererPaths: context.injectedPaths, resultPaths: call.resultPaths ?? [],

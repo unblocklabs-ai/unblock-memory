@@ -386,7 +386,7 @@ test("purgeRecallPerson never creates tables in an uninitialized DB", async () =
     const emptyDb = join(root, "empty.sqlite");
     const dbInit = openMemoryDatabase(emptyDb);
     dbInit.close();
-    assert.deepEqual(purgeRecallPerson(emptyDb, { provider: "slack", senderId: "U123" }), { queries: 0, skillEvents: 0 });
+    assert.deepEqual(purgeRecallPerson(emptyDb, { provider: "slack", senderId: "U123" }), { queries: 0, skillEvents: 0, turns: 0, fallbackSearches: 0 });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -920,7 +920,7 @@ test("purging a person also erases skill routing and open events bound to their 
       open({ runId: "r-purge" }),
       open({ sessionId: "s-keep" }),
     ]);
-    assert.deepEqual(purgeRecallPerson(dbPath, { provider: "slack", accountId: "default", senderId: "U123" }), { queries: 1, skillEvents: 5 });
+    assert.deepEqual(purgeRecallPerson(dbPath, { provider: "slack", accountId: "default", senderId: "U123" }), { queries: 1, skillEvents: 5, turns: 0, fallbackSearches: 0 });
     const db = openRecallLedger(dbPath);
     try {
       assert.deepEqual(db.prepare("SELECT event_key FROM recall_queries").all().map(r => r.event_key), ["kept-1"]);
@@ -950,7 +950,7 @@ test("purging one sender in a shared session never erases another sender's routi
         toolName: "read" as const, wasWhispered: true, wasPinned: true } });
     writeRecallBatch(dbPath, [routing("UA", "run-a"), open("run-a"), routing("UB", "run-b"), open("run-b"), open(undefined)]);
     assert.deepEqual(purgeRecallPerson(dbPath, { provider: "slack", accountId: "default", senderId: "UA" }),
-      { queries: 0, skillEvents: 2 }, "exactly sender A's routing row and open event");
+      { queries: 0, skillEvents: 2, turns: 0, fallbackSearches: 0 }, "exactly sender A's routing row and open event");
     const db = openRecallLedger(dbPath);
     try {
       assert.deepEqual(db.prepare("SELECT sender_id, request_text FROM skill_routing_events").all().map(r => ({ ...r })),
@@ -959,7 +959,7 @@ test("purging one sender in a shared session never erases another sender's routi
         "B's open event and the run-less event of a session B also uses both survive");
     } finally { db.close(); }
     assert.deepEqual(purgeRecallPerson(dbPath, { provider: "slack", accountId: "default", senderId: "UB" }),
-      { queries: 0, skillEvents: 3 }, "once no other sender shares the session, its run-less open event goes too");
+      { queries: 0, skillEvents: 3, turns: 0, fallbackSearches: 0 }, "once no other sender shares the session, its run-less open event goes too");
     // Shared session where B's recall query identifies B, but B's routing row is senderless (legacy):
     // purging A must preserve B's query, B's senderless routing row, AND B's run-bound open event!
     writeRecallBatch(dbPath, [
@@ -974,7 +974,7 @@ test("purging one sender in a shared session never erases another sender's routi
       open("run-a2"),
     ]);
     assert.deepEqual(purgeRecallPerson(dbPath, { provider: "slack", accountId: "default", senderId: "UA" }),
-      { queries: 0, skillEvents: 2 }, "purging A deletes only A's attributed routing + open event, never B's");
+      { queries: 0, skillEvents: 2, turns: 0, fallbackSearches: 0 }, "purging A deletes only A's attributed routing + open event, never B's");
     const db2 = openRecallLedger(dbPath);
     try {
       assert.deepEqual(db2.prepare("SELECT run_id FROM skill_open_events").all().map(r => r.run_id), ["run-b2"],
@@ -1000,7 +1000,7 @@ test("purging one sender in a shared session never erases another sender's routi
         skillPath: "/skills/a/SKILL.md", toolName: "read", wasWhispered: true, wasPinned: true } },
     ]);
     assert.deepEqual(purgeRecallPerson(dbPath, { provider: "slack", accountId: "default", senderId: "UA" }),
-      { queries: 0, skillEvents: 2 }, "purging A deletes only A's 2 events even when B has no attributed rows");
+      { queries: 0, skillEvents: 2, turns: 0, fallbackSearches: 0 }, "purging A deletes only A's 2 events even when B has no attributed rows");
     const db3 = openRecallLedger(dbPath);
     try {
       assert.deepEqual(db3.prepare("SELECT run_id FROM skill_routing_events WHERE agent_id = 'solo-off'").all().map(r => r.run_id),
@@ -1024,7 +1024,7 @@ test("purging one sender in a shared session never erases another sender's routi
         scores: [{ path: "/skills/a/SKILL.md", name: "a", score: 0.9 }], outcome: "emitted" } },
     ]);
     assert.deepEqual(purgeRecallPerson(dbPath, { provider: "slack", accountId: "default", senderId: "UA" }),
-      { queries: 1, skillEvents: 1 }, "account-scoped purge erases same-run account-less route for that sender");
+      { queries: 1, skillEvents: 1, turns: 0, fallbackSearches: 0 }, "account-scoped purge erases same-run account-less route for that sender");
     const db4 = openRecallLedger(dbPath);
     try {
       assert.deepEqual(db4.prepare("SELECT event_key FROM skill_routing_events WHERE agent_id = 'acct'").all().map(r => r.event_key),
@@ -1047,7 +1047,7 @@ test("purging one sender in a shared session never erases another sender's routi
         createdAtMs: now, skillPath: "/skills/a/SKILL.md", toolName: "read", wasWhispered: true, wasPinned: true } },
     ]);
     assert.deepEqual(purgeRecallPerson(dbPath, { provider: "slack", accountId: "default", senderId: "UA" }),
-      { queries: 0, skillEvents: 1 }, "purging A erases only A's route, never B's run-less events on another sessionId");
+      { queries: 0, skillEvents: 1, turns: 0, fallbackSearches: 0 }, "purging A erases only A's route, never B's run-less events on another sessionId");
     const db5 = openRecallLedger(dbPath);
     try {
       assert.deepEqual(db5.prepare("SELECT event_key FROM skill_routing_events WHERE agent_id = 'split-sess' ORDER BY event_key").all().map(r => r.event_key),
@@ -1177,6 +1177,7 @@ test("recall_turns and fallback_search_events record idempotently, redact previe
     assert.deepEqual(turn, {
       event_key: "turn:bill:run-1", agent_id: "bill", session_key: "agent:bill:main", session_id: "s-1", run_id: "run-1", turn_source: "interactive",
       whisperer_state: "injected", recipe_hash: "brightness:actr_v1", injected_paths_json: '["qmd://memory/alpha.md"]',
+      provider: null, account_id: null, sender_id: null,
     });
     assert.equal(db.prepare("SELECT injected_paths_json FROM recall_turns WHERE event_key = 'turn:bill:old'").get()?.injected_paths_json, null);
     const rows = db.prepare(`SELECT event_key, tool, recipe_hash, query_preview, result_count, whisperer_paths_json, result_paths_json
@@ -1315,4 +1316,96 @@ test("summarizeFallbackSearchMetrics segments turns and fallback searches by sou
     assert.deepEqual(fallback.fallbackPer100TurnsBySource, { interactive: 200, cron: null, subagent: null });
     assert.deepEqual(summary.byRecipe.hashed!.turnsBySource, { interactive: 1, cron: 0, subagent: 0 });
   } finally { db.close(); }
+});
+
+test("turn and fallback tables created without sender columns self-heal them on open, at version 1, normalized like erasure keys", async () => {
+  await using directory = await mkdtempDisposable(join(tmpdir(), "recall-ledger-fallback-sender-heal-"));
+  const dbPath = join(directory.path, MEMORY_DATABASE);
+  writeRecallBatch(dbPath, [{ kind: "turn", record: turnRecord({ eventKey: "pre-attribution" }) }]);
+  const setup = new DatabaseSync(dbPath);
+  try {
+    // The first turn-telemetry build created both tables without sender attribution.
+    for (const table of ["recall_turns", "fallback_search_events"]) {
+      for (const column of ["provider", "account_id", "sender_id"]) setup.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
+    }
+  } finally { setup.close(); }
+  writeRecallBatch(dbPath, [
+    { kind: "turn", record: turnRecord({ eventKey: "attributed", provider: " Slack ", accountId: "Default", senderId: " U-Mixed " }) },
+    { kind: "fallback_search", record: fallbackRecord({ provider: "SLACK", accountId: "DEFAULT", senderId: "U-Mixed" }) },
+  ]);
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    assert.deepEqual(db.prepare("SELECT event_key, provider, account_id, sender_id FROM recall_turns ORDER BY event_key").all()
+      .map(row => ({ ...row })), [
+      { event_key: "attributed", provider: "slack", account_id: "default", sender_id: "U-Mixed" },
+      { event_key: "pre-attribution", provider: null, account_id: null, sender_id: null },
+    ]);
+    assert.deepEqual({ ...db.prepare("SELECT provider, account_id, sender_id FROM fallback_search_events").get() },
+      { provider: "slack", account_id: "default", sender_id: "U-Mixed" });
+    assert.equal(db.prepare("SELECT version FROM memory_schema WHERE component = 'recall_ledger'").get()?.version, 1);
+  } finally { db.close(); }
+});
+
+test("purging a person erases their identity-attributed query, turn and fallback search for the same run", async () => {
+  await using directory = await mkdtempDisposable(join(tmpdir(), "recall-ledger-purge-turns-"));
+  const dbPath = join(directory.path, MEMORY_DATABASE);
+  const person = { provider: "slack", accountId: "default", senderId: "U123" };
+  const scope = { agentId: "bill", sessionKey: "agent:bill:main", sessionId: "s-a" };
+  writeRecallBatch(dbPath, [
+    { kind: "query", record: sampleQuery({ ...scope, ...person, eventKey: "tool:run-a:c1", runId: "run-a", source: "tool" }) },
+    { kind: "turn", record: turnRecord({ ...scope, ...person, eventKey: "turn:bill:run-a", runId: "run-a" }) },
+    { kind: "fallback_search", record: fallbackRecord({ ...scope, ...person, eventKey: "tool:run-a:c1", runId: "run-a",
+      queryPreview: "private marker alpha" }) },
+    // Pre-attribution rows of the same run are linked through the person's matched run.
+    { kind: "turn", record: turnRecord({ ...scope, eventKey: "turn:bill:run-a:legacy", runId: "run-a" }) },
+    { kind: "fallback_search", record: fallbackRecord({ ...scope, eventKey: "get:run-a:c2", runId: "run-a", tool: "memory_get" }) },
+    // A run-less pre-attribution search sharing an identity-matched query's event key goes with that query.
+    { kind: "query", record: sampleQuery({ ...person, agentId: "bill", sessionKey: "agent:bill:elsewhere", sessionId: "s-x",
+      eventKey: "tool:s-x:c3", runId: undefined, source: "tool" }) },
+    { kind: "fallback_search", record: fallbackRecord({ agentId: "bill", sessionKey: "agent:bill:elsewhere", sessionId: "s-x",
+      runId: undefined, eventKey: "tool:s-x:c3", queryPreview: "private marker beta" }) },
+  ]);
+  assert.deepEqual(purgeRecallPerson(dbPath, person), { queries: 2, skillEvents: 0, turns: 2, fallbackSearches: 3 });
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    for (const table of ["recall_queries", "recall_turns", "fallback_search_events"]) {
+      assert.equal(Number(db.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n), 0, table);
+    }
+  } finally { db.close(); }
+});
+
+test("purging a person erases a memory_get-only run (no recall query) without touching another sender in a shared session", async () => {
+  await using directory = await mkdtempDisposable(join(tmpdir(), "recall-ledger-purge-get-only-"));
+  const dbPath = join(directory.path, MEMORY_DATABASE);
+  const shared = { agentId: "main", sessionKey: "agent:main:main", sessionId: "main-session" };
+  const sender = (senderId: string) => ({ provider: "slack", accountId: "default", senderId });
+  writeRecallBatch(dbPath, [
+    // Sender A: Memory Whisperer skipped, then one manual memory_get; no recall_queries row exists for this run.
+    { kind: "turn", record: turnRecord({ ...shared, ...sender("UA"), eventKey: "turn:main:run-a", runId: "run-a", whispererState: "skipped" }) },
+    { kind: "fallback_search", record: fallbackRecord({ ...shared, ...sender("UA"), eventKey: "get:run-a:c1", runId: "run-a",
+      tool: "memory_get", queryPreview: "qmd://memory/private-a.md" }) },
+    // Sender B in the same shared session and session id.
+    { kind: "turn", record: turnRecord({ ...shared, ...sender("UB"), eventKey: "turn:main:run-b", runId: "run-b" }) },
+    { kind: "fallback_search", record: fallbackRecord({ ...shared, ...sender("UB"), eventKey: "tool:run-b:c1", runId: "run-b" }) },
+    // An unattributed run-less turn in the shared session cannot be proven to be A's.
+    { kind: "turn", record: turnRecord({ ...shared, eventKey: "turn:main:runless", runId: undefined }) },
+  ]);
+  assert.deepEqual(purgeRecallPerson(dbPath, sender("UA")), { queries: 0, skillEvents: 0, turns: 1, fallbackSearches: 1 });
+  const rows = () => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return {
+        turns: db.prepare("SELECT event_key, sender_id FROM recall_turns ORDER BY event_key").all().map(row => ({ ...row })),
+        searches: db.prepare("SELECT event_key, sender_id, query_preview FROM fallback_search_events").all().map(row => ({ ...row })),
+      };
+    } finally { db.close(); }
+  };
+  const afterA = rows();
+  assert.deepEqual(afterA.turns, [{ event_key: "turn:main:run-b", sender_id: "UB" }, { event_key: "turn:main:runless", sender_id: null }],
+    "B's turn and the shared run-less turn survive");
+  assert.deepEqual(afterA.searches.map(row => row.event_key), ["tool:run-b:c1"], "only B's fallback search remains");
+  assert.doesNotMatch(JSON.stringify(afterA), /private-a|UA/u);
+  // Once B is erased too, nobody else shares the session, so its run-less legacy turn goes as well.
+  assert.deepEqual(purgeRecallPerson(dbPath, sender("UB")), { queries: 0, skillEvents: 0, turns: 2, fallbackSearches: 1 });
+  assert.deepEqual(rows(), { turns: [], searches: [] });
 });

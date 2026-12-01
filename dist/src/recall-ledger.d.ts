@@ -157,6 +157,13 @@ type TurnScope = {
     turnSource: TurnSource;
     whispererState: WhispererState;
     recipeHash?: string;
+    /**
+     * Host-supplied sender of the turn / tool call (provider and account lowercased, sender verbatim), so person erasure
+     * reaches these rows directly. Local-only: never exported to telemetry.
+     */
+    provider?: string;
+    accountId?: string;
+    senderId?: string;
 };
 /** One agent turn (prompt build), the denominator of fallback searches per 100 turns. */
 export type RecallTurnRecord = TurnScope & {
@@ -236,8 +243,13 @@ export declare function summarizeFallbackSearchMetrics(db: DatabaseSync, options
 export type RecallPurgeResult = {
     queries: number;
     skillEvents: number;
+    turns: number;
+    fallbackSearches: number;
 };
-/** Operator erasure for one person's recall history (queries, hits and linked skill events); never creates tables. */
+/**
+ * Operator erasure for one person's recall history (queries, hits, linked skill events, turns and fallback searches);
+ * never creates tables.
+ */
 export declare function purgeRecallPerson(path: string, identity: RecallPersonIdentity): RecallPurgeResult;
 type WorkerRequestPayload = {
     kind: "batch";

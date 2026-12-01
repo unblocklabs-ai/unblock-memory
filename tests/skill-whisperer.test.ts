@@ -682,7 +682,7 @@ test("person erasure wipes a sender's routed request text with Skill Whisperer o
   finally { db.close(); }
 
   assert.deepEqual(await writer.purgePerson(dbPath, { provider: "slack", accountId: "default", senderId: "U123" }),
-    { queries: 0, skillEvents: 2 }, "the routing row and the run's open event are erased");
+    { queries: 0, skillEvents: 2, turns: 0, fallbackSearches: 0 }, "the routing row and the run's open event are erased");
   await writer.close();
   const after = routed();
   assert.equal(after.has("person-run"), false);

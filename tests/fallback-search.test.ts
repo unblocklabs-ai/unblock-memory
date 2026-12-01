@@ -68,7 +68,7 @@ test("a turn joins later tool calls by run, then session key, then session id, a
   assert.deepEqual(paths, ["/state/bill.sqlite"]);
 
   instance.recordToolCall(call());
-  instance.recordToolCall(call({ eventKey: "k2", runId: "unknown-run" })); // falls back to the session key
+  instance.recordToolCall(call({ eventKey: "k2", runId: undefined })); // falls back to the session key
   instance.recordToolCall(call({ eventKey: "k3", runId: undefined, sessionKey: undefined })); // falls back to the session id
   for (const search of searches) {
     assert.equal(search.whispererState, "injected", search.eventKey);
@@ -121,4 +121,42 @@ test("turn contexts expire after ttlMs and stay within maxEntries (oldest first)
   for (let i = 0; i < 50; i++) unlimited.instance.observeTurn({ agentId: "bill", runId: `r${i}` });
   unlimited.advance(10 * 365 * 86_400_000);
   assert.ok(unlimited.instance.lookup({ agentId: "bill", runId: "r0" }), "0/0 keeps every context");
+});
+
+test("a session-level join never crosses runs: an unobserved run in a shared session does not inherit a sibling's context", () => {
+  const { instance, searches } = tracker();
+  // Run A: a heartbeat on the shared main session, Memory Whisperer injected a path.
+  instance.noteWhisperer({ agentId: "main", runId: "run-a", state: "injected", injectedPaths: ["qmd://memory/heartbeat-a.md"] });
+  instance.observeTurn({ agentId: "main", runId: "run-a", sessionKey: "agent:main:main", sessionId: "sess-a", trigger: "heartbeat" });
+  // Run B was never observed (e.g. its prompt hook did not run) and has its own run and session ids.
+  instance.recordToolCall(call({ agentId: "main", runId: "run-b", sessionKey: "agent:main:main", sessionId: "sess-b", eventKey: "b1" }));
+  // A conflicting run id alone (same session id) or a conflicting session id alone (no run id) also never joins.
+  instance.recordToolCall(call({ agentId: "main", runId: "run-c", sessionKey: "agent:main:main", sessionId: "sess-a", eventKey: "c1" }));
+  instance.recordToolCall(call({ agentId: "main", runId: undefined, sessionKey: "agent:main:main", sessionId: "sess-z", eventKey: "z1" }));
+  for (const search of searches) {
+    assert.deepEqual([search.turnSource, search.whispererState, search.whispererPaths], ["interactive", "not_run", []], search.eventKey);
+  }
+  assert.equal(instance.lookup({ agentId: "main", runId: "run-b", sessionKey: "agent:main:main", sessionId: "sess-b" }), undefined);
+  // Compatible callers still join: the same run, or a session-scoped call carrying no conflicting run / session id.
+  for (const identity of [
+    { runId: "run-a", sessionKey: "agent:main:main", sessionId: "sess-b" },
+    { sessionKey: "agent:main:main" },
+    { sessionKey: "agent:main:main", sessionId: "sess-a" },
+    { sessionId: "sess-a" },
+  ]) {
+    assert.deepEqual(instance.lookup({ agentId: "main", ...identity })?.injectedPaths, ["qmd://memory/heartbeat-a.md"], JSON.stringify(identity));
+  }
+});
+
+test("sender attribution rides along on turn and tool-call records only when the host supplied it", () => {
+  const { instance, turns, searches } = tracker();
+  const sender = { provider: "slack", accountId: "default", senderId: "U123" };
+  instance.observeTurn({ agentId: "bill", runId: "run-1", sessionKey: "agent:bill:main", trigger: "user", ...sender });
+  instance.recordToolCall(call({ ...sender }));
+  instance.observeTurn({ agentId: "bill", runId: "run-2", sessionKey: "agent:bill:other", trigger: "user" });
+  instance.recordToolCall(call({ runId: "run-2", sessionKey: "agent:bill:other", eventKey: "k2" }));
+  assert.deepEqual([turns[0], searches[0]].map(({ provider, accountId, senderId }) => ({ provider, accountId, senderId })), [sender, sender]);
+  for (const record of [turns[1]!, searches[1]!]) {
+    for (const field of ["provider", "accountId", "senderId"]) assert.equal(field in record, false, field);
+  }
 });

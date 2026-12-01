@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { createServer } from "node:http";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -512,4 +513,53 @@ test("the leaderboard weights interactive fallback rates by interactive turns an
     exposures(db, "actr_v1", [{ kind: "memory_hit", verdict: "helped", delivered: true }]);
     assert.equal(aggregateAbLeaderboard([buildNodeTelemetrySnapshot(db, IDS)])[0]!.interactiveFallbackPer100Turns, null);
   } finally { db.close(); }
+});
+
+test("rolling upgrade: a strict v0.23.6-style hub rejecting fallbackSearch gets ONE retry without it; real 400s still fail", async t => {
+  const path = join(temp(t), "unblock-memory.sqlite");
+  writeRecallBatch(path, [], { nowMs: NOW, prune: true });
+  const upgraded = buildNodeTelemetrySnapshot(path, IDS);
+  assert.ok(upgraded.fallbackSearch, "a 0.23.7 node posts fallbackSearch");
+  const { fallbackSearch: _omitted, ...legacyShape } = upgraded;
+  const bodies: Record<string, unknown>[] = [];
+  let respond: (body: Record<string, unknown>) => number = () => 200;
+  const hub = createServer((request, response) => {
+    let raw = "";
+    request.on("data", chunk => { raw += chunk; });
+    request.on("end", () => {
+      const body = JSON.parse(raw) as Record<string, unknown>;
+      bodies.push(body);
+      response.writeHead(respond(body)).end();
+    });
+  });
+  hub.listen(0, "127.0.0.1");
+  await once(hub, "listening");
+  t.after(async () => { await new Promise<void>((resolve, reject) => hub.close(error => error ? reject(error) : resolve())); });
+  const address = hub.address();
+  assert.ok(address && typeof address !== "string");
+  const endpoint = `http://127.0.0.1:${address.port}/api/v1/telemetry`;
+  const push = async (snapshot: typeof upgraded, status: (body: Record<string, unknown>) => number) => {
+    bodies.length = 0;
+    respond = status;
+    return pushNodeSnapshot(snapshot, { endpoint, apiKey: "test-hub-token" });
+  };
+
+  // v0.23.6 hub: unknown fields are a 400; the retry carries every other metric, unchanged.
+  await push(upgraded, body => "fallbackSearch" in body ? 400 : 200);
+  assert.equal(bodies.length, 2, "exactly one retry");
+  assert.ok("fallbackSearch" in bodies[0]!);
+  assert.deepEqual(bodies[1], JSON.parse(JSON.stringify(legacyShape)), "the retry is the snapshot minus fallbackSearch");
+  assert.ok(upgraded.fallbackSearch, "the caller's snapshot is not mutated");
+  // An upgraded hub accepts the first post: no retry.
+  await push(upgraded, () => 200);
+  assert.equal(bodies.length, 1);
+  // A real 400 without fallbackSearch is never retried.
+  await assert.rejects(push(legacyShape, () => 400), /HTTP 400/u);
+  assert.equal(bodies.length, 1);
+  // A 400 the retry cannot fix still fails, after exactly one retry.
+  await assert.rejects(push(upgraded, () => 400), /HTTP 400/u);
+  assert.equal(bodies.length, 2);
+  // Non-400 rejections (stale snapshot, auth) are never retried.
+  await assert.rejects(push(upgraded, () => 409), /HTTP 409/u);
+  assert.equal(bodies.length, 1);
 });

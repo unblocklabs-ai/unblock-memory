@@ -13,7 +13,7 @@ import { registerSkillWhisperer } from "./skill-whisperer.js";
 import { registerSafetyWhisperer } from "./safety-whisperer.js";
 import { registerMyTurn } from "./my-turn.js";
 import { registerMemoryWhisperer } from "./memory-whisperer.js";
-import { registerWhispererPrompt } from "./whisperer-prompt.js";
+import { registerWhispererPrompt, trustedWhispererOrigin } from "./whisperer-prompt.js";
 import { createExpectationsWhisperer } from "./expectations-whisperer.js";
 import { getContext } from "./tool-context.js";
 import { WhispererDiagnostics } from "./diagnostics.js";
@@ -114,9 +114,12 @@ function recordFallbackCall(fallback, active, call) {
     if (!fallback)
         return;
     try {
+        // Sender attribution is local-only (person erasure); it never reaches snapshots, the Hub or Prometheus.
+        const { provider, accountId, senderId } = toolOrigin(active);
         fallback.recordToolCall({
             ...call, agentId: active.agentId, runId: nonBlank(active.runId),
             sessionKey: nonBlank(active.requestContext.sessionKey), sessionId: nonBlank(active.requestContext.sessionId),
+            provider, accountId, senderId,
         });
     }
     catch { /* Telemetry must never change a memory tool's output. */ }
@@ -227,7 +230,6 @@ function createSearchTool(runtime, ctx, decisionModel, retrieval, diagnostics, r
             try {
                 signal?.throwIfAborted();
                 const { bm25Query, vectorQuery, corpora, sessionFilter, maxResults: requestedResults, minUsefulness, } = Value.Parse(searchParameters, params);
-                fallbackQuery = `${vectorQuery.trim()} [bm25: ${bm25Query.trim()}]`;
                 const maxResults = Math.min(requestedResults ?? retrieval.defaultResults, retrieval.maxResults || Infinity);
                 const queries = { lex: bm25Query.trim(), vec: vectorQuery.trim() };
                 const normalizedCorpora = corpora?.map((corpus) => corpus.trim());
@@ -239,6 +241,8 @@ function createSearchTool(runtime, ctx, decisionModel, retrieval, diagnostics, r
                 // Reject oversized explicit inputs before credential resolution, query capture, or any service call.
                 prepareQueryConversation([], queries.lex);
                 const { conversation } = prepareQueryConversation([], queries.vec);
+                // Only an admitted query is kept (redacted, bounded) in the local fallback preview; a rejected one never is.
+                fallbackQuery = `${queries.vec} [bm25: ${queries.lex}]`;
                 request.queries = queries;
                 let apiKey;
                 try {
@@ -787,9 +791,11 @@ export function registerUnblockMemory(api) {
         const input = classifySyntheticInput({
             text: queryUserText(raw) ?? raw, inputProvenance: context.inputProvenance, display: event.display,
         }, config.syntheticInput);
+        // Host-supplied sender only (never prompt claims); local-only attribution for person erasure.
+        const { provider, accountId, senderId } = trustedWhispererOrigin(context);
         fallbackSearch.observeTurn({
             agentId: context.agentId ?? "", runId: nonBlank(context.runId), sessionKey: nonBlank(context.sessionKey),
-            sessionId: nonBlank(context.sessionId), trigger: context.trigger, inputFamily: input.family,
+            sessionId: nonBlank(context.sessionId), trigger: context.trigger, inputFamily: input.family, provider, accountId, senderId,
         });
     });
     registerWhispererPrompt(api, {

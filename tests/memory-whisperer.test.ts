@@ -15,6 +15,9 @@ import { DEFAULTS } from "../src/defaults.js";
 import { reviewMemoryRedundancy } from "../src/decision-review.js";
 import { ApiQueryGenerator, QueryApiError, queryConversation } from "../src/query-generator.js";
 import { registerWhispererPrompt } from "../src/whisperer-prompt.js";
+import { FallbackSearchTracker, type WhispererTurnOutcome } from "../src/fallback-search.js";
+import { FLEET_COMMONS_PREFIX } from "../src/fleet-commons.js";
+import type { RecallTurnRecord } from "../src/recall-ledger.js";
 
 // These suites cover the legacy query-model path; v2 coverage lives in the "v2:" tests below.
 const config = { ...resolveConfig({ memoryWhisperer: { mode: "legacy", api: { endpoint: "https://query.example.test" } } }).memoryWhisperer, enabled: true, corpora: ["memory", "sessions"], cooldownTurns: 2 };
@@ -1489,4 +1492,58 @@ test("raw hints, derived observations and crystals share ONE maxInjectedChars bu
   assert.equal(entries.some(entry => entry.answer === answer), false, "derived cannot claim a second full budget");
   const payload = result!.appendContext.match(/^<memory>\n([^]*)\n<\/memory>$/u)![1]!;
   assert.ok(payload.length <= DEFAULTS.memoryWhisperer.maxInjectedChars, `payload ${payload.length} chars`);
+});
+
+test("turn telemetry reports the finalized delivery: a whisper whose only Fleet hit retires before the combined prompt is skipped with no paths", async t => {
+  t.mock.method(globalThis, "fetch", async () => response(0.95));
+  const fleetPath = `${FLEET_COMMONS_PREFIX}task-run/1.md`;
+  let retired = false;
+  let hook: Before | undefined;
+  const api = { config: {}, logger: { warn() {}, info() {} },
+    on(name: string, handler: Before) { if (name === "before_prompt_build") hook = handler; } } as unknown as OpenClawPluginApi;
+  const outcomes: WhispererTurnOutcome[] = [];
+  const turns: RecallTurnRecord[] = [];
+  const tracker = new FallbackSearchTracker({
+    writer: { recordTurn: (_path, record) => { turns.push(record); }, recordFallbackSearch() {} },
+    dbPathForAgent: () => "/state/bill.sqlite", recipeHash: "default", previewMaxChars: 0, ttlMs: 0, maxEntries: 0,
+  });
+  const whisper = registerMemoryWhisperer(api, { async getMemorySearchManager() {
+    return { manager: {
+      searchCandidates: async () => [hit("Retry deploys with backoff", { path: fleetPath })],
+      // The live Fleet cache at each check: retirement lands after the whisper rendered, before final delivery.
+      activeFleetHits: <T extends { path: string }>(hits: readonly T[]) => retired ? hits.filter(({ path }) => path !== fleetPath) : [...hits],
+    } };
+  } }, config, decisionModel, undefined, undefined, { onTurnOutcome: outcome => { outcomes.push(outcome); tracker.noteWhisperer(outcome); } });
+  assert.ok(whisper);
+  let memoryDone = deferred<void>();
+  let siblingGate: Promise<void> = Promise.resolve();
+  registerWhispererPrompt(api, {
+    memory: async (...args) => { const result = await whisper(...args); memoryDone.resolve(); return result; },
+    skill: async () => { await siblingGate; return { appendContext: "<skills>sibling skill</skills>" }; },
+  }, resolveConfig({}).whispererTriggers, (_event, ctx) => {
+    tracker.observeTurn({ agentId: ctx.agentId ?? "", runId: ctx.runId, sessionKey: ctx.sessionKey, sessionId: ctx.sessionId, trigger: ctx.trigger });
+  });
+  assert.ok(hook);
+  const ask = (runId: string) => hook!(event, { ...context, runId, sessionId: `s-${runId}`, sessionKey: `agent:bill:${runId}` });
+
+  // Delivered while live: injected with the Fleet path.
+  assert.match((await ask("live"))?.appendContext ?? "", /task-run\/1/u);
+  assert.deepEqual([turns[0]!.whispererState, turns[0]!.injectedPaths], ["injected", [fleetPath]]);
+
+  // Retired after Memory Whisperer rendered it, while a sibling was still finishing: dropped at finalization.
+  let release!: () => void;
+  siblingGate = new Promise<void>(resolve => { release = resolve; });
+  memoryDone = deferred<void>();
+  const pending = ask("retiring");
+  await memoryDone.promise;
+  retired = true;
+  release();
+  const combined = (await pending)?.appendContext ?? "";
+  assert.doesNotMatch(combined, /task-run\/1/u, "the retired hit never reaches the final prompt");
+  assert.match(combined, /sibling skill/u);
+  assert.deepEqual(outcomes.filter(outcome => outcome.runId === "retiring").map(outcome => outcome.state), ["injected", "skipped"],
+    "the provisional report is superseded by the finalized delivery");
+  assert.equal(turns.length, 2);
+  assert.deepEqual([turns[1]!.runId, turns[1]!.whispererState, turns[1]!.injectedPaths], ["retiring", "skipped", []],
+    "recorded as skipped with no paths, never injected with the retired one");
 });
