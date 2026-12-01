@@ -8,7 +8,7 @@ Both API arms use the production batched Noul router and report their top match.
 From the repository root:
 
 ```sh
-npx tsc -p eval/skill-whisperer/tsconfig.json
+node node_modules/typescript/bin/tsc -p eval/skill-whisperer/tsconfig.json
 node --import tsx eval/skill-whisperer/compare.ts
 node --env-file=.env --import tsx eval/skill-whisperer/compare.ts --live
 ```

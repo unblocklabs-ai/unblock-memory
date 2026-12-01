@@ -1,15 +1,22 @@
 #!/usr/bin/env node
 // Deterministic CI test lanes: one isolated clock-sensitive `perf` lane plus N LPT-balanced shards.
 //
-//   node scripts/ci-test-shard.mjs --lane perf  [--mode compiled|source] [--concurrency <n>]
-//   node scripts/ci-test-shard.mjs --shard i/N  [--mode compiled|source] [--concurrency <n>]
+//   node scripts/ci-test-shard.mjs --lane perf  [--mode compiled|source] [--compiler auto|ts7|ts5] [--concurrency <n>]
+//   node scripts/ci-test-shard.mjs --shard i/N  [--mode compiled|source] [--compiler auto|ts7|ts5] [--concurrency <n>]
 //   node scripts/ci-test-shard.mjs --verify-partition N
+//   node scripts/ci-test-shard.mjs --verify-emit-parity
 //   node scripts/ci-test-shard.mjs (--lane perf | --shard i/N) --list
 //
 // Options (each flag has an environment fallback; nothing here is a hidden cap):
 //   --mode <compiled|source>   compiled (default, CI): emit tsconfig.json into a private temp workspace and run the
 //                              emitted JS with plain `node --test` (no tsx anywhere); the working tree is never written.
 //                              source: `node --import tsx --test` on the checked-out .ts/.mjs files.     [CI_TEST_MODE]
+//   --compiler <auto|ts7|ts5>  Compiled mode's test-only emitter. ts7: the `typescript-fast` devDependency (TypeScript 7,
+//                              emitted with --noCheck; type checking stays with `npm run typecheck` on pinned TS 5).
+//                              ts5: the pinned `typescript` (emits and type checks). auto (default): ts7 when installed,
+//                              else ts5. A named compiler that is not installed fails the lane.          [CI_TEST_COMPILER]
+//   --verify-emit-parity       Emit tsconfig.json with ts7 and ts5 into a private temp dir and fail unless both produce
+//                              the same file set with byte-identical contents (run after any compiler or tsconfig bump).
 //   --concurrency <n>          `--test-concurrency` for the lane; 0 = Node's own default. Default 1 for perf, 2 for
 //                              shards.                                                            [CI_TEST_CONCURRENCY]
 //   --test-timeout <ms>        Per-test `--test-timeout`; unset/0 = Node's default (none).        [CI_TEST_TIMEOUT_MS]
@@ -23,6 +30,7 @@
 // A lane passes only if node exits 0 AND the structured event stream shows: tests > 0, failed = cancelled = skipped =
 // todo = 0, and exactly the assigned files each reported a per-file summary with at least one test.
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readdir, symlink, writeFile, constants as fsConstants } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -39,6 +47,15 @@ const TEST_FILE = /\.test\.(?:ts|mjs)$/u;
 const PERF_FILES = ["tests/expectations-store.test.ts", "tests/query-contract.test.ts"];
 const DEFAULT_TIMINGS = "scripts/ci-test-timings.json";
 const DEFAULT_CONCURRENCY = { perf: 1, shard: 2 };
+/**
+ * Test-only emitters for compiled mode. ts7 skips type checking (--noCheck): its JS emit is verified byte-identical to
+ * ts5's by --verify-emit-parity, and the authoritative type check (`npm run typecheck`), `build` and `dist:check` keep
+ * using the pinned `typescript`.
+ */
+const COMPILERS = {
+  ts7: { pkg: "typescript-fast", flags: ["--noCheck"] },
+  ts5: { pkg: "typescript", flags: [] },
+};
 
 class UsageError extends Error {}
 class LaneError extends Error {}
@@ -58,6 +75,8 @@ function parseCli(argv) {
       lane: { type: "string" },
       shard: { type: "string" },
       "verify-partition": { type: "string" },
+      "verify-emit-parity": { type: "boolean" },
+      compiler: { type: "string" },
       mode: { type: "string" },
       concurrency: { type: "string" },
       "test-timeout": { type: "string" },
@@ -69,8 +88,11 @@ function parseCli(argv) {
     },
   });
   if (values.help) return { help: true };
-  const selectors = ["lane", "shard", "verify-partition"].filter(key => values[key] !== undefined);
-  if (selectors.length !== 1) throw new UsageError("pass exactly one of --lane perf, --shard i/N, --verify-partition N");
+  const selectors = ["lane", "shard", "verify-partition", "verify-emit-parity"].filter(key => values[key] !== undefined);
+  if (selectors.length !== 1) {
+    throw new UsageError("pass exactly one of --lane perf, --shard i/N, --verify-partition N, --verify-emit-parity");
+  }
+  if (values["verify-emit-parity"] !== undefined) return { verifyEmitParity: true, keepWorkspace: values["keep-workspace"] };
 
   const timings = values.timings ?? process.env.CI_TEST_TIMINGS ?? DEFAULT_TIMINGS;
   if (values["verify-partition"] !== undefined) {
@@ -91,6 +113,10 @@ function parseCli(argv) {
 
   const mode = values.mode ?? process.env.CI_TEST_MODE ?? "compiled";
   if (mode !== "compiled" && mode !== "source") throw new UsageError(`--mode must be compiled or source, got ${mode}`);
+  const compiler = values.compiler ?? process.env.CI_TEST_COMPILER ?? "auto";
+  if (!["auto", ...Object.keys(COMPILERS)].includes(compiler)) {
+    throw new UsageError(`--compiler must be auto, ts7 or ts5, got ${JSON.stringify(compiler)}`);
+  }
   const concurrencyText = values.concurrency ?? process.env.CI_TEST_CONCURRENCY;
   const concurrency = concurrencyText === undefined || concurrencyText === ""
     ? DEFAULT_CONCURRENCY[lane.kind]
@@ -98,7 +124,7 @@ function parseCli(argv) {
   const timeoutText = values["test-timeout"] ?? process.env.CI_TEST_TIMEOUT_MS;
   const testTimeout = timeoutText === undefined || timeoutText === "" ? 0 : nonNegativeInt(timeoutText, "--test-timeout");
   return {
-    lane, mode, concurrency, testTimeout, timings,
+    lane, mode, compiler, concurrency, testTimeout, timings,
     recordTimings: values["record-timings"], keepWorkspace: values["keep-workspace"], list: values.list,
   };
 }
@@ -221,19 +247,15 @@ function repoFiles() {
 }
 
 /**
- * Builds `<workspace>/compiled`: the pinned compiler's emit of tsconfig.json (index, src, tests and helpers as JS), then
+ * Builds `<workspace>/compiled`: the selected compiler's emit of tsconfig.json (index, src, tests and helpers as JS), then
  * every other repo file copied in beside it (TS sources for explicit tsx child launches, fixtures, scripts, docs,
  * package metadata, tracked dist/), plus a node_modules symlink. Copies, not symlinks, so `import.meta.url` of every
  * module stays inside the workspace. Emitted files win over same-named repo files.
  */
-async function buildCompiledWorkspace(workspace) {
+async function buildCompiledWorkspace(workspace, compiler) {
   const compiled = join(workspace, "compiled");
-  const tsc = join(dirname(createRequire(join(ROOT, "package.json")).resolve("typescript/package.json")), "bin", "tsc");
   const started = performance.now();
-  const emit = spawnSync(process.execPath, [
-    tsc, "-p", "tsconfig.json", "--noEmit", "false", "--declaration", "false", "--rootDir", ".", "--outDir", compiled,
-  ], { cwd: ROOT, stdio: "inherit" });
-  if (emit.status !== 0) fail(`tsc emit failed (exit ${emit.status ?? emit.signal})`);
+  emitTests(compiler, compiled);
   const emitMs = performance.now() - started;
 
   let copied = 0;
@@ -246,6 +268,85 @@ async function buildCompiledWorkspace(workspace) {
   }
   await symlink(join(ROOT, "node_modules"), join(compiled, "node_modules"), process.platform === "win32" ? "junction" : "dir");
   return { compiled, emitMs, copied, setupMs: performance.now() - started - emitMs };
+}
+
+/** The installed compiler for `id` (ts7 | ts5), or undefined when its package or bin/tsc is absent. */
+function findCompiler(id) {
+  const { pkg, flags } = COMPILERS[id];
+  let dir;
+  try {
+    dir = dirname(createRequire(join(ROOT, "package.json")).resolve(`${pkg}/package.json`));
+  } catch {
+    return undefined;
+  }
+  const tsc = join(dir, "bin", "tsc");
+  if (!existsSync(tsc)) return undefined;
+  return { id, pkg, flags, tsc, version: JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).version };
+}
+
+function resolveCompiler(choice) {
+  if (choice === "auto") return findCompiler("ts7") ?? findCompiler("ts5") ?? fail("no TypeScript compiler is installed");
+  return findCompiler(choice) ?? fail(`--compiler ${choice}: ${COMPILERS[choice].pkg} is not installed (run npm ci)`);
+}
+
+/** Emits tsconfig.json (index, src, tests and helpers) as JS under `outDir`, mirroring the repo layout. */
+function emitTests(compiler, outDir) {
+  const emit = spawnSync(process.execPath, [
+    compiler.tsc, "-p", "tsconfig.json", ...compiler.flags,
+    "--noEmit", "false", "--declaration", "false", "--rootDir", ".", "--outDir", outDir,
+  ], { cwd: ROOT, stdio: "inherit" });
+  if (emit.status !== 0) fail(`${compiler.id} (${compiler.pkg} ${compiler.version}) emit failed (exit ${emit.status ?? emit.signal})`);
+}
+
+async function listFiles(root) {
+  const found = [];
+  const walk = async dir => {
+    for (const entry of await readdir(join(root, dir), { withFileTypes: true })) {
+      const path = dir ? `${dir}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) await walk(path);
+      else found.push(path);
+    }
+  };
+  await walk("");
+  return found.sort(byPath);
+}
+
+/** ts7 and ts5 must emit the same file set with byte-identical contents, or compiled lanes would test different JS. */
+async function verifyEmitParity(options) {
+  const compilers = [resolveCompiler("ts7"), resolveCompiler("ts5")];
+  const workspace = realpathSync(await mkdtemp(join(tmpdir(), "unblock-memory-emit-parity-")));
+  try {
+    const trees = [];
+    for (const compiler of compilers) {
+      const out = join(workspace, compiler.id), started = performance.now();
+      emitTests(compiler, out);
+      const files = await listFiles(out);
+      console.log(`${compiler.id} (${compiler.pkg} ${compiler.version}): ${files.length} files emitted in ` +
+        `${((performance.now() - started) / 1000).toFixed(1)}s`);
+      trees.push({ out, files });
+    }
+    const [a, b] = trees, problems = [];
+    const inB = new Set(b.files), inA = new Set(a.files);
+    for (const file of a.files) if (!inB.has(file)) problems.push(`only ts7 emitted ${file}`);
+    for (const file of b.files) if (!inA.has(file)) problems.push(`only ts5 emitted ${file}`);
+    const manifest = createHash("sha256");
+    let js = 0;
+    for (const file of a.files.filter(file => inB.has(file))) {
+      const left = readFileSync(join(a.out, file)), right = readFileSync(join(b.out, file));
+      if (!left.equals(right)) problems.push(`${file} differs (ts7 ${left.length} bytes, ts5 ${right.length} bytes)`);
+      manifest.update(`${file}\0${createHash("sha256").update(right).digest("hex")}\n`);
+      if (file.endsWith(".js")) js += 1;
+    }
+    if (problems.length) {
+      for (const problem of problems) console.error(`  ✗ ${problem}`);
+      fail(`ts7 and ts5 emits differ in ${problems.length} place(s)`);
+    }
+    console.log(`OK: ts7 and ts5 emitted the same ${a.files.length} files (${js} .js), all byte-identical; ` +
+      `manifest sha256 ${manifest.digest("hex")}.`);
+  } finally {
+    if (options.keepWorkspace) console.log(`Workspace kept: ${workspace}`);
+    else rmSync(workspace, { recursive: true, force: true });
+  }
 }
 
 function compiledPath(file) {
@@ -300,16 +401,17 @@ async function runLane(options) {
   process.once("SIGTERM", onSignal);
   try {
     const started = performance.now();
-    let cwd = ROOT, emitMs = 0, setupMs = 0, fileArgs = assigned, loader = ["--import", "tsx"];
+    let cwd = ROOT, emitMs = 0, setupMs = 0, fileArgs = assigned, loader = ["--import", "tsx"], compiler;
     if (options.mode === "compiled") {
-      const built = await buildCompiledWorkspace(workspace);
+      compiler = resolveCompiler(options.compiler);
+      const built = await buildCompiledWorkspace(workspace, compiler);
       ({ emitMs, setupMs } = built);
       cwd = built.compiled;
       fileArgs = assigned.map(compiledPath);
       const missing = fileArgs.filter(file => !existsSync(join(cwd, file)));
       if (missing.length) fail(`compiled workspace lacks: ${missing.join(", ")}`);
       loader = [];
-      console.log(`Compiled workspace ${cwd}: tsc emit ${(emitMs / 1000).toFixed(1)}s, ` +
+      console.log(`Compiled workspace ${cwd}: ${compiler.id} (${compiler.pkg} ${compiler.version}) emit ${(emitMs / 1000).toFixed(1)}s, ` +
         `${built.copied} repo files copied in ${(setupMs / 1000).toFixed(1)}s.`);
     }
     const reporter = join(workspace, "events-reporter.mjs"), eventsFile = join(workspace, "events.jsonl");
@@ -338,7 +440,7 @@ async function runLane(options) {
     }
     const result = verify(events, assigned, cwd, fileArgs.map(file => join(cwd, file)), exit);
     for (const line of malformed) result.problems.push(`malformed reporter event: ${line}`);
-    report(options, result, { emitMs, setupMs, runMs, totalMs: performance.now() - started });
+    report(options, result, { emitMs, setupMs, runMs, totalMs: performance.now() - started, compiler: compiler?.id });
     if (result.problems.length) {
       for (const problem of result.problems) console.error(`  ✗ ${problem}`);
       process.exitCode = 1;
@@ -411,13 +513,13 @@ function report(options, result, time) {
     `failed ${c.failed ?? "?"}, cancelled ${c.cancelled ?? "?"}, skipped ${c.skipped ?? "?"}, todo ${c.todo ?? "?"}`);
   lines.push(`${options.lane.label} timing: emit ${(time.emitMs / 1000).toFixed(1)}s + workspace ${(time.setupMs / 1000).toFixed(1)}s ` +
     `+ tests ${(time.runMs / 1000).toFixed(1)}s = lane ${(time.totalMs / 1000).toFixed(1)}s ` +
-    `[${options.mode}, concurrency ${options.concurrency || "node default"}]`);
+    `[${time.compiler ? `${options.mode} ${time.compiler}` : options.mode}, concurrency ${options.concurrency || "node default"}]`);
   console.log(lines.join("\n"));
   if (process.env.GITHUB_STEP_SUMMARY) {
     const md = [`### ${options.lane.label} — ${status}`, "",
       `${c.tests ?? 0} tests, ${c.passed ?? 0} passed, ${c.failed ?? "?"} failed, ${c.cancelled ?? "?"} cancelled, ` +
       `${c.skipped ?? "?"} skipped, ${c.todo ?? "?"} todo. Lane ${(time.totalMs / 1000).toFixed(1)}s ` +
-      `(emit ${(time.emitMs / 1000).toFixed(1)}s, tests ${(time.runMs / 1000).toFixed(1)}s).`, "",
+      `(emit${time.compiler ? ` ${time.compiler}` : ""} ${(time.emitMs / 1000).toFixed(1)}s, tests ${(time.runMs / 1000).toFixed(1)}s).`, "",
       "| File | Tests | Wall s |", "|---|---:|---:|",
       ...rows.map(([file, e]) => `| ${file} | ${e.tests} | ${((e.wallMs ?? NaN) / 1000).toFixed(2)} |`),
       ...result.problems.map(p => `- ✗ ${p}`), ""];
@@ -452,6 +554,8 @@ try {
   if (options.help) {
     const header = readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n").slice(1);
     console.log(header.slice(0, header.findIndex(line => !line.startsWith("//"))).map(l => l.replace(/^\/\/ ?/u, "")).join("\n"));
+  } else if (options.verifyEmitParity) {
+    await verifyEmitParity(options);
   } else if (options.verify !== undefined) {
     verifyPartition(await discoverTests(), loadTimings(options.timings), options.verify);
   } else {

@@ -10,7 +10,7 @@ and reports errors at several thresholds.
 From the repository root:
 
 ```sh
-npx tsc -p eval/safety-whisperer/tsconfig.json --noEmit
+node node_modules/typescript/bin/tsc -p eval/safety-whisperer/tsconfig.json --noEmit
 node --import tsx eval/safety-whisperer/run.ts
 node --env-file=.env --import tsx eval/safety-whisperer/run.ts --live
 ```

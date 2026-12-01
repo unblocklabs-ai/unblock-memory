@@ -2,6 +2,12 @@ name: Preflight
 
 # Reusable full preflight of one immutable commit (github.sha), as parallel hosted jobs. No job waits on another except
 # the fail-closed aggregate, which is the only source of the package digest returned to callers.
+#
+# node_modules is cached under an exact key (OS + arch + Node + npm + package-lock.json hash; no restore-keys, so a
+# partial match never restores). A restored tree is trusted only after scripts/check-node-modules.mjs passes (npm's own
+# package.json/lockfile sync validation, every locked package at its locked version, both compilers, native SQLite and
+# QMD); otherwise it is deleted and the job falls back to a clean `npm ci`, whose result is verified the same way before
+# the cache action saves it.
 on:
   workflow_call:
     inputs:
@@ -14,9 +20,9 @@ on:
         type: number
         default: 6
       shard_concurrency:
-        description: node --test concurrency inside each ordinary shard (0 = Node default).
+        description: node --test concurrency inside each ordinary shard (0 = Node default). Hosted ubuntu-latest has 4 vCPUs.
         type: number
-        default: 2
+        default: 3
       perf_concurrency:
         description: node --test concurrency in the clock-sensitive perf lane.
         type: number
@@ -32,6 +38,11 @@ on:
 
 permissions:
   contents: read
+
+# Single source for the toolchain pins and the node_modules cache key (shell steps read them as environment variables).
+env:
+  NODE_VERSION: 24.22.1
+  NPM_VERSION: 11.13.0
 
 jobs:
   static:
@@ -52,11 +63,12 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: 24.22.1
-          cache: npm
+          node-version: ${{ env.NODE_VERSION }}
+          # node_modules itself is cached below; npm's tarball cache would only add a save step to every job.
+          package-manager-cache: false
 
       - name: Set up npm
-        run: npm install --global npm@11.13.0
+        run: npm install --global "npm@$NPM_VERSION"
 
       - name: Verify release identity
         if: inputs.release_tag != ''
@@ -69,8 +81,31 @@ jobs:
           test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$GITHUB_SHA"
           npm run release:check
 
+      - name: Restore node_modules
+        id: modules
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-node${{ env.NODE_VERSION }}-npm${{ env.NPM_VERSION }}-${{ hashFiles('package-lock.json') }}
+
+      - name: Verify restored node_modules
+        id: cached
+        if: steps.modules.outputs.cache-hit == 'true'
+        run: |
+          if node scripts/check-node-modules.mjs; then
+            echo "usable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::restored node_modules failed its integrity check; deleting it for a clean npm ci"
+            rm -rf node_modules
+          fi
+
       - name: Install dependencies
+        if: steps.cached.outputs.usable != 'true'
         run: npm ci
+
+      - name: Verify installed node_modules
+        if: steps.cached.outputs.usable != 'true'
+        run: node scripts/check-node-modules.mjs
 
       - name: Knip
         run: npm run knip
@@ -122,14 +157,39 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: 24.22.1
-          cache: npm
+          node-version: ${{ env.NODE_VERSION }}
+          # node_modules itself is cached below; npm's tarball cache would only add a save step to every job.
+          package-manager-cache: false
+
+      - name: Restore node_modules
+        id: modules
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-node${{ env.NODE_VERSION }}-npm${{ env.NPM_VERSION }}-${{ hashFiles('package-lock.json') }}
+
+      - name: Verify restored node_modules
+        id: cached
+        if: steps.modules.outputs.cache-hit == 'true'
+        run: |
+          if node scripts/check-node-modules.mjs; then
+            echo "usable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::restored node_modules failed its integrity check; deleting it for a clean npm ci"
+            rm -rf node_modules
+          fi
 
       - name: Set up npm
-        run: npm install --global npm@11.13.0
+        if: steps.cached.outputs.usable != 'true'
+        run: npm install --global "npm@$NPM_VERSION"
 
       - name: Install dependencies
+        if: steps.cached.outputs.usable != 'true'
         run: npm ci
+
+      - name: Verify installed node_modules
+        if: steps.cached.outputs.usable != 'true'
+        run: node scripts/check-node-modules.mjs
 
       - name: Run perf lane (compiled)
         env:
@@ -164,14 +224,39 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: 24.22.1
-          cache: npm
+          node-version: ${{ env.NODE_VERSION }}
+          # node_modules itself is cached below; npm's tarball cache would only add a save step to every job.
+          package-manager-cache: false
+
+      - name: Restore node_modules
+        id: modules
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-node${{ env.NODE_VERSION }}-npm${{ env.NPM_VERSION }}-${{ hashFiles('package-lock.json') }}
+
+      - name: Verify restored node_modules
+        id: cached
+        if: steps.modules.outputs.cache-hit == 'true'
+        run: |
+          if node scripts/check-node-modules.mjs; then
+            echo "usable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::restored node_modules failed its integrity check; deleting it for a clean npm ci"
+            rm -rf node_modules
+          fi
 
       - name: Set up npm
-        run: npm install --global npm@11.13.0
+        if: steps.cached.outputs.usable != 'true'
+        run: npm install --global "npm@$NPM_VERSION"
 
       - name: Install dependencies
+        if: steps.cached.outputs.usable != 'true'
         run: npm ci
+
+      - name: Verify installed node_modules
+        if: steps.cached.outputs.usable != 'true'
+        run: node scripts/check-node-modules.mjs
 
       - name: Run shard (compiled)
         env:
