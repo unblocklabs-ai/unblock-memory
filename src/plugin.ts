@@ -18,7 +18,7 @@ import { registerSkillWhisperer } from "./skill-whisperer.js";
 import { registerSafetyWhisperer } from "./safety-whisperer.js";
 import { registerMyTurn } from "./my-turn.js";
 import { registerMemoryWhisperer } from "./memory-whisperer.js";
-import { registerWhispererPrompt } from "./whisperer-prompt.js";
+import { registerWhispererPrompt, type WhispererTurnObserver } from "./whisperer-prompt.js";
 import { createExpectationsWhisperer } from "./expectations-whisperer.js";
 import { getContext } from "./tool-context.js";
 import { WhispererDiagnostics } from "./diagnostics.js";
@@ -46,6 +46,9 @@ import { RecallLedgerWriter, type RecallHitRecord, type RecallQueryOutcome } fro
 import type { MemoryReadResult } from "./contracts.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import type { WorkerTracker } from "./worker-threads.js";
+import { FallbackSearchTracker } from "./fallback-search.js";
+import { classifySyntheticInput } from "./synthetic-input.js";
+import { queryUserText } from "./response-text.js";
 
 function managerUnavailable(error?: string) {
   return jsonResult({ status: "unavailable", error: error ?? "memory unavailable" });
@@ -152,6 +155,21 @@ function toolOrigin(active: ActiveToolContext) {
 
 function toolEventScope(active: ActiveToolContext): string {
   return nonBlank(active.runId) ?? nonBlank(active.requestContext.sessionId) ?? nonBlank(active.requestContext.sessionKey) ?? active.agentId;
+}
+
+/** Queue one fallback-search row for a manual memory tool call; best-effort, never changes the tool's result. */
+function recordFallbackCall(
+  fallback: FallbackSearchTracker | undefined,
+  active: ActiveToolContext,
+  call: Pick<Parameters<FallbackSearchTracker["recordToolCall"]>[0], "tool" | "eventKey" | "createdAtMs" | "query" | "resultCount" | "resultPaths">,
+): void {
+  if (!fallback) return;
+  try {
+    fallback.recordToolCall({
+      ...call, agentId: active.agentId, runId: nonBlank(active.runId),
+      sessionKey: nonBlank(active.requestContext.sessionKey), sessionId: nonBlank(active.requestContext.sessionId),
+    });
+  } catch { /* Telemetry must never change a memory tool's output. */ }
 }
 
 function toolTraceToHits(traces: readonly RecallCandidateTrace[]): RecallHitRecord[] {
@@ -269,6 +287,7 @@ function createSearchTool(
   retrieval: UnblockMemoryConfig["retrieval"],
   diagnostics: WhispererDiagnostics,
   recallLedger?: RecallLedgerSink,
+  fallback?: FallbackSearchTracker,
 ) {
   const active = getContext(ctx);
   if (!active) return null;
@@ -285,6 +304,8 @@ function createSearchTool(
       const eventKey = `tool:${toolEventScope(active)}:${nonBlank(toolCallId) ?? randomUUID()}`;
       const request: ToolQueryRequest = { corpora: runtime.searchableCorpora() };
       const enqueueToolQuery = toolQueryRecorder(recallLedger, active, decisionModel, { eventKey, createdAtMs }, request);
+      let fallbackQuery: string | undefined;
+      let resultPaths: string[] = [];
       try {
         signal?.throwIfAborted();
         const {
@@ -295,6 +316,7 @@ function createSearchTool(
           maxResults: requestedResults,
           minUsefulness,
         } = Value.Parse(searchParameters, params);
+        fallbackQuery = `${vectorQuery.trim()} [bm25: ${bm25Query.trim()}]`;
         const maxResults = Math.min(requestedResults ?? retrieval.defaultResults, retrieval.maxResults || Infinity);
         const queries = { lex: bm25Query.trim(), vec: vectorQuery.trim() };
         const normalizedCorpora = corpora?.map((corpus) => corpus.trim());
@@ -337,6 +359,7 @@ function createSearchTool(
         measurement.fallbackKeyUnavailable = Number(search.fallbackReason === "key_unavailable");
         measurement.fallbackAllJudgmentsFailed = Number(search.fallbackReason === "all_judgments_failed");
         measurement.results = search.results.length;
+        resultPaths = search.results.map(hit => hit.path);
         measurement.contextChars = search.results.reduce((sum, hit) => sum + hit.snippet.length, 0);
         measurement.outcome = search.rankingMode === "retrieval" ? "degraded" : search.requestsFailed ? "partial" : search.results.length ? "ok" : "empty";
         if (recallLedger && !signal?.aborted) {
@@ -369,12 +392,16 @@ function createSearchTool(
           (measurement.retrievalMs ?? 0) - (measurement.candidatePrepMs ?? 0) - (measurement.judgeMs ?? 0));
         if (signal?.aborted) measurement.outcome = abortedByTimeout(signal) ? "timed_out" : "cancelled";
         diagnostics.measureSearch(active.agentId, measurement);
+        recordFallbackCall(fallback, active, { tool: "memory_search", eventKey, createdAtMs, query: fallbackQuery,
+          resultCount: resultPaths.length, resultPaths });
       }
     },
   };
 }
 
-function createGetTool(runtime: QmdMemoryRuntime, ctx: OpenClawPluginToolContext, recallLedger?: RecallLedgerSink) {
+function createGetTool(
+  runtime: QmdMemoryRuntime, ctx: OpenClawPluginToolContext, recallLedger?: RecallLedgerSink, fallback?: FallbackSearchTracker,
+) {
   const active = getContext(ctx);
   if (!active) return null;
   return {
@@ -389,6 +416,9 @@ function createGetTool(runtime: QmdMemoryRuntime, ctx: OpenClawPluginToolContext
       const startLine = cursor?.line ?? from;
       const eventKey = `get:${toolEventScope(active)}:${nonBlank(toolCallId) ?? randomUUID()}`;
       const recordRead = (result?: MemoryReadResult) => {
+        const found = result?.status === "ok" ? [result.path || path] : [];
+        recordFallbackCall(fallback, active, { tool: "memory_get", eventKey, createdAtMs: readAtMs, query: path,
+          resultCount: found.length, resultPaths: found });
         recallLedger?.writer.enqueue(recallLedger.dbPathForAgent(active.agentId), {
           kind: "read",
           record: {
@@ -894,6 +924,25 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
   const hostDeadlineMs = hooks?.timeouts?.before_prompt_build || hooks?.timeoutMs || 15_000;
   const whispererDeadlineMs = Math.min(hostDeadlineMs, 2_147_483_647);
   const brightness = whisperer.brightness && whisperer.brightness.recipe !== "off" ? whisperer.brightness : undefined;
+  // Fallback-search telemetry joins each turn's Memory Whisperer outcome to later manual memory tool calls. The recipe is
+  // the whisperer's own label (brightness:<recipe> or an operator label) only when Memory Whisperer can run at all.
+  const fallbackSearch = recallLedger ? new FallbackSearchTracker({
+    writer: recallLedger.writer, dbPathForAgent: memoryDatabasePath,
+    recipeHash: whisperer.enabled && config.decisionModel.enabled ? whisperer.recipeHash || "default" : "default",
+    previewMaxChars: config.recallLedger.fallbackPreviewMaxChars ?? DEFAULTS.recallLedger.defaultFallbackPreviewMaxChars,
+    ttlMs: config.recallLedger.turnContextTtlMs ?? DEFAULTS.recallLedger.defaultTurnContextTtlMs,
+    maxEntries: config.recallLedger.maxTurnContexts ?? DEFAULTS.recallLedger.defaultMaxTurnContexts,
+  }) : undefined;
+  const observeTurn: WhispererTurnObserver | undefined = fallbackSearch && ((event, context) => {
+    const raw = event.currentUserMessage ?? event.prompt;
+    const input = classifySyntheticInput({
+      text: queryUserText(raw) ?? raw, inputProvenance: context.inputProvenance, display: (event as Record<string, unknown>).display,
+    }, config.syntheticInput);
+    fallbackSearch.observeTurn({
+      agentId: context.agentId ?? "", runId: nonBlank(context.runId), sessionKey: nonBlank(context.sessionKey),
+      sessionId: nonBlank(context.sessionId), trigger: context.trigger, inputFamily: input.family,
+    });
+  });
   registerWhispererPrompt(api, {
     memory: registerMemoryWhisperer(api, runtime, {
       ...whisperer, maxHints: whisperer.maxHints || Infinity, timeoutMs: whisperer.timeoutMs || whispererDeadlineMs,
@@ -924,6 +973,7 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
       ...(brightness ? { brightness: { ...brightness, dbPathForAgent: memoryDatabasePath,
         baselineMinInteractions: config.insideOut.baselineMinInteractions } } : {}),
       ...(whisperer.recipeHash ? { recipeHash: whisperer.recipeHash } : {}),
+      ...(fallbackSearch ? { onTurnOutcome: outcome => fallbackSearch.noteWhisperer(outcome) } : {}),
     }),
     skill: registerSkillWhisperer(api, runtime, config.skillWhisperer, config.decisionModel, diagnostics, recallLedger && {
       writer: recallLedger.writer, dbPathForAgent: memoryDatabasePath,
@@ -937,14 +987,15 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
     safety: registerSafetyWhisperer(api, config.safetyWhisperer.timeoutMs === 0 ? {
       ...config, safetyWhisperer: { ...config.safetyWhisperer, timeoutMs: whispererDeadlineMs },
     } : config, diagnostics),
-  }, config.whispererTriggers);
+  }, config.whispererTriggers, observeTurn);
   api.on("gateway_stop", () => runtime.close());
   // memory_search never applies Brightness, so it never carries a label derived from the whisperer's brightness recipe.
   const searchRecipeHash = brightness && whisperer.recipeHash === brightnessRecipeHash(brightness.recipe)
     ? undefined : whisperer.recipeHash;
   const searchLedger = recallLedger && searchRecipeHash ? { ...recallLedger, recipeHash: searchRecipeHash } : recallLedger;
-  api.registerTool((ctx) => createSearchTool(runtime, ctx, config.decisionModel, config.retrieval, diagnostics, searchLedger), { names: ["memory_search"] });
-  api.registerTool((ctx) => createGetTool(runtime, ctx, recallLedger), { names: ["memory_get"] });
+  api.registerTool((ctx) => createSearchTool(runtime, ctx, config.decisionModel, config.retrieval, diagnostics, searchLedger,
+    fallbackSearch), { names: ["memory_search"] });
+  api.registerTool((ctx) => createGetTool(runtime, ctx, recallLedger, fallbackSearch), { names: ["memory_get"] });
   api.registerTool((ctx) => createSyncSessionsTool(runtime, ctx), {
     names: ["memory_sync_sessions"],
   });

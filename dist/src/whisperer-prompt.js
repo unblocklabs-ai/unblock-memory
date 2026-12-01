@@ -28,12 +28,12 @@ export function whispererSurface(context) {
         return trigger;
 }
 /** One host contribution keeps every whisperer after the user in a stable order; safety stays closest to the reply. */
-export function registerWhispererPrompt(api, whisperers, triggers) {
+export function registerWhispererPrompt(api, whisperers, triggers, observeTurn) {
     const ordered = ORDER.flatMap(name => {
         const handler = whisperers[name];
         return handler ? [{ name, handler }] : [];
     });
-    if (!ordered.length)
+    if (!ordered.length && !observeTurn)
         return;
     api.on("before_prompt_build", async (event, context) => {
         const surface = whispererSurface(context);
@@ -62,6 +62,14 @@ export function registerWhispererPrompt(api, whisperers, triggers) {
                 return undefined;
             }
         });
+        if (observeTurn) {
+            try {
+                observeTurn(event, context, surface);
+            }
+            catch {
+                api.logger.warn("unblock-memory turn telemetry failed");
+            }
+        }
         const content = results.filter(Boolean).join("\n");
         if (content)
             return { appendContext: `<unblock_memory>\n${content}\n</unblock_memory>` };

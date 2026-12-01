@@ -9,11 +9,15 @@ import {
   type NodeBriefSnapshot, type NodeTelemetrySnapshot,
 } from "./fleet-organism.js";
 import { isRecord } from "./guards.js";
+import { FALLBACK_TOOLS, TURN_SOURCES, WHISPERER_STATES } from "./recall-ledger.js";
 
 type Check = (value: unknown) => boolean;
-const exact = (value: unknown, fields: Record<string, Check>): boolean =>
-  isRecord(value) && Object.keys(value).length === Object.keys(fields).length &&
-  Object.entries(fields).every(([key, check]) => Object.hasOwn(value, key) && check(value[key]));
+/** Every required field present and valid; an `optional` field may be absent, but is validated when present. Nothing else. */
+const exact = (value: unknown, fields: Record<string, Check>, optional: Record<string, Check> = {}): boolean =>
+  isRecord(value) &&
+  Object.keys(value).every(key => Object.hasOwn(fields, key) || Object.hasOwn(optional, key)) &&
+  Object.entries(fields).every(([key, check]) => Object.hasOwn(value, key) && check(value[key])) &&
+  Object.entries(optional).every(([key, check]) => !Object.hasOwn(value, key) || check(value[key]));
 const shape = (fields: Record<string, Check>): Check => value => exact(value, fields);
 const array = (check: Check): Check => value => Array.isArray(value) && value.every(check);
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
@@ -33,6 +37,16 @@ const recipe = shape({
   ...outcomeFields, denominators: shape({ deliveredMemoryHits: count, suggestedSkills: count, turns: count }),
 });
 const expectation = shape({ kind: text, summary: text, dueAtMs: count });
+/** A fixed-key record over one enum: every member present, nothing else (so no free-text key can ride along). */
+const enumRecord = (members: readonly string[], check: Check): Check =>
+  shape(Object.fromEntries(members.map(member => [member, check])));
+/** Counts only (enum keys, no query text, paths or session keys); rates are per 100 turns and may exceed 100. */
+const fallbackCountFields = {
+  turnsBySource: enumRecord(TURN_SOURCES, count),
+  searches: enumRecord(TURN_SOURCES, enumRecord(FALLBACK_TOOLS, enumRecord(WHISPERER_STATES, count))),
+  fallbackPer100TurnsBySource: enumRecord(TURN_SOURCES, nullable(nonnegative)),
+};
+const fallbackSearch = shape({ ...fallbackCountFields, byRecipe: keyed(isFleetRecipeHash, shape(fallbackCountFields)) });
 const driftMetric = (value: unknown) => SENTIMENT_DRIFT_METRICS.some(metric => metric === value);
 
 /** Exact wire shapes; aliases are capped at `maxAliasLength` (0 = unlimited). */
@@ -48,6 +62,9 @@ function snapshotValidators(maxAliasLength: number) {
       derivedObservations: shape({ fresh: count, stale: count, totalHits: count }),
       skillProposals: shape({ pending: count, byKind: keyed(isFleetProposalKind, count) }),
       sentimentDriftFlaggedCount: count, quarantinedWorkItems: count,
+    }, {
+      // Optional so pre-fallback-telemetry nodes keep posting the exact earlier shape.
+      fallbackSearch,
     }),
     brief: (value: unknown): value is NodeBriefSnapshot => exact(value, {
       ...identity, operatorOnly: value => value === true,

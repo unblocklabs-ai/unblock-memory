@@ -19,11 +19,11 @@ export declare class RetrievalTelemetry {
                 outcomes: {
                     partial?: number | undefined;
                     ok?: number | undefined;
+                    skipped?: number | undefined;
                     empty?: number | undefined;
                     degraded?: number | undefined;
                     timed_out?: number | undefined;
                     cancelled?: number | undefined;
-                    skipped?: number | undefined;
                     failed?: number | undefined;
                 };
                 slowestRecent: {

@@ -1,0 +1,80 @@
+import type { FallbackTool, RecallLedgerWriter, TurnSource, WhispererState } from "./recall-ledger.js";
+import type { SyntheticInputFamily } from "./synthetic-input.js";
+/**
+ * Who started a turn. Session-key cues come first (`:subagent:` / `:cron:` keys are host-assigned), then the host trigger
+ * (`cron` / `heartbeat`), then the synthetic-input family of the turn's own text (cron wrappers, heartbeat controls,
+ * inter-session / subagent hand-offs). Anything else is a person: `interactive`.
+ */
+export declare function classifyTurnSource(cues: {
+    sessionKey?: unknown;
+    trigger?: unknown;
+    inputFamily?: SyntheticInputFamily;
+}): TurnSource;
+/** Secret-redacted, whitespace-collapsed preview of at most `maxChars` code points (`0` = unlimited); blank = undefined. */
+export declare function fallbackPreview(text: string | undefined, maxChars: number): string | undefined;
+/** What Memory Whisperer did on one turn, joined to later manual memory tool calls in the same run or session. */
+export type TurnContext = {
+    turnSource: TurnSource;
+    whispererState: WhispererState;
+    recipeHash: string;
+    injectedPaths: readonly string[];
+};
+/** Memory Whisperer's own report for an admitted turn; a turn without one was never considered (`not_run`). */
+export type WhispererTurnOutcome = {
+    agentId: string;
+    runId: string;
+    state: Exclude<WhispererState, "not_run">;
+    injectedPaths: readonly string[];
+};
+type TurnIdentity = {
+    agentId: string;
+    runId?: string;
+    sessionKey?: string;
+    sessionId?: string;
+};
+export type FallbackSearchTrackerOptions = {
+    writer: Pick<RecallLedgerWriter, "recordTurn" | "recordFallbackSearch">;
+    dbPathForAgent: (agentId: string) => string;
+    /** Active retrieval recipe label stamped on every turn and tool call (e.g. `brightness:actr_v1`, `default`). */
+    recipeHash: string;
+    /** `recallLedger.fallbackPreviewMaxChars`; `0` = unlimited. */
+    previewMaxChars: number;
+    /** `recallLedger.turnContextTtlMs`; `0` = never expires. */
+    ttlMs: number;
+    /** `recallLedger.maxTurnContexts`; `0` = unlimited. */
+    maxEntries: number;
+    now?: () => number;
+};
+/**
+ * Joins each turn's Memory Whisperer context to the manual `memory_search` / `memory_get` calls made during it, and records
+ * both to the recall ledger. Every call is synchronous, O(1) amortized and never throws into the caller; ledger I/O stays
+ * on the writer's background worker. Memory is bounded by `maxEntries` (oldest first) and `ttlMs`, swept on each access.
+ */
+export declare class FallbackSearchTracker {
+    #private;
+    constructor(options: FallbackSearchTrackerOptions);
+    /** Current tracked entries (turn contexts, pending whisperer outcomes and run markers); for tests and diagnostics. */
+    get size(): number;
+    /** Memory Whisperer settled an admitted turn: `injected` with its emitted sources, or `skipped`. */
+    noteWhisperer(outcome: WhispererTurnOutcome): void;
+    /** One prompt build. Records the turn once per run (prompt rebuilds of the same run are not new turns). */
+    observeTurn(turn: TurnIdentity & {
+        trigger?: unknown;
+        inputFamily?: SyntheticInputFamily;
+    }): TurnContext | undefined;
+    /** The latest turn context for this run, else this session key, else this session id. */
+    lookup({ agentId, runId, sessionKey, sessionId }: TurnIdentity): TurnContext | undefined;
+    /**
+     * One manual memory tool call. Unjoinable calls (no observed turn, or it expired) still count, attributed to the
+     * session's own source cues, `not_run` and the active recipe. `query` is redacted and bounded before it is queued.
+     */
+    recordToolCall(call: TurnIdentity & {
+        tool: FallbackTool;
+        eventKey: string;
+        createdAtMs: number;
+        query?: string;
+        resultCount: number;
+        resultPaths?: readonly string[];
+    }): void;
+}
+export {};

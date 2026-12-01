@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { type SentimentDriftMetric, type SentimentDriftOptions } from "./emotion-baselines.js";
+import { type FallbackSearchCounts } from "./recall-ledger.js";
 /** Prometheus label and hub row keys stay short; `maxLength` 0 = unlimited. */
 export declare const isFleetAlias: (value: unknown, maxLength?: number) => value is string;
 export declare const isFleetRecipeHash: (value: string) => boolean;
@@ -30,6 +31,13 @@ type Denominators = {
 type RecipeMetrics = OutcomeMetrics & {
     denominators: Denominators;
 };
+/**
+ * Counts only: turn sources, tools and whisperer states are fixed enums and recipes are safe labels or hashes. Query text,
+ * paths and session keys from `fallback_search_events` never leave the node.
+ */
+type FallbackSearchSnapshot = FallbackSearchCounts & {
+    byRecipe: Record<string, FallbackSearchCounts>;
+};
 export type NodeTelemetrySnapshot = SnapshotIdentity & {
     sinceHours: number;
     outcomes: OutcomeMetrics & {
@@ -57,6 +65,8 @@ export type NodeTelemetrySnapshot = SnapshotIdentity & {
     };
     sentimentDriftFlaggedCount: number;
     quarantinedWorkItems: number;
+    /** Absent on nodes without turn telemetry (older releases, or a ledger that never recorded a turn table). */
+    fallbackSearch?: FallbackSearchSnapshot;
 };
 type BriefExpectation = {
     kind: string;
@@ -122,6 +132,8 @@ export declare function aggregateAbLeaderboard(snapshots: readonly NodeTelemetry
     whisperUsedRate: number | null;
     skillOpenRate: number | null;
     shortfallsPer100Turns: number | null;
+    /** `memory_search` calls per 100 interactive turns; `null` without `fallbackSearch` data or interactive turns. */
+    interactiveFallbackPer100Turns: number | null;
     nodeCount: number;
     nodes: string[];
     coverageFromMs: number | null;

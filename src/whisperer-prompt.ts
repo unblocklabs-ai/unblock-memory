@@ -42,17 +42,24 @@ export function whispererSurface(context: Pick<Parameters<PromptHook>[1], "sessi
   if (trigger === "cron" || trigger === "heartbeat" || trigger === "user") return trigger;
 }
 
+/**
+ * Observes every whisperer-surface turn once all admitted whisperers have settled (so their per-turn reports are in),
+ * before the combined prompt is returned. Synchronous and best-effort: a throw is logged, never surfaced to the turn.
+ */
+export type WhispererTurnObserver = (event: Parameters<PromptHook>[0], context: Parameters<PromptHook>[1], surface: WhispererSurface) => void;
+
 /** One host contribution keeps every whisperer after the user in a stable order; safety stays closest to the reply. */
 export function registerWhispererPrompt(
   api: OpenClawPluginApi,
   whisperers: Partial<Record<WhispererName, WhispererPrompt>>,
   triggers: WhispererTriggersConfig,
+  observeTurn?: WhispererTurnObserver,
 ): void {
   const ordered = ORDER.flatMap(name => {
     const handler = whisperers[name];
     return handler ? [{ name, handler }] : [];
   });
-  if (!ordered.length) return;
+  if (!ordered.length && !observeTurn) return;
   api.on("before_prompt_build", async (event, context) => {
     const surface = whispererSurface(context);
     if (!surface) return;
@@ -75,6 +82,10 @@ export function registerWhispererPrompt(
         return undefined;
       }
     });
+    if (observeTurn) {
+      try { observeTurn(event, context, surface); }
+      catch { api.logger.warn("unblock-memory turn telemetry failed"); }
+    }
     const content = results.filter(Boolean).join("\n");
     if (content) return { appendContext: `<unblock_memory>\n${content}\n</unblock_memory>` };
   });

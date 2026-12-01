@@ -1,0 +1,132 @@
+import { randomUUID } from "node:crypto";
+import { redactSecrets } from "./expectations-store.js";
+// Plain Node: no `openclaw` imports, so offline tools and tests can drive the tracker directly.
+/**
+ * Who started a turn. Session-key cues come first (`:subagent:` / `:cron:` keys are host-assigned), then the host trigger
+ * (`cron` / `heartbeat`), then the synthetic-input family of the turn's own text (cron wrappers, heartbeat controls,
+ * inter-session / subagent hand-offs). Anything else is a person: `interactive`.
+ */
+export function classifyTurnSource(cues) {
+    const sessionKey = typeof cues.sessionKey === "string" ? cues.sessionKey.toLowerCase() : "";
+    if (sessionKey.includes(":subagent:"))
+        return "subagent";
+    if (sessionKey.includes(":cron:") || cues.trigger === "cron" || cues.trigger === "heartbeat")
+        return "cron";
+    if (cues.inputFamily === "intersession_subagent")
+        return "subagent";
+    if (cues.inputFamily === "cron_wrapper" || cues.inputFamily === "heartbeat_control")
+        return "cron";
+    return "interactive";
+}
+/** Secret-redacted, whitespace-collapsed preview of at most `maxChars` code points (`0` = unlimited); blank = undefined. */
+export function fallbackPreview(text, maxChars) {
+    if (!text?.trim())
+        return undefined;
+    // Redact the whole text BEFORE bounding it, so truncation can never leave a credential fragment the scanner misses.
+    const clean = redactSecrets(text).replace(/\s+/gu, " ").trim();
+    if (!clean)
+        return undefined;
+    if (!maxChars)
+        return clean;
+    const points = Array.from(clean);
+    return points.length > maxChars ? points.slice(0, maxChars).join("") : clean;
+}
+const key = (kind, agentId, id) => id ? `${kind}\u0000${agentId}\u0000${id}` : undefined;
+/**
+ * Joins each turn's Memory Whisperer context to the manual `memory_search` / `memory_get` calls made during it, and records
+ * both to the recall ledger. Every call is synchronous, O(1) amortized and never throws into the caller; ledger I/O stays
+ * on the writer's background worker. Memory is bounded by `maxEntries` (oldest first) and `ttlMs`, swept on each access.
+ */
+export class FallbackSearchTracker {
+    #options;
+    #now;
+    /** Insertion order is age order: every write re-inserts at the tail, so sweeps only inspect the head. */
+    #entries = new Map();
+    constructor(options) {
+        this.#options = options;
+        this.#now = options.now ?? Date.now;
+    }
+    /** Current tracked entries (turn contexts, pending whisperer outcomes and run markers); for tests and diagnostics. */
+    get size() {
+        return this.#entries.size;
+    }
+    #sweep(now) {
+        const { ttlMs, maxEntries } = this.#options;
+        for (const [entryKey, entry] of this.#entries) {
+            if ((ttlMs && now - entry.at >= ttlMs) || (maxEntries && this.#entries.size > maxEntries))
+                this.#entries.delete(entryKey);
+            else
+                break;
+        }
+    }
+    #set(entryKey, value, now) {
+        if (!entryKey)
+            return;
+        this.#entries.delete(entryKey);
+        this.#entries.set(entryKey, { at: now, value });
+        this.#sweep(now);
+    }
+    #get(entryKey, now) {
+        this.#sweep(now);
+        return entryKey ? this.#entries.get(entryKey)?.value : undefined;
+    }
+    /** Memory Whisperer settled an admitted turn: `injected` with its emitted sources, or `skipped`. */
+    noteWhisperer(outcome) {
+        this.#set(key("whisperer", outcome.agentId, outcome.runId), { ...outcome, injectedPaths: [...outcome.injectedPaths] }, this.#now());
+    }
+    /** One prompt build. Records the turn once per run (prompt rebuilds of the same run are not new turns). */
+    observeTurn(turn) {
+        const { agentId, runId, sessionKey, sessionId } = turn;
+        if (!agentId)
+            return undefined;
+        const now = this.#now();
+        const seen = key("seen", agentId, runId);
+        if (seen && this.#get(seen, now))
+            return this.lookup(turn);
+        const whispered = this.#get(key("whisperer", agentId, runId), now);
+        const context = {
+            turnSource: classifyTurnSource(turn),
+            whispererState: whispered?.state ?? "not_run",
+            recipeHash: this.#options.recipeHash,
+            injectedPaths: whispered?.injectedPaths ?? [],
+        };
+        this.#entries.delete(key("whisperer", agentId, runId) ?? "");
+        this.#set(seen, true, now);
+        for (const entryKey of [key("run", agentId, runId), key("sessionKey", agentId, sessionKey), key("sessionId", agentId, sessionId)]) {
+            this.#set(entryKey, context, now);
+        }
+        this.#options.writer.recordTurn(this.#options.dbPathForAgent(agentId), {
+            eventKey: `turn:${agentId}:${runId ?? `${sessionId ?? sessionKey ?? "unscoped"}:${randomUUID()}`}`,
+            createdAtMs: now, agentId, sessionKey, sessionId, runId, ...context,
+            injectedPaths: context.injectedPaths,
+        });
+        return context;
+    }
+    /** The latest turn context for this run, else this session key, else this session id. */
+    lookup({ agentId, runId, sessionKey, sessionId }) {
+        const now = this.#now();
+        for (const entryKey of [key("run", agentId, runId), key("sessionKey", agentId, sessionKey), key("sessionId", agentId, sessionId)]) {
+            const found = this.#get(entryKey, now);
+            if (found && typeof found === "object" && "turnSource" in found)
+                return found;
+        }
+        return undefined;
+    }
+    /**
+     * One manual memory tool call. Unjoinable calls (no observed turn, or it expired) still count, attributed to the
+     * session's own source cues, `not_run` and the active recipe. `query` is redacted and bounded before it is queued.
+     */
+    recordToolCall(call) {
+        const context = this.lookup(call) ?? {
+            turnSource: classifyTurnSource({ sessionKey: call.sessionKey }), whispererState: "not_run",
+            recipeHash: this.#options.recipeHash, injectedPaths: [],
+        };
+        this.#options.writer.recordFallbackSearch(this.#options.dbPathForAgent(call.agentId), {
+            eventKey: call.eventKey, createdAtMs: call.createdAtMs, agentId: call.agentId,
+            sessionKey: call.sessionKey, sessionId: call.sessionId, runId: call.runId,
+            tool: call.tool, turnSource: context.turnSource, whispererState: context.whispererState, recipeHash: context.recipeHash,
+            queryPreview: fallbackPreview(call.query, this.#options.previewMaxChars),
+            resultCount: call.resultCount, whispererPaths: context.injectedPaths, resultPaths: call.resultPaths ?? [],
+        });
+    }
+}

@@ -26,6 +26,11 @@ export declare function trustedWhispererOrigin(context: Record<string, unknown>)
     threadId: string | undefined;
 };
 export declare function whispererSurface(context: Pick<Parameters<PromptHook>[1], "sessionKey" | "trigger">): WhispererSurface | undefined;
+/**
+ * Observes every whisperer-surface turn once all admitted whisperers have settled (so their per-turn reports are in),
+ * before the combined prompt is returned. Synchronous and best-effort: a throw is logged, never surfaced to the turn.
+ */
+export type WhispererTurnObserver = (event: Parameters<PromptHook>[0], context: Parameters<PromptHook>[1], surface: WhispererSurface) => void;
 /** One host contribution keeps every whisperer after the user in a stable order; safety stays closest to the reply. */
-export declare function registerWhispererPrompt(api: OpenClawPluginApi, whisperers: Partial<Record<WhispererName, WhispererPrompt>>, triggers: WhispererTriggersConfig): void;
+export declare function registerWhispererPrompt(api: OpenClawPluginApi, whisperers: Partial<Record<WhispererName, WhispererPrompt>>, triggers: WhispererTriggersConfig, observeTurn?: WhispererTurnObserver): void;
 export {};

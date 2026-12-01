@@ -98,3 +98,38 @@ test("a failed contribution does not discard another whisperer or leak errors", 
   });
   assert.deepEqual(h.warnings, ["unblock-memory memory whisperer contribution failed"]);
 });
+
+test("the turn observer sees each whisperer-surface turn after every admitted whisperer settles, and never breaks it", async () => {
+  const order: string[] = [];
+  let before: PromptHook | undefined;
+  const warnings: string[] = [];
+  const api = {
+    on(_name: string, handler: PromptHook) { before = handler; },
+    logger: { warn(message: string) { warnings.push(message); } },
+  } as unknown as OpenClawPluginApi;
+  let fail = false;
+  registerWhispererPrompt(api, {
+    memory: async () => { await new Promise(resolve => setTimeout(resolve, 5)); order.push("memory"); return { appendContext: "m" }; },
+  }, resolveConfig({}).whispererTriggers, (_event, context, surface) => {
+    order.push(`observe:${String(context.runId)}:${surface}`);
+    if (fail) throw new Error("telemetry down");
+  });
+  const event = { prompt: "task", messages: [] };
+  assert.deepEqual(await before!(event, { trigger: "user", runId: "r1" }), { appendContext: "<unblock_memory>\nm\n</unblock_memory>" });
+  // Cron is a whisperer surface with no admitted whisperer here: still observed (the denominator counts every turn).
+  await before!(event, { trigger: "cron", runId: "r2" });
+  await before!(event, { trigger: "memory", runId: "r3" }); // not a whisperer surface: not a turn
+  assert.deepEqual(order, ["memory", "observe:r1:user", "observe:r2:cron"]);
+  fail = true;
+  assert.deepEqual(await before!(event, { trigger: "user", runId: "r4" }), { appendContext: "<unblock_memory>\nm\n</unblock_memory>" });
+  assert.deepEqual(warnings, ["unblock-memory turn telemetry failed"]);
+
+  // With no whisperers at all, the observer alone still registers the hook; without either, nothing registers.
+  const observed: string[] = [];
+  let lone: PromptHook | undefined;
+  registerWhispererPrompt({ on: (_name: string, handler: PromptHook) => { lone = handler; } } as unknown as OpenClawPluginApi, {},
+    resolveConfig({}).whispererTriggers, (_event, context) => { observed.push(String(context.runId)); });
+  assert.equal(await lone!(event, { trigger: "user", runId: "solo" }), undefined);
+  assert.deepEqual(observed, ["solo"]);
+  assert.equal(harness({}).before, undefined);
+});

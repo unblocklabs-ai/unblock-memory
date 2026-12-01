@@ -336,3 +336,60 @@ test("hub CLI requires a credential for every role beyond loopback and validates
     await assert.rejects(run(flag, "1.5"), new RegExp(`Invalid ${flag}`, "u"), flag);
   }
 });
+
+/* ───────────── Fallback-search telemetry over the wire ───────────── */
+
+const counts = (interactiveTurns: number, interactiveSearches: number) => ({
+  turnsBySource: { interactive: interactiveTurns, cron: 2, subagent: 0 },
+  searches: Object.fromEntries(["interactive", "cron", "subagent"].map(source => [source, {
+    memory_search: { injected: source === "interactive" ? interactiveSearches : 0, skipped: 0, not_run: source === "cron" ? 5 : 0 },
+    memory_get: { injected: 0, skipped: 0, not_run: 0 },
+  }])),
+  fallbackPer100TurnsBySource: { interactive: interactiveTurns ? interactiveSearches * 100 / interactiveTurns : null, cron: 250, subagent: null },
+});
+const withFallback = (nodeId: string, turns: number, searches: number) => ({
+  ...measured({ nodeId }),
+  fallbackSearch: { ...counts(turns, searches), byRecipe: { "brightness:actr_v1": counts(turns, searches) } },
+});
+
+test("hub accepts snapshots with and without fallbackSearch, strictly validates its enums, and exports its gauges", async t => {
+  const hub = await startHub(t, { now: () => NOW });
+  // A 0.23.6 node (no fallbackSearch) and a current node both ingest cleanly.
+  assert.equal((await hub.post("/api/v1/telemetry", measured({ nodeId: "blastoise" }))).status, 200);
+  assert.equal((await hub.post("/api/v1/telemetry", withFallback("charizard", 10, 1))).status, 200);
+  assert.equal((await hub.post("/api/v1/telemetry", withFallback("venusaur", 30, 9))).status, 200);
+
+  const invalid: [string, (snapshot: ReturnType<typeof withFallback>) => void][] = [
+    ["query text alongside counts", s => { (s.fallbackSearch as Record<string, unknown>).queryPreview = "What did Morgan say?"; }],
+    ["paths inside a recipe row", s => { (s.fallbackSearch.byRecipe["brightness:actr_v1"] as Record<string, unknown>).resultPaths = ["/home/a.md"]; }],
+    ["a session key as a turn source", s => { (s.fallbackSearch.turnsBySource as Record<string, number>)["agent:main:slack:channel:c1"] = 1; }],
+    ["an unknown turn source", s => { (s.fallbackSearch.searches as Record<string, unknown>).robot = s.fallbackSearch.searches.cron; }],
+    ["a missing turn source", s => { delete (s.fallbackSearch.turnsBySource as Partial<Record<string, number>>).subagent; }],
+    ["an unknown tool", s => { (s.fallbackSearch.searches.cron as Record<string, unknown>).memory_list = { injected: 0, skipped: 0, not_run: 0 }; }],
+    ["an unknown whisperer state", s => { (s.fallbackSearch.searches.cron.memory_get as Record<string, number>).maybe = 0; }],
+    ["a missing whisperer state", s => { delete (s.fallbackSearch.searches.cron.memory_get as Partial<Record<string, number>>).not_run; }],
+    ["a private recipe label", s => { s.fallbackSearch.byRecipe = { "/home/alice/acme": counts(1, 1) } as unknown as typeof s.fallbackSearch.byRecipe; }],
+    ["a negative count", s => { s.fallbackSearch.turnsBySource.interactive = -1; }],
+    ["a fractional count", s => { s.fallbackSearch.searches.interactive.memory_search.injected = 1.5; }],
+    ["a negative rate", s => { s.fallbackSearch.fallbackPer100TurnsBySource.cron = -1; }],
+    ["a missing byRecipe", s => { delete (s.fallbackSearch as Partial<typeof s.fallbackSearch>).byRecipe; }],
+    ["a null fallbackSearch", s => { (s as Record<string, unknown>).fallbackSearch = null; }],
+  ];
+  for (const [name, mutate] of invalid) {
+    const snapshot = structuredClone(withFallback("pikachu", 4, 1));
+    mutate(snapshot);
+    assert.equal((await hub.post("/api/v1/telemetry", snapshot)).status, 400, name);
+  }
+
+  const metrics = await (await hub.get("/metrics")).text();
+  const labels = (node: string) => `node="${node}",agent="main",recipe="brightness:actr_v1",turn_source="interactive"`;
+  assert.ok(metrics.includes(`unblock_memory_turns_total{${labels("charizard")}} 10\n`));
+  assert.ok(metrics.includes(`unblock_memory_fallback_searches_total{${labels("venusaur")},tool="memory_search",whisperer_state="injected"} 9\n`));
+  assert.ok(metrics.includes(`unblock_memory_fallback_searches_per_100_turns{${labels("venusaur")}} 30\n`));
+  assert.ok(!metrics.includes('node="blastoise",agent="main",recipe="brightness:actr_v1",turn_source'), "no fallback gauges for an old node");
+  assert.ok(!metrics.includes("pikachu"), "rejected snapshots never reach metrics");
+
+  const leaderboard = await (await hub.get("/api/v1/ab-leaderboard")).json() as { recipeHash: string; interactiveFallbackPer100Turns: number | null }[];
+  assert.deepEqual(leaderboard.map(row => [row.recipeHash, row.interactiveFallbackPer100Turns]).sort(),
+    [["actr_v1", null], ["brightness:actr_v1", 25]], "(1 + 9) / (10 + 30) interactive turns");
+});

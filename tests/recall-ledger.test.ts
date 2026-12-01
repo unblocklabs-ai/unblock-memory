@@ -22,8 +22,12 @@ import {
   purgeRecallPerson,
   RECALL_LEDGER_SCHEMA_VERSION,
   RecallLedgerWriter,
+  summarizeFallbackSearchMetrics,
   writeRecallBatch,
+  type FallbackSearchEventRecord,
+  type RecallLedgerEvent,
   type RecallQueryRecord,
+  type RecallTurnRecord,
 } from "../src/recall-ledger.js";
 import { projectSessionDocument, sessionContextSpans } from "../src/session-projector.js";
 import type { QmdMemoryRuntime } from "../src/runtime.js";
@@ -84,14 +88,27 @@ function sampleQuery(overrides: Partial<RecallQueryRecord> = {}): RecallQueryRec
 
 test("resolveConfig and openclaw.plugin.json manifest declare recallLedger with defaults.json alignment", async () => {
   const defaults = resolveConfig({});
-  const queue = { maxQueueSize: DEFAULTS.recallLedger.maxQueueSize, shutdownTimeoutMs: DEFAULTS.recallLedger.shutdownTimeoutMs };
+  const fallback = {
+    fallbackPreviewMaxChars: DEFAULTS.recallLedger.defaultFallbackPreviewMaxChars,
+    turnContextTtlMs: DEFAULTS.recallLedger.defaultTurnContextTtlMs, maxTurnContexts: DEFAULTS.recallLedger.defaultMaxTurnContexts,
+  };
+  const queue = { maxQueueSize: DEFAULTS.recallLedger.maxQueueSize, shutdownTimeoutMs: DEFAULTS.recallLedger.shutdownTimeoutMs, ...fallback };
   assert.deepEqual(defaults.recallLedger, { enabled: false, retentionDays: DEFAULTS.recallLedger.defaultRetentionDays, ...queue });
 
   const enabled = resolveConfig({ recallLedger: { enabled: true, retentionDays: 30 } });
   assert.deepEqual(enabled.recallLedger, { enabled: true, retentionDays: 30, ...queue });
   // `0` = unbounded queue / drain-all shutdown, forwarded to the writer as-is.
   assert.deepEqual(resolveConfig({ recallLedger: { maxQueueSize: 0, shutdownTimeoutMs: 0 } }).recallLedger,
-    { enabled: false, retentionDays: DEFAULTS.recallLedger.defaultRetentionDays, maxQueueSize: 0, shutdownTimeoutMs: 0 });
+    { enabled: false, retentionDays: DEFAULTS.recallLedger.defaultRetentionDays, maxQueueSize: 0, shutdownTimeoutMs: 0, ...fallback });
+  // `0` = unlimited preview / never-expiring turn contexts / unlimited turn contexts.
+  assert.deepEqual(resolveConfig({ recallLedger: { fallbackPreviewMaxChars: 0, turnContextTtlMs: 0, maxTurnContexts: 0 } }).recallLedger,
+    { enabled: false, retentionDays: DEFAULTS.recallLedger.defaultRetentionDays, maxQueueSize: DEFAULTS.recallLedger.maxQueueSize,
+      shutdownTimeoutMs: DEFAULTS.recallLedger.shutdownTimeoutMs, fallbackPreviewMaxChars: 0, turnContextTtlMs: 0, maxTurnContexts: 0 });
+  for (const field of ["fallbackPreviewMaxChars", "turnContextTtlMs", "maxTurnContexts"]) {
+    for (const bad of [-1, 1.5, "10", null]) {
+      assert.throws(() => resolveConfig({ recallLedger: { [field]: bad } }), new RegExp(`recallLedger\\.${field}`));
+    }
+  }
 
   assert.throws(() => resolveConfig({ recallLedger: { enabled: "yes" } }), /boolean/);
   assert.throws(() => resolveConfig({ recallLedger: { enabled: null } }), /boolean/);
@@ -112,6 +129,9 @@ test("resolveConfig and openclaw.plugin.json manifest declare recallLedger with 
   assert.ok("retentionDays" in manifest.configSchema.properties.recallLedger.properties);
   assert.ok("maxQueueSize" in manifest.configSchema.properties.recallLedger.properties);
   assert.ok("shutdownTimeoutMs" in manifest.configSchema.properties.recallLedger.properties);
+  for (const field of ["fallbackPreviewMaxChars", "turnContextTtlMs", "maxTurnContexts"]) {
+    assert.deepEqual((manifest.configSchema.properties.recallLedger.properties[field] as { minimum?: number }).minimum, 0, field);
+  }
 });
 
 test("an existing v1 ledger self-heals the additive Brightness and retention indexes on open", async () => {
@@ -1109,5 +1129,190 @@ test("skill_routing_events gains additive request_text / chat_type columns and p
     const rows = db.prepare("SELECT event_key, request_text, chat_type FROM skill_routing_events ORDER BY id").all();
     assert.deepEqual(rows.map(row => [row.event_key, row.request_text, row.chat_type]),
       [["legacy", null, null], ["routed", "ship the release", "channel"], ["blank", null, null]]);
+  } finally { db.close(); }
+});
+
+
+/* ───────────── Fallback-search telemetry: recall_turns + fallback_search_events ───────────── */
+
+const turnRecord = (overrides: Partial<RecallTurnRecord> = {}): RecallTurnRecord => ({
+  eventKey: "turn:bill:run-1", createdAtMs: Date.now(), agentId: "bill", sessionKey: "agent:bill:main", sessionId: "s-1",
+  runId: "run-1", turnSource: "interactive", whispererState: "injected", recipeHash: "brightness:actr_v1",
+  injectedPaths: ["qmd://memory/alpha.md"], ...overrides,
+});
+const fallbackRecord = (overrides: Partial<FallbackSearchEventRecord> = {}): FallbackSearchEventRecord => ({
+  eventKey: "tool:run-1:call-1", createdAtMs: Date.now(), agentId: "bill", sessionKey: "agent:bill:main", sessionId: "s-1",
+  runId: "run-1", tool: "memory_search", turnSource: "interactive", whispererState: "injected", recipeHash: "brightness:actr_v1",
+  queryPreview: "Who owns the Acme launch? [bm25: Acme launch owner]", resultCount: 1,
+  whispererPaths: ["qmd://memory/alpha.md"], resultPaths: ["qmd://memory/beta.md"], ...overrides,
+});
+
+test("recall_turns and fallback_search_events record idempotently, redact previews, enforce enums and prune with retention", async () => {
+  await using directory = await mkdtempDisposable(join(tmpdir(), "recall-ledger-fallback-"));
+  const dbPath = join(directory.path, MEMORY_DATABASE);
+  const now = Date.now(), old = now - 120 * 86_400_000;
+  const first = writeRecallBatch(dbPath, [
+    { kind: "turn", record: turnRecord() },
+    { kind: "turn", record: turnRecord() }, // duplicate event_key: ignored
+    { kind: "turn", record: turnRecord({ eventKey: "turn:bill:old", createdAtMs: old, whispererState: "not_run", injectedPaths: [] }) },
+    { kind: "fallback_search", record: fallbackRecord() },
+    { kind: "fallback_search", record: fallbackRecord() }, // duplicate
+    // A raw credential in a direct batch is still redacted at the writer (producers redact before queuing too).
+    { kind: "fallback_search", record: fallbackRecord({ eventKey: "tool:run-1:call-2", tool: "memory_get", resultCount: 0,
+      queryPreview: "token=sk-live1234567890abcdef please", resultPaths: [], whispererPaths: [], recipeHash: "  " }) },
+    { kind: "fallback_search", record: fallbackRecord({ eventKey: "tool:old", createdAtMs: old }) },
+  ]);
+  assert.equal(first.written, 5);
+  for (const [kind, record] of [
+    ["turn", turnRecord({ eventKey: "bad-source", turnSource: "robot" as never })],
+    ["turn", turnRecord({ eventKey: "bad-state", whispererState: "maybe" as never })],
+    ["fallback_search", fallbackRecord({ eventKey: "bad-tool", tool: "memory_list" as never })],
+  ] as const) {
+    assert.throws(() => writeRecallBatch(dbPath, [{ kind, record } as RecallLedgerEvent]), /CHECK constraint failed/, kind);
+  }
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const { created_at_ms: createdAtMs, ...turn } = { ...db.prepare("SELECT * FROM recall_turns WHERE event_key = 'turn:bill:run-1'").get() };
+    assert.ok(Number(createdAtMs) > 0);
+    assert.deepEqual(turn, {
+      event_key: "turn:bill:run-1", agent_id: "bill", session_key: "agent:bill:main", session_id: "s-1", run_id: "run-1", turn_source: "interactive",
+      whisperer_state: "injected", recipe_hash: "brightness:actr_v1", injected_paths_json: '["qmd://memory/alpha.md"]',
+    });
+    assert.equal(db.prepare("SELECT injected_paths_json FROM recall_turns WHERE event_key = 'turn:bill:old'").get()?.injected_paths_json, null);
+    const rows = db.prepare(`SELECT event_key, tool, recipe_hash, query_preview, result_count, whisperer_paths_json, result_paths_json
+      FROM fallback_search_events ORDER BY event_key`).all().map(row => ({ ...row }));
+    assert.deepEqual(rows.find(row => row.event_key === "tool:run-1:call-1"), {
+      event_key: "tool:run-1:call-1", tool: "memory_search", recipe_hash: "brightness:actr_v1",
+      query_preview: "Who owns the Acme launch? [bm25: Acme launch owner]", result_count: 1,
+      whisperer_paths_json: '["qmd://memory/alpha.md"]', result_paths_json: '["qmd://memory/beta.md"]',
+    });
+    const redacted = rows.find(row => row.event_key === "tool:run-1:call-2")!;
+    assert.equal(redacted.recipe_hash, "default", "a blank recipe reads as default");
+    assert.doesNotMatch(String(redacted.query_preview), /sk-live|1234567890abcdef/u);
+    assert.match(String(redacted.query_preview), /\[redacted\]/u);
+    assert.deepEqual([redacted.whisperer_paths_json, redacted.result_paths_json], [null, null]);
+  } finally { db.close(); }
+
+  const pruned = writeRecallBatch(dbPath, [], { retentionDays: 90, nowMs: now, prune: true });
+  assert.equal(pruned.pruned, 2, "one expired turn + one expired fallback search");
+  const after = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    assert.deepEqual(after.prepare("SELECT event_key FROM recall_turns").all().map(row => row.event_key), ["turn:bill:run-1"]);
+    assert.deepEqual(after.prepare("SELECT event_key FROM fallback_search_events ORDER BY event_key").all().map(row => row.event_key),
+      ["tool:run-1:call-1", "tool:run-1:call-2"]);
+    assert.equal(after.prepare("SELECT version FROM memory_schema WHERE component = 'recall_ledger'").get()?.version, 1);
+  } finally { after.close(); }
+});
+
+test("RecallLedgerWriter.recordTurn / recordFallbackSearch queue through the background worker", async () => {
+  await using directory = await mkdtempDisposable(join(tmpdir(), "recall-ledger-fallback-writer-"));
+  const dbPath = join(directory.path, MEMORY_DATABASE);
+  const writer = new RecallLedgerWriter({ retentionDays: 90 });
+  writer.recordTurn(dbPath, turnRecord());
+  writer.recordFallbackSearch(dbPath, fallbackRecord());
+  await writer.close(0);
+  assert.deepEqual(writer.stats(), { enqueued: 2, written: 2, dropped: 0, errors: 0 });
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    assert.equal(db.prepare("SELECT count(*) n FROM recall_turns").get()?.n, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM fallback_search_events").get()?.n, 1);
+  } finally { db.close(); }
+});
+
+test("an existing v1 ledger without the fallback-search tables self-heals them on open and stays at version 1", async () => {
+  await using directory = await mkdtempDisposable(join(tmpdir(), "recall-ledger-fallback-heal-"));
+  const dbPath = join(directory.path, MEMORY_DATABASE);
+  writeRecallBatch(dbPath, [{ kind: "query", record: sampleQuery({ eventKey: "legacy" }) }]);
+  const legacy = new DatabaseSync(dbPath);
+  try { legacy.exec("DROP TABLE recall_turns; DROP TABLE fallback_search_events"); } finally { legacy.close(); }
+  const db = openRecallLedger(dbPath);
+  try {
+    for (const table of ["recall_turns", "fallback_search_events"]) {
+      assert.ok(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table), table);
+    }
+    const plan = (sql: string) => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(row => String(row.detail)).join("\n");
+    assert.match(plan("SELECT count(*) FROM recall_turns WHERE agent_id='bill' AND created_at_ms >= 1"), /idx_recall_turns_agent_time/);
+    assert.match(plan("SELECT count(*) FROM fallback_search_events WHERE agent_id='bill' AND created_at_ms >= 1"),
+      /idx_fallback_search_agent_time/);
+    assert.equal(db.prepare("SELECT version FROM memory_schema WHERE component = 'recall_ledger'").get()?.version, RECALL_LEDGER_SCHEMA_VERSION);
+    assert.equal(RECALL_LEDGER_SCHEMA_VERSION, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM recall_queries").get()?.n, 1, "existing rows survive the heal");
+  } finally { db.close(); }
+});
+
+test("summarizeFallbackSearchMetrics is read-only: empty and legacy ledgers read as zeros without creating tables", async () => {
+  const zeros = {
+    turnsBySource: { interactive: 0, cron: 0, subagent: 0 },
+    searches: Object.fromEntries(["interactive", "cron", "subagent"].map(source => [source, {
+      memory_search: { injected: 0, skipped: 0, not_run: 0 }, memory_get: { injected: 0, skipped: 0, not_run: 0 },
+    }])),
+    fallbackPer100TurnsBySource: { interactive: null, cron: null, subagent: null },
+    byRecipe: {},
+  };
+  const empty = new DatabaseSync(":memory:");
+  try {
+    empty.exec("PRAGMA query_only=ON");
+    assert.deepEqual(summarizeFallbackSearchMetrics(empty, { agentId: "bill", sinceMs: 0, untilMs: Date.now() }), zeros);
+    assert.deepEqual(empty.prepare("SELECT name FROM sqlite_schema").all(), []);
+  } finally { empty.close(); }
+
+  await using directory = await mkdtempDisposable(join(tmpdir(), "recall-ledger-fallback-legacy-"));
+  const dbPath = join(directory.path, MEMORY_DATABASE);
+  writeRecallBatch(dbPath, [{ kind: "query", record: sampleQuery() }]);
+  const setup = new DatabaseSync(dbPath);
+  try { setup.exec("DROP TABLE recall_turns; DROP TABLE fallback_search_events"); } finally { setup.close(); }
+  const legacy = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    assert.deepEqual(summarizeFallbackSearchMetrics(legacy, { agentId: "bill", sinceMs: 0, untilMs: Date.now() }), zeros);
+    assert.equal(legacy.prepare("SELECT count(*) n FROM sqlite_schema WHERE name IN ('recall_turns','fallback_search_events')").get()?.n, 0);
+  } finally { legacy.close(); }
+});
+
+test("summarizeFallbackSearchMetrics segments turns and fallback searches by source, tool, whisperer state and recipe", async () => {
+  await using directory = await mkdtempDisposable(join(tmpdir(), "recall-ledger-fallback-summary-"));
+  const dbPath = join(directory.path, MEMORY_DATABASE);
+  const now = Date.now();
+  let n = 0;
+  const turns = (count: number, overrides: Partial<RecallTurnRecord>) => Array.from({ length: count }, () =>
+    ({ kind: "turn", record: turnRecord({ eventKey: `turn-${n++}`, createdAtMs: now - 1000, ...overrides }) }) as const);
+  const searches = (count: number, overrides: Partial<FallbackSearchEventRecord>) => Array.from({ length: count }, () =>
+    ({ kind: "fallback_search", record: fallbackRecord({ eventKey: `search-${n++}`, createdAtMs: now - 1000, ...overrides }) }) as const);
+  writeRecallBatch(dbPath, [
+    // Brightness arm: 4 interactive turns (2 injected), 2 cron turns; 1 interactive search after an injection, 1 cron search.
+    ...turns(2, { recipeHash: "brightness:actr_v1", whispererState: "injected" }),
+    ...turns(2, { recipeHash: "brightness:actr_v1", whispererState: "skipped" }),
+    ...turns(2, { recipeHash: "brightness:actr_v1", turnSource: "cron", whispererState: "not_run" }),
+    ...searches(1, { recipeHash: "brightness:actr_v1", whispererState: "injected" }),
+    ...searches(1, { recipeHash: "brightness:actr_v1", turnSource: "cron", whispererState: "not_run" }),
+    ...searches(3, { recipeHash: "brightness:actr_v1", tool: "memory_get", whispererState: "injected" }),
+    // Default arm: 1 interactive turn, 2 searches (one skipped, one not_run); a subagent search with no recorded turn.
+    ...turns(1, { recipeHash: "default", whispererState: "skipped" }),
+    ...searches(1, { recipeHash: "default", whispererState: "skipped" }),
+    ...searches(1, { recipeHash: "default", whispererState: "not_run" }),
+    ...searches(1, { recipeHash: "default", turnSource: "subagent", whispererState: "not_run" }),
+    // An arbitrary operator label; outside the window; another agent.
+    ...turns(1, { recipeHash: "mem-b customer label" }),
+    ...turns(5, { recipeHash: "default", createdAtMs: now - 10 * 86_400_000 }),
+    ...searches(5, { recipeHash: "default", agentId: "other" }),
+  ]);
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const summary = summarizeFallbackSearchMetrics(db, { agentId: "bill", sinceMs: now - 86_400_000, untilMs: now,
+      normalizeRecipe: recipe => recipe === "mem-b customer label" ? "hashed" : recipe });
+    assert.deepEqual(summary.turnsBySource, { interactive: 6, cron: 2, subagent: 0 });
+    assert.deepEqual(summary.searches.interactive.memory_search, { injected: 1, skipped: 1, not_run: 1 });
+    assert.deepEqual(summary.searches.interactive.memory_get, { injected: 3, skipped: 0, not_run: 0 });
+    assert.deepEqual(summary.searches.cron.memory_search, { injected: 0, skipped: 0, not_run: 1 });
+    assert.deepEqual(summary.searches.subagent.memory_search, { injected: 0, skipped: 0, not_run: 1 });
+    assert.deepEqual(summary.fallbackPer100TurnsBySource, { interactive: 50, cron: 50, subagent: null },
+      "memory_get never counts toward the memory_search rate; a source with no turns is null, not infinite");
+    assert.deepEqual(Object.keys(summary.byRecipe).sort(), ["brightness:actr_v1", "default", "hashed"]);
+    const actr = summary.byRecipe["brightness:actr_v1"]!;
+    assert.deepEqual(actr.turnsBySource, { interactive: 4, cron: 2, subagent: 0 });
+    assert.deepEqual(actr.fallbackPer100TurnsBySource, { interactive: 25, cron: 50, subagent: null });
+    const fallback = summary.byRecipe.default!;
+    assert.deepEqual(fallback.turnsBySource, { interactive: 1, cron: 0, subagent: 0 });
+    assert.deepEqual(fallback.fallbackPer100TurnsBySource, { interactive: 200, cron: null, subagent: null });
+    assert.deepEqual(summary.byRecipe.hashed!.turnsBySource, { interactive: 1, cron: 0, subagent: 0 });
   } finally { db.close(); }
 });

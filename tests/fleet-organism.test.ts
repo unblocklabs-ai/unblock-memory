@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,6 +19,7 @@ import { openInsideOutStore } from "../src/inside-out-store.js";
 import { MemoryCrystalsStore } from "../src/memory-crystals.js";
 import { OutcomeLedgerStore, type OutcomeSubjectKind } from "../src/outcome-ledger.js";
 import { PeopleStore } from "../src/people-store.js";
+import { writeRecallBatch, type FallbackSearchEventRecord, type RecallLedgerEvent, type RecallTurnRecord } from "../src/recall-ledger.js";
 import { reviewSkillProposal, sha256, upsertSkillProposal } from "../src/skill-proposals-store.js";
 import { WorkStore } from "../src/work-store.js";
 import { purgeCapable } from "./helpers/purge-capable.js";
@@ -230,7 +232,8 @@ test("Prometheus groups each family once and escapes quotes, slashes and newline
     assert.ok(types.has(sample[1]) && !closed.has(sample[1]), line);
     if (sample[1] !== family) { closed.add(family); family = sample[1]; }
   }
-  assert.equal(types.size, 11);
+  // 11 outcome/store families plus the 3 fallback-search families (header-only when no snapshot carries fallbackSearch).
+  assert.equal(types.size, 14);
 });
 
 test("three reporting nodes roll up A/B arms using KPI-specific populations", () => {
@@ -261,7 +264,8 @@ test("three reporting nodes roll up A/B arms using KPI-specific populations", ()
   const [actr, emotion, outcome] = aggregateAbLeaderboard(snapshots);
   assert.deepEqual(actr, {
     sinceHours: 24, recipeHash: "actr_v1", total: 7, helped: 2, ignored: 5, hurt: 0,
-    whisperUsedRate: 0.25, skillOpenRate: 0.5, shortfallsPer100Turns: 20, nodeCount: 2, nodes: ["blastoise", "charizard"],
+    whisperUsedRate: 0.25, skillOpenRate: 0.5, shortfallsPer100Turns: 20, interactiveFallbackPer100Turns: null,
+    nodeCount: 2, nodes: ["blastoise", "charizard"],
     coverageFromMs: NOW - 24 * HOUR, coverageToMs: NOW,
   });
   assert.deepEqual([emotion.recipeHash, emotion.whisperUsedRate, emotion.skillOpenRate, emotion.nodeCount], ["emotion_v1", 1, null, 1]);
@@ -402,4 +406,110 @@ test("real hub authenticates, validates and persists telemetry, Commons, and the
   assert.deepEqual(await (await fetch(base + "/healthz")).json(), { ok: true, nodes: 1, commonsEntries: 0 });
   const publicScrape = await (await fetch(base + "/metrics")).text();
   for (const secret of [CLIENT, MESSAGE, PATH]) assert.ok(!publicScrape.includes(secret));
+});
+
+
+/* ───────────── Fallback-search telemetry: snapshot, Prometheus and leaderboard ───────────── */
+
+type TurnSpec = Partial<RecallTurnRecord> & { count?: number };
+type SearchSpec = Partial<FallbackSearchEventRecord> & { count?: number };
+/** A node ledger whose local rows deliberately carry private text: previews, paths and session keys. */
+function fallbackLedger(t: TestContext, turns: readonly TurnSpec[], searches: readonly SearchSpec[] = []) {
+  const path = join(temp(t), "unblock-memory.sqlite");
+  let n = 0;
+  const scope = { agentId: IDS.agentId, sessionKey: `agent:main:slack:channel:${CHANNEL}`, sessionId: "s-private", runId: "run-private",
+    createdAtMs: NOW - HOUR, turnSource: "interactive", whispererState: "injected", recipeHash: "brightness:actr_v1" } as const;
+  writeRecallBatch(path, [
+    ...turns.flatMap(({ count = 1, ...spec }) => Array.from({ length: count }, (): RecallLedgerEvent => ({ kind: "turn",
+      record: { ...scope, eventKey: `turn-${n++}`, injectedPaths: [PATH], ...spec } }))),
+    ...searches.flatMap(({ count = 1, ...spec }) => Array.from({ length: count }, (): RecallLedgerEvent => ({ kind: "fallback_search",
+      record: { ...scope, eventKey: `search-${n++}`, tool: "memory_search", resultCount: 1,
+        queryPreview: `What did ${PERSON} say about the ${CLIENT} renewal?`, whispererPaths: [PATH], resultPaths: [PATH], ...spec } }))),
+  ], { nowMs: NOW });
+  return path;
+}
+
+test("fallback-search telemetry exports enum-labelled counts only: no query text, paths, session keys or private recipes", t => {
+  const path = fallbackLedger(t, [
+    { count: 3 }, { count: 1, whispererState: "skipped" }, { count: 2, turnSource: "cron", whispererState: "not_run" },
+    { count: 4, recipeHash: `${CLIENT} arm` }, { count: 9, createdAtMs: NOW - 48 * HOUR },
+  ], [
+    { count: 2 }, { tool: "memory_get" }, { turnSource: "cron", whispererState: "not_run", count: 3 },
+    { recipeHash: `${CLIENT} arm`, whispererState: "skipped" },
+  ]);
+  const snapshot = buildNodeTelemetrySnapshot(path, IDS);
+  const fallback = snapshot.fallbackSearch!;
+  assert.deepEqual(fallback.turnsBySource, { interactive: 8, cron: 2, subagent: 0 }, "the 48h-old turns sit outside the 24h window");
+  assert.deepEqual(fallback.searches.interactive.memory_search, { injected: 2, skipped: 1, not_run: 0 });
+  assert.deepEqual(fallback.searches.interactive.memory_get, { injected: 1, skipped: 0, not_run: 0 });
+  assert.deepEqual(fallback.searches.cron.memory_search, { injected: 0, skipped: 0, not_run: 3 });
+  assert.deepEqual(fallback.fallbackPer100TurnsBySource, { interactive: 37.5, cron: 150, subagent: null });
+  const hashed = createHash("sha256").update(`${CLIENT} arm`).digest("hex");
+  assert.deepEqual(Object.keys(fallback.byRecipe).sort(), ["brightness:actr_v1", hashed].sort());
+  assert.deepEqual(fallback.byRecipe["brightness:actr_v1"]!.fallbackPer100TurnsBySource, { interactive: 50, cron: 150, subagent: null });
+  assert.deepEqual(fallback.byRecipe[hashed]!.turnsBySource, { interactive: 4, cron: 0, subagent: 0 });
+
+  const metrics = formatPrometheusMetrics([snapshot]);
+  const node = 'node="charizard",agent="main"';
+  assert.match(metrics, /^# HELP unblock_memory_turns_total Recorded agent turns in the collection window\.$/mu);
+  assert.match(metrics, /^# HELP unblock_memory_fallback_searches_total Manual memory tool calls in the collection window\.$/mu);
+  assert.match(metrics, /^# HELP unblock_memory_fallback_searches_per_100_turns memory_search fallback calls per 100 turns in the collection window\.$/mu);
+  for (const line of [
+    `unblock_memory_turns_total{${node},recipe="brightness:actr_v1",turn_source="interactive"} 4`,
+    `unblock_memory_turns_total{${node},recipe="brightness:actr_v1",turn_source="cron"} 2`,
+    `unblock_memory_turns_total{${node},recipe="${hashed}",turn_source="interactive"} 4`,
+    `unblock_memory_fallback_searches_total{${node},recipe="brightness:actr_v1",turn_source="interactive",tool="memory_search",whisperer_state="injected"} 2`,
+    `unblock_memory_fallback_searches_total{${node},recipe="brightness:actr_v1",turn_source="interactive",tool="memory_get",whisperer_state="injected"} 1`,
+    `unblock_memory_fallback_searches_total{${node},recipe="brightness:actr_v1",turn_source="cron",tool="memory_search",whisperer_state="not_run"} 3`,
+    `unblock_memory_fallback_searches_per_100_turns{${node},recipe="brightness:actr_v1",turn_source="interactive"} 50`,
+    `unblock_memory_fallback_searches_per_100_turns{${node},recipe="${hashed}",turn_source="interactive"} 25`,
+  ]) assert.ok(metrics.includes(`${line}\n`), line);
+  assert.doesNotMatch(metrics, /fallback_searches_per_100_turns\{[^}]*turn_source="subagent"\}/u, "no turns: no rate sample");
+  for (const leaked of [CLIENT, PERSON, PATH, CHANNEL, "qmd://", "s-private", "run-private", "renewal"]) {
+    assert.ok(!JSON.stringify(snapshot).includes(leaked), `snapshot leaks ${leaked}`);
+    assert.ok(!metrics.includes(leaked), `metrics leak ${leaked}`);
+  }
+  // The leaderboard weights interactive searches by interactive turns.
+  const actr = aggregateAbLeaderboard([snapshot]).find(row => row.recipeHash === "brightness:actr_v1")!;
+  assert.equal(actr.interactiveFallbackPer100Turns, 50);
+});
+
+test("fallbackSearch stays optional: older ledgers omit it and hand-built off-enum rows never become labels", t => {
+  const path = join(temp(t), "unblock-memory.sqlite");
+  writeRecallBatch(path, [], { nowMs: NOW, prune: true }); // a current ledger (tables exist) with no rows
+  const current = buildNodeTelemetrySnapshot(path, IDS);
+  assert.deepEqual(current.fallbackSearch?.turnsBySource, { interactive: 0, cron: 0, subagent: 0 });
+  const legacy = new DatabaseSync(path);
+  try { legacy.exec("DROP TABLE recall_turns; DROP TABLE fallback_search_events"); } finally { legacy.close(); }
+  assert.equal("fallbackSearch" in buildNodeTelemetrySnapshot(path, IDS), false, "a pre-telemetry ledger posts the 0.23.6 shape");
+  assert.equal("fallbackSearch" in buildNodeTelemetrySnapshot(join(temp(t), "missing.sqlite"), IDS), false);
+
+  const forged = structuredClone(current) as unknown as { fallbackSearch: { byRecipe: Record<string, unknown> } };
+  const row = (extra: Record<string, unknown>) => ({ ...structuredClone(current.fallbackSearch!), byRecipe: undefined, ...extra });
+  forged.fallbackSearch.byRecipe = {
+    [PATH]: row({}), // a private recipe label
+    "brightness:actr_v1": row({ turnsBySource: { interactive: 1, [PERSON]: 7 }, searches: { [CHANNEL]: { memory_search: { injected: 3 } } } }),
+  };
+  const metrics = formatPrometheusMetrics([forged as unknown as typeof current]);
+  assert.ok(metrics.includes('unblock_memory_turns_total{node="charizard",agent="main",recipe="brightness:actr_v1",turn_source="interactive"} 1\n'));
+  for (const leaked of [PATH, PERSON, CHANNEL]) assert.ok(!metrics.includes(leaked), leaked);
+});
+
+test("the leaderboard weights interactive fallback rates by interactive turns and ignores automated turns", t => {
+  const node = (nodeId: string, turns: number, searches: number, cron = 0) => {
+    const path = fallbackLedger(t, [{ count: turns }, { count: cron, turnSource: "cron" }],
+      [{ count: searches }, { count: 50, turnSource: "cron" }]);
+    return buildNodeTelemetrySnapshot(path, { ...IDS, nodeId });
+  };
+  // 1 / 10 and 9 / 30: the pooled rate is 10 / 40 = 25 per 100, not the unweighted mean (20).
+  const [row] = aggregateAbLeaderboard([node("charizard", 10, 1, 100), node("blastoise", 30, 9)]);
+  assert.deepEqual([row!.recipeHash, row!.interactiveFallbackPer100Turns, row!.nodes, row!.total],
+    ["brightness:actr_v1", 25, ["blastoise", "charizard"], 0]);
+  // Outcomes-only snapshots (0.23.6 nodes) keep null.
+  const db = new DatabaseSync(":memory:");
+  try {
+    new OutcomeLedgerStore(db).close();
+    exposures(db, "actr_v1", [{ kind: "memory_hit", verdict: "helped", delivered: true }]);
+    assert.equal(aggregateAbLeaderboard([buildNodeTelemetrySnapshot(db, IDS)])[0]!.interactiveFallbackPer100Turns, null);
+  } finally { db.close(); }
 });

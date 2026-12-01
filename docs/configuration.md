@@ -556,6 +556,9 @@ Pass the `revision` from `memory_people_inspect` as `expectedRevision` to
 | `recallLedger.retentionDays` | `90` | `0` = never auto-prune |
 | `recallLedger.maxQueueSize` | `256` | Buffered events before new ones are dropped; `0` = unbounded |
 | `recallLedger.shutdownTimeoutMs` | `3500` | Shutdown flush wait; `0` = drain every accepted event (values under 100 ms are raised to 100) |
+| `recallLedger.fallbackPreviewMaxChars` | `240` | Local-only, secret-redacted `memory_search` query / `memory_get` path kept per fallback search; `0` = unlimited |
+| `recallLedger.turnContextTtlMs` | `3600000` | How long a turn's Memory Whisperer context stays joinable to later memory tool calls; `0` = never expires |
+| `recallLedger.maxTurnContexts` | `4096` | Turn contexts held in memory for that join (oldest evicted first); `0` = unlimited |
 
 
 ## Host controls

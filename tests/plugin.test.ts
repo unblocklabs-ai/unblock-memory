@@ -1019,3 +1019,98 @@ test("integration: published \"extracted\" in memoryWhisperer.corpora whispers e
   assert.ok(searched.length > 0 && searched.every(corpora => corpora?.includes("extracted")), JSON.stringify(searched));
   assert.ok(generationCalls.some(corpora => corpora.includes("extracted")), "derived freshness is checked against extracted generations");
 });
+
+/* ───────────── Fallback-search telemetry: turns joined to manual memory tool calls ───────────── */
+
+test("integration: memory_search / memory_get calls join their turn's source, whisperer state and recipe without changing tool output", async t => {
+  let useful = true;
+  judgeByExcerpt(t, () => useful ? 0.95 : 0.05);
+  const plugin = await integrationPlugin(t, {
+    corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] }],
+    decisionModel: { apiKey: "fake-secret", timeoutMs: 1000 },
+    recallLedger: { enabled: true, fallbackPreviewMaxChars: 60 },
+    memoryWhisperer: { enabled: true, corpora: ["memory"], mode: "legacy", api: { endpoint: "" }, brightness: { recipe: "actr_v1" } },
+    whispererTriggers: { cron: ["memory"] },
+    expectationsWhisperer: { enabled: false },
+  });
+  const launch = "qmd://memory/launch.md";
+  const read = { status: "ok", path: launch, from: 1, lines: 1, text: "Mira owns the Acme launch checklist." };
+  Object.defineProperty(plugin.runtime, "getMemorySearchManager", {
+    value: async () => ({ manager: {
+      async searchCandidates() {
+        return [{ path: launch, startLine: 1, endLine: 1, score: 0.5, snippet: "Mira owns the Acme launch checklist.", source: "memory",
+          corpus: "memory", citation: "memory/launch.md#L1-L1" }];
+      },
+      async readFile() { return read; },
+    } }),
+  });
+  const turn = (prompt: string) => ({ prompt, messages: [] });
+  const tool = (name: string, ids: { sessionKey: string; sessionId?: string; runId?: string }) =>
+    plugin.tools.get(name)!({ agentId: "bill", config: {}, ...ids } as OpenClawPluginToolContext)!;
+  const search = { bm25Query: "Acme launch owner", vectorQuery: "Who owns the Acme launch checklist? api_key=sk-live0123456789abcdef" };
+
+  // Interactive, injected: the whisper already carried the launch note, yet the agent searched anyway (a miss pair).
+  const interactive = { sessionKey: "agent:bill:slack:channel:c0launch", sessionId: "s-a", runId: "run-a" };
+  const whispered = await plugin.prompt(turn("Who owns the Acme launch checklist?"), { trigger: "user", agentId: "bill", ...interactive });
+  assert.deepEqual(memoryEntries(whispered).map(entry => entry.source), [launch]);
+  const found = parseJsonResult(await tool("memory_search", interactive).execute("call-a1", search));
+  // Tool output is exactly the public search payload: no telemetry fields ride along.
+  assert.deepEqual(Object.keys(found).sort(), ["minUsefulnessApplied", "rankingMode", "results", "scoreMeaning"]);
+  assert.deepEqual((found.results as { path: string; score: number }[]).map(hit => [hit.path, hit.score]), [[launch, 0.95]]);
+  assert.deepEqual(parseJsonResult(await tool("memory_get", interactive).execute("call-a2", { path: launch })), read);
+
+  // Interactive, skipped: the whisperer judged the turn and emitted nothing.
+  useful = false;
+  const direct = { sessionKey: "agent:bill:slack:direct:u-bob", sessionId: "s-b", runId: "run-b" };
+  assert.equal(await plugin.prompt(turn("Who owns the Acme launch checklist?"), { trigger: "user", agentId: "bill", ...direct }), undefined);
+  assert.deepEqual(parseJsonResult(await tool("memory_search", direct).execute("call-b1", search)).results, []);
+
+  // Cron, skipped (memory admitted on cron by whispererTriggers); the prompt rebuild of the same run is not a new turn.
+  const cron = { sessionKey: "agent:bill:cron:daily-calendar", sessionId: "s-c", runId: "run-c" };
+  const cronTurn = turn("[cron:daily-calendar Calendar] Search memory first for today's Acme launch meetings");
+  await plugin.prompt(cronTurn, { trigger: "cron", agentId: "bill", ...cron });
+  await plugin.prompt(cronTurn, { trigger: "cron", agentId: "bill", ...cron });
+  await tool("memory_search", cron).execute("call-c1", search);
+
+  // Subagent, not_run: Memory Whisperer is not admitted on the subagent surface by default.
+  const subagent = { sessionKey: "agent:bill:subagent:abc", sessionId: "s-d", runId: "run-d" };
+  await plugin.prompt(turn("Look up the Acme launch owner"), { trigger: "user", agentId: "bill", ...subagent });
+  await tool("memory_search", subagent).execute("call-d1", search);
+  // No observed turn at all: still counted, attributed to the session's own cues.
+  await tool("memory_get", { sessionKey: "agent:bill:main", runId: "orphan" }).execute("call-e1", { path: launch });
+  await plugin.stop(); // Flushes the recall-ledger writer.
+
+  const db = new DatabaseSync(plugin.dbPath, { readOnly: true });
+  try {
+    assert.deepEqual(db.prepare(`SELECT run_id, turn_source, whisperer_state, recipe_hash, injected_paths_json FROM recall_turns
+      ORDER BY run_id`).all().map(row => ({ ...row })), [
+      { run_id: "run-a", turn_source: "interactive", whisperer_state: "injected", recipe_hash: "brightness:actr_v1",
+        injected_paths_json: JSON.stringify([launch]) },
+      { run_id: "run-b", turn_source: "interactive", whisperer_state: "skipped", recipe_hash: "brightness:actr_v1", injected_paths_json: null },
+      { run_id: "run-c", turn_source: "cron", whisperer_state: "skipped", recipe_hash: "brightness:actr_v1", injected_paths_json: null },
+      { run_id: "run-d", turn_source: "subagent", whisperer_state: "not_run", recipe_hash: "brightness:actr_v1", injected_paths_json: null },
+    ]);
+    const events = db.prepare(`SELECT run_id, tool, turn_source, whisperer_state, recipe_hash, query_preview, result_count,
+      whisperer_paths_json, result_paths_json FROM fallback_search_events ORDER BY event_key`).all().map(row => ({ ...row }));
+    assert.deepEqual(events.map(row => [row.run_id, row.tool, row.turn_source, row.whisperer_state, row.result_count]), [
+      ["orphan", "memory_get", "interactive", "not_run", 1],
+      ["run-a", "memory_get", "interactive", "injected", 1],
+      ["run-a", "memory_search", "interactive", "injected", 1],
+      ["run-b", "memory_search", "interactive", "skipped", 0],
+      ["run-c", "memory_search", "cron", "skipped", 0],
+      ["run-d", "memory_search", "subagent", "not_run", 0],
+    ]);
+    const miss = events.find(row => row.run_id === "run-a" && row.tool === "memory_search")!;
+    assert.deepEqual([miss.whisperer_paths_json, miss.result_paths_json], [JSON.stringify([launch]), JSON.stringify([launch])]);
+    assert.ok(events.every(row => row.recipe_hash === "brightness:actr_v1"));
+    for (const row of events.filter(row => row.tool === "memory_search")) {
+      const preview = String(row.query_preview);
+      assert.ok(Array.from(preview).length <= 60, preview);
+      assert.doesNotMatch(preview, /sk-live|0123456789abcdef/u, "secrets never reach the local preview");
+      assert.match(preview, /^Who owns the Acme launch checklist\?/u);
+    }
+    assert.equal(events.find(row => row.tool === "memory_get")?.query_preview, launch);
+    // recall_queries keeps its own recipe contract: memory_search never carries the whisperer's brightness label.
+    assert.ok(db.prepare("SELECT recipe_hash FROM recall_queries WHERE source='tool'").all().every(row => row.recipe_hash === "default"));
+  } finally { db.close(); }
+});

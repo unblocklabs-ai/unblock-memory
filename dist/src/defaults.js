@@ -99,6 +99,10 @@ const ranges = {
     "recallLedger.defaultRetentionDays": [0, COUNT],
     // `0` drains every accepted event before shutdown; 1..99 ms is raised to the writer's 100 ms floor.
     "recallLedger.shutdownTimeoutMs": [0, TIMER],
+    // `0` = unlimited preview / never-expiring turn context / unlimited turn contexts (lazy cleanup, not a timer).
+    "recallLedger.defaultFallbackPreviewMaxChars": [0, COUNT],
+    "recallLedger.defaultTurnContextTtlMs": [0, COUNT],
+    "recallLedger.defaultMaxTurnContexts": [0, COUNT],
     "steward.leaseMs": [30_000, TIMER],
     "steward.shutdownGraceMs": [0, TIMER],
     "steward.work.maxStrikes": [0, COUNT],

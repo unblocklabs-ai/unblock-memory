@@ -459,14 +459,18 @@ function resolveLimits(config, defaults, label) {
     ]));
 }
 function resolveRecallLedger(value) {
-    const config = checkedConfig(value === undefined ? {} : value, ["enabled", "retentionDays", "maxQueueSize", "shutdownTimeoutMs"], "recallLedger");
+    const config = checkedConfig(value === undefined ? {} : value, ["enabled", "retentionDays", "maxQueueSize", "shutdownTimeoutMs", "fallbackPreviewMaxChars", "turnContextTtlMs", "maxTurnContexts"], "recallLedger");
     const enabled = config.enabled === undefined ? false : config.enabled;
     if (typeof enabled !== "boolean")
         throw new Error("unblock-memory recallLedger.enabled must be a boolean");
     return { enabled, retentionDays: integer(config.retentionDays, DEFAULTS.recallLedger.defaultRetentionDays, "recallLedger.retentionDays"),
         // `0` = unbounded queue / drain every accepted event before shutdown; the writer handles both natively.
         maxQueueSize: integer(config.maxQueueSize, DEFAULTS.recallLedger.maxQueueSize, "recallLedger.maxQueueSize"),
-        shutdownTimeoutMs: integer(config.shutdownTimeoutMs, DEFAULTS.recallLedger.shutdownTimeoutMs, "recallLedger.shutdownTimeoutMs", 0, MAX_TIMER_MS) };
+        shutdownTimeoutMs: integer(config.shutdownTimeoutMs, DEFAULTS.recallLedger.shutdownTimeoutMs, "recallLedger.shutdownTimeoutMs", 0, MAX_TIMER_MS),
+        // `0` = unlimited preview / turn contexts never expire / unlimited turn contexts.
+        fallbackPreviewMaxChars: integer(config.fallbackPreviewMaxChars, DEFAULTS.recallLedger.defaultFallbackPreviewMaxChars, "recallLedger.fallbackPreviewMaxChars", 0),
+        turnContextTtlMs: integer(config.turnContextTtlMs, DEFAULTS.recallLedger.defaultTurnContextTtlMs, "recallLedger.turnContextTtlMs", 0),
+        maxTurnContexts: integer(config.maxTurnContexts, DEFAULTS.recallLedger.defaultMaxTurnContexts, "recallLedger.maxTurnContexts", 0) };
 }
 function resolvePeople(value) {
     if (value === undefined)

@@ -10,7 +10,22 @@ export type RecallLedgerConfig = {
     retentionDays: number;
     maxQueueSize?: number;
     shutdownTimeoutMs?: number;
+    /** Local-only `fallback_search_events.query_preview` length after secret redaction; `0` = unlimited. */
+    fallbackPreviewMaxChars?: number;
+    /** How long a turn's whisperer context stays joinable to later memory tool calls; `0` = never expires. */
+    turnContextTtlMs?: number;
+    /** Turn contexts kept in memory (oldest evicted first); `0` = unlimited. */
+    maxTurnContexts?: number;
 };
+/** Who started a turn: a person, a scheduled/heartbeat automation, or a parent agent. */
+export declare const TURN_SOURCES: readonly ["interactive", "cron", "subagent"];
+export type TurnSource = typeof TURN_SOURCES[number];
+/** Memory Whisperer's part in a turn: it emitted context, considered the turn and emitted nothing, or never ran. */
+export declare const WHISPERER_STATES: readonly ["injected", "skipped", "not_run"];
+export type WhispererState = typeof WHISPERER_STATES[number];
+/** Manual memory tools counted as a fallback when proactive recall did not already answer. */
+export declare const FALLBACK_TOOLS: readonly ["memory_search", "memory_get"];
+export type FallbackTool = typeof FALLBACK_TOOLS[number];
 type RecallSource = "whisperer" | "tool" | "drift_rerun";
 type RecallRankingMode = "decision" | "retrieval";
 type RecallFallbackReason = "key_unavailable" | "all_judgments_failed";
@@ -132,6 +147,33 @@ type SkillOpenRecord = SkillEventContext & {
     wasWhispered: boolean;
     wasPinned: boolean;
 };
+type TurnScope = {
+    eventKey: string;
+    createdAtMs: number;
+    agentId: string;
+    sessionKey?: string;
+    sessionId?: string;
+    runId?: string;
+    turnSource: TurnSource;
+    whispererState: WhispererState;
+    recipeHash?: string;
+};
+/** One agent turn (prompt build), the denominator of fallback searches per 100 turns. */
+export type RecallTurnRecord = TurnScope & {
+    /** Sources Memory Whisperer emitted on this turn. Local-only: never exported to telemetry. */
+    injectedPaths?: readonly string[];
+};
+/** One manual `memory_search` / `memory_get` call joined to its turn's whisperer context. */
+export type FallbackSearchEventRecord = TurnScope & {
+    tool: FallbackTool;
+    /** Secret-redacted, length-bounded query (search) or path (get). Local-only: never exported to telemetry. */
+    queryPreview?: string;
+    resultCount: number;
+    /** What the whisperer injected on the joined turn, for local miss analysis. */
+    whispererPaths?: readonly string[];
+    /** What the tool returned. */
+    resultPaths?: readonly string[];
+};
 export type RecallLedgerEvent = {
     kind: "query";
     record: RecallQueryRecord;
@@ -144,6 +186,12 @@ export type RecallLedgerEvent = {
 } | {
     kind: "skill_open";
     record: SkillOpenRecord;
+} | {
+    kind: "turn";
+    record: RecallTurnRecord;
+} | {
+    kind: "fallback_search";
+    record: FallbackSearchEventRecord;
 };
 export type RecallPersonIdentity = {
     provider: string;
@@ -162,6 +210,29 @@ export declare function writeRecallBatch(path: string, events: readonly RecallLe
     written: number;
     pruned: number;
 };
+type SearchCounts = Record<TurnSource, Record<FallbackTool, Record<WhispererState, number>>>;
+/** Turn and manual memory-tool counts for one population (all recipes, or one recipe). */
+export type FallbackSearchCounts = {
+    turnsBySource: Record<TurnSource, number>;
+    /** Manual memory tool calls by the joined turn's source, the tool, and Memory Whisperer's state on that turn. */
+    searches: SearchCounts;
+    /** `memory_search` calls per 100 turns of each source; `null` when that source recorded no turns. */
+    fallbackPer100TurnsBySource: Record<TurnSource, number | null>;
+};
+export type FallbackSearchSummary = FallbackSearchCounts & {
+    byRecipe: Record<string, FallbackSearchCounts>;
+};
+/**
+ * Read-only fallback-search rollup for one agent over `[sinceMs, untilMs)`. Never creates tables: a ledger that predates
+ * `recall_turns` / `fallback_search_events` (or has no ledger at all) reads as zeros. `normalizeRecipe` maps a stored
+ * recipe label to the reported key (fleet telemetry hashes arbitrary operator labels); default: the stored label.
+ */
+export declare function summarizeFallbackSearchMetrics(db: DatabaseSync, options: {
+    agentId: string;
+    sinceMs: number;
+    untilMs: number;
+    normalizeRecipe?: (recipeHash: string) => string;
+}): FallbackSearchSummary;
 export type RecallPurgeResult = {
     queries: number;
     skillEvents: number;
@@ -221,6 +292,10 @@ export declare class RecallLedgerWriter {
         onDrop?: () => void;
     });
     enqueue(dbPath: string, event: RecallLedgerEvent): boolean;
+    /** One turn (prompt build); non-blocking, written by the background worker. */
+    recordTurn(dbPath: string, record: RecallTurnRecord): void;
+    /** One manual `memory_search` / `memory_get` call; non-blocking, written by the background worker. */
+    recordFallbackSearch(dbPath: string, record: FallbackSearchEventRecord): void;
     /** Orders person erasure behind any previously accepted writes so queued events cannot resurrect deleted rows. */
     purgePerson(dbPath: string, identity: RecallPersonIdentity): Promise<RecallPurgeResult>;
     flush(): Promise<void>;

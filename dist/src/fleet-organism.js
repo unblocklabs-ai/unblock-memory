@@ -6,6 +6,7 @@ import { ExpectationsStore } from "./expectations-store.js";
 import { summarizeCrystals } from "./memory-crystals.js";
 import { readTableColumns, tableExists } from "./memory-database.js";
 import { summarizeOutcomeMetrics } from "./outcome-ledger.js";
+import { FALLBACK_TOOLS, summarizeFallbackSearchMetrics, TURN_SOURCES, WHISPERER_STATES, } from "./recall-ledger.js";
 import { listSkillProposals, SKILL_PROPOSAL_KINDS } from "./skill-proposals-store.js";
 const HOUR_MS = 3_600_000;
 const VERDICTS = ["helped", "ignored", "hurt"];
@@ -82,6 +83,13 @@ function readOutcomes(db, agentId, sinceMs, untilMs) {
         db.exec("RELEASE fleet_outcomes");
     }
 }
+/** Same safe-recipe rule as outcomes: arbitrary operator labels are hashed before they leave the node. */
+function readFallbackSearch(db, agentId, sinceMs, untilMs) {
+    if (!db || (!tableExists(db, "recall_turns") && !tableExists(db, "fallback_search_events")))
+        return undefined;
+    const { byRecipe, turnsBySource, searches, fallbackPer100TurnsBySource } = summarizeFallbackSearchMetrics(db, { agentId, sinceMs, untilMs, normalizeRecipe: recipeLabel });
+    return { turnsBySource, searches, fallbackPer100TurnsBySource, byRecipe };
+}
 /** Pending proposals through the store's own reader (`skill-proposals-store.ts`); a missing table reads as none. */
 const pendingProposals = (db, agentId) => listSkillProposals(db, { agentId, status: "pending" });
 function hasColumns(columns, names) {
@@ -110,9 +118,11 @@ export function buildNodeTelemetrySnapshot(source, options) {
         // work_items and sentiment evidence have no agent_id; these counts describe the supplied node DB.
         const quarantined = db && tableExists(db, "work_items")
             ? db.prepare("SELECT count(*) n FROM work_items WHERE status='quarantined'").get()?.n : 0;
+        const sinceMs = sinceHours ? now - Math.round(sinceHours * HOUR_MS) : Number.MIN_SAFE_INTEGER;
+        const fallbackSearch = readFallbackSearch(db, agentId, sinceMs, now);
         return {
             ...ids, sinceHours,
-            outcomes: readOutcomes(db, agentId, sinceHours ? now - Math.round(sinceHours * HOUR_MS) : Number.MIN_SAFE_INTEGER, now),
+            outcomes: readOutcomes(db, agentId, sinceMs, now),
             crystals: { stm: crystal?.activeByTier.stm ?? 0, ltm: crystal?.activeByTier.ltm ?? 0, coreMemories: crystal?.coreMemoriesCount ?? 0 },
             expectations: {
                 open: expectation?.byStatus.open ?? 0, kept: expectation?.byStatus.kept ?? 0,
@@ -122,6 +132,7 @@ export function buildNodeTelemetrySnapshot(source, options) {
             skillProposals: { pending, byKind },
             sentimentDriftFlaggedCount: flaggedDrift(db, options.drift, now).length,
             quarantinedWorkItems: Number(quarantined),
+            ...(fallbackSearch ? { fallbackSearch } : {}),
         };
     });
 }
@@ -186,6 +197,7 @@ const RATE_WEIGHTS = {
     whisperUsedRate: "deliveredMemoryHits", skillOpenRate: "suggestedSkills", shortfallsPer100Turns: "turns",
 };
 const RATE_KEYS = ["whisperUsedRate", "skillOpenRate", "shortfallsPer100Turns"];
+const interactiveSearches = (counts) => WHISPERER_STATES.reduce((sum, state) => sum + counts.searches.interactive.memory_search[state], 0);
 /**
  * Rolls recipes up per `sinceHours` window: a 24h snapshot and an all-history (`0`) snapshot are different
  * populations, so they never share a row. `coverageFromMs`/`coverageToMs` bound the outcomes the row can include
@@ -193,9 +205,9 @@ const RATE_KEYS = ["whisperUsedRate", "skillOpenRate", "shortfallsPer100Turns"];
  */
 export function aggregateAbLeaderboard(snapshots) {
     const recipes = new Map();
-    for (const { outcomes, nodeId, sinceHours, collectedAtMs } of snapshots) {
+    for (const { outcomes, fallbackSearch, nodeId, sinceHours, collectedAtMs } of snapshots) {
         const fromMs = sinceHours ? collectedAtMs - Math.round(sinceHours * HOUR_MS) : null;
-        for (const [recipeHash, metrics] of Object.entries(outcomes.byRecipe)) {
+        const row = (recipeHash) => {
             const key = JSON.stringify([sinceHours, recipeHash]);
             let recipe = recipes.get(key)?.recipe;
             if (!recipe) {
@@ -203,7 +215,7 @@ export function aggregateAbLeaderboard(snapshots) {
                     counts: { total: 0, helped: 0, ignored: 0, hurt: 0 }, nodes: new Set(),
                     weighted: { whisperUsedRate: 0, skillOpenRate: 0, shortfallsPer100Turns: 0 },
                     weights: { whisperUsedRate: 0, skillOpenRate: 0, shortfallsPer100Turns: 0 },
-                    coverageFromMs: fromMs, coverageToMs: collectedAtMs,
+                    coverageFromMs: fromMs, coverageToMs: collectedAtMs, interactiveTurns: 0, interactiveSearches: 0,
                 };
                 recipes.set(key, { sinceHours, recipeHash, recipe });
             }
@@ -211,6 +223,16 @@ export function aggregateAbLeaderboard(snapshots) {
             if (fromMs !== null && recipe.coverageFromMs !== null)
                 recipe.coverageFromMs = Math.min(recipe.coverageFromMs, fromMs);
             recipe.coverageToMs = Math.max(recipe.coverageToMs, collectedAtMs);
+            return recipe;
+        };
+        // Weighted by interactive turns: the pooled rate is total interactive searches per 100 total interactive turns.
+        for (const [recipeHash, counts] of Object.entries(fallbackSearch?.byRecipe ?? {})) {
+            const recipe = row(recipeHash);
+            recipe.interactiveTurns += counts.turnsBySource.interactive;
+            recipe.interactiveSearches += interactiveSearches(counts);
+        }
+        for (const [recipeHash, metrics] of Object.entries(outcomes.byRecipe)) {
+            const recipe = row(recipeHash);
             recipe.counts.total += metrics.total;
             for (const verdict of VERDICTS)
                 recipe.counts[verdict] += metrics[verdict];
@@ -225,11 +247,14 @@ export function aggregateAbLeaderboard(snapshots) {
     }
     // Bounded windows first (shortest first), all history last; then by volume.
     const windowOrder = (hours) => hours || Infinity;
-    return [...recipes.values()].map(({ sinceHours, recipeHash, recipe: { counts, weighted, weights, nodes, coverageFromMs, coverageToMs } }) => {
+    return [...recipes.values()].map(({ sinceHours, recipeHash, recipe: { counts, weighted, weights, nodes, coverageFromMs, coverageToMs, interactiveTurns, interactiveSearches: searches, } }) => {
         const rate = (name) => weights[name] ? weighted[name] / weights[name] : null;
         return {
             sinceHours, recipeHash, ...counts, whisperUsedRate: rate("whisperUsedRate"), skillOpenRate: rate("skillOpenRate"),
-            shortfallsPer100Turns: rate("shortfallsPer100Turns"), nodeCount: nodes.size, nodes: [...nodes].sort(), coverageFromMs, coverageToMs,
+            shortfallsPer100Turns: rate("shortfallsPer100Turns"),
+            /** `memory_search` calls per 100 interactive turns; `null` without `fallbackSearch` data or interactive turns. */
+            interactiveFallbackPer100Turns: interactiveTurns ? searches * 100 / interactiveTurns : null,
+            nodeCount: nodes.size, nodes: [...nodes].sort(), coverageFromMs, coverageToMs,
         };
     }).sort((a, b) => windowOrder(a.sinceHours) - windowOrder(b.sinceHours) || b.total - a.total || a.recipeHash.localeCompare(b.recipeHash));
 }
@@ -247,6 +272,9 @@ const METRIC_HELP = {
     skill_proposals_pending: "Pending skill proposals.",
     sentiment_drift_flagged: "Flagged sentiment drift reports.",
     quarantined_work_items: "Quarantined work items.",
+    turns_total: "Recorded agent turns in the collection window.",
+    fallback_searches_total: "Manual memory tool calls in the collection window.",
+    fallback_searches_per_100_turns: "memory_search fallback calls per 100 turns in the collection window.",
 };
 export function formatPrometheusMetrics(snapshots) {
     const families = new Map(Object.entries(METRIC_HELP).map(([name, help]) => {
@@ -291,6 +319,21 @@ export function formatPrometheusMetrics(snapshots) {
         }
         emit("sentiment_drift_flagged", node, s.sentimentDriftFlaggedCount);
         emit("quarantined_work_items", node, s.quarantinedWorkItems);
+        // Enum-only labels: anything outside the allowlists (a hand-built or older snapshot) is skipped, never echoed.
+        for (const [recipe, row] of Object.entries(s.fallbackSearch?.byRecipe ?? {})) {
+            if (!isFleetRecipeHash(recipe))
+                continue;
+            for (const turn_source of TURN_SOURCES) {
+                const labels = { ...node, recipe, turn_source };
+                emit("turns_total", labels, row.turnsBySource?.[turn_source] ?? null);
+                emit("fallback_searches_per_100_turns", labels, row.fallbackPer100TurnsBySource?.[turn_source] ?? null);
+                for (const tool of FALLBACK_TOOLS) {
+                    for (const whisperer_state of WHISPERER_STATES) {
+                        emit("fallback_searches_total", { ...labels, tool, whisperer_state }, row.searches?.[turn_source]?.[tool]?.[whisperer_state] ?? null);
+                    }
+                }
+            }
+        }
     }
     return [...families.values()].flat().join("\n") + "\n";
 }

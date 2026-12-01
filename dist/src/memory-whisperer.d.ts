@@ -7,6 +7,7 @@ import type { RecallLedgerWriter } from "./recall-ledger.js";
 import { type WhispererPrompt } from "./whisperer-prompt.js";
 import { type DeepThoughtAudienceIdentity } from "./deep-thought-store.js";
 import { type BrightnessConfig } from "./memory-brightness.js";
+import type { WhispererTurnOutcome } from "./fallback-search.js";
 /** Optional: whisper fresh, generation-verified `deep_thought` syntheses (`derived_observations`) matching the turn. */
 type DerivedObservationWhisperOptions = {
     /** The agent's memory database holding `derived_observations` (opened read-only; missing = nothing to whisper). */
@@ -62,6 +63,11 @@ export type MemoryWhispererOptions = {
     brightness?: BrightnessWhisperOptions;
     /** Active retrieval recipe fingerprint; forwarded on recall-ledger query records and the completed log line. */
     recipeHash?: string;
+    /**
+     * Called once per admitted turn as it settles, before the hook resolves: `injected` with every emitted source (raw
+     * paths, `derived_observation:<id>`, `memory_crystal:<id>`), else `skipped`. Turns never admitted get no call.
+     */
+    onTurnOutcome?: (outcome: WhispererTurnOutcome) => void;
 };
 type MemoryWhispererRuntime = {
     readonly fleetCommonsAllowExpired?: boolean;

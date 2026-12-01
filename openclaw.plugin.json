@@ -1640,7 +1640,7 @@
       },
       "recallLedger": {
         "type": "object",
-        "description": "Opt-in local ledger of retrieval queries (with decision-model token usage), candidate hits, memory_get reads, skill routing events and skill open events in unblock-memory.sqlite. Off by default.",
+        "description": "Opt-in local ledger of retrieval queries (with decision-model token usage), candidate hits, memory_get reads, skill routing events, skill open events, agent turns and manual memory tool calls (fallback searches) in unblock-memory.sqlite. Off by default.",
         "additionalProperties": false,
         "properties": {
           "enabled": {
@@ -1662,6 +1662,21 @@
             "minimum": 0,
             "maximum": 2147483647,
             "description": "How long shutdown waits to flush queued recall events, in ms. 0 = drain everything."
+          },
+          "fallbackPreviewMaxChars": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Characters of each secret-redacted memory_search query / memory_get path kept locally in fallback_search_events (never exported to telemetry). 0 = unlimited."
+          },
+          "turnContextTtlMs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "How long a turn's Memory Whisperer context stays joinable to later memory_search / memory_get calls, in ms. 0 = never expires (bounded by maxTurnContexts)."
+          },
+          "maxTurnContexts": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Turn contexts kept in memory for joining memory tool calls; the oldest is evicted first. 0 = unlimited (bounded by turnContextTtlMs)."
           }
         },
         "default": {

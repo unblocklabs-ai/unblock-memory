@@ -142,15 +142,15 @@ export declare class WhispererDiagnostics {
                     outcomes: {
                         partial?: number | undefined;
                         ok?: number | undefined;
+                        skipped?: number | undefined;
                         empty?: number | undefined;
                         degraded?: number | undefined;
                         timed_out?: number | undefined;
                         cancelled?: number | undefined;
-                        skipped?: number | undefined;
                         failed?: number | undefined;
                     };
                     slowestRecent: {
-                        outcome: "partial" | "ok" | "empty" | "degraded" | "timed_out" | "cancelled" | "skipped" | "failed";
+                        outcome: "partial" | "ok" | "skipped" | "empty" | "degraded" | "timed_out" | "cancelled" | "failed";
                         setupMs?: number | undefined;
                         queueWaitMs?: number | undefined;
                         metadataMs?: number | undefined;

@@ -33,6 +33,7 @@ import { computeBrightnessMap, type BrightnessConfig } from "./memory-brightness
 import { findMatchingCrystalsReadOnly, recordCrystalHitsAtPath, type CrystalMatch, type CrystalTier } from "./memory-crystals.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { FLEET_COMMONS_PREFIX, filterActiveFleetCitations } from "./fleet-commons.js";
+import type { WhispererTurnOutcome } from "./fallback-search.js";
 
 const MAX_GENERATION_TIMEOUT_MS = DEFAULTS.memoryWhisperer.maxQueryGenMs;
 // Tracker sizes; `0` = unlimited.
@@ -135,6 +136,11 @@ export type MemoryWhispererOptions = {
   brightness?: BrightnessWhisperOptions;
   /** Active retrieval recipe fingerprint; forwarded on recall-ledger query records and the completed log line. */
   recipeHash?: string;
+  /**
+   * Called once per admitted turn as it settles, before the hook resolves: `injected` with every emitted source (raw
+   * paths, `derived_observation:<id>`, `memory_crystal:<id>`), else `skipped`. Turns never admitted get no call.
+   */
+  onTurnOutcome?: (outcome: WhispererTurnOutcome) => void;
 };
 
 /**
@@ -623,6 +629,8 @@ export function registerMemoryWhisperer(
       return maxHints > 0 ? matches.slice(0, maxHints) : matches;
     } : undefined);
     let memoryHints: string[] = [];
+    /** Derived-observation and crystal sources folded into the delivered block (raw paths come from `rawEmitted`). */
+    let foldedSources: string[] = [];
     /** Raw hits behind `memoryHints`, and the live-cache recheck for any Fleet Commons hit among them. */
     let rawEmitted: RankedHint[] = [];
     let liveRaw: ((hints: readonly RankedHint[]) => RankedHint[]) | undefined;
@@ -838,6 +846,7 @@ export function registerMemoryWhisperer(
       for (const match of crystal.emitted) recentCrystals.set(match.crystal.id, state.turn);
       derivedEmitted = derived.emitted.length;
       crystalsEmitted = crystal.emitted.length;
+      foldedSources = [...derived.emitted.map(match => derivedHint(match).source), ...crystal.emitted.map(match => crystalHint(match).source)];
       if (crystal.emitted.length) {
         // Real hit counts feed STM→LTM promotion; best-effort and off the hook's return path.
         const ids = crystal.emitted.map(match => match.crystal.id);
@@ -866,12 +875,14 @@ export function registerMemoryWhisperer(
       return result;
     };
     // Prompt rebuilds need the same context, not another retrieval or an empty hook result.
+    let delivered: WhisperResult | undefined;
     state.result = (async () => {
       try {
         const normal = await abortable(run(), signal);
         const result = await withDerived(normal);
         // Same-run prompt replay rechecks raw Fleet hits too: one retired after this render is never replayed.
         if (result && !replayChecks.has(result) && rawFleetEmitted()) replayChecks.set(result, () => liveNormal(result));
+        delivered = result;
         return result;
       } catch (error) {
         if (signal.aborted) return;
@@ -917,6 +928,10 @@ export function registerMemoryWhisperer(
           ...(recipeHash ? { recipeHash } : {}),
         });
         if (signal.aborted && !derivedWaitAborted) diagnostics?.record(agentId, "memory", timedOut ? "timed_out" : "cancelled");
+        try {
+          options.onTurnOutcome?.({ agentId, runId, state: delivered ? "injected" : "skipped",
+            injectedPaths: delivered ? [...foldedSources, ...rawEmitted.map(({ hit }) => hit.path)] : [] });
+        } catch { /* Telemetry must never change the whisper. */ }
         clearDeadline();
         // Stop sibling provider/worker work after an error or an empty early result too.
         state.controller.abort();

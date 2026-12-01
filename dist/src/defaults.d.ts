@@ -230,6 +230,9 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         maxQueueSize: number;
         pruneIntervalMs: number;
         shutdownTimeoutMs: number;
+        defaultFallbackPreviewMaxChars: number;
+        defaultTurnContextTtlMs: number;
+        defaultMaxTurnContexts: number;
     };
     steward: {
         leaseMs: number;

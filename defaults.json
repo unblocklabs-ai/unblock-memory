@@ -222,7 +222,10 @@
     "defaultRetentionDays": 90,
     "maxQueueSize": 256,
     "pruneIntervalMs": 3600000,
-    "shutdownTimeoutMs": 3500
+    "shutdownTimeoutMs": 3500,
+    "defaultFallbackPreviewMaxChars": 240,
+    "defaultTurnContextTtlMs": 3600000,
+    "defaultMaxTurnContexts": 4096
   },
   "steward": {
     "leaseMs": 300000,
