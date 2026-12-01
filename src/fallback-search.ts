@@ -40,11 +40,14 @@ export type TurnContext = {
   injectedPaths: readonly string[];
 };
 
-/** Memory Whisperer's own report for an admitted turn; a turn without one was never considered (`not_run`). */
+/**
+ * Memory Whisperer's telemetry for ONE delivered prompt build: `injected` with exactly the sources that build's finalized
+ * contribution carries, else `skipped`. It travels on the contribution itself and is read at combined-prompt delivery, so
+ * it can never leak into another build's prompt or expire before delivery. A turn without one was never considered
+ * (`not_run`).
+ */
 export type WhispererTurnOutcome = {
-  agentId: string;
-  runId: string;
-  state: Exclude<WhispererState, "not_run">;
+  whispererState: Exclude<WhispererState, "not_run">;
   injectedPaths: readonly string[];
 };
 
@@ -62,7 +65,7 @@ export type SenderAttribution = { provider?: string; accountId?: string; senderI
  */
 type StoredContext = { context: TurnContext; runId?: string; sessionId?: string; sender: SenderAttribution };
 
-type Entry = { at: number; value: StoredContext | WhispererTurnOutcome | true };
+type Entry = { at: number; value: StoredContext | true };
 
 export type FallbackSearchTrackerOptions = {
   writer: Pick<RecallLedgerWriter, "recordTurn" | "recordFallbackSearch">;
@@ -116,7 +119,7 @@ export class FallbackSearchTracker {
     this.#now = options.now ?? Date.now;
   }
 
-  /** Current tracked entries (turn contexts, pending whisperer outcomes and run markers); for tests and diagnostics. */
+  /** Current tracked entries (turn contexts and run markers); for tests and diagnostics. */
   get size(): number {
     return this.#entries.size;
   }
@@ -142,32 +145,24 @@ export class FallbackSearchTracker {
   }
 
   /**
-   * Memory Whisperer finalized one prompt's delivery: `injected` with exactly the sources it delivered, or `skipped`.
-   * Only finalized outcomes are reported (never a provisional render). Once the run's turn has been observed and recorded,
-   * a later report (e.g. the original build finalizing after an overlapping same-run rebuild) is dropped: a prompt rebuild
-   * is not a new turn, and the recorded turn row and its in-memory context must stay consistent.
+   * One delivered prompt build, with the Memory Whisperer outcome of exactly THAT build's finalized contribution (absent
+   * when Memory Whisperer never considered the turn: `not_run`). Records the turn once per run: the first delivered build
+   * wins, and a later delivery of the same run (an overlapping prompt rebuild) is not a new turn.
    */
-  noteWhisperer(outcome: WhispererTurnOutcome): void {
-    const now = this.#now();
-    if (this.#get(key("seen", outcome.agentId, outcome.runId), now)) return;
-    this.#set(key("whisperer", outcome.agentId, outcome.runId), { ...outcome, injectedPaths: [...outcome.injectedPaths] }, now);
-  }
-
-  /** One prompt build. Records the turn once per run (prompt rebuilds of the same run are not new turns). */
-  observeTurn(turn: TurnIdentity & SenderAttribution & { trigger?: unknown; inputFamily?: SyntheticInputFamily }): TurnContext | undefined {
-    const { agentId, runId, sessionKey, sessionId } = turn;
+  observeTurn(turn: TurnIdentity & SenderAttribution & {
+    trigger?: unknown; inputFamily?: SyntheticInputFamily; whisperer?: WhispererTurnOutcome;
+  }): TurnContext | undefined {
+    const { agentId, runId, sessionKey, sessionId, whisperer } = turn;
     if (!agentId) return undefined;
     const now = this.#now();
     const seen = key("seen", agentId, runId);
     if (seen && this.#get(seen, now)) return this.lookup(turn);
-    const whispered = this.#get(key("whisperer", agentId, runId), now) as WhispererTurnOutcome | undefined;
     const context: TurnContext = {
       turnSource: classifyTurnSource(turn),
-      whispererState: whispered?.state ?? "not_run",
+      whispererState: whisperer?.whispererState ?? "not_run",
       recipeHash: this.#options.recipeHash,
-      injectedPaths: whispered?.injectedPaths ?? [],
+      injectedPaths: [...whisperer?.injectedPaths ?? []],
     };
-    this.#entries.delete(key("whisperer", agentId, runId) ?? "");
     this.#set(seen, true, now);
     const stored: StoredContext = { context, runId, sessionId, sender: senderOf(turn) };
     for (const entryKey of [key("run", agentId, runId), key("sessionKey", agentId, sessionKey), key("sessionId", agentId, sessionId)]) {

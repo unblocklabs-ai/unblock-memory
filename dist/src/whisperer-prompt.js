@@ -1,5 +1,6 @@
 import { WHISPERER_NAMES as ORDER } from "./config.js";
 import { nonBlank } from "./guards.js";
+const SKIPPED = { whispererState: "skipped", injectedPaths: [] };
 /** Direct calls lack a dispatcher surface, so only the host's user trigger admits them. */
 export function hasWhispererTrigger(trigger, surface) {
     return Boolean(surface) || trigger === "user";
@@ -50,22 +51,32 @@ export function registerWhispererPrompt(api, whisperers, triggers, observeTurn) 
                 return undefined;
             }
         }));
-        // Final delivery boundary: every contribution is re-rendered as of NOW, after the slowest sibling settled.
+        // Final delivery boundary: every contribution is re-rendered as of NOW, after the slowest sibling settled, and its
+        // telemetry is taken from exactly what is delivered.
+        const delivered = {};
         const results = settled.map(entry => {
-            if (!entry?.result?.finalize)
-                return entry?.result?.appendContext;
-            try {
-                return entry.result.finalize()?.appendContext;
-            }
-            catch {
-                api.logger.warn(`unblock-memory ${entry.name} whisperer contribution failed`);
+            const result = entry?.result;
+            if (!result)
                 return undefined;
+            let final = result;
+            if (result.finalize) {
+                try {
+                    final = result.finalize();
+                }
+                catch {
+                    api.logger.warn(`unblock-memory ${entry.name} whisperer contribution failed`);
+                    final = undefined;
+                }
             }
+            const telemetry = final ? final.telemetry : result.telemetry && SKIPPED;
+            if (telemetry)
+                delivered[entry.name] = { whispererState: telemetry.whispererState, injectedPaths: [...telemetry.injectedPaths] };
+            return final?.appendContext;
         });
         // After finalization, so whisperer reports describe the finalized (delivered) contributions only.
         if (observeTurn) {
             try {
-                observeTurn(event, context, surface);
+                observeTurn(event, context, surface, delivered);
             }
             catch {
                 api.logger.warn("unblock-memory turn telemetry failed");

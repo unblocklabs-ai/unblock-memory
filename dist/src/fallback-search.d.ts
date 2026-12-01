@@ -19,11 +19,14 @@ export type TurnContext = {
     recipeHash: string;
     injectedPaths: readonly string[];
 };
-/** Memory Whisperer's own report for an admitted turn; a turn without one was never considered (`not_run`). */
+/**
+ * Memory Whisperer's telemetry for ONE delivered prompt build: `injected` with exactly the sources that build's finalized
+ * contribution carries, else `skipped`. It travels on the contribution itself and is read at combined-prompt delivery, so
+ * it can never leak into another build's prompt or expire before delivery. A turn without one was never considered
+ * (`not_run`).
+ */
 export type WhispererTurnOutcome = {
-    agentId: string;
-    runId: string;
-    state: Exclude<WhispererState, "not_run">;
+    whispererState: Exclude<WhispererState, "not_run">;
     injectedPaths: readonly string[];
 };
 type TurnIdentity = {
@@ -62,19 +65,17 @@ export type FallbackSearchTrackerOptions = {
 export declare class FallbackSearchTracker {
     #private;
     constructor(options: FallbackSearchTrackerOptions);
-    /** Current tracked entries (turn contexts, pending whisperer outcomes and run markers); for tests and diagnostics. */
+    /** Current tracked entries (turn contexts and run markers); for tests and diagnostics. */
     get size(): number;
     /**
-     * Memory Whisperer finalized one prompt's delivery: `injected` with exactly the sources it delivered, or `skipped`.
-     * Only finalized outcomes are reported (never a provisional render). Once the run's turn has been observed and recorded,
-     * a later report (e.g. the original build finalizing after an overlapping same-run rebuild) is dropped: a prompt rebuild
-     * is not a new turn, and the recorded turn row and its in-memory context must stay consistent.
+     * One delivered prompt build, with the Memory Whisperer outcome of exactly THAT build's finalized contribution (absent
+     * when Memory Whisperer never considered the turn: `not_run`). Records the turn once per run: the first delivered build
+     * wins, and a later delivery of the same run (an overlapping prompt rebuild) is not a new turn.
      */
-    noteWhisperer(outcome: WhispererTurnOutcome): void;
-    /** One prompt build. Records the turn once per run (prompt rebuilds of the same run are not new turns). */
     observeTurn(turn: TurnIdentity & SenderAttribution & {
         trigger?: unknown;
         inputFamily?: SyntheticInputFamily;
+        whisperer?: WhispererTurnOutcome;
     }): TurnContext | undefined;
     /**
      * The latest turn context for this run, else this session key, else this session id. A session-level entry is only

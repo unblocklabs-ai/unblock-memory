@@ -1447,3 +1447,49 @@ test("purging a person erases a partially attributed memory_get on their matched
     assert.doesNotMatch(JSON.stringify(db.prepare("SELECT * FROM fallback_search_events").all()), /private-a/u);
   } finally { db.close(); }
 });
+
+test("run-less rows with a conflicting provider or account survive a person purge even when sender_id IS NULL, and mark the session shared", async () => {
+  await using directory = await mkdtempDisposable(join(tmpdir(), "recall-ledger-purge-runless-conflict-"));
+  const dbPath = join(directory.path, MEMORY_DATABASE);
+  const shared = { agentId: "main", sessionKey: "agent:main:main", sessionId: "main-session" };
+  const solo = { agentId: "main", sessionKey: "agent:main:dm-a", sessionId: "dm-a" };
+  const personA = { provider: "slack", accountId: "default", senderId: "UA" };
+  writeRecallBatch(dbPath, [
+    // Astra R3: a matched run for Slack sender A ...
+    { kind: "turn", record: turnRecord({ ...shared, ...personA, eventKey: "turn:main:run-a", runId: "run-a" }) },
+    { kind: "fallback_search", record: fallbackRecord({ ...shared, ...personA, eventKey: "get:run-a:c1", runId: "run-a",
+      tool: "memory_get", queryPreview: "qmd://memory/private-a.md" }) },
+    // ... plus run-less rows in the same session whose sender is unknown but whose provider or account conflicts with A.
+    { kind: "turn", record: turnRecord({ ...shared, provider: "discord", eventKey: "turn:runless:discord", runId: undefined }) },
+    { kind: "turn", record: turnRecord({ ...shared, provider: "slack", accountId: "other-acct", eventKey: "turn:runless:other-acct",
+      runId: undefined }) },
+    { kind: "fallback_search", record: fallbackRecord({ ...shared, provider: "discord", eventKey: "get:runless:discord",
+      runId: undefined, tool: "memory_get" }) },
+    { kind: "fallback_search", record: fallbackRecord({ ...shared, provider: "slack", accountId: "other-acct",
+      eventKey: "get:runless:other-acct", runId: undefined, tool: "memory_get" }) },
+    // Their presence proves the session is shared, so an unprovable legacy run-less row survives too.
+    { kind: "turn", record: turnRecord({ ...shared, eventKey: "turn:runless:legacy", runId: undefined }) },
+    // A's own unshared session: run-less rows whose non-null attribution is all consistent with A are A's.
+    { kind: "turn", record: turnRecord({ ...solo, ...personA, eventKey: "turn:solo:run-s", runId: "run-s" }) },
+    { kind: "turn", record: turnRecord({ ...solo, senderId: "UA", eventKey: "turn:solo:partial", runId: undefined }) },
+    { kind: "fallback_search", record: fallbackRecord({ ...solo, provider: "slack", accountId: "default", eventKey: "get:solo:partial",
+      runId: undefined, tool: "memory_get", queryPreview: "qmd://memory/private-solo.md" }) },
+    { kind: "fallback_search", record: fallbackRecord({ ...solo, eventKey: "get:solo:legacy", runId: undefined, tool: "memory_get" }) },
+  ]);
+  assert.deepEqual(purgeRecallPerson(dbPath, personA), { queries: 0, skillEvents: 0, turns: 3, fallbackSearches: 3 });
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const rows = (table: string) => db.prepare(`SELECT event_key, provider, account_id, sender_id, run_id FROM ${table}
+      ORDER BY event_key`).all().map(row => ({ ...row }));
+    assert.deepEqual(rows("recall_turns"), [
+      { event_key: "turn:runless:discord", provider: "discord", account_id: null, sender_id: null, run_id: null },
+      { event_key: "turn:runless:legacy", provider: null, account_id: null, sender_id: null, run_id: null },
+      { event_key: "turn:runless:other-acct", provider: "slack", account_id: "other-acct", sender_id: null, run_id: null },
+    ], "A's turns are erased; both foreign run-less turns (and the unprovable legacy one in the shared session) survive");
+    assert.deepEqual(rows("fallback_search_events"), [
+      { event_key: "get:runless:discord", provider: "discord", account_id: null, sender_id: null, run_id: null },
+      { event_key: "get:runless:other-acct", provider: "slack", account_id: "other-acct", sender_id: null, run_id: null },
+    ], "A's fallback searches are erased; both foreign run-less searches survive");
+    assert.doesNotMatch(JSON.stringify(db.prepare("SELECT * FROM fallback_search_events").all()), /private-/u);
+  } finally { db.close(); }
+});

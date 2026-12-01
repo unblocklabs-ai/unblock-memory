@@ -62,7 +62,7 @@ export class FallbackSearchTracker {
         this.#options = options;
         this.#now = options.now ?? Date.now;
     }
-    /** Current tracked entries (turn contexts, pending whisperer outcomes and run markers); for tests and diagnostics. */
+    /** Current tracked entries (turn contexts and run markers); for tests and diagnostics. */
     get size() {
         return this.#entries.size;
     }
@@ -87,34 +87,24 @@ export class FallbackSearchTracker {
         return entryKey ? this.#entries.get(entryKey)?.value : undefined;
     }
     /**
-     * Memory Whisperer finalized one prompt's delivery: `injected` with exactly the sources it delivered, or `skipped`.
-     * Only finalized outcomes are reported (never a provisional render). Once the run's turn has been observed and recorded,
-     * a later report (e.g. the original build finalizing after an overlapping same-run rebuild) is dropped: a prompt rebuild
-     * is not a new turn, and the recorded turn row and its in-memory context must stay consistent.
+     * One delivered prompt build, with the Memory Whisperer outcome of exactly THAT build's finalized contribution (absent
+     * when Memory Whisperer never considered the turn: `not_run`). Records the turn once per run: the first delivered build
+     * wins, and a later delivery of the same run (an overlapping prompt rebuild) is not a new turn.
      */
-    noteWhisperer(outcome) {
-        const now = this.#now();
-        if (this.#get(key("seen", outcome.agentId, outcome.runId), now))
-            return;
-        this.#set(key("whisperer", outcome.agentId, outcome.runId), { ...outcome, injectedPaths: [...outcome.injectedPaths] }, now);
-    }
-    /** One prompt build. Records the turn once per run (prompt rebuilds of the same run are not new turns). */
     observeTurn(turn) {
-        const { agentId, runId, sessionKey, sessionId } = turn;
+        const { agentId, runId, sessionKey, sessionId, whisperer } = turn;
         if (!agentId)
             return undefined;
         const now = this.#now();
         const seen = key("seen", agentId, runId);
         if (seen && this.#get(seen, now))
             return this.lookup(turn);
-        const whispered = this.#get(key("whisperer", agentId, runId), now);
         const context = {
             turnSource: classifyTurnSource(turn),
-            whispererState: whispered?.state ?? "not_run",
+            whispererState: whisperer?.whispererState ?? "not_run",
             recipeHash: this.#options.recipeHash,
-            injectedPaths: whispered?.injectedPaths ?? [],
+            injectedPaths: [...whisperer?.injectedPaths ?? []],
         };
-        this.#entries.delete(key("whisperer", agentId, runId) ?? "");
         this.#set(seen, true, now);
         const stored = { context, runId, sessionId, sender: senderOf(turn) };
         for (const entryKey of [key("run", agentId, runId), key("sessionKey", agentId, sessionKey), key("sessionId", agentId, sessionId)]) {

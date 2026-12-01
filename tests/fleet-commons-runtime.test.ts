@@ -287,6 +287,9 @@ test("a cached derived observation citing an expired or retired Fleet entry is s
   assert.equal(store.listDerivedObservations({ agentId: "main", status: "fresh" }).length, 0);
 });
 
+/** An admitted whisper with nothing to deliver: an empty contribution whose own telemetry is `skipped`. */
+const SKIPPED = { appendContext: "", telemetry: { whispererState: "skipped", injectedPaths: [] } };
+
 function fleetWhisperer(dbPath: string, allowExpired: boolean, searchCandidates: () => Promise<CorpusMemorySearchResult[]> = async () => []) {
   const config = resolveConfig({
     fleetCommons: { enabled: true, endpoint, allowExpired },
@@ -334,7 +337,7 @@ test("whisper delivery uses active allowExpired regardless of the last sync's po
   clock = expiresAt;
   assert.match((await fleetWhisperer(dbPath, true)("serves-expired"))?.appendContext ?? "", /Wait a minute/u);
   await sync([{ ...entry, expiresAt }], true);
-  assert.equal(await fleetWhisperer(dbPath, false)("refuses-expired"), undefined);
+  assert.deepEqual(await fleetWhisperer(dbPath, false)("refuses-expired"), SKIPPED);
 });
 
 test("whisper delivery and same-run replay drop a derived synthesis whose Fleet citation was retired", async t => {
@@ -348,8 +351,8 @@ test("whisper delivery and same-run replay drop a derived synthesis whose Fleet 
   await rawStarted.promise;
   await sync([], false);
   release.resolve([]);
-  assert.equal(await pending, undefined, "the synthesis selected before retirement is not injected");
-  assert.equal(await replayWhisper("rebuild"), undefined, "a prompt rebuild cannot replay a retired citation");
+  assert.deepEqual(await pending, SKIPPED, "the synthesis selected before retirement is not injected");
+  assert.deepEqual(await replayWhisper("rebuild"), SKIPPED, "a prompt rebuild cannot replay a retired citation");
 });
 
 test("a raw Fleet hit retired while async judging ran is dropped at delivery and never replayed", async t => {
@@ -393,8 +396,8 @@ test("a raw Fleet hit retired while async judging ran is dropped at delivery and
   await writeFile(feedPath, JSON.stringify([]));
   await manager.syncFleetCommons();
   release();
-  assert.equal(await pending, undefined, "a raw Fleet hit retired during judging is never rendered");
-  assert.equal(await ask("live", "agent:main:live"), undefined, "a prompt rebuild cannot replay a retired raw Fleet hit");
+  assert.deepEqual(await pending, SKIPPED, "a raw Fleet hit retired during judging is never rendered");
+  assert.deepEqual(await ask("live", "agent:main:live"), SKIPPED, "a prompt rebuild cannot replay a retired raw Fleet hit");
 });
 
 /** A live Fleet feed + manager, and a canned-discovery manager whose delivery recheck is the real live Fleet cache. */

@@ -626,34 +626,39 @@ function purgeRecallPersonInDb(db, { provider, senderId, accountId }) {
             }
         }
         const inSession = "((:session IS NOT NULL AND session_id = :session) OR (:sessionKey IS NOT NULL AND session_key = :sessionKey))";
-        const person = accountId ? "provider = :provider AND account_id = :account AND sender_id = :sender"
-            : "provider = :provider AND sender_id = :sender";
-        const other = `sender_id IS NOT NULL AND COALESCE((${person}), 0) = 0`;
+        // Foreign evidence: ANY non-null attribution column conflicting with the person (another provider, account or
+        // sender), even with `sender_id IS NULL` (e.g. `('discord', NULL, NULL)` or `('slack', 'other-acct', NULL)`). The
+        // exact negation of Pass 1's consistent-attribution predicate, so no row is ever both erasable and foreign.
+        const other = `NOT (${consistent})`;
         const otherSenders = [
             ...hasQueries ? [db.prepare(`SELECT 1 FROM recall_queries WHERE agent_id = :agent AND ${inSession} AND ${other} LIMIT 1`)] : [],
             ...attributed.map(table => db.prepare(`SELECT 1 FROM ${table} WHERE agent_id = :agent AND ${inSession} AND ${other} LIMIT 1`)),
         ];
-        // Any remaining unattributed run-bound row (not erased in Pass 1 for this person's own runs) may belong to another
-        // sender in a shared session (e.g. `agent:main:main`), so never treat that session as solo.
+        // Any remaining run-bound row survived Pass 1 only because it conflicts with the person or sits on a run that is not
+        // identity-matched to them, so it may belong to another sender in a shared session (e.g. `agent:main:main`): never
+        // treat that session as solo.
         const foreignRuns = runBound.map(table => db.prepare(`SELECT 1 FROM ${table} WHERE agent_id = :agent AND ${inSession} AND
-      ${identityOf[table] ? "sender_id IS NULL AND " : ""}run_id IS NOT NULL LIMIT 1`));
+      run_id IS NOT NULL LIMIT 1`));
         const identity = { provider, sender: senderId, ...accountId ? { account: accountId } : {} };
         const isSharedWithOther = (agent, session, sessionKey) => {
             const params = { agent, session, sessionKey };
             return otherSenders.some(statement => statement.get({ ...params, ...identity }))
                 || foreignRuns.some(statement => statement.get(params));
         };
-        // Pass 2 (run-less unattributed rows only): check BOTH the triggering scope and each candidate row's own
-        // `(session_id, session_key)` for foreign evidence before deleting it. Never adopt foreign `run_id`s.
+        // Pass 2 (run-less rows only): erase a run-less row in the person's unshared session only when ALL of its non-null
+        // attribution columns are consistent with the person (the same predicate as Pass 1), so a run-less row carrying a
+        // conflicting provider, account or sender is never erased. Check BOTH the triggering scope and each candidate row's
+        // own `(session_id, session_key)` for foreign evidence before deleting it. Never adopt foreign `run_id`s.
         const deleteRunlessIfUnshared = (table) => {
             const select = db.prepare(`SELECT rowid AS id, session_id, session_key FROM ${table} WHERE agent_id = :agent AND
-        ${identityOf[table] ? "sender_id IS NULL" : "1 = 1"} AND run_id IS NULL AND ${inSession}`);
+        ${identityOf[table] ? consistent : "1 = 1"} AND run_id IS NULL AND ${inSession}`);
             const remove = db.prepare(`DELETE FROM ${table} WHERE rowid = ?`);
             const seen = new Set();
             for (const scope of scopes) {
                 if (isSharedWithOther(scope.agent_id, scope.session_id ?? null, scope.session_key ?? null))
                     continue;
-                const params = { agent: scope.agent_id, session: scope.session_id ?? null, sessionKey: scope.session_key ?? null };
+                const params = { agent: scope.agent_id, session: scope.session_id ?? null, sessionKey: scope.session_key ?? null,
+                    ...identityOf[table] ? identity : {} };
                 for (const row of select.all(params)) {
                     if (seen.has(row.id))
                         continue;

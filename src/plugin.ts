@@ -939,7 +939,8 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
     ttlMs: config.recallLedger.turnContextTtlMs ?? DEFAULTS.recallLedger.defaultTurnContextTtlMs,
     maxEntries: config.recallLedger.maxTurnContexts ?? DEFAULTS.recallLedger.defaultMaxTurnContexts,
   }) : undefined;
-  const observeTurn: WhispererTurnObserver | undefined = fallbackSearch && ((event, context) => {
+  // The turn's Memory Whisperer outcome is the one carried by exactly the memory contribution this prompt delivered.
+  const observeTurn: WhispererTurnObserver | undefined = fallbackSearch && ((event, context, _surface, delivered) => {
     const raw = event.currentUserMessage ?? event.prompt;
     const input = classifySyntheticInput({
       text: queryUserText(raw) ?? raw, inputProvenance: context.inputProvenance, display: (event as Record<string, unknown>).display,
@@ -949,6 +950,7 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
     fallbackSearch.observeTurn({
       agentId: context.agentId ?? "", runId: nonBlank(context.runId), sessionKey: nonBlank(context.sessionKey),
       sessionId: nonBlank(context.sessionId), trigger: context.trigger, inputFamily: input.family, provider, accountId, senderId,
+      whisperer: delivered.memory,
     });
   });
   registerWhispererPrompt(api, {
@@ -981,7 +983,6 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
       ...(brightness ? { brightness: { ...brightness, dbPathForAgent: memoryDatabasePath,
         baselineMinInteractions: config.insideOut.baselineMinInteractions } } : {}),
       ...(whisperer.recipeHash ? { recipeHash: whisperer.recipeHash } : {}),
-      ...(fallbackSearch ? { onTurnOutcome: outcome => fallbackSearch.noteWhisperer(outcome) } : {}),
     }),
     skill: registerSkillWhisperer(api, runtime, config.skillWhisperer, config.decisionModel, diagnostics, recallLedger && {
       writer: recallLedger.writer, dbPathForAgent: memoryDatabasePath,

@@ -310,37 +310,17 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
         planningTurnShare: config.planningTurnShare, planningTimeoutMs: config.planningTimeoutMs,
     };
     const replayChecks = new WeakMap();
-    /** Every source a rendered result actually carries (folded sources first, then raw paths), for turn telemetry. */
-    const resultSources = new WeakMap();
-    /** Turn telemetry: `injected` with exactly the sources `result` carries, else `skipped` with none. */
-    const reportOutcome = (agentId, runId, result) => {
-        try {
-            options.onTurnOutcome?.({ agentId, runId, state: result ? "injected" : "skipped",
-                injectedPaths: result ? [...(resultSources.get(result) ?? [])] : [] });
-        }
-        catch { /* Telemetry must never change the whisper. */ }
-    };
+    /**
+     * An admitted (considered) build that delivers no memory: `skipped`, carried on an empty contribution so the combined
+     * prompt reports it at its own delivery. Builds never admitted return nothing (`not_run`).
+     */
+    const skipped = () => ({ appendContext: "", telemetry: { whispererState: "skipped", injectedPaths: [] } });
     /**
      * A result with a live recheck (raw Fleet hits, derived citations) exposes it as `finalize`, so the combined prompt
-     * re-checks at its OWN delivery boundary: a Fleet hit retired while sibling whisperers were still finishing is dropped.
-     * That boundary is also the ONLY place its turn outcome is reported (never a provisional pre-finalization render): what
-     * `finalize` returns is what this prompt delivers. A throwing recheck delivers nothing and is reported `skipped`.
+     * re-checks at its OWN delivery boundary: a Fleet hit retired while sibling whisperers were still finishing is dropped,
+     * and the turn outcome is read from what `finalize` returns (a dropped or throwing recheck delivers nothing: `skipped`).
      */
-    const withFinalize = (result, check, report) => result && {
-        ...result,
-        finalize: () => {
-            let final;
-            try {
-                final = check();
-            }
-            catch (error) {
-                report(undefined);
-                throw error;
-            }
-            report(final);
-            return final;
-        },
-    };
+    const withFinalize = (result, check) => ({ ...result, finalize: check });
     const sessions = new WhispererAdmissionTracker({
         maxSessions: MAX_SESSIONS, maxRunsPerSession: MAX_SEEN_RUNS,
     });
@@ -373,30 +353,27 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
             return;
         const admission = sessions.lookup({ agentId, scope, runId });
         if (admission.kind === "replay") {
+            // A same-run rebuild is its own delivery: it carries the outcome of what IT delivers (it may settle and emit
+            // before the original build finalizes), never the original build's render.
             const result = await admission.result;
-            const check = result && replayChecks.get(result);
-            // No live recheck: the admitted build already reported this exact, final result.
+            if (!result)
+                return skipped();
+            const check = replayChecks.get(result);
             if (!check)
                 return result;
-            // A same-run rebuild is its own delivery: report what IT finally delivers (it may settle and emit before the
-            // original build finalizes), so the turn observer never consumes a stale or missing outcome for this run.
-            const report = (final) => reportOutcome(agentId, runId, final);
             let current;
             try {
                 current = check();
             }
+            // Delivers nothing; the combined prompt logs the failure at its delivery boundary and records `skipped`.
             catch (error) {
-                report(undefined);
-                throw error;
+                return { ...skipped(), finalize: () => { throw error; } };
             }
-            if (!current) {
-                report(undefined);
-                return undefined;
-            }
-            return withFinalize(current, check, report);
+            return current ? withFinalize(current, check) : skipped();
         }
+        // A delayed rebuild of an already-superseded run was considered, but delivers no memory.
         if (admission.kind === "superseded")
-            return undefined;
+            return skipped();
         const currentRequest = queryUserText(input.text);
         if (!currentRequest)
             return;
@@ -495,7 +472,7 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
         let memoryHints = [];
         /** Raw hits behind `memoryHints`, and the live-cache recheck for any Fleet Commons hit among them. */
         let rawEmitted = [];
-        const withSources = (result, sources) => { resultSources.set(result, sources); return result; };
+        const withSources = ({ appendContext }, sources) => ({ appendContext, telemetry: { whispererState: "injected", injectedPaths: [...sources] } });
         const rawPaths = (hints) => hints.map(({ hit }) => hit.path);
         let liveRaw;
         const activeRaw = (hints) => {
@@ -766,9 +743,7 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
                 });
             return result;
         };
-        const report = (final) => reportOutcome(agentId, runId, final);
         // Prompt rebuilds need the same context, not another retrieval or an empty hook result.
-        let delivered;
         state.result = (async () => {
             try {
                 const normal = await abortable(run(), signal);
@@ -776,7 +751,6 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
                 // Same-run prompt replay rechecks raw Fleet hits too: one retired after this render is never replayed.
                 if (result && !replayChecks.has(result) && rawFleetEmitted())
                     replayChecks.set(result, () => liveNormal(result));
-                delivered = result;
                 return result;
             }
             catch (error) {
@@ -829,20 +803,18 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
                 });
                 if (signal.aborted && !derivedWaitAborted)
                     diagnostics?.record(agentId, "memory", timedOut ? "timed_out" : "cancelled");
-                // A result with a live recheck is reported ONLY from what its `finalize` delivers; never provisionally here,
-                // where an overlapping same-run rebuild's turn observer could consume it before finalization.
-                if (!delivered || !replayChecks.has(delivered))
-                    report(delivered);
                 clearDeadline();
                 // Stop sibling provider/worker work after an error or an empty early result too.
                 state.controller.abort();
             }
         })();
-        // The admitted turn's final delivery boundary also settles its telemetry: a contribution whose only hit was retired
-        // before the combined prompt was emitted is reported `skipped` with no paths, never `injected` with the retired one.
+        // The admitted build's telemetry rides on its own contribution and is read at the combined prompt's delivery: a
+        // contribution whose only hit was retired before then is `skipped` with no paths, never `injected` with it.
         return state.result.then(result => {
-            const check = result && replayChecks.get(result);
-            return check ? withFinalize(result, check, report) : result;
+            if (!result)
+                return skipped();
+            const check = replayChecks.get(result);
+            return check ? withFinalize(result, check) : result;
         });
     };
     sessions.attach(api);

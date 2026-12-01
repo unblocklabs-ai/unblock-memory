@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { resolveConfig } from "../src/config.js";
-import { registerWhispererPrompt } from "../src/whisperer-prompt.js";
+import { registerWhispererPrompt, type WhispererContribution } from "../src/whisperer-prompt.js";
 
 type Contributions = Parameters<typeof registerWhispererPrompt>[1];
 type PromptHook = NonNullable<Contributions["memory"]>;
@@ -132,4 +132,48 @@ test("the turn observer sees each whisperer-surface turn after every admitted wh
   assert.equal(await lone!(event, { trigger: "user", runId: "solo" }), undefined);
   assert.deepEqual(observed, ["solo"]);
   assert.equal(harness({}).before, undefined);
+});
+
+test("the observer gets the telemetry of exactly the contribution each prompt delivers, read after finalize", async () => {
+  let before: PromptHook | undefined;
+  const warnings: string[] = [];
+  const api = {
+    on(_name: string, handler: PromptHook) { before = handler; },
+    logger: { warn(message: string) { warnings.push(message); } },
+  } as unknown as OpenClawPluginApi;
+  const injected = (path: string) => ({ whispererState: "injected" as const, injectedPaths: [path] });
+  const skipped = { whispererState: "skipped" as const, injectedPaths: [] };
+  const byRun: Record<string, WhispererContribution | undefined> = {
+    // Delivered as rendered.
+    plain: { appendContext: "a", telemetry: injected("qmd://memory/a.md") },
+    // Finalize re-renders: the delivered render's telemetry, never the pre-finalization one.
+    rerendered: { appendContext: "a", telemetry: injected("qmd://memory/a.md"),
+      finalize: () => ({ appendContext: "b", telemetry: injected("qmd://memory/b.md") }) },
+    // Finalize drops it, or throws: nothing delivered, so skipped.
+    dropped: { appendContext: "a", telemetry: injected("qmd://memory/a.md"), finalize: () => undefined },
+    thrown: { appendContext: "a", telemetry: injected("qmd://memory/a.md"), finalize: () => { throw new Error("recheck"); } },
+    // An empty considered build is skipped and adds no text.
+    empty: { appendContext: "", telemetry: skipped },
+    // Never considered: no telemetry at all (`not_run`).
+    absent: undefined,
+  };
+  const seen: [string, unknown][] = [];
+  registerWhispererPrompt(api, {
+    memory: async (_event, context) => byRun[String(context.runId)],
+    skill: async () => ({ appendContext: "<skill/>" }),
+  }, resolveConfig({}).whispererTriggers, (_event, context, _surface, delivered) => { seen.push([String(context.runId), delivered]); });
+  const event = { prompt: "task", messages: [] };
+  const delivered: Record<string, string | undefined> = {};
+  for (const runId of Object.keys(byRun)) delivered[runId] = (await before!(event, { trigger: "user", runId }) as { appendContext?: string } | undefined)?.appendContext;
+  assert.deepEqual(seen, [
+    ["plain", { memory: injected("qmd://memory/a.md") }],
+    ["rerendered", { memory: injected("qmd://memory/b.md") }],
+    ["dropped", { memory: skipped }],
+    ["thrown", { memory: skipped }],
+    ["empty", { memory: skipped }],
+    ["absent", {}],
+  ]);
+  assert.equal(delivered.rerendered, "<unblock_memory>\nb\n<skill/>\n</unblock_memory>");
+  for (const runId of ["dropped", "thrown", "empty", "absent"]) assert.equal(delivered[runId], "<unblock_memory>\n<skill/>\n</unblock_memory>", runId);
+  assert.deepEqual(warnings, ["unblock-memory memory whisperer contribution failed"]);
 });

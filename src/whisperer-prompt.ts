@@ -1,5 +1,6 @@
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { WHISPERER_NAMES as ORDER, type WhispererName, type WhispererTriggersConfig } from "./config.js";
+import type { WhispererTurnOutcome } from "./fallback-search.js";
 import { nonBlank } from "./guards.js";
 
 declare const apiTypes: OpenClawPluginApi;
@@ -10,11 +11,20 @@ export type WhispererPrompt = (...args: [...Parameters<PromptHook>, surface?: Wh
 /**
  * One whisperer's contribution. `finalize` is an optional, synchronous re-render invoked once every admitted whisperer has
  * settled, right before the combined prompt is emitted: it returns the contribution as it may be delivered NOW (e.g.
- * without a Fleet Commons hit retired while slower siblings were still finishing), or `undefined` to drop it. It is also
- * the whisperer's telemetry boundary: what `finalize` returns is what was delivered, and the turn observer runs only
- * after every `finalize`, so per-turn reports reflect the final prompt rather than the pre-finalization render.
+ * without a Fleet Commons hit retired while slower siblings were still finishing), or `undefined` to drop it.
+ *
+ * `telemetry` is the build's own turn outcome, carried ON the contribution (never reported out-of-band): the combined
+ * prompt reads it from exactly the contribution it delivers, after `finalize`, and hands it to the turn observer. So one
+ * build's outcome can never be consumed by another build's delivery, nor expire before its own. A contribution that
+ * declares `telemetry` but whose `finalize` drops it (returns `undefined` or throws) delivered nothing: `skipped`.
  */
-export type WhispererContribution = { appendContext: string; finalize?: () => { appendContext: string } | undefined };
+export type WhispererContribution = {
+  appendContext: string;
+  telemetry?: WhispererTurnOutcome;
+  finalize?: () => { appendContext: string; telemetry?: WhispererTurnOutcome } | undefined;
+};
+
+const SKIPPED: WhispererTurnOutcome = { whispererState: "skipped", injectedPaths: [] };
 
 /** Direct calls lack a dispatcher surface, so only the host's user trigger admits them. */
 export function hasWhispererTrigger(trigger: Parameters<PromptHook>[1]["trigger"], surface?: WhispererSurface): boolean {
@@ -45,10 +55,14 @@ export function whispererSurface(context: Pick<Parameters<PromptHook>[1], "sessi
 }
 
 /**
- * Observes every whisperer-surface turn once all admitted whisperers have settled (so their per-turn reports are in),
- * before the combined prompt is returned. Synchronous and best-effort: a throw is logged, never surfaced to the turn.
+ * Observes every whisperer-surface prompt delivery once all admitted whisperers have settled and finalized, before the
+ * combined prompt is returned, with the `telemetry` of exactly the contributions this prompt delivers (by whisperer;
+ * absent for a whisperer that did not consider the turn). Synchronous and best-effort: a throw is logged, never surfaced.
  */
-export type WhispererTurnObserver = (event: Parameters<PromptHook>[0], context: Parameters<PromptHook>[1], surface: WhispererSurface) => void;
+export type WhispererTurnObserver = (
+  event: Parameters<PromptHook>[0], context: Parameters<PromptHook>[1], surface: WhispererSurface,
+  delivered: Partial<Record<WhispererName, WhispererTurnOutcome>>,
+) => void;
 
 /** One host contribution keeps every whisperer after the user in a stable order; safety stays closest to the reply. */
 export function registerWhispererPrompt(
@@ -75,18 +89,27 @@ export function registerWhispererPrompt(
         return undefined;
       }
     }));
-    // Final delivery boundary: every contribution is re-rendered as of NOW, after the slowest sibling settled.
+    // Final delivery boundary: every contribution is re-rendered as of NOW, after the slowest sibling settled, and its
+    // telemetry is taken from exactly what is delivered.
+    const delivered: Partial<Record<WhispererName, WhispererTurnOutcome>> = {};
     const results = settled.map(entry => {
-      if (!entry?.result?.finalize) return entry?.result?.appendContext;
-      try { return entry.result.finalize()?.appendContext; }
-      catch {
-        api.logger.warn(`unblock-memory ${entry.name} whisperer contribution failed`);
-        return undefined;
+      const result = entry?.result;
+      if (!result) return undefined;
+      let final: { appendContext: string; telemetry?: WhispererTurnOutcome } | undefined = result;
+      if (result.finalize) {
+        try { final = result.finalize(); }
+        catch {
+          api.logger.warn(`unblock-memory ${entry.name} whisperer contribution failed`);
+          final = undefined;
+        }
       }
+      const telemetry = final ? final.telemetry : result.telemetry && SKIPPED;
+      if (telemetry) delivered[entry.name] = { whispererState: telemetry.whispererState, injectedPaths: [...telemetry.injectedPaths] };
+      return final?.appendContext;
     });
     // After finalization, so whisperer reports describe the finalized (delivered) contributions only.
     if (observeTurn) {
-      try { observeTurn(event, context, surface); }
+      try { observeTurn(event, context, surface, delivered); }
       catch { api.logger.warn("unblock-memory turn telemetry failed"); }
     }
     const content = results.filter(Boolean).join("\n");

@@ -57,12 +57,13 @@ test("fallbackPreview redacts secrets before bounding by code points; 0 = unlimi
 
 test("a turn joins later tool calls by run, then session key, then session id, and records once per run", () => {
   const { instance, turns, searches, paths } = tracker();
-  instance.noteWhisperer({ agentId: "bill", runId: "run-1", state: "injected", injectedPaths: ["qmd://memory/alpha.md"] });
-  const context = instance.observeTurn({ agentId: "bill", runId: "run-1", sessionKey: "agent:bill:main", sessionId: "s-1", trigger: "user" });
+  const context = instance.observeTurn({ agentId: "bill", runId: "run-1", sessionKey: "agent:bill:main", sessionId: "s-1", trigger: "user",
+    whisperer: { whispererState: "injected", injectedPaths: ["qmd://memory/alpha.md"] } });
   assert.deepEqual(context, { turnSource: "interactive", whispererState: "injected", recipeHash: "brightness:outcome_v1",
     injectedPaths: ["qmd://memory/alpha.md"] });
-  // A prompt rebuild of the same run is not a new turn.
-  instance.observeTurn({ agentId: "bill", runId: "run-1", sessionKey: "agent:bill:main", sessionId: "s-1", trigger: "user" });
+  // A prompt rebuild of the same run is not a new turn: the first delivered build's outcome stands.
+  instance.observeTurn({ agentId: "bill", runId: "run-1", sessionKey: "agent:bill:main", sessionId: "s-1", trigger: "user",
+    whisperer: { whispererState: "skipped", injectedPaths: [] } });
   assert.equal(turns.length, 1);
   assert.equal(turns[0]!.eventKey, "turn:bill:run-1");
   assert.deepEqual(paths, ["/state/bill.sqlite"]);
@@ -87,8 +88,8 @@ test("a turn joins later tool calls by run, then session key, then session id, a
 
 test("whisperer state is skipped when considered without output and not_run when never reported", () => {
   const { instance, turns, searches } = tracker();
-  instance.noteWhisperer({ agentId: "bill", runId: "skip-run", state: "skipped", injectedPaths: [] });
-  instance.observeTurn({ agentId: "bill", runId: "skip-run", sessionKey: "agent:bill:cron:daily", trigger: "cron" });
+  instance.observeTurn({ agentId: "bill", runId: "skip-run", sessionKey: "agent:bill:cron:daily", trigger: "cron",
+    whisperer: { whispererState: "skipped", injectedPaths: [] } });
   instance.observeTurn({ agentId: "bill", runId: "plain-run", sessionKey: "agent:bill:subagent:x", trigger: "user" });
   assert.deepEqual(turns.map(turn => [turn.turnSource, turn.whispererState]), [["cron", "skipped"], ["subagent", "not_run"]]);
   // An unjoinable call is still counted: its own session cues, not_run, the active recipe.
@@ -110,8 +111,8 @@ test("turn contexts expire after ttlMs and stay within maxEntries (oldest first)
 
   const bounded = tracker({ maxEntries: 8, ttlMs: 0 });
   for (let i = 0; i < 100; i++) {
-    bounded.instance.noteWhisperer({ agentId: "bill", runId: `r${i}`, state: "injected", injectedPaths: [] });
-    bounded.instance.observeTurn({ agentId: "bill", runId: `r${i}`, sessionKey: `agent:bill:s${i}`, sessionId: `id${i}` });
+    bounded.instance.observeTurn({ agentId: "bill", runId: `r${i}`, sessionKey: `agent:bill:s${i}`, sessionId: `id${i}`,
+      whisperer: { whispererState: "injected", injectedPaths: [] } });
     assert.ok(bounded.instance.size <= 8, String(bounded.instance.size));
   }
   assert.ok(bounded.instance.lookup({ agentId: "bill", runId: "r99" }), "the newest turn survives");
@@ -126,8 +127,8 @@ test("turn contexts expire after ttlMs and stay within maxEntries (oldest first)
 test("a session-level join never crosses runs: an unobserved run in a shared session does not inherit a sibling's context", () => {
   const { instance, searches } = tracker();
   // Run A: a heartbeat on the shared main session, Memory Whisperer injected a path.
-  instance.noteWhisperer({ agentId: "main", runId: "run-a", state: "injected", injectedPaths: ["qmd://memory/heartbeat-a.md"] });
-  instance.observeTurn({ agentId: "main", runId: "run-a", sessionKey: "agent:main:main", sessionId: "sess-a", trigger: "heartbeat" });
+  instance.observeTurn({ agentId: "main", runId: "run-a", sessionKey: "agent:main:main", sessionId: "sess-a", trigger: "heartbeat",
+    whisperer: { whispererState: "injected", injectedPaths: ["qmd://memory/heartbeat-a.md"] } });
   // Run B was never observed (e.g. its prompt hook did not run) and has its own run and session ids.
   instance.recordToolCall(call({ agentId: "main", runId: "run-b", sessionKey: "agent:main:main", sessionId: "sess-b", eventKey: "b1" }));
   // A conflicting run id alone (same session id) or a conflicting session id alone (no run id) also never joins.
