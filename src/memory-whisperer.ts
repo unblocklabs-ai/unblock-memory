@@ -490,12 +490,33 @@ export function registerMemoryWhisperer(
     planningTurnShare: config.planningTurnShare, planningTimeoutMs: config.planningTimeoutMs,
   };
   const replayChecks = new WeakMap<WhisperResult, () => WhisperResult | undefined>();
+  /** Every source a rendered result actually carries (folded sources first, then raw paths), for turn telemetry. */
+  const resultSources = new WeakMap<WhisperResult, readonly string[]>();
+  /** Turn telemetry: `injected` with exactly the sources `result` carries, else `skipped` with none. */
+  const reportOutcome = (agentId: string, runId: string, result: WhisperResult | undefined) => {
+    try {
+      options.onTurnOutcome?.({ agentId, runId, state: result ? "injected" : "skipped",
+        injectedPaths: result ? [...(resultSources.get(result) ?? [])] : [] });
+    } catch { /* Telemetry must never change the whisper. */ }
+  };
   /**
    * A result with a live recheck (raw Fleet hits, derived citations) exposes it as `finalize`, so the combined prompt
    * re-checks at its OWN delivery boundary: a Fleet hit retired while sibling whisperers were still finishing is dropped.
+   * That boundary is also the ONLY place its turn outcome is reported (never a provisional pre-finalization render): what
+   * `finalize` returns is what this prompt delivers. A throwing recheck delivers nothing and is reported `skipped`.
    */
-  const withFinalize = (result: WhisperResult | undefined, check = result && replayChecks.get(result)): WhispererContribution | undefined =>
-    result && check ? { ...result, finalize: check } : result;
+  const withFinalize = (
+    result: WhisperResult | undefined, check: () => WhisperResult | undefined, report: (final: WhisperResult | undefined) => void,
+  ): WhispererContribution | undefined => result && {
+    ...result,
+    finalize: () => {
+      let final: WhisperResult | undefined;
+      try { final = check(); }
+      catch (error) { report(undefined); throw error; }
+      report(final);
+      return final;
+    },
+  };
   const sessions = new WhispererAdmissionTracker<SessionData, WhisperResult>({
     maxSessions: MAX_SESSIONS, maxRunsPerSession: MAX_SEEN_RUNS,
   });
@@ -528,7 +549,16 @@ export function registerMemoryWhisperer(
     if (admission.kind === "replay") {
       const result = await admission.result;
       const check = result && replayChecks.get(result);
-      return check ? withFinalize(check(), check) : result;
+      // No live recheck: the admitted build already reported this exact, final result.
+      if (!check) return result;
+      // A same-run rebuild is its own delivery: report what IT finally delivers (it may settle and emit before the
+      // original build finalizes), so the turn observer never consumes a stale or missing outcome for this run.
+      const report = (final: WhisperResult | undefined) => reportOutcome(agentId, runId, final);
+      let current: WhisperResult | undefined;
+      try { current = check(); }
+      catch (error) { report(undefined); throw error; }
+      if (!current) { report(undefined); return undefined; }
+      return withFinalize(current, check, report);
     }
     if (admission.kind === "superseded") return undefined;
     const currentRequest = queryUserText(input.text);
@@ -631,8 +661,6 @@ export function registerMemoryWhisperer(
     let memoryHints: string[] = [];
     /** Raw hits behind `memoryHints`, and the live-cache recheck for any Fleet Commons hit among them. */
     let rawEmitted: RankedHint[] = [];
-    /** Every source a rendered result actually carries (folded sources first, then raw paths), for turn telemetry. */
-    const resultSources = new WeakMap<WhisperResult, readonly string[]>();
     const withSources = (result: WhisperResult, sources: readonly string[]) => { resultSources.set(result, sources); return result; };
     const rawPaths = (hints: readonly RankedHint[]) => hints.map(({ hit }) => hit.path);
     let liveRaw: ((hints: readonly RankedHint[]) => RankedHint[]) | undefined;
@@ -880,13 +908,7 @@ export function registerMemoryWhisperer(
       });
       return result;
     };
-    /** Turn telemetry: `injected` with exactly the sources `result` carries, else `skipped` with none. */
-    const reportOutcome = (result: WhisperResult | undefined) => {
-      try {
-        options.onTurnOutcome?.({ agentId, runId, state: result ? "injected" : "skipped",
-          injectedPaths: result ? [...(resultSources.get(result) ?? [])] : [] });
-      } catch { /* Telemetry must never change the whisper. */ }
-    };
+    const report = (final: WhisperResult | undefined) => reportOutcome(agentId, runId, final);
     // Prompt rebuilds need the same context, not another retrieval or an empty hook result.
     let delivered: WhisperResult | undefined;
     state.result = (async () => {
@@ -941,8 +963,9 @@ export function registerMemoryWhisperer(
           ...(recipeHash ? { recipeHash } : {}),
         });
         if (signal.aborted && !derivedWaitAborted) diagnostics?.record(agentId, "memory", timedOut ? "timed_out" : "cancelled");
-        // Provisional: a result with a live recheck is re-reported from what its `finalize` actually delivers.
-        reportOutcome(delivered);
+        // A result with a live recheck is reported ONLY from what its `finalize` delivers; never provisionally here,
+        // where an overlapping same-run rebuild's turn observer could consume it before finalization.
+        if (!delivered || !replayChecks.has(delivered)) report(delivered);
         clearDeadline();
         // Stop sibling provider/worker work after an error or an empty early result too.
         state.controller.abort();
@@ -952,14 +975,7 @@ export function registerMemoryWhisperer(
     // before the combined prompt was emitted is reported `skipped` with no paths, never `injected` with the retired one.
     return state.result.then(result => {
       const check = result && replayChecks.get(result);
-      if (!result || !check) return result;
-      return withFinalize(result, () => {
-        let final: WhisperResult | undefined;
-        try { final = check(); }
-        catch (error) { reportOutcome(undefined); throw error; }
-        reportOutcome(final);
-        return final;
-      });
+      return check ? withFinalize(result, check, report) : result;
     });
   };
 

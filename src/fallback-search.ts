@@ -56,8 +56,11 @@ type TurnIdentity = { agentId: string; runId?: string; sessionKey?: string; sess
  */
 export type SenderAttribution = { provider?: string; accountId?: string; senderId?: string };
 
-/** A turn context plus the run and session it was observed in, so a session-level fallback never crosses runs. */
-type StoredContext = { context: TurnContext; runId?: string; sessionId?: string };
+/**
+ * A turn context plus the run and session it was observed in (so a session-level fallback never crosses runs) and the
+ * turn's host-supplied sender (so a same-run tool call missing part of its attribution is completed from it).
+ */
+type StoredContext = { context: TurnContext; runId?: string; sessionId?: string; sender: SenderAttribution };
 
 type Entry = { at: number; value: StoredContext | WhispererTurnOutcome | true };
 
@@ -81,6 +84,18 @@ const isStored = (value: Entry["value"] | undefined): value is StoredContext =>
 /** Only present attribution keys, so records without a sender keep their exact shape. */
 function senderOf({ provider, accountId, senderId }: SenderAttribution): SenderAttribution {
   return { ...provider ? { provider } : {}, ...accountId ? { accountId } : {}, ...senderId ? { senderId } : {} };
+}
+
+const SENDER_KEYS = ["provider", "accountId", "senderId"] as const;
+
+/**
+ * A tool call's sender completed from its own run's turn: missing keys (e.g. `provider` when the host omits
+ * `messageChannel`) are filled from the turn only when every key both carry agrees; any conflict keeps the call's own.
+ */
+function completeSender(call: SenderAttribution, turn: SenderAttribution | undefined): SenderAttribution {
+  const own = senderOf(call);
+  if (!turn || SENDER_KEYS.some(field => own[field] && turn[field] && own[field] !== turn[field])) return own;
+  return senderOf({ ...turn, ...own });
 }
 
 const key = (kind: string, agentId: string, id: string | undefined) => id ? `${kind}\u0000${agentId}\u0000${id}` : undefined;
@@ -126,9 +141,16 @@ export class FallbackSearchTracker {
     return entryKey ? this.#entries.get(entryKey)?.value : undefined;
   }
 
-  /** Memory Whisperer settled an admitted turn: `injected` with its emitted sources, or `skipped`. */
+  /**
+   * Memory Whisperer finalized one prompt's delivery: `injected` with exactly the sources it delivered, or `skipped`.
+   * Only finalized outcomes are reported (never a provisional render). Once the run's turn has been observed and recorded,
+   * a later report (e.g. the original build finalizing after an overlapping same-run rebuild) is dropped: a prompt rebuild
+   * is not a new turn, and the recorded turn row and its in-memory context must stay consistent.
+   */
   noteWhisperer(outcome: WhispererTurnOutcome): void {
-    this.#set(key("whisperer", outcome.agentId, outcome.runId), { ...outcome, injectedPaths: [...outcome.injectedPaths] }, this.#now());
+    const now = this.#now();
+    if (this.#get(key("seen", outcome.agentId, outcome.runId), now)) return;
+    this.#set(key("whisperer", outcome.agentId, outcome.runId), { ...outcome, injectedPaths: [...outcome.injectedPaths] }, now);
   }
 
   /** One prompt build. Records the turn once per run (prompt rebuilds of the same run are not new turns). */
@@ -147,7 +169,7 @@ export class FallbackSearchTracker {
     };
     this.#entries.delete(key("whisperer", agentId, runId) ?? "");
     this.#set(seen, true, now);
-    const stored: StoredContext = { context, runId, sessionId };
+    const stored: StoredContext = { context, runId, sessionId, sender: senderOf(turn) };
     for (const entryKey of [key("run", agentId, runId), key("sessionKey", agentId, sessionKey), key("sessionId", agentId, sessionId)]) {
       this.#set(entryKey, stored, now);
     }
@@ -164,16 +186,20 @@ export class FallbackSearchTracker {
    * joined when it cannot belong to another run: its recorded run id (and session id) must be absent or equal to the
    * caller's, so an unobserved run in a shared session (e.g. `agent:main:main`) never inherits a sibling run's context.
    */
-  lookup({ agentId, runId, sessionKey, sessionId }: TurnIdentity): TurnContext | undefined {
+  lookup(identity: TurnIdentity): TurnContext | undefined {
+    return this.#lookupStored(identity)?.context;
+  }
+
+  #lookupStored({ agentId, runId, sessionKey, sessionId }: TurnIdentity): StoredContext | undefined {
     const now = this.#now();
     const byRun = this.#get(key("run", agentId, runId), now);
-    if (isStored(byRun)) return byRun.context;
+    if (isStored(byRun)) return byRun;
     for (const entryKey of [key("sessionKey", agentId, sessionKey), key("sessionId", agentId, sessionId)]) {
       const found = this.#get(entryKey, now);
       if (!isStored(found)) continue;
       if (runId && found.runId && found.runId !== runId) continue;
       if (sessionId && found.sessionId && found.sessionId !== sessionId) continue;
-      return found.context;
+      return found;
     }
     return undefined;
   }
@@ -181,17 +207,21 @@ export class FallbackSearchTracker {
   /**
    * One manual memory tool call. Unjoinable calls (no observed turn, or it expired) still count, attributed to the
    * session's own source cues, `not_run` and the active recipe. `query` is redacted and bounded before it is queued.
+   * A call joined to its OWN run's turn completes missing sender keys from that turn when they do not conflict, so person
+   * erasure matches it; a session-level join (another run, or no run id) never lends a sender.
    */
   recordToolCall(call: TurnIdentity & SenderAttribution & {
     tool: FallbackTool; eventKey: string; createdAtMs: number; query?: string; resultCount: number; resultPaths?: readonly string[];
   }): void {
-    const context = this.lookup(call) ?? {
+    const stored = this.#lookupStored(call);
+    const context = stored?.context ?? {
       turnSource: classifyTurnSource({ sessionKey: call.sessionKey }), whispererState: "not_run",
       recipeHash: this.#options.recipeHash, injectedPaths: [],
     } satisfies TurnContext;
+    const sender = completeSender(call, call.runId && stored?.runId === call.runId ? stored.sender : undefined);
     this.#options.writer.recordFallbackSearch(this.#options.dbPathForAgent(call.agentId), {
       eventKey: call.eventKey, createdAtMs: call.createdAtMs, agentId: call.agentId,
-      sessionKey: call.sessionKey, sessionId: call.sessionId, runId: call.runId, ...senderOf(call),
+      sessionKey: call.sessionKey, sessionId: call.sessionId, runId: call.runId, ...sender,
       tool: call.tool, turnSource: context.turnSource, whispererState: context.whispererState, recipeHash: context.recipeHash,
       queryPreview: fallbackPreview(call.query, this.#options.previewMaxChars),
       resultCount: call.resultCount, whispererPaths: context.injectedPaths, resultPaths: call.resultPaths ?? [],

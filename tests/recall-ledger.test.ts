@@ -1409,3 +1409,41 @@ test("purging a person erases a memory_get-only run (no recall query) without to
   assert.deepEqual(purgeRecallPerson(dbPath, sender("UB")), { queries: 0, skillEvents: 0, turns: 2, fallbackSearches: 1 });
   assert.deepEqual(rows(), { turns: [], searches: [] });
 });
+
+test("purging a person erases a partially attributed memory_get on their matched run (host omitted messageChannel), never another sender's row", async () => {
+  await using directory = await mkdtempDisposable(join(tmpdir(), "recall-ledger-purge-partial-"));
+  const dbPath = join(directory.path, MEMORY_DATABASE);
+  const shared = { agentId: "main", sessionKey: "agent:main:main", sessionId: "main-session" };
+  const sender = (senderId: string) => ({ provider: "slack", accountId: "default", senderId });
+  writeRecallBatch(dbPath, [
+    // Run R: the turn fully identifies sender A ...
+    { kind: "turn", record: turnRecord({ ...shared, ...sender("UA"), eventKey: "turn:main:run-r", runId: "run-r" }) },
+    // ... but its memory_get was recorded `(NULL, NULL, 'UA')`: the host omitted messageChannel (and the account).
+    { kind: "fallback_search", record: fallbackRecord({ ...shared, senderId: "UA", eventKey: "get:run-r:c1", runId: "run-r",
+      tool: "memory_get", queryPreview: "qmd://memory/private-a.md" }) },
+    // Sender B in the same shared session, on its own run.
+    { kind: "fallback_search", record: fallbackRecord({ ...shared, ...sender("UB"), eventKey: "tool:run-b:c1", runId: "run-b" }) },
+    // Rows on A's run whose non-null attribution conflicts with A are never A's: another sender, provider or account.
+    { kind: "fallback_search", record: fallbackRecord({ ...shared, senderId: "UB", eventKey: "get:run-r:other-sender", runId: "run-r",
+      tool: "memory_get" }) },
+    { kind: "fallback_search", record: fallbackRecord({ ...shared, provider: "discord", eventKey: "get:run-r:other-provider",
+      runId: "run-r", tool: "memory_get" }) },
+    { kind: "fallback_search", record: fallbackRecord({ ...shared, accountId: "other", eventKey: "get:run-r:other-account",
+      runId: "run-r", tool: "memory_get" }) },
+  ]);
+  assert.deepEqual(purgeRecallPerson(dbPath, sender("UA")), { queries: 0, skillEvents: 0, turns: 1, fallbackSearches: 1 });
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    assert.equal(Number(db.prepare("SELECT count(*) AS n FROM recall_turns").get()?.n), 0);
+    assert.equal(Number(db.prepare("SELECT count(*) AS n FROM fallback_search_events WHERE sender_id = 'UA'").get()?.n), 0,
+      "no row for A is left");
+    assert.deepEqual(db.prepare(`SELECT event_key, provider, account_id, sender_id FROM fallback_search_events
+      ORDER BY event_key`).all().map(row => ({ ...row })), [
+      { event_key: "get:run-r:other-account", provider: null, account_id: "other", sender_id: null },
+      { event_key: "get:run-r:other-provider", provider: "discord", account_id: null, sender_id: null },
+      { event_key: "get:run-r:other-sender", provider: null, account_id: null, sender_id: "UB" },
+      { event_key: "tool:run-b:c1", provider: "slack", account_id: "default", sender_id: "UB" },
+    ], "B's row and every conflicting row survive");
+    assert.doesNotMatch(JSON.stringify(db.prepare("SELECT * FROM fallback_search_events").all()), /private-a/u);
+  } finally { db.close(); }
+});

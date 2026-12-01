@@ -64,7 +64,12 @@ export declare class FallbackSearchTracker {
     constructor(options: FallbackSearchTrackerOptions);
     /** Current tracked entries (turn contexts, pending whisperer outcomes and run markers); for tests and diagnostics. */
     get size(): number;
-    /** Memory Whisperer settled an admitted turn: `injected` with its emitted sources, or `skipped`. */
+    /**
+     * Memory Whisperer finalized one prompt's delivery: `injected` with exactly the sources it delivered, or `skipped`.
+     * Only finalized outcomes are reported (never a provisional render). Once the run's turn has been observed and recorded,
+     * a later report (e.g. the original build finalizing after an overlapping same-run rebuild) is dropped: a prompt rebuild
+     * is not a new turn, and the recorded turn row and its in-memory context must stay consistent.
+     */
     noteWhisperer(outcome: WhispererTurnOutcome): void;
     /** One prompt build. Records the turn once per run (prompt rebuilds of the same run are not new turns). */
     observeTurn(turn: TurnIdentity & SenderAttribution & {
@@ -76,10 +81,12 @@ export declare class FallbackSearchTracker {
      * joined when it cannot belong to another run: its recorded run id (and session id) must be absent or equal to the
      * caller's, so an unobserved run in a shared session (e.g. `agent:main:main`) never inherits a sibling run's context.
      */
-    lookup({ agentId, runId, sessionKey, sessionId }: TurnIdentity): TurnContext | undefined;
+    lookup(identity: TurnIdentity): TurnContext | undefined;
     /**
      * One manual memory tool call. Unjoinable calls (no observed turn, or it expired) still count, attributed to the
      * session's own source cues, `not_run` and the active recipe. `query` is redacted and bounded before it is queued.
+     * A call joined to its OWN run's turn completes missing sender keys from that turn when they do not conflict, so person
+     * erasure matches it; a session-level join (another run, or no run id) never lends a sender.
      */
     recordToolCall(call: TurnIdentity & SenderAttribution & {
         tool: FallbackTool;

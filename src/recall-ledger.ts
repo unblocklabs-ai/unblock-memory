@@ -886,16 +886,21 @@ function purgeRecallPersonInDb(
       ...hasRouting ? ["skill_routing_events" as const] : [], ...hasOpen ? ["skill_open_events" as const] : [],
       ...hasTurns ? ["recall_turns" as const] : [], ...hasFallback ? ["fallback_search_events" as const] : [],
     ];
-    // Pass 1 (by own run): erase sender-less legacy rows AND account-less rows for this exact `(provider, senderId)` on the
-    // person's own runs before checking whether any foreign run remains in the session. Open events carry no sender.
+    // Pass 1 (by own run): on the person's own identity-matched runs, erase every row whose NON-NULL attribution columns
+    // are all consistent with the person: sender-less legacy rows `(NULL, NULL, NULL)`, and partially attributed rows such
+    // as a `memory_get` recorded as `(NULL, NULL, sender)` when the host omitted `messageChannel`, or an account-less row
+    // for this `(provider, sender)`. A row carrying a different provider, account or sender is never touched. This runs
+    // before checking whether any foreign run remains in the session. Open events carry no sender.
+    const consistent = "(provider IS NULL OR provider = :provider) AND (sender_id IS NULL OR sender_id = :sender)" +
+      (accountId ? " AND (account_id IS NULL OR account_id = :account)" : "");
     for (const table of runBound) {
-      const owned = identityOf[table]
-        ? "(sender_id IS NULL OR (provider = :provider AND account_id IS NULL AND sender_id = :sender))"
-        : "1 = 1";
+      const owned = identityOf[table] ? consistent : "1 = 1";
       const removeByRun = db.prepare(`DELETE FROM ${table} WHERE agent_id = :agent AND run_id = :run AND ${owned}`);
       for (const [agent, agentRuns] of runs) {
         for (const run of agentRuns) {
-          const runParams: Record<string, string> = identityOf[table] ? { agent, run, provider, sender: senderId } : { agent, run };
+          const runParams: Record<string, string> = identityOf[table]
+            ? { agent, run, provider, sender: senderId, ...accountId ? { account: accountId } : {} }
+            : { agent, run };
           result[counter[table]] += Number(removeByRun.run(runParams).changes);
         }
       }

@@ -165,7 +165,9 @@ function recordFallbackCall(
 ): void {
   if (!fallback) return;
   try {
-    // Sender attribution is local-only (person erasure); it never reaches snapshots, the Hub or Prometheus.
+    // Sender attribution is local-only (person erasure); it never reaches snapshots, the Hub or Prometheus. The host may
+    // omit part of it (e.g. `messageChannel` on `memory_get`); the tracker completes missing keys from this run's own turn
+    // when they do not conflict, so erasure of the turn's sender also matches this row.
     const { provider, accountId, senderId } = toolOrigin(active);
     fallback.recordToolCall({
       ...call, agentId: active.agentId, runId: nonBlank(active.runId),

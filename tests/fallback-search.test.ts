@@ -160,3 +160,26 @@ test("sender attribution rides along on turn and tool-call records only when the
     for (const field of ["provider", "accountId", "senderId"]) assert.equal(field in record, false, field);
   }
 });
+
+test("a tool call missing part of its sender is completed from its own run's turn only when nothing conflicts", () => {
+  const { instance, searches } = tracker();
+  const sender = { provider: "slack", accountId: "default", senderId: "UA" };
+  instance.observeTurn({ agentId: "main", runId: "run-r", sessionKey: "agent:main:main", sessionId: "s-r", trigger: "user", ...sender });
+  const shared = { agentId: "main", sessionKey: "agent:main:main", sessionId: "s-r" };
+  // The host omitted messageChannel (and the account) on memory_get: completed from run R's turn.
+  instance.recordToolCall(call({ ...shared, runId: "run-r", eventKey: "partial", senderId: "UA" }));
+  // A call with no sender at all on the same run inherits the turn's sender.
+  instance.recordToolCall(call({ ...shared, runId: "run-r", eventKey: "bare" }));
+  // A conflicting non-null key keeps the call's own attribution, never a mix.
+  instance.recordToolCall(call({ ...shared, runId: "run-r", eventKey: "conflict", senderId: "UB" }));
+  // A session-level join (no run id) never lends a sender, even with no conflict.
+  instance.recordToolCall(call({ ...shared, runId: undefined, eventKey: "session-join", senderId: "UA" }));
+  const attribution = Object.fromEntries(searches.map(({ eventKey, provider, accountId, senderId }) =>
+    [eventKey, { ...provider ? { provider } : {}, ...accountId ? { accountId } : {}, ...senderId ? { senderId } : {} }]));
+  assert.deepEqual(attribution, {
+    partial: sender,
+    bare: sender,
+    conflict: { senderId: "UB" },
+    "session-join": { senderId: "UA" },
+  });
+});

@@ -17,7 +17,7 @@ import { ApiQueryGenerator, QueryApiError, queryConversation } from "../src/quer
 import { registerWhispererPrompt } from "../src/whisperer-prompt.js";
 import { FallbackSearchTracker, type WhispererTurnOutcome } from "../src/fallback-search.js";
 import { FLEET_COMMONS_PREFIX } from "../src/fleet-commons.js";
-import type { RecallTurnRecord } from "../src/recall-ledger.js";
+import type { FallbackSearchEventRecord, RecallTurnRecord } from "../src/recall-ledger.js";
 
 // These suites cover the legacy query-model path; v2 coverage lives in the "v2:" tests below.
 const config = { ...resolveConfig({ memoryWhisperer: { mode: "legacy", api: { endpoint: "https://query.example.test" } } }).memoryWhisperer, enabled: true, corpora: ["memory", "sessions"], cooldownTurns: 2 };
@@ -1541,9 +1541,70 @@ test("turn telemetry reports the finalized delivery: a whisper whose only Fleet 
   const combined = (await pending)?.appendContext ?? "";
   assert.doesNotMatch(combined, /task-run\/1/u, "the retired hit never reaches the final prompt");
   assert.match(combined, /sibling skill/u);
-  assert.deepEqual(outcomes.filter(outcome => outcome.runId === "retiring").map(outcome => outcome.state), ["injected", "skipped"],
-    "the provisional report is superseded by the finalized delivery");
+  assert.deepEqual(outcomes.filter(outcome => outcome.runId === "retiring").map(outcome => outcome.state), ["skipped"],
+    "only the finalized delivery is reported, never a provisional render");
   assert.equal(turns.length, 2);
   assert.deepEqual([turns[1]!.runId, turns[1]!.whispererState, turns[1]!.injectedPaths], ["retiring", "skipped", []],
     "recorded as skipped with no paths, never injected with the retired one");
+});
+
+test("an overlapping same-run rebuild that settles first reports its own finalized delivery: neither prompt delivers a retired Fleet hit and the turn records skipped", async t => {
+  t.mock.method(globalThis, "fetch", async () => response(0.95));
+  const fleetPath = `${FLEET_COMMONS_PREFIX}task-run/1.md`;
+  let retired = false;
+  let hook: Before | undefined;
+  const api = { config: {}, logger: { warn() {}, info() {} },
+    on(name: string, handler: Before) { if (name === "before_prompt_build") hook = handler; } } as unknown as OpenClawPluginApi;
+  const outcomes: WhispererTurnOutcome[] = [];
+  const turns: RecallTurnRecord[] = [];
+  const searches: FallbackSearchEventRecord[] = [];
+  const tracker = new FallbackSearchTracker({
+    writer: { recordTurn: (_path, record) => { turns.push(record); }, recordFallbackSearch: (_path, record) => { searches.push(record); } },
+    dbPathForAgent: () => "/state/bill.sqlite", recipeHash: "default", previewMaxChars: 0, ttlMs: 0, maxEntries: 0,
+  });
+  const whisper = registerMemoryWhisperer(api, { async getMemorySearchManager() {
+    return { manager: {
+      searchCandidates: async () => [hit("Retry deploys with backoff", { path: fleetPath })],
+      activeFleetHits: <T extends { path: string }>(hits: readonly T[]) => retired ? hits.filter(({ path }) => path !== fleetPath) : [...hits],
+    } };
+  } }, config, decisionModel, undefined, undefined, { onTurnOutcome: outcome => { outcomes.push(outcome); tracker.noteWhisperer(outcome); } });
+  assert.ok(whisper);
+  const memoryDone = deferred<void>();
+  const siblingGate = deferred<void>();
+  let skillCalls = 0;
+  registerWhispererPrompt(api, {
+    memory: async (...args) => { const result = await whisper(...args); memoryDone.resolve(); return result; },
+    // Only the ORIGINAL build's sibling is held; the overlapping rebuild's sibling settles immediately.
+    skill: async () => { if (skillCalls++ === 0) await siblingGate.promise; return { appendContext: "<skills>sibling skill</skills>" }; },
+  }, resolveConfig({}).whispererTriggers, (_event, ctx) => {
+    tracker.observeTurn({ agentId: ctx.agentId ?? "", runId: ctx.runId, sessionKey: ctx.sessionKey, sessionId: ctx.sessionId, trigger: ctx.trigger });
+  });
+  assert.ok(hook);
+  const ids = { ...context, runId: "overlap", sessionId: "s-overlap", sessionKey: "agent:bill:overlap" };
+
+  // The original build rendered the Fleet hit, then is held on its sibling.
+  const original = hook!(event, ids);
+  await memoryDone.promise;
+  assert.equal(outcomes.length, 0, "nothing is reported before the original build finalizes its delivery");
+  // Its only Fleet hit retires; an overlapping same-run rebuild then settles and emits FIRST.
+  retired = true;
+  const rebuilt = (await hook!(event, ids))?.appendContext ?? "";
+  assert.doesNotMatch(rebuilt, /task-run\/1/u, "the rebuild never delivers the retired hit");
+  assert.match(rebuilt, /sibling skill/u);
+  assert.equal(turns.length, 1);
+  assert.deepEqual([turns[0]!.runId, turns[0]!.whispererState, turns[0]!.injectedPaths], ["overlap", "skipped", []],
+    "the turn records the rebuild's finalized delivery, never the original's stale render");
+
+  siblingGate.resolve();
+  const first = (await original)?.appendContext ?? "";
+  assert.doesNotMatch(first, /task-run\/1/u, "the original build drops the retired hit at its own finalization");
+  assert.deepEqual(outcomes.map(outcome => [outcome.state, outcome.injectedPaths]), [["skipped", []], ["skipped", []]],
+    "both prompts report their finalized outcome; neither ever reports injected");
+  assert.equal(turns.length, 1, "a prompt rebuild is not a new turn");
+
+  // A later manual tool call in the same run joins the recorded (finalized) turn context.
+  tracker.recordToolCall({ agentId: "bill", runId: "overlap", sessionKey: ids.sessionKey, sessionId: ids.sessionId,
+    tool: "memory_get", eventKey: "tool-1", createdAtMs: Date.now(), resultCount: 1, resultPaths: [fleetPath] });
+  assert.deepEqual(searches.map(search => [search.whispererState, search.whispererPaths]), [["skipped", []]],
+    "the tool call records skipped with no paths, never injected with the retired one");
 });
