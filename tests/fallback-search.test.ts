@@ -185,25 +185,57 @@ test("a tool call missing part of its sender is completed from its own run's tur
   });
 });
 
-test("an observed run stays observed past ttlMs: a late overlapping build neither re-records the turn nor re-inserts a context", () => {
+test("an observed run stays observed past ttlMs only while an overlapping build pins it: a late pinned build neither re-records the turn nor re-inserts a context", () => {
   const { instance, turns, searches, advance } = tracker({ ttlMs: 50 });
   const ids = { agentId: "bill", runId: "run-a", sessionKey: "agent:bill:main", sessionId: "s-a" };
+  // Build A1 starts first and stalls; overlapping build A2 of the same run delivers first.
+  const releaseA1 = instance.beginTurn(ids.agentId, ids.runId);
+  const releaseA2 = instance.beginTurn(ids.agentId, ids.runId);
   instance.observeTurn({ ...ids, whisperer: { whispererState: "skipped", injectedPaths: [] } });
+  releaseA2();
   advance(75);
   assert.equal(instance.lookup(ids), undefined, "the recorded context expired");
+  assert.equal(instance.seenRunCount, 1, "A1 still pins run A's observed marker past ttlMs");
   assert.equal(instance.observeTurn({ ...ids, whisperer: { whispererState: "injected", injectedPaths: ["qmd://memory/alpha.md"] } }),
     undefined, "the late build of an already-observed run is ignored");
   assert.deepEqual(turns.map(turn => [turn.runId, turn.whispererState, turn.injectedPaths]), [["run-a", "skipped", []]]);
   assert.equal(instance.size, 0, "no fresh context was inserted");
+  releaseA1();
+  assert.equal(instance.seenRunCount, 0, "A1's release swept the expired marker immediately");
+  releaseA1();
+  assert.equal(instance.seenRunCount, 0, "a repeated release is a no-op");
   instance.recordToolCall(call({ ...ids, tool: "memory_get", eventKey: "get:run-a:c1" }));
   assert.deepEqual(searches.map(search => [search.whispererState, search.whispererPaths]), [["not_run", []]],
     "a memory_get after expiry records not_run");
 
-  // The observed-run set is bounded by maxEntries alone (FIFO), never by ttlMs.
+  // The observed-run set is FIFO-bounded by maxEntries, skipping pinned runs.
   const bounded = tracker({ ttlMs: 0, maxEntries: 2 });
   for (const runId of ["r0", "r1", "r2"]) bounded.instance.observeTurn({ agentId: "bill", runId });
   bounded.instance.observeTurn({ agentId: "bill", runId: "r2" });
   assert.deepEqual(bounded.turns.map(turn => turn.runId), ["r0", "r1", "r2"]);
   bounded.instance.observeTurn({ agentId: "bill", runId: "r0" });
   assert.deepEqual(bounded.turns.map(turn => turn.runId), ["r0", "r1", "r2", "r0"], "the oldest observed run was evicted first");
+  const releaseR2 = bounded.instance.beginTurn("bill", "r2");
+  bounded.instance.observeTurn({ agentId: "bill", runId: "r3" });
+  bounded.instance.observeTurn({ agentId: "bill", runId: "r2" });
+  assert.deepEqual(bounded.turns.map(turn => turn.runId), ["r0", "r1", "r2", "r0", "r3"], "the pinned r2 outlived the cap; r0 was evicted");
+  releaseR2();
+  assert.equal(bounded.instance.seenRunCount, 2);
+});
+
+test("TTL-only mode (maxTurnContexts 0) retains no contexts and no observed-run markers once 1,000+ completed runs expire", () => {
+  const { instance, turns, advance } = tracker({ ttlMs: 50, maxEntries: 0 });
+  for (let i = 0; i < 1_200; i++) {
+    const ids = { agentId: "bill", runId: `run-${i}`, sessionKey: `agent:bill:s${i}`, sessionId: `id-${i}` };
+    const release = instance.beginTurn(ids.agentId, ids.runId);
+    instance.observeTurn(ids);
+    release();
+    advance(1);
+  }
+  assert.equal(turns.length, 1_200);
+  assert.ok(instance.seenRunCount <= 50 && instance.size <= 150, `${instance.seenRunCount}/${instance.size}: bounded by ttlMs while running`);
+  advance(50);
+  assert.equal(instance.lookup({ agentId: "bill", runId: "run-1199" }), undefined);
+  assert.equal(instance.size, 0, "every live context expired and was swept");
+  assert.equal(instance.seenRunCount, 0, "every observed-run marker expired and was swept");
 });

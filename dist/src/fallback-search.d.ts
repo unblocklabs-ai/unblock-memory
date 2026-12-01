@@ -60,14 +60,23 @@ export type FallbackSearchTrackerOptions = {
 /**
  * Joins each turn's Memory Whisperer context to the manual `memory_search` / `memory_get` calls made during it, and records
  * both to the recall ledger. Every call is synchronous, O(1) amortized and never throws into the caller; ledger I/O stays
- * on the writer's background worker. Turn contexts are bounded by `maxEntries` (oldest first) and `ttlMs`, swept on each
- * access; the observed-run set is bounded by `maxEntries` only, so an expired context never re-opens its run.
+ * on the writer's background worker. Turn contexts and the observed-run set are both bounded by `maxEntries` (oldest
+ * first) and `ttlMs`, swept on each access; an observed run is pinned past `ttlMs` while any prompt build of it is still in
+ * flight (`beginTurn`), so a late overlapping build never re-opens its run, and its marker is swept once the last releases.
  */
 export declare class FallbackSearchTracker {
     #private;
     constructor(options: FallbackSearchTrackerOptions);
     /** Current tracked turn-context entries (excluding the observed-run set); for tests and diagnostics. */
     get size(): number;
+    /** Observed-run markers currently held (pinned or not); for tests and diagnostics. */
+    get seenRunCount(): number;
+    /**
+     * Pins `agentId + runId` for one prompt build: until the returned release runs (exactly once; later calls are no-ops),
+     * the run's observed marker outlives `ttlMs` and the `maxEntries` cap, so an overlapping build of the same run that
+     * finishes late is still ignored. The last release sweeps the marker if it already expired. Never throws.
+     */
+    beginTurn(agentId: string | undefined, runId: string | undefined): () => void;
     /**
      * One delivered prompt build, with the Memory Whisperer outcome of exactly THAT build's finalized contribution (absent
      * when Memory Whisperer never considered the turn: `not_run`). Records the turn once per run: the first delivered build

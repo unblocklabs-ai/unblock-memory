@@ -996,7 +996,10 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
     safety: registerSafetyWhisperer(api, config.safetyWhisperer.timeoutMs === 0 ? {
       ...config, safetyWhisperer: { ...config.safetyWhisperer, timeoutMs: whispererDeadlineMs },
     } : config, diagnostics),
-  }, config.whispererTriggers, observeTurn);
+  }, config.whispererTriggers, observeTurn,
+  // Every in-flight build pins its run so a late overlapping build stays ignored past turnContextTtlMs; the last release
+  // sweeps the expired observed-run marker.
+  fallbackSearch && (context => fallbackSearch.beginTurn(context.agentId, nonBlank(context.runId))));
   api.on("gateway_stop", () => runtime.close());
   // memory_search never applies Brightness, so it never carries a label derived from the whisperer's brightness recipe.
   const searchRecipeHash = brightness && whisperer.recipeHash === brightnessRecipeHash(brightness.recipe)

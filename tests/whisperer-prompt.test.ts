@@ -177,3 +177,35 @@ test("the observer gets the telemetry of exactly the contribution each prompt de
   for (const runId of ["dropped", "thrown", "empty", "absent"]) assert.equal(delivered[runId], "<unblock_memory>\n<skill/>\n</unblock_memory>", runId);
   assert.deepEqual(warnings, ["unblock-memory memory whisperer contribution failed"]);
 });
+
+test("the turn pin holds for the whole whisperer-surface build and is released after observation, even when a step throws", async () => {
+  const log: string[] = [];
+  let before: PromptHook | undefined;
+  const warnings: string[] = [];
+  const api = {
+    on(_name: string, handler: PromptHook) { before = handler; },
+    logger: { warn(message: string) { warnings.push(message); } },
+  } as unknown as OpenClawPluginApi;
+  let throwObserver = false;
+  registerWhispererPrompt(api, {
+    memory: async (_event, ctx) => { log.push(`memory:${ctx.runId}`); return { appendContext: "m" }; },
+    skill: async () => { throw new Error("down"); },
+  }, resolveConfig({}).whispererTriggers, (_event, ctx) => {
+    log.push(`observe:${ctx.runId}`);
+    if (throwObserver) throw new Error("observer");
+  }, ctx => {
+    log.push(`pin:${ctx.runId}`);
+    return () => { log.push(`release:${ctx.runId}`); };
+  });
+  const event = { prompt: "task", messages: [] };
+  assert.deepEqual(await before!(event, { trigger: "user", runId: "r1" }), { appendContext: "<unblock_memory>\nm\n</unblock_memory>" });
+  assert.deepEqual(log, ["pin:r1", "memory:r1", "observe:r1", "release:r1"]);
+  log.length = 0;
+  throwObserver = true;
+  await before!(event, { trigger: "user", runId: "r2" });
+  assert.deepEqual(log, ["pin:r2", "memory:r2", "observe:r2", "release:r2"], "released after a throwing observer");
+  log.length = 0;
+  await before!(event, { trigger: "memory", runId: "r3" });
+  assert.deepEqual(log, [], "a non-whisperer surface is never pinned");
+  assert.ok(warnings.length >= 2);
+});

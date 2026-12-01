@@ -40,6 +40,11 @@ export declare function whispererSurface(context: Pick<Parameters<PromptHook>[1]
  * absent for a whisperer that did not consider the turn). Synchronous and best-effort: a throw is logged, never surfaced.
  */
 export type WhispererTurnObserver = (event: Parameters<PromptHook>[0], context: Parameters<PromptHook>[1], surface: WhispererSurface, delivered: Partial<Record<WhispererName, WhispererTurnOutcome>>) => void;
+/**
+ * Pins one whisperer-surface prompt build for its whole lifetime: called before any whisperer runs, and the returned
+ * release runs once the build finished (delivered, observed or failed). Best-effort: a throw is logged, never surfaced.
+ */
+export type WhispererTurnPin = (context: Parameters<PromptHook>[1]) => () => void;
 /** One host contribution keeps every whisperer after the user in a stable order; safety stays closest to the reply. */
-export declare function registerWhispererPrompt(api: OpenClawPluginApi, whisperers: Partial<Record<WhispererName, WhispererPrompt>>, triggers: WhispererTriggersConfig, observeTurn?: WhispererTurnObserver): void;
+export declare function registerWhispererPrompt(api: OpenClawPluginApi, whisperers: Partial<Record<WhispererName, WhispererPrompt>>, triggers: WhispererTriggersConfig, observeTurn?: WhispererTurnObserver, pinTurn?: WhispererTurnPin): void;
 export {};

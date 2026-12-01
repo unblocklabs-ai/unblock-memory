@@ -103,8 +103,9 @@ const key = (kind: string, agentId: string, id: string | undefined) => id ? `${k
 /**
  * Joins each turn's Memory Whisperer context to the manual `memory_search` / `memory_get` calls made during it, and records
  * both to the recall ledger. Every call is synchronous, O(1) amortized and never throws into the caller; ledger I/O stays
- * on the writer's background worker. Turn contexts are bounded by `maxEntries` (oldest first) and `ttlMs`, swept on each
- * access; the observed-run set is bounded by `maxEntries` only, so an expired context never re-opens its run.
+ * on the writer's background worker. Turn contexts and the observed-run set are both bounded by `maxEntries` (oldest
+ * first) and `ttlMs`, swept on each access; an observed run is pinned past `ttlMs` while any prompt build of it is still in
+ * flight (`beginTurn`), so a late overlapping build never re-opens its run, and its marker is swept once the last releases.
  */
 export class FallbackSearchTracker {
   readonly #options: FallbackSearchTrackerOptions;
@@ -112,10 +113,13 @@ export class FallbackSearchTracker {
   /** Insertion order is age order: every write re-inserts at the tail, so sweeps only inspect the head. */
   readonly #entries = new Map<string, Entry>();
   /**
-   * `agentId + runId` of every observed turn, oldest first. Never expired by `ttlMs`: a late overlapping build of an
-   * already-observed run must never be recorded as a new turn, however long it was held. FIFO-bounded by `maxEntries`.
+   * `agentId + runId` of every observed turn → when it was first observed, oldest first (never re-inserted). Expired by
+   * `ttlMs` and FIFO-bounded by `maxEntries`, except while the run is pinned in `#activeBuilds`: a late overlapping build
+   * of an already-observed run must never be recorded as a new turn, however long it was held.
    */
-  readonly #seenRuns = new Set<string>();
+  readonly #seenRuns = new Map<string, number>();
+  /** In-flight prompt builds per `agentId + runId` (`beginTurn` → release); a key is deleted when its count reaches 0. */
+  readonly #activeBuilds = new Map<string, number>();
 
   constructor(options: FallbackSearchTrackerOptions) {
     this.#options = options;
@@ -127,12 +131,52 @@ export class FallbackSearchTracker {
     return this.#entries.size;
   }
 
+  /** Observed-run markers currently held (pinned or not); for tests and diagnostics. */
+  get seenRunCount(): number {
+    return this.#seenRuns.size;
+  }
+
+  #expired(at: number, now: number): boolean {
+    const { ttlMs } = this.#options;
+    return ttlMs > 0 && now - at >= ttlMs;
+  }
+
   #sweep(now: number): void {
-    const { ttlMs, maxEntries } = this.#options;
+    const { maxEntries } = this.#options;
     for (const [entryKey, entry] of this.#entries) {
-      if ((ttlMs && now - entry.at >= ttlMs) || (maxEntries && this.#entries.size > maxEntries)) this.#entries.delete(entryKey);
+      if (this.#expired(entry.at, now) || (maxEntries && this.#entries.size > maxEntries)) this.#entries.delete(entryKey);
       else break;
     }
+    // Oldest first; a pinned marker is skipped (never evicted) and swept by its last release instead. Pinned markers are
+    // bounded by in-flight builds, so the walk past them stays O(1) amortized.
+    for (const [seenKey, at] of this.#seenRuns) {
+      const overCap = maxEntries > 0 && this.#seenRuns.size > maxEntries;
+      if (!overCap && !this.#expired(at, now)) break;
+      if (!this.#activeBuilds.has(seenKey)) this.#seenRuns.delete(seenKey);
+    }
+  }
+
+  /**
+   * Pins `agentId + runId` for one prompt build: until the returned release runs (exactly once; later calls are no-ops),
+   * the run's observed marker outlives `ttlMs` and the `maxEntries` cap, so an overlapping build of the same run that
+   * finishes late is still ignored. The last release sweeps the marker if it already expired. Never throws.
+   */
+  beginTurn(agentId: string | undefined, runId: string | undefined): () => void {
+    const seen = agentId ? key("seen", agentId, runId) : undefined;
+    if (!seen) return () => {};
+    this.#activeBuilds.set(seen, (this.#activeBuilds.get(seen) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const remaining = (this.#activeBuilds.get(seen) ?? 1) - 1;
+      if (remaining > 0) {
+        this.#activeBuilds.set(seen, remaining);
+        return;
+      }
+      this.#activeBuilds.delete(seen);
+      this.#sweep(this.#now());
+    };
   }
 
   #set(entryKey: string | undefined, value: Entry["value"], now: number): void {
@@ -159,8 +203,9 @@ export class FallbackSearchTracker {
     if (!agentId) return undefined;
     const now = this.#now();
     const seen = key("seen", agentId, runId);
-    // A later delivery of an observed run (an overlapping prompt rebuild) is ignored even once its context expired: it
-    // neither overwrites the recorded context nor inserts a fresh one.
+    // A later delivery of an observed run (an overlapping prompt rebuild, pinned by its own `beginTurn`) is ignored even
+    // once its context expired: it neither overwrites the recorded context nor inserts a fresh one.
+    this.#sweep(now);
     if (seen && this.#seenRuns.has(seen)) return this.lookup(turn);
     const context: TurnContext = {
       turnSource: classifyTurnSource(turn),
@@ -168,14 +213,7 @@ export class FallbackSearchTracker {
       recipeHash: this.#options.recipeHash,
       injectedPaths: [...whisperer?.injectedPaths ?? []],
     };
-    if (seen) {
-      this.#seenRuns.add(seen);
-      const { maxEntries } = this.#options;
-      for (const oldest of this.#seenRuns) {
-        if (!maxEntries || this.#seenRuns.size <= maxEntries) break;
-        this.#seenRuns.delete(oldest);
-      }
-    }
+    if (seen) this.#seenRuns.set(seen, now);
     const stored: StoredContext = { context, runId, sessionId, sender: senderOf(turn) };
     for (const entryKey of [key("run", agentId, runId), key("sessionKey", agentId, sessionKey), key("sessionId", agentId, sessionId)]) {
       this.#set(entryKey, stored, now);

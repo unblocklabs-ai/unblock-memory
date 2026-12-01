@@ -64,12 +64,19 @@ export type WhispererTurnObserver = (
   delivered: Partial<Record<WhispererName, WhispererTurnOutcome>>,
 ) => void;
 
+/**
+ * Pins one whisperer-surface prompt build for its whole lifetime: called before any whisperer runs, and the returned
+ * release runs once the build finished (delivered, observed or failed). Best-effort: a throw is logged, never surfaced.
+ */
+export type WhispererTurnPin = (context: Parameters<PromptHook>[1]) => () => void;
+
 /** One host contribution keeps every whisperer after the user in a stable order; safety stays closest to the reply. */
 export function registerWhispererPrompt(
   api: OpenClawPluginApi,
   whisperers: Partial<Record<WhispererName, WhispererPrompt>>,
   triggers: WhispererTriggersConfig,
   observeTurn?: WhispererTurnObserver,
+  pinTurn?: WhispererTurnPin,
 ): void {
   const ordered = ORDER.flatMap(name => {
     const handler = whisperers[name];
@@ -79,6 +86,18 @@ export function registerWhispererPrompt(
   api.on("before_prompt_build", async (event, context) => {
     const surface = whispererSurface(context);
     if (!surface) return;
+    let release: (() => void) | undefined;
+    try { release = pinTurn?.(context); }
+    catch { api.logger.warn("unblock-memory turn telemetry failed"); }
+    try {
+      return await buildPrompt(surface, event, context);
+    } finally {
+      try { release?.(); }
+      catch { api.logger.warn("unblock-memory turn telemetry failed"); }
+    }
+  });
+
+  async function buildPrompt(surface: WhispererSurface, event: Parameters<PromptHook>[0], context: Parameters<PromptHook>[1]) {
     const admitted = surface === "user" ? ordered : ordered.filter(({ name }) => triggers[surface].includes(name));
     const settled = await Promise.all(admitted.map(async ({ name, handler }) => {
       try {
@@ -114,5 +133,6 @@ export function registerWhispererPrompt(
     }
     const content = results.filter(Boolean).join("\n");
     if (content) return { appendContext: `<unblock_memory>\n${content}\n</unblock_memory>` };
-  });
+    return undefined;
+  }
 }

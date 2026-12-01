@@ -1537,7 +1537,7 @@ function deliveryHarness(options: {
     deliveries.push({ runId: ctx.runId, memory: delivered.memory });
     tracker.observeTurn({ agentId: ctx.agentId ?? "", runId: ctx.runId, sessionKey: ctx.sessionKey, sessionId: ctx.sessionId,
       trigger: ctx.trigger, whisperer: delivered.memory });
-  });
+  }, ctx => tracker.beginTurn(ctx.agentId, ctx.runId));
   assert.ok(hook);
   return {
     deliveries, turns, searches, tracker,
@@ -1726,6 +1726,7 @@ test("a late overlapping build of an observed run is ignored after turnContextTt
   ]);
   assert.deepEqual(turnA(), [["skipped", []]], "recall_turns keeps A2's skipped turn; A1 is not a new turn");
   assert.equal(h.tracker.lookup({ agentId: "bill", ...runA }), undefined, "A1 neither overwrote nor re-inserted run A's context");
+  assert.equal(h.tracker.seenRunCount, 0, "A1's release swept run A's expired observed-run marker (and run B's)");
 
   // The next memory_get in run A finds the context expired: not_run, never A1's injected alpha.md.
   h.memoryGet(runA, "get-a", alpha);
