@@ -164,10 +164,18 @@ test("openRecallLedger migrates a populated v1 database without losing hits and 
     try {
       legacy.exec(`ALTER TABLE recall_queries DROP COLUMN input_tokens;
         ALTER TABLE recall_queries DROP COLUMN output_tokens;
+        ALTER TABLE recall_hits DROP COLUMN pre_brightness_rank;
+        ALTER TABLE recall_hits DROP COLUMN brightness_score;
+        ALTER TABLE recall_hits DROP COLUMN brightness_boost;
+        ALTER TABLE recall_hits DROP COLUMN emotion_salience;
+        ALTER TABLE recall_hits DROP COLUMN emotion_bonus;
         DROP TABLE skill_routing_events; DROP TABLE skill_open_events;
         UPDATE memory_schema SET version = 1 WHERE component = 'recall_ledger'`);
     } finally { legacy.close(); }
-    writeRecallBatch(dbPath, [{ kind: "query", record: sampleQuery({ eventKey: "new", inputTokens: 80, outputTokens: 0 }) }]);
+    const record = sampleQuery({ eventKey: "new", inputTokens: 80, outputTokens: 0 });
+    record.hits = [{ ...record.hits[0]!, preBrightnessRank: 2, brightnessScore: 0.25, brightnessBoost: 0.03,
+      emotionSalience: 0.8, emotionBonus: -0.04 }];
+    writeRecallBatch(dbPath, [{ kind: "query", record }]);
     const db = openRecallLedger(dbPath);
     try {
       const storage = db.prepare("SELECT version FROM memory_schema WHERE component = 'storage'").get();
@@ -181,6 +189,9 @@ test("openRecallLedger migrates a populated v1 database without losing hits and 
       assert.deepEqual(db.prepare(`SELECT event_key, input_tokens, output_tokens FROM recall_queries q
         JOIN recall_hits h ON h.query_id = q.id ORDER BY q.id`).all().map(row => [row.event_key, row.input_tokens, row.output_tokens]),
         [["legacy", null, null], ["new", 80, 0]]);
+      assert.deepEqual(db.prepare(`SELECT event_key, pre_brightness_rank, brightness_score, brightness_boost, emotion_salience,
+        emotion_bonus FROM recall_hits h JOIN recall_queries q ON q.id = h.query_id ORDER BY q.id`).all().map(Object.values),
+        [["legacy", null, null, null, null, null], ["new", 2, 0.25, 0.03, 0.8, -0.04]]);
       db.prepare("UPDATE memory_schema SET version = 99 WHERE component = 'recall_ledger'").run();
     } finally {
       db.close();
@@ -1244,10 +1255,14 @@ test("an existing v1 ledger without the fallback-search tables self-heals them o
 test("summarizeFallbackSearchMetrics is read-only: empty and legacy ledgers read as zeros without creating tables", async () => {
   const zeros = {
     turnsBySource: { interactive: 0, cron: 0, subagent: 0 },
+    turnsBySourceAndState: Object.fromEntries(["interactive", "cron", "subagent"].map(source =>
+      [source, { injected: 0, skipped: 0, not_run: 0 }])),
     searches: Object.fromEntries(["interactive", "cron", "subagent"].map(source => [source, {
       memory_search: { injected: 0, skipped: 0, not_run: 0 }, memory_get: { injected: 0, skipped: 0, not_run: 0 },
     }])),
     fallbackPer100TurnsBySource: { interactive: null, cron: null, subagent: null },
+    fallbackPer100TurnsBySourceAndState: Object.fromEntries(["interactive", "cron", "subagent"].map(source =>
+      [source, { injected: null, skipped: null, not_run: null }])),
     byRecipe: {},
   };
   const empty = new DatabaseSync(":memory:");
@@ -1292,7 +1307,7 @@ test("summarizeFallbackSearchMetrics segments turns and fallback searches by sou
     ...searches(1, { recipeHash: "default", whispererState: "not_run" }),
     ...searches(1, { recipeHash: "default", turnSource: "subagent", whispererState: "not_run" }),
     // An arbitrary operator label; outside the window; another agent.
-    ...turns(1, { recipeHash: "mem-b customer label" }),
+    ...turns(1, { recipeHash: "mem-b customer label", whispererState: "not_run" }),
     ...turns(5, { recipeHash: "default", createdAtMs: now - 10 * 86_400_000 }),
     ...searches(5, { recipeHash: "default", agentId: "other" }),
   ]);
@@ -1307,10 +1322,19 @@ test("summarizeFallbackSearchMetrics segments turns and fallback searches by sou
     assert.deepEqual(summary.searches.subagent.memory_search, { injected: 0, skipped: 0, not_run: 1 });
     assert.deepEqual(summary.fallbackPer100TurnsBySource, { interactive: 50, cron: 50, subagent: null },
       "memory_get never counts toward the memory_search rate; a source with no turns is null, not infinite");
+    assert.deepEqual(summary.turnsBySourceAndState, {
+      interactive: { injected: 2, skipped: 3, not_run: 1 }, cron: { injected: 0, skipped: 0, not_run: 2 },
+      subagent: { injected: 0, skipped: 0, not_run: 0 },
+    });
+    assert.deepEqual(summary.fallbackPer100TurnsBySourceAndState, {
+      interactive: { injected: 50, skipped: 100 / 3, not_run: 100 }, cron: { injected: null, skipped: null, not_run: 50 },
+      subagent: { injected: null, skipped: null, not_run: null },
+    });
     assert.deepEqual(Object.keys(summary.byRecipe).sort(), ["brightness:actr_v1", "default", "hashed"]);
     const actr = summary.byRecipe["brightness:actr_v1"]!;
     assert.deepEqual(actr.turnsBySource, { interactive: 4, cron: 2, subagent: 0 });
     assert.deepEqual(actr.fallbackPer100TurnsBySource, { interactive: 25, cron: 50, subagent: null });
+    assert.deepEqual(actr.fallbackPer100TurnsBySourceAndState.interactive, { injected: 50, skipped: 0, not_run: null });
     const fallback = summary.byRecipe.default!;
     assert.deepEqual(fallback.turnsBySource, { interactive: 1, cron: 0, subagent: 0 });
     assert.deepEqual(fallback.fallbackPer100TurnsBySource, { interactive: 200, cron: null, subagent: null });
@@ -1318,21 +1342,29 @@ test("summarizeFallbackSearchMetrics segments turns and fallback searches by sou
   } finally { db.close(); }
 });
 
-test("turn and fallback tables created without sender columns self-heal them on open, at version 1, normalized like erasure keys", async () => {
+test("v1 fallback tables gain nullable turn links and sender columns without losing old events", async () => {
   await using directory = await mkdtempDisposable(join(tmpdir(), "recall-ledger-fallback-sender-heal-"));
   const dbPath = join(directory.path, MEMORY_DATABASE);
-  writeRecallBatch(dbPath, [{ kind: "turn", record: turnRecord({ eventKey: "pre-attribution" }) }]);
+  writeRecallBatch(dbPath, [
+    { kind: "turn", record: turnRecord({ eventKey: "pre-attribution" }) },
+    { kind: "fallback_search", record: fallbackRecord({ eventKey: "pre-attribution-search" }) },
+  ]);
   const setup = new DatabaseSync(dbPath);
   try {
     // The first turn-telemetry build created both tables without sender attribution.
     for (const table of ["recall_turns", "fallback_search_events"]) {
       for (const column of ["provider", "account_id", "sender_id"]) setup.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
     }
+    setup.exec(`DROP TRIGGER unlink_fallback_turn;
+      DROP INDEX idx_fallback_search_turn;
+      ALTER TABLE fallback_search_events DROP COLUMN turn_event_key`);
   } finally { setup.close(); }
   writeRecallBatch(dbPath, [
     { kind: "turn", record: turnRecord({ eventKey: "attributed", provider: " Slack ", accountId: "Default", senderId: " U-Mixed " }) },
-    { kind: "fallback_search", record: fallbackRecord({ provider: "SLACK", accountId: "DEFAULT", senderId: "U-Mixed" }) },
+    { kind: "fallback_search", record: fallbackRecord({ eventKey: "new-search", runId: undefined, turnEventKey: "attributed",
+      provider: "SLACK", accountId: "DEFAULT", senderId: "U-Mixed" }) },
   ]);
+  openRecallLedger(dbPath).close(); // An already-migrated ledger must open again without repeating ALTER TABLE.
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     assert.deepEqual(db.prepare("SELECT event_key, provider, account_id, sender_id FROM recall_turns ORDER BY event_key").all()
@@ -1340,8 +1372,12 @@ test("turn and fallback tables created without sender columns self-heal them on 
       { event_key: "attributed", provider: "slack", account_id: "default", sender_id: "U-Mixed" },
       { event_key: "pre-attribution", provider: null, account_id: null, sender_id: null },
     ]);
-    assert.deepEqual({ ...db.prepare("SELECT provider, account_id, sender_id FROM fallback_search_events").get() },
-      { provider: "slack", account_id: "default", sender_id: "U-Mixed" });
+    assert.deepEqual(db.prepare(`SELECT f.event_key, f.provider, f.account_id, f.sender_id, f.run_id, t.event_key AS turn_key
+      FROM fallback_search_events f LEFT JOIN recall_turns t ON t.event_key = f.turn_event_key ORDER BY f.event_key`)
+      .all().map(Object.values), [
+      ["new-search", "slack", "default", "U-Mixed", null, "attributed"],
+      ["pre-attribution-search", null, null, null, "run-1", null],
+    ]);
     assert.equal(db.prepare("SELECT version FROM memory_schema WHERE component = 'recall_ledger'").get()?.version, 1);
   } finally { db.close(); }
 });
@@ -1383,10 +1419,13 @@ test("purging a person erases a memory_get-only run (no recall query) without to
     // Sender A: Memory Whisperer skipped, then one manual memory_get; no recall_queries row exists for this run.
     { kind: "turn", record: turnRecord({ ...shared, ...sender("UA"), eventKey: "turn:main:run-a", runId: "run-a", whispererState: "skipped" }) },
     { kind: "fallback_search", record: fallbackRecord({ ...shared, ...sender("UA"), eventKey: "get:run-a:c1", runId: "run-a",
+      turnEventKey: "turn:main:run-b",
       tool: "memory_get", queryPreview: "qmd://memory/private-a.md" }) },
     // Sender B in the same shared session and session id.
     { kind: "turn", record: turnRecord({ ...shared, ...sender("UB"), eventKey: "turn:main:run-b", runId: "run-b" }) },
     { kind: "fallback_search", record: fallbackRecord({ ...shared, ...sender("UB"), eventKey: "tool:run-b:c1", runId: "run-b" }) },
+    // A contextual link must not adopt B's run, including unattributed events on it.
+    { kind: "fallback_search", record: fallbackRecord({ ...shared, eventKey: "get:run-b:c2", runId: "run-b", tool: "memory_get" }) },
     // An unattributed run-less turn in the shared session cannot be proven to be A's.
     { kind: "turn", record: turnRecord({ ...shared, eventKey: "turn:main:runless", runId: undefined }) },
   ]);
@@ -1396,17 +1435,18 @@ test("purging a person erases a memory_get-only run (no recall query) without to
     try {
       return {
         turns: db.prepare("SELECT event_key, sender_id FROM recall_turns ORDER BY event_key").all().map(row => ({ ...row })),
-        searches: db.prepare("SELECT event_key, sender_id, query_preview FROM fallback_search_events").all().map(row => ({ ...row })),
+        searches: db.prepare("SELECT event_key, sender_id, query_preview FROM fallback_search_events ORDER BY event_key")
+          .all().map(row => ({ ...row })),
       };
     } finally { db.close(); }
   };
   const afterA = rows();
   assert.deepEqual(afterA.turns, [{ event_key: "turn:main:run-b", sender_id: "UB" }, { event_key: "turn:main:runless", sender_id: null }],
     "B's turn and the shared run-less turn survive");
-  assert.deepEqual(afterA.searches.map(row => row.event_key), ["tool:run-b:c1"], "only B's fallback search remains");
+  assert.deepEqual(afterA.searches.map(row => row.event_key), ["get:run-b:c2", "tool:run-b:c1"], "both fallback calls on B's run survive");
   assert.doesNotMatch(JSON.stringify(afterA), /private-a|UA/u);
   // Once B is erased too, nobody else shares the session, so its run-less legacy turn goes as well.
-  assert.deepEqual(purgeRecallPerson(dbPath, sender("UB")), { queries: 0, skillEvents: 0, turns: 2, fallbackSearches: 1 });
+  assert.deepEqual(purgeRecallPerson(dbPath, sender("UB")), { queries: 0, skillEvents: 0, turns: 2, fallbackSearches: 2 });
   assert.deepEqual(rows(), { turns: [], searches: [] });
 });
 
@@ -1507,7 +1547,7 @@ test("a run-less unattributed memory_get survives when another run's recall quer
       eventKey: "tool:run-b:c1", runId: "run-b", source: "tool" }) },
     // A run-less unattributed memory_get in the session cannot be proven to be A's.
     { kind: "fallback_search", record: fallbackRecord({ ...shared, eventKey: "get:runless", runId: undefined, tool: "memory_get",
-      queryPreview: "qmd://memory/runless.md" }) },
+      turnEventKey: "turn:main:run-a", queryPreview: "qmd://memory/runless.md" }) },
   ]);
   assert.deepEqual(purgeRecallPerson(dbPath, personA), { queries: 0, skillEvents: 0, turns: 1, fallbackSearches: 0 });
   const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -1516,7 +1556,7 @@ test("a run-less unattributed memory_get survives when another run's recall quer
     assert.deepEqual(db.prepare("SELECT event_key, provider, account_id, sender_id, run_id FROM recall_queries").all()
       .map(row => ({ ...row })), [{ event_key: "tool:run-b:c1", provider: "slack", account_id: null, sender_id: "UA", run_id: "run-b" }],
     "run B's query survives");
-    assert.deepEqual(db.prepare("SELECT event_key, run_id FROM fallback_search_events").all().map(row => ({ ...row })),
-      [{ event_key: "get:runless", run_id: null }], "the run-less memory_get survives: run B marks the session shared");
+    assert.deepEqual(db.prepare("SELECT event_key, run_id, turn_event_key FROM fallback_search_events").all().map(row => ({ ...row })),
+      [{ event_key: "get:runless", run_id: null, turn_event_key: null }], "the run-less memory_get survives without the erased turn link");
   } finally { db.close(); }
 });

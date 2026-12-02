@@ -63,7 +63,7 @@ export type SenderAttribution = { provider?: string; accountId?: string; senderI
  * A turn context plus the run and session it was observed in (so a session-level fallback never crosses runs) and the
  * turn's host-supplied sender (so a same-run tool call missing part of its attribution is completed from it).
  */
-type StoredContext = { context: TurnContext; runId?: string; sessionId?: string; sender: SenderAttribution };
+type StoredContext = { context: TurnContext; eventKey: string; runId?: string; sessionId?: string; sender: SenderAttribution };
 
 type Entry = { at: number; value: StoredContext };
 
@@ -214,13 +214,13 @@ export class FallbackSearchTracker {
       injectedPaths: [...whisperer?.injectedPaths ?? []],
     };
     if (seen) this.#seenRuns.set(seen, now);
-    const stored: StoredContext = { context, runId, sessionId, sender: senderOf(turn) };
+    const eventKey = `turn:${agentId}:${runId ?? `${sessionId ?? sessionKey ?? "unscoped"}:${randomUUID()}`}`;
+    const stored: StoredContext = { context, eventKey, runId, sessionId, sender: senderOf(turn) };
     for (const entryKey of [key("run", agentId, runId), key("sessionKey", agentId, sessionKey), key("sessionId", agentId, sessionId)]) {
       this.#set(entryKey, stored, now);
     }
     this.#options.writer.recordTurn(this.#options.dbPathForAgent(agentId), {
-      eventKey: `turn:${agentId}:${runId ?? `${sessionId ?? sessionKey ?? "unscoped"}:${randomUUID()}`}`,
-      createdAtMs: now, agentId, sessionKey, sessionId, runId, ...senderOf(turn), ...context,
+      eventKey, createdAtMs: now, agentId, sessionKey, sessionId, runId, ...stored.sender, ...context,
       injectedPaths: context.injectedPaths,
     });
     return context;
@@ -267,6 +267,7 @@ export class FallbackSearchTracker {
     this.#options.writer.recordFallbackSearch(this.#options.dbPathForAgent(call.agentId), {
       eventKey: call.eventKey, createdAtMs: call.createdAtMs, agentId: call.agentId,
       sessionKey: call.sessionKey, sessionId: call.sessionId, runId: call.runId, ...sender,
+      turnEventKey: stored?.eventKey,
       tool: call.tool, turnSource: context.turnSource, whispererState: context.whispererState, recipeHash: context.recipeHash,
       queryPreview: fallbackPreview(call.query, this.#options.previewMaxChars),
       resultCount: call.resultCount, whispererPaths: context.injectedPaths, resultPaths: call.resultPaths ?? [],

@@ -407,8 +407,11 @@ test("outcome brightness reorders qualifying hits before truncation without chan
   const active = await searchMemory(manager, queries, { ...options, brightness, onTrace: value => { traces = value; } });
   assert.deepEqual(active.results.map(hit => [hit.path, hit.score]), [[helped.path, 0.8]]);
   assert.deepEqual(batches, [[hurt.path, helped.path]]);
-  assert.deepEqual(traces.map(trace => [trace.hit.path, trace.usefulnessScore, trace.disposition, trace.finalRank]), [
-    [hurt.path, 0.8, "rank_limit", undefined], [helped.path, 0.8, "passed", 1], [irrelevant.path, 0.1, "below_threshold", undefined],
+  assert.deepEqual(traces.map(trace => [trace.hit.path, trace.usefulnessScore, trace.disposition, trace.preBrightnessRank,
+    trace.finalRank, trace.brightnessScore, trace.brightnessBoost]), [
+    [hurt.path, 0.8, "rank_limit", 1, undefined, Math.tanh(-1.5 / 3), -1],
+    [helped.path, 0.8, "passed", 2, 1, Math.tanh(1 / 3), 1],
+    [irrelevant.path, 0.1, "below_threshold", undefined, undefined, undefined, undefined],
   ]);
   const unavailable = await searchMemory(manager, queries, { ...options,
     brightness: { ...brightness, lookup() { throw new Error("ledger unavailable"); } } });
@@ -418,14 +421,21 @@ test("outcome brightness reorders qualifying hits before truncation without chan
 test("retrieval fallback honors the boost cap in both directions and keeps raw retrieval scores", async () => {
   const hurt = topicHit("stale", 0.53), neutral = topicHit("unseen", 0.51), helped = topicHit("verified", 0.46);
   const manager = { searchCandidates: async () => [hurt, neutral, helped] };
+  let traces: RecallCandidateTrace[] = [];
   const result = await searchMemory(manager, { lex: "advice", vec: "What should I do?" }, {
     ...judgeOptions, apiKey: undefined, allowRetrievalFallback: true, maxResults: 2,
-    brightness: { recipe: "outcome_v1", weight: 0.8, maxBoost: 0.03, lookup: () => new Map([
-      [hurt.path, { normalized: -1, samples: 1 }], [helped.path, { normalized: 1, samples: 1 }],
+    onTrace: value => { traces = value; },
+    brightness: { recipe: "emotion_v1", weight: 0.8, maxBoost: 0.03, lookup: () => new Map([
+      [hurt.path, { normalized: -1, samples: 1, emotionSalience: 0.75, emotionBonus: -0.25 }],
+      [helped.path, { normalized: 1, samples: 1, emotionSalience: 0.5, emotionBonus: 0.15 }],
     ]) },
   });
   assert.equal(result.rankingMode, "retrieval");
   assert.deepEqual(result.results, [neutral, hurt]);
+  assert.deepEqual(traces.map(trace => [trace.preBrightnessRank, trace.finalRank, trace.brightnessScore,
+    trace.brightnessBoost, trace.emotionSalience, trace.emotionBonus]), [
+    [1, 2, -1, -0.03, 0.75, -0.25], [2, 1, undefined, 0, undefined, undefined], [3, undefined, 1, 0.03, 0.5, 0.15],
+  ]);
 });
 
 test("multi-topic finalists reserve each topic's best qualifying hit before filling by usefulness", async t => {

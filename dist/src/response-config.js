@@ -2,7 +2,8 @@ import { DEFAULTS } from "./defaults.js";
 const { maxSessionEvents, maxSessionBytes, maxEpisodeChars, maxFollowupChars, maxFollowupMessages, maxFeedbackMessages, memoryCandidateMaxDocChars, memoryCandidateLimit } = DEFAULTS.responseAudit;
 const episodeLimits = { maxSessionEvents, maxSessionBytes, maxEpisodeChars, maxFollowupChars, maxFollowupMessages, maxFeedbackMessages };
 const memoryLimits = { memoryCandidateMaxDocChars, memoryCandidateLimit };
-// The released cohort/checkpoint format predates configurable limits, including defaults-file overrides.
+// Hash compatibility, not runtime defaults. Keep the old session limits here so explicitly configured
+// legacy caps still match existing cohorts/checkpoints; unlimited sessions use a separate cohort.
 const legacyLimits = {
     maxSessionEvents: 2_000, maxSessionBytes: 2_000_000, maxEpisodeChars: 24_000,
     maxFollowupChars: 12_000, maxFollowupMessages: 6, maxFeedbackMessages: 6,

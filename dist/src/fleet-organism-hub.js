@@ -12,7 +12,7 @@ const exact = (value, fields, optional = {}) => isRecord(value) &&
     Object.keys(value).every(key => Object.hasOwn(fields, key) || Object.hasOwn(optional, key)) &&
     Object.entries(fields).every(([key, check]) => Object.hasOwn(value, key) && check(value[key])) &&
     Object.entries(optional).every(([key, check]) => !Object.hasOwn(value, key) || check(value[key]));
-const shape = (fields) => value => exact(value, fields);
+const shape = (fields, optional) => value => exact(value, fields, optional);
 const array = (check) => value => Array.isArray(value) && value.every(check);
 const finite = (value) => typeof value === "number" && Number.isFinite(value);
 const count = (value) => finite(value) && Number.isSafeInteger(value) && value >= 0;
@@ -37,7 +37,13 @@ const fallbackCountFields = {
     searches: enumRecord(TURN_SOURCES, enumRecord(FALLBACK_TOOLS, enumRecord(WHISPERER_STATES, count))),
     fallbackPer100TurnsBySource: enumRecord(TURN_SOURCES, nullable(nonnegative)),
 };
-const fallbackSearch = shape({ ...fallbackCountFields, byRecipe: keyed(isFleetRecipeHash, shape(fallbackCountFields)) });
+const fallbackStateFields = {
+    turnsBySourceAndState: enumRecord(TURN_SOURCES, enumRecord(WHISPERER_STATES, count)),
+    fallbackPer100TurnsBySourceAndState: enumRecord(TURN_SOURCES, enumRecord(WHISPERER_STATES, nullable(nonnegative))),
+};
+const fallbackSearch = shape({
+    ...fallbackCountFields, byRecipe: keyed(isFleetRecipeHash, shape(fallbackCountFields, fallbackStateFields)),
+}, fallbackStateFields);
 const driftMetric = (value) => SENTIMENT_DRIFT_METRICS.some(metric => metric === value);
 /** Exact wire shapes; aliases are capped at `maxAliasLength` (0 = unlimited). */
 function snapshotValidators(maxAliasLength) {

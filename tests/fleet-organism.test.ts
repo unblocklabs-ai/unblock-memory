@@ -233,8 +233,7 @@ test("Prometheus groups each family once and escapes quotes, slashes and newline
     assert.ok(types.has(sample[1]) && !closed.has(sample[1]), line);
     if (sample[1] !== family) { closed.add(family); family = sample[1]; }
   }
-  // 11 outcome/store families plus the 3 fallback-search families (header-only when no snapshot carries fallbackSearch).
-  assert.equal(types.size, 14);
+  assert.deepEqual(types, helps, "each metric family has both headers");
 });
 
 test("three reporting nodes roll up A/B arms using KPI-specific populations", () => {
@@ -441,6 +440,8 @@ test("fallback-search telemetry exports enum-labelled counts only: no query text
   const snapshot = buildNodeTelemetrySnapshot(path, IDS);
   const fallback = snapshot.fallbackSearch!;
   assert.deepEqual(fallback.turnsBySource, { interactive: 8, cron: 2, subagent: 0 }, "the 48h-old turns sit outside the 24h window");
+  assert.deepEqual(fallback.turnsBySourceAndState?.interactive, { injected: 7, skipped: 1, not_run: 0 });
+  assert.deepEqual(fallback.fallbackPer100TurnsBySourceAndState?.cron, { injected: null, skipped: null, not_run: 150 });
   assert.deepEqual(fallback.searches.interactive.memory_search, { injected: 2, skipped: 1, not_run: 0 });
   assert.deepEqual(fallback.searches.interactive.memory_get, { injected: 1, skipped: 0, not_run: 0 });
   assert.deepEqual(fallback.searches.cron.memory_search, { injected: 0, skipped: 0, not_run: 3 });
@@ -452,9 +453,11 @@ test("fallback-search telemetry exports enum-labelled counts only: no query text
 
   const metrics = formatPrometheusMetrics([snapshot]);
   const node = 'node="charizard",agent="main"';
-  assert.match(metrics, /^# HELP unblock_memory_turns_total Recorded agent turns in the collection window\.$/mu);
-  assert.match(metrics, /^# HELP unblock_memory_fallback_searches_total Manual memory tool calls in the collection window\.$/mu);
-  assert.match(metrics, /^# HELP unblock_memory_fallback_searches_per_100_turns memory_search fallback calls per 100 turns in the collection window\.$/mu);
+  for (const name of ["turns_total", "fallback_searches_total", "fallback_searches_per_100_turns", "turns_by_state_total",
+    "fallback_searches_per_100_turns_by_state"]) {
+    assert.match(metrics, new RegExp(`^# HELP unblock_memory_${name} .*rolling collection window\\.$`, "mu"));
+    assert.ok(metrics.includes(`# TYPE unblock_memory_${name} gauge\n`));
+  }
   for (const line of [
     `unblock_memory_turns_total{${node},recipe="brightness:actr_v1",turn_source="interactive"} 4`,
     `unblock_memory_turns_total{${node},recipe="brightness:actr_v1",turn_source="cron"} 2`,
@@ -464,8 +467,14 @@ test("fallback-search telemetry exports enum-labelled counts only: no query text
     `unblock_memory_fallback_searches_total{${node},recipe="brightness:actr_v1",turn_source="cron",tool="memory_search",whisperer_state="not_run"} 3`,
     `unblock_memory_fallback_searches_per_100_turns{${node},recipe="brightness:actr_v1",turn_source="interactive"} 50`,
     `unblock_memory_fallback_searches_per_100_turns{${node},recipe="${hashed}",turn_source="interactive"} 25`,
+    `unblock_memory_turns_by_state_total{${node},recipe="brightness:actr_v1",turn_source="interactive",whisperer_state="injected"} 3`,
+    `unblock_memory_turns_by_state_total{${node},recipe="brightness:actr_v1",turn_source="interactive",whisperer_state="skipped"} 1`,
+    `unblock_memory_turns_by_state_total{${node},recipe="${hashed}",turn_source="interactive",whisperer_state="skipped"} 0`,
+    `unblock_memory_fallback_searches_per_100_turns_by_state{${node},recipe="brightness:actr_v1",turn_source="cron",whisperer_state="not_run"} 150`,
+    `unblock_memory_fallback_searches_per_100_turns_by_state{${node},recipe="brightness:actr_v1",turn_source="interactive",whisperer_state="skipped"} 0`,
   ]) assert.ok(metrics.includes(`${line}\n`), line);
   assert.doesNotMatch(metrics, /fallback_searches_per_100_turns\{[^}]*turn_source="subagent"\}/u, "no turns: no rate sample");
+  assert.doesNotMatch(metrics, new RegExp(`fallback_searches_per_100_turns_by_state\\{[^}]*recipe="${hashed}"[^}]*whisperer_state="skipped"`, "u"));
   for (const leaked of [CLIENT, PERSON, PATH, CHANNEL, "qmd://", "s-private", "run-private", "renewal"]) {
     assert.ok(!JSON.stringify(snapshot).includes(leaked), `snapshot leaks ${leaked}`);
     assert.ok(!metrics.includes(leaked), `metrics leak ${leaked}`);

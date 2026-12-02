@@ -2,11 +2,11 @@ import { createHash } from "node:crypto";
 import type { CorpusMemorySearchResult, CorpusSearchOptions } from "./contracts.js";
 import type { QueryConversation, QueryPair } from "./query-contract.js";
 import { selectJudgeConversation } from "./judge-context.js";
-import { DEFAULT_BRIGHTNESS_CONFIG, memorySubjectId, type BrightnessRecipe } from "./memory-brightness.js";
+import { DEFAULT_BRIGHTNESS_CONFIG, memorySubjectId, type BrightnessRecipe, type BrightnessScore } from "./memory-brightness.js";
 import { MEMORY_PASSAGE_CHARS } from "./memory-passage.js";
 import { judgeMemoryPassage, memoryUsefulnessRequest } from "./decision-ranking.js";
 import { startTiming, retrievalParts, unaccounted, type RetrievalTimings } from "./retrieval-timing.js";
-import { parseDailyFilenameDateMs, type RecallHitDisposition, type RecallHitLocator } from "./recall-ledger.js";
+import { parseDailyFilenameDateMs, type RecallBrightnessTrace, type RecallHitDisposition, type RecallHitLocator } from "./recall-ledger.js";
 
 export type MemoryCandidateManager = {
   searchCandidates(queries: QueryPair, options: CorpusSearchOptions): Promise<CorpusMemorySearchResult[]>;
@@ -63,7 +63,7 @@ export type MemoryRanking = {
   fallbackReason?: "key_unavailable" | "all_judgments_failed" | "input_too_large";
 };
 
-export type RecallCandidateTrace = {
+export type RecallCandidateTrace = RecallBrightnessTrace & {
   hit: CorpusMemorySearchResult;
   passageId: string;
   locator: RecallHitLocator;
@@ -74,15 +74,22 @@ export type RecallCandidateTrace = {
   finalRank?: number;
 };
 
+type SearchBrightnessEvidence = Pick<BrightnessScore, "normalized" | "samples" | "emotionSalience" | "emotionBonus">;
 type SearchBrightness = {
   recipe: BrightnessRecipe;
   weight?: number;
   maxBoost?: number;
-  lookup?: (subjects: readonly string[]) => Map<string, { normalized: number; samples: number }> | undefined;
+  lookup?: (subjects: readonly string[]) => Map<string, SearchBrightnessEvidence> | undefined;
 };
 
-function rankHits<T>(entries: T[], hitOf: (entry: T) => CorpusMemorySearchResult, brightness?: SearchBrightness): T[] {
+function rankHits<T>(entries: T[], hitOf: (entry: T) => CorpusMemorySearchResult, brightness?: SearchBrightness,
+  traceOf?: (entry: T) => RecallCandidateTrace | undefined): T[] {
   const baseline = (a: T, b: T) => hitOf(b).score - hitOf(a).score;
+  const baselineOrder = traceOf ? entries.toSorted(baseline) : undefined;
+  baselineOrder?.forEach((entry, index) => {
+    const trace = traceOf?.(entry);
+    if (trace) trace.preBrightnessRank = index + 1;
+  });
   if (brightness?.lookup && brightness.recipe !== "off" && entries.length) {
     const { lookup, weight = DEFAULT_BRIGHTNESS_CONFIG.weight, maxBoost = DEFAULT_BRIGHTNESS_CONFIG.maxBoost } = brightness;
     if (weight > 0 && Number.isFinite(weight) && maxBoost >= 0) {
@@ -90,23 +97,32 @@ function rankHits<T>(entries: T[], hitOf: (entry: T) => CorpusMemorySearchResult
         const { corpus, path } = hitOf(entry);
         return memorySubjectId(corpus, path);
       });
-      let scores: Map<T, number> | undefined;
+      let evidence: Map<string, SearchBrightnessEvidence> | undefined;
       try {
-        const evidence = lookup([...new Set(subjects)]);
-        if (evidence?.size) {
-          scores = new Map(entries.map((entry, index) => {
-            const normalized = evidence.get(subjects[index]!)?.normalized ?? 0;
-            const boost = Number.isFinite(normalized) ? Math.max(-maxBoost, Math.min(maxBoost, weight * normalized)) : 0;
-            return [entry, hitOf(entry).score + boost];
-          }));
-        }
+        evidence = lookup([...new Set(subjects)]);
       } catch {
         // Brightness is optional; a failed lookup keeps the baseline ranking.
       }
-      if (scores) return entries.sort((a, b) => scores.get(b)! - scores.get(a)! || baseline(a, b));
+      if (evidence?.size) {
+        const scores = new Map(entries.map((entry, index) => {
+          const score = evidence.get(subjects[index]!);
+          const normalized = score?.normalized;
+          const boost = normalized !== undefined && Number.isFinite(normalized)
+            ? Math.max(-maxBoost, Math.min(maxBoost, weight * normalized)) : 0;
+          const trace = traceOf?.(entry);
+          if (trace) {
+            trace.brightnessScore = normalized;
+            trace.brightnessBoost = boost;
+            trace.emotionSalience = score?.emotionSalience;
+            trace.emotionBonus = score?.emotionBonus;
+          }
+          return [entry, hitOf(entry).score + boost];
+        }));
+        return entries.sort((a, b) => scores.get(b)! - scores.get(a)! || baseline(a, b));
+      }
     }
   }
-  return entries.sort(baseline);
+  return baselineOrder ?? entries.sort(baseline);
 }
 
 function isQueryList(queries: QueryPair | readonly QueryPair[]): queries is readonly QueryPair[] {
@@ -373,7 +389,8 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
   };
   const fallback = (reason: NonNullable<MemoryRanking["fallbackReason"]>) => {
     // Retrieval scores are not decision model usefulness probabilities.
-    const ranked = rankHits(stillActive([...candidates], entry => entry.hit), entry => entry.hit, options.brightness).map(entry => entry.hit);
+    const ranked = rankHits(stillActive([...candidates], entry => entry.hit), entry => entry.hit, options.brightness,
+      trackTrace ? entry => traceByCandidate.get(entry.hit) : undefined).map(entry => entry.hit);
     const limit = options.maxResults ?? 5;
     const results = ranked.slice(0, limit);
     if (trackTrace) {
@@ -454,7 +471,7 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
   if (options.allowRetrievalFallback && judgePool.length && !observation.requestsSucceeded)
     return fallback("all_judgments_failed");
   const ranked = rankHits(stillActive(judged.filter(({ result }) => result.score >= minUsefulness), entry => entry.result),
-    entry => entry.result, options.brightness);
+    entry => entry.result, options.brightness, trackTrace ? entry => entry.trace : undefined);
   const maxResults = options.maxResults ?? 5;
   const passed = topicCount
     ? reserveTopicFinalists(ranked, topicCount, maxResults)

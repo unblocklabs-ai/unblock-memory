@@ -72,18 +72,23 @@ test("a turn joins later tool calls by run, then session key, then session id, a
   instance.recordToolCall(call({ eventKey: "k2", runId: undefined })); // falls back to the session key
   instance.recordToolCall(call({ eventKey: "k3", runId: undefined, sessionKey: undefined })); // falls back to the session id
   for (const search of searches) {
+    assert.equal(search.turnEventKey, turns[0]!.eventKey, search.eventKey);
     assert.equal(search.whispererState, "injected", search.eventKey);
     assert.deepEqual(search.whispererPaths, ["qmd://memory/alpha.md"]);
     assert.equal(search.recipeHash, "brightness:outcome_v1");
   }
+  assert.equal(searches[1]!.runId, undefined);
+  assert.equal(searches[2]!.runId, undefined);
   assert.deepEqual(searches[0], {
     eventKey: "tool:run-1:c1", createdAtMs: 1_000, agentId: "bill", sessionKey: "agent:bill:main", sessionId: "s-1", runId: "run-1",
+    turnEventKey: "turn:bill:run-1",
     tool: "memory_search", turnSource: "interactive", whispererState: "injected", recipeHash: "brightness:outcome_v1",
     queryPreview: "Who owns launch?", resultCount: 2, whispererPaths: ["qmd://memory/alpha.md"], resultPaths: ["qmd://a.md", "qmd://b.md"],
   });
   // Another agent never sees this agent's turn context.
   instance.recordToolCall(call({ agentId: "other", eventKey: "k4" }));
   assert.equal(searches.at(-1)!.whispererState, "not_run");
+  assert.equal(searches.at(-1)!.turnEventKey, undefined);
 });
 
 test("whisperer state is skipped when considered without output and not_run when never reported", () => {

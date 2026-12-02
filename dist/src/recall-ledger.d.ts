@@ -41,7 +41,15 @@ export type RecallHitLocator = {
     observedAtMs?: number;
     observedAtBasis: ObservedAtBasis;
 };
-export type RecallHitRecord = {
+export type RecallBrightnessTrace = {
+    /** Baseline score order among candidates eligible for ranking, before brightness or finalist selection. */
+    preBrightnessRank?: number;
+    brightnessScore?: number;
+    brightnessBoost?: number;
+    emotionSalience?: number;
+    emotionBonus?: number;
+};
+export type RecallHitRecord = RecallBrightnessTrace & {
     rawLeafId: string;
     passageId: string;
     docHash?: string;
@@ -173,6 +181,8 @@ export type RecallTurnRecord = TurnScope & {
 /** One manual `memory_search` / `memory_get` call joined to its turn's whisperer context. */
 export type FallbackSearchEventRecord = TurnScope & {
     tool: FallbackTool;
+    /** Matched telemetry context only; never used as sender or run attribution. */
+    turnEventKey?: string;
     /** Secret-redacted, length-bounded query (search) or path (get). Local-only: never exported to telemetry. */
     queryPreview?: string;
     resultCount: number;
@@ -217,14 +227,18 @@ export declare function writeRecallBatch(path: string, events: readonly RecallLe
     written: number;
     pruned: number;
 };
-type SearchCounts = Record<TurnSource, Record<FallbackTool, Record<WhispererState, number>>>;
+type ByWhispererState<T> = Record<WhispererState, T>;
+type SearchCounts = Record<TurnSource, Record<FallbackTool, ByWhispererState<number>>>;
 /** Turn and manual memory-tool counts for one population (all recipes, or one recipe). */
 export type FallbackSearchCounts = {
     turnsBySource: Record<TurnSource, number>;
+    turnsBySourceAndState: Record<TurnSource, ByWhispererState<number>>;
     /** Manual memory tool calls by the joined turn's source, the tool, and Memory Whisperer's state on that turn. */
     searches: SearchCounts;
     /** `memory_search` calls per 100 turns of each source; `null` when that source recorded no turns. */
     fallbackPer100TurnsBySource: Record<TurnSource, number | null>;
+    /** The same rate within each state; `null` when that source and state recorded no turns. */
+    fallbackPer100TurnsBySourceAndState: Record<TurnSource, ByWhispererState<number | null>>;
 };
 export type FallbackSearchSummary = FallbackSearchCounts & {
     byRecipe: Record<string, FallbackSearchCounts>;

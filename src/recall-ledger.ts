@@ -78,7 +78,16 @@ export type RecallHitLocator = {
   observedAtBasis: ObservedAtBasis;
 };
 
-export type RecallHitRecord = {
+export type RecallBrightnessTrace = {
+  /** Baseline score order among candidates eligible for ranking, before brightness or finalist selection. */
+  preBrightnessRank?: number;
+  brightnessScore?: number;
+  brightnessBoost?: number;
+  emotionSalience?: number;
+  emotionBonus?: number;
+};
+
+export type RecallHitRecord = RecallBrightnessTrace & {
   rawLeafId: string;
   passageId: string;
   docHash?: string;
@@ -214,6 +223,8 @@ export type RecallTurnRecord = TurnScope & {
 /** One manual `memory_search` / `memory_get` call joined to its turn's whisperer context. */
 export type FallbackSearchEventRecord = TurnScope & {
   tool: FallbackTool;
+  /** Matched telemetry context only; never used as sender or run attribution. */
+  turnEventKey?: string;
   /** Secret-redacted, length-bounded query (search) or path (get). Local-only: never exported to telemetry. */
   queryPreview?: string;
   resultCount: number;
@@ -315,6 +326,11 @@ CREATE TABLE IF NOT EXISTS recall_hits (
     'unjudged_cap', 'cooldown', 'redundant', 'payload_limit'
   )),
   final_rank          INTEGER CHECK (final_rank IS NULL OR final_rank >= 1),
+  pre_brightness_rank INTEGER,
+  brightness_score    REAL,
+  brightness_boost    REAL,
+  emotion_salience    REAL,
+  emotion_bonus       REAL,
   UNIQUE (query_id, retrieval_rank)
 ) STRICT;
 
@@ -407,6 +423,7 @@ CREATE INDEX IF NOT EXISTS idx_recall_turns_time ON recall_turns (created_at_ms)
 
 CREATE TABLE IF NOT EXISTS fallback_search_events (
   event_key            TEXT PRIMARY KEY,
+  turn_event_key       TEXT,
   created_at_ms        INTEGER NOT NULL,
   agent_id             TEXT NOT NULL,
   session_key          TEXT,
@@ -432,17 +449,20 @@ const ADDITIVE_TABLES = ["recall_queries", "recall_hits", "recall_reads", "skill
   "recall_turns", "fallback_search_events"];
 const ADDITIVE_COLUMNS = {
   recall_queries: { input_tokens: "INTEGER", output_tokens: "INTEGER", recipe_hash: RECIPE_HASH_TYPE, input_family: "TEXT" },
+  recall_hits: { pre_brightness_rank: "INTEGER", brightness_score: "REAL", brightness_boost: "REAL",
+    emotion_salience: "REAL", emotion_bonus: "REAL" },
   skill_routing_events: { recipe_hash: RECIPE_HASH_TYPE, request_text: "TEXT", chat_type: "TEXT", provider: "TEXT", account_id: "TEXT",
     sender_id: "TEXT" },
   // Sender attribution for person erasure; ledgers created by the first turn-telemetry build gain them on next open.
   recall_turns: { provider: "TEXT", account_id: "TEXT", sender_id: "TEXT" },
-  fallback_search_events: { provider: "TEXT", account_id: "TEXT", sender_id: "TEXT" },
+  fallback_search_events: { provider: "TEXT", account_id: "TEXT", sender_id: "TEXT", turn_event_key: "TEXT" },
 };
 /** Indexes added after v1 shipped: an existing v1 database gains them on its next open (all `IF NOT EXISTS`). */
 // Brightness reads hits by `source_path`; retention deletes skill events by `created_at_ms` across agents.
 // Turn and fallback-search tables (and their indexes) are additive too: an older v1 ledger gains them on its next open.
 const ADDITIVE_INDEXES = ["recall_queries_agent_run", "idx_recall_hits_path_time", "idx_skill_routing_time", "idx_skill_open_time",
-  "idx_recall_turns_agent_time", "idx_recall_turns_time", "idx_fallback_search_agent_time", "idx_fallback_search_time"];
+  "idx_recall_turns_agent_time", "idx_recall_turns_time", "idx_fallback_search_agent_time", "idx_fallback_search_time",
+  "idx_fallback_search_turn"];
 /** Pre-release Phase B builds stamped 2 for the same additive layout; heal those back to 1 for rollback safety. */
 const PRE_RELEASE_VERSION = 2;
 
@@ -454,8 +474,9 @@ function ensureRecallLedgerSchema(db: DatabaseSync): void {
       columns.has(name) ? [] : [`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`]);
   });
   const indexExists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?");
+  const unlinkExists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='unlink_fallback_turn'");
   const complete = () => ADDITIVE_TABLES.every(table => tableExists(db, table)) &&
-    pendingColumns().length === 0 && ADDITIVE_INDEXES.every(name => indexExists.get(name) !== undefined);
+    pendingColumns().length === 0 && ADDITIVE_INDEXES.every(name => indexExists.get(name) !== undefined) && unlinkExists.get() !== undefined;
   // Fast path avoids the write lock on every open.
   if (version.get()?.version === RECALL_LEDGER_SCHEMA_VERSION && complete()) return;
   immediateTransaction(db, () => {
@@ -466,6 +487,13 @@ function ensureRecallLedgerSchema(db: DatabaseSync): void {
     if (current === RECALL_LEDGER_SCHEMA_VERSION && complete()) return;
     db.exec(SCHEMA_SQL);
     for (const alter of pendingColumns()) db.exec(alter);
+    // Turn and tool events can be missing or arrive out of order, so don't enforce a foreign key.
+    // Erase the link (which can encode the run ID), not the surviving fallback event or its attribution.
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_fallback_search_turn ON fallback_search_events (turn_event_key)
+        WHERE turn_event_key IS NOT NULL;
+      CREATE TRIGGER IF NOT EXISTS unlink_fallback_turn AFTER DELETE ON recall_turns BEGIN
+        UPDATE fallback_search_events SET turn_event_key = NULL WHERE turn_event_key = OLD.event_key;
+      END;`);
     db.prepare(`INSERT INTO memory_schema (component, version) VALUES ('recall_ledger', ?)
       ON CONFLICT(component) DO UPDATE SET version = excluded.version`).run(RECALL_LEDGER_SCHEMA_VERSION);
   });
@@ -571,6 +599,11 @@ function writeQuery(insertQuery: StatementSync, insertHit: StatementSync, r: Rec
       retrievalRank: Math.max(1, requiredInt(hit.retrievalRank, 1)),
       retrievalScore: finiteOrNull(hit.retrievalScore),
       usefulnessScore: clampUnitOrNull(hit.usefulnessScore),
+      preBrightnessRank: positiveIntOrNull(hit.preBrightnessRank),
+      brightnessScore: finiteOrNull(hit.brightnessScore),
+      brightnessBoost: finiteOrNull(hit.brightnessBoost),
+      emotionSalience: finiteOrNull(hit.emotionSalience),
+      emotionBonus: finiteOrNull(hit.emotionBonus),
       disposition: hit.disposition,
       finalRank: positiveIntOrNull(hit.finalRank),
     });
@@ -608,14 +641,16 @@ function writeRecallBatchIntoDb(
       corpus, source_path, start_line, end_line,
       target_session_id, extracted_id, extracted_revision,
       observed_at_ms, observed_at_basis,
-      retrieval_rank, retrieval_score, usefulness_score, disposition, final_rank
+      retrieval_rank, retrieval_score, usefulness_score, disposition, final_rank,
+      pre_brightness_rank, brightness_score, brightness_boost, emotion_salience, emotion_bonus
     ) VALUES (
       :queryId, :createdAtMs,
       :rawLeafId, :passageId, :docHash, :qmdSeq, :chunkPos, :chunkLen,
       :corpus, :sourcePath, :startLine, :endLine,
       :targetSessionId, :extractedId, :extractedRevision,
       :observedAtMs, :observedAtBasis,
-      :retrievalRank, :retrievalScore, :usefulnessScore, :disposition, :finalRank
+      :retrievalRank, :retrievalScore, :usefulnessScore, :disposition, :finalRank,
+      :preBrightnessRank, :brightnessScore, :brightnessBoost, :emotionSalience, :emotionBonus
     )
   `);
   const insertRead = db.prepare(`
@@ -640,8 +675,8 @@ function writeRecallBatchIntoDb(
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(event_key) DO NOTHING`);
   const insertFallback = db.prepare(`INSERT INTO fallback_search_events (
     event_key, created_at_ms, agent_id, session_key, session_id, run_id, provider, account_id, sender_id, tool, turn_source,
-    whisperer_state, recipe_hash, query_preview, result_count, whisperer_paths_json, result_paths_json
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(event_key) DO NOTHING`);
+    whisperer_state, recipe_hash, query_preview, result_count, whisperer_paths_json, result_paths_json, turn_event_key
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(event_key) DO NOTHING`);
   // Sender keys are normalized like the erasure keys (`recallPersonKeys`): provider and account lowercased, sender verbatim.
   const scope = (r: TurnScope) => [r.eventKey, requiredInt(r.createdAtMs, fallbackNow), r.agentId, r.sessionKey ?? null,
     r.sessionId ?? null, r.runId ?? null, r.provider?.trim() ? r.provider.trim().toLowerCase() : null,
@@ -698,7 +733,8 @@ function writeRecallBatchIntoDb(
           // Producers redact and bound the preview; redact again so a direct batch can never persist a raw credential.
           const preview = r.queryPreview?.trim() ? redactSecrets(r.queryPreview) : null;
           written += Number(insertFallback.run(...scope(r), r.tool, r.turnSource, r.whispererState, r.recipeHash?.trim() || "default",
-            preview, Math.max(0, requiredInt(r.resultCount, 0)), pathsJson(r.whispererPaths), pathsJson(r.resultPaths)).changes);
+            preview, Math.max(0, requiredInt(r.resultCount, 0)), pathsJson(r.whispererPaths), pathsJson(r.resultPaths),
+            r.turnEventKey ?? null).changes);
           break;
         }
         case "skill_open":
@@ -738,39 +774,49 @@ export function writeRecallBatch(
   }
 }
 
-type SearchCounts = Record<TurnSource, Record<FallbackTool, Record<WhispererState, number>>>;
+type ByWhispererState<T> = Record<WhispererState, T>;
+type SearchCounts = Record<TurnSource, Record<FallbackTool, ByWhispererState<number>>>;
 
 /** Turn and manual memory-tool counts for one population (all recipes, or one recipe). */
 export type FallbackSearchCounts = {
   turnsBySource: Record<TurnSource, number>;
+  turnsBySourceAndState: Record<TurnSource, ByWhispererState<number>>;
   /** Manual memory tool calls by the joined turn's source, the tool, and Memory Whisperer's state on that turn. */
   searches: SearchCounts;
   /** `memory_search` calls per 100 turns of each source; `null` when that source recorded no turns. */
   fallbackPer100TurnsBySource: Record<TurnSource, number | null>;
+  /** The same rate within each state; `null` when that source and state recorded no turns. */
+  fallbackPer100TurnsBySourceAndState: Record<TurnSource, ByWhispererState<number | null>>;
 };
 
 export type FallbackSearchSummary = FallbackSearchCounts & { byRecipe: Record<string, FallbackSearchCounts> };
 
 const bySource = <T>(value: (source: TurnSource) => T) =>
   Object.fromEntries(TURN_SOURCES.map(source => [source, value(source)])) as Record<TurnSource, T>;
+const byState = <T>(value: (state: WhispererState) => T) =>
+  Object.fromEntries(WHISPERER_STATES.map(state => [state, value(state)])) as ByWhispererState<T>;
 
 function emptyFallbackCounts(): FallbackSearchCounts {
   return {
     turnsBySource: bySource(() => 0),
-    searches: bySource(() => Object.fromEntries(FALLBACK_TOOLS.map(tool => [tool,
-      Object.fromEntries(WHISPERER_STATES.map(state => [state, 0]))])) as Record<FallbackTool, Record<WhispererState, number>>),
+    turnsBySourceAndState: bySource(() => byState(() => 0)),
+    searches: bySource(() => Object.fromEntries(FALLBACK_TOOLS.map(tool => [tool, byState(() => 0)])) as SearchCounts[TurnSource]),
     fallbackPer100TurnsBySource: bySource(() => null),
+    fallbackPer100TurnsBySourceAndState: bySource(() => byState(() => null)),
   };
 }
 
-function withFallbackRates(counts: FallbackSearchCounts): FallbackSearchCounts {
+function computeFallbackRates(counts: FallbackSearchCounts): void {
   counts.fallbackPer100TurnsBySource = bySource(source => {
     const turns = counts.turnsBySource[source];
     if (!turns) return null;
     const searches = WHISPERER_STATES.reduce((sum, state) => sum + counts.searches[source].memory_search[state], 0);
     return searches * 100 / turns;
   });
-  return counts;
+  counts.fallbackPer100TurnsBySourceAndState = bySource(source => byState(state => {
+    const turns = counts.turnsBySourceAndState[source][state];
+    return turns ? counts.searches[source].memory_search[state] * 100 / turns : null;
+  }));
 }
 
 const isMember = <T extends string>(values: readonly T[], value: unknown): value is T =>
@@ -792,12 +838,16 @@ export function summarizeFallbackSearchMetrics(db: DatabaseSync, options: {
     return byRecipe[key] ??= emptyFallbackCounts();
   };
   if (tableExists(db, "recall_turns")) {
-    for (const row of db.prepare(`SELECT recipe_hash, turn_source, count(*) AS n FROM recall_turns
-      WHERE agent_id = ? AND created_at_ms >= ? AND created_at_ms < ? GROUP BY recipe_hash, turn_source`).all(agentId, sinceMs, untilMs)) {
-      if (!isMember(TURN_SOURCES, row.turn_source)) continue;
+    for (const row of db.prepare(`SELECT recipe_hash, turn_source, whisperer_state, count(*) AS n FROM recall_turns
+      WHERE agent_id = ? AND created_at_ms >= ? AND created_at_ms < ?
+      GROUP BY recipe_hash, turn_source, whisperer_state`).all(agentId, sinceMs, untilMs)) {
+      if (!isMember(TURN_SOURCES, row.turn_source) || !isMember(WHISPERER_STATES, row.whisperer_state)) continue;
       const n = Number(row.n);
+      const recipe = recipeCounts(row.recipe_hash);
       total.turnsBySource[row.turn_source] += n;
-      recipeCounts(row.recipe_hash).turnsBySource[row.turn_source] += n;
+      recipe.turnsBySource[row.turn_source] += n;
+      total.turnsBySourceAndState[row.turn_source][row.whisperer_state] += n;
+      recipe.turnsBySourceAndState[row.turn_source][row.whisperer_state] += n;
     }
   }
   if (tableExists(db, "fallback_search_events")) {
@@ -811,8 +861,8 @@ export function summarizeFallbackSearchMetrics(db: DatabaseSync, options: {
       recipeCounts(row.recipe_hash).searches[row.turn_source][row.tool][row.whisperer_state] += n;
     }
   }
-  withFallbackRates(total);
-  for (const counts of Object.values(byRecipe)) withFallbackRates(counts);
+  computeFallbackRates(total);
+  for (const counts of Object.values(byRecipe)) computeFallbackRates(counts);
   return { ...total, byRecipe };
 }
 

@@ -26,6 +26,7 @@ export function computeBrightnessMap(dbOrPath, options) {
     if (recipe === "off" || !subjects.length)
         return result;
     const evidence = new Map();
+    const emotionContributions = new Map();
     const add = (subject, value) => {
         const entry = evidence.get(subject);
         if (entry) {
@@ -125,8 +126,10 @@ export function computeBrightnessMap(dbOrPath, options) {
                 for (const [subject, { salience, decayDelta, hurt }] of emotionalEvidence) {
                     // A confirmed hurt may persist longer, but emotion cannot improve that subject over outcome_v1.
                     const adjustment = hurt ? Math.min(0, decayDelta) : decayDelta + maxBonus * salience;
-                    if (adjustment)
+                    if (adjustment) {
                         add(subject, adjustment);
+                        emotionContributions.set(subject, { emotionSalience: salience, emotionBonus: adjustment });
+                    }
                 }
             }
         }
@@ -142,7 +145,8 @@ export function computeBrightnessMap(dbOrPath, options) {
     for (const subject of keys) {
         const entry = evidence.get(subject);
         const score = !entry ? 0 : recipe === "actr_v1" ? Math.log1p(entry.total) : entry.total;
-        result.set(subject, { score, normalized: Math.tanh(score / 3), recipe, samples: entry?.samples ?? 0 });
+        result.set(subject, { score, normalized: Math.tanh(score / 3), recipe, samples: entry?.samples ?? 0,
+            ...emotionContributions.get(subject) });
     }
     return result;
 }

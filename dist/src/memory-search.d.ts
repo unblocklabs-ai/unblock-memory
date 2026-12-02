@@ -1,9 +1,9 @@
 import type { CorpusMemorySearchResult, CorpusSearchOptions } from "./contracts.js";
 import type { QueryConversation, QueryPair } from "./query-contract.js";
 import { selectJudgeConversation } from "./judge-context.js";
-import { type BrightnessRecipe } from "./memory-brightness.js";
+import { type BrightnessRecipe, type BrightnessScore } from "./memory-brightness.js";
 import { type RetrievalTimings } from "./retrieval-timing.js";
-import { type RecallHitDisposition, type RecallHitLocator } from "./recall-ledger.js";
+import { type RecallBrightnessTrace, type RecallHitDisposition, type RecallHitLocator } from "./recall-ledger.js";
 export type MemoryCandidateManager = {
     searchCandidates(queries: QueryPair, options: CorpusSearchOptions): Promise<CorpusMemorySearchResult[]>;
     /**
@@ -35,7 +35,7 @@ export type MemoryRanking = {
     rankingMode: "decision" | "retrieval";
     fallbackReason?: "key_unavailable" | "all_judgments_failed" | "input_too_large";
 };
-export type RecallCandidateTrace = {
+export type RecallCandidateTrace = RecallBrightnessTrace & {
     hit: CorpusMemorySearchResult;
     passageId: string;
     locator: RecallHitLocator;
@@ -45,14 +45,12 @@ export type RecallCandidateTrace = {
     disposition: RecallHitDisposition | "passed";
     finalRank?: number;
 };
+type SearchBrightnessEvidence = Pick<BrightnessScore, "normalized" | "samples" | "emotionSalience" | "emotionBonus">;
 type SearchBrightness = {
     recipe: BrightnessRecipe;
     weight?: number;
     maxBoost?: number;
-    lookup?: (subjects: readonly string[]) => Map<string, {
-        normalized: number;
-        samples: number;
-    }> | undefined;
+    lookup?: (subjects: readonly string[]) => Map<string, SearchBrightnessEvidence> | undefined;
 };
 /**
  * Both entry points use the same complete passages and independent usefulness judgments.

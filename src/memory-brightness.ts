@@ -25,6 +25,9 @@ export type BrightnessScore = {
   normalized: number;
   recipe: BrightnessRecipe;
   samples: number;
+  emotionSalience?: number;
+  /** Net additive contribution to the raw score, including stretched outcome decay. */
+  emotionBonus?: number;
 };
 
 export function brightnessRecipeHash(recipe: BrightnessRecipe): string {
@@ -61,6 +64,7 @@ export function computeBrightnessMap(dbOrPath: DatabaseSync | string, options: P
   if (recipe === "off" || !subjects.length) return result;
 
   const evidence = new Map<string, { total: number; samples: number }>();
+  const emotionContributions = new Map<string, { emotionSalience: number; emotionBonus: number }>();
   const add = (subject: string, value: number) => {
     const entry = evidence.get(subject);
     if (entry) {
@@ -156,7 +160,10 @@ export function computeBrightnessMap(dbOrPath: DatabaseSync | string, options: P
         for (const [subject, { salience, decayDelta, hurt }] of emotionalEvidence) {
           // A confirmed hurt may persist longer, but emotion cannot improve that subject over outcome_v1.
           const adjustment = hurt ? Math.min(0, decayDelta) : decayDelta + maxBonus * salience;
-          if (adjustment) add(subject, adjustment);
+          if (adjustment) {
+            add(subject, adjustment);
+            emotionContributions.set(subject, { emotionSalience: salience, emotionBonus: adjustment });
+          }
         }
       }
     } finally {
@@ -170,7 +177,8 @@ export function computeBrightnessMap(dbOrPath: DatabaseSync | string, options: P
   for (const subject of keys) {
     const entry = evidence.get(subject);
     const score = !entry ? 0 : recipe === "actr_v1" ? Math.log1p(entry.total) : entry.total;
-    result.set(subject, { score, normalized: Math.tanh(score / 3), recipe, samples: entry?.samples ?? 0 });
+    result.set(subject, { score, normalized: Math.tanh(score / 3), recipe, samples: entry?.samples ?? 0,
+      ...emotionContributions.get(subject) });
   }
   return result;
 }

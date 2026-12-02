@@ -103,6 +103,6 @@ type Paths = {
     /** Grading's exact user-turn classifier: every live user turn is decided by it while streaming. */
     classifyUserTurn: UserTurnClassifier;
 };
-/** No age cutoff. Each copy is read independently; stable message IDs deduplicate judgments. */
+/** No age cutoff. Visit live sessions, then archives, then files, newest first within each tier. */
 export declare function readInsideOutSources(paths: Paths, errors: string[]): AsyncGenerator<SourceReader>;
 export {};

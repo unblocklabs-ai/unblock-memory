@@ -145,13 +145,20 @@ test("Flashbulb brightness retains both joyful and sad memories longer without r
   for (const [path, decayDays, bonus] of [[joyful, 102, 0.28], [sad, 30 * (1 + legacySad * 3), 0.35 * legacySad]] as const) {
     near(recent.get(path)!.score, 1 + bonus);
     near(later.get(path)!.score, Math.exp(-60 / decayDays) + bonus);
+    near(recent.get(path)!.emotionSalience!, bonus / 0.35);
+    near(recent.get(path)!.emotionBonus!, bonus);
+    near(later.get(path)!.emotionBonus!, Math.exp(-60 / decayDays) - Math.exp(-60 / 30) + bonus);
     assert.ok(recent.get(path)!.score - later.get(path)!.score < recent.get(mundane)!.score - later.get(mundane)!.score);
     assert.ok(later.get(path)!.normalized > later.get(mundane)!.normalized);
   }
   near(later.get(mundane)!.score, Math.exp(-60 / 30));
+  assert.equal(later.get(mundane)!.emotionSalience, undefined);
+  assert.equal(later.get(mundane)!.emotionBonus, undefined);
   assert.ok(recent.get(hurt)!.score < 0);
   const prior = computeBrightnessMap(db, { ...options, recipe: "outcome_v1", nowMs: nowMs + 60 * day });
   assert.ok(later.get(hurt)!.score < prior.get(hurt)!.score, "hurt persists instead of being canceled by the bonus");
+  assert.equal(prior.get(hurt)!.emotionBonus, undefined);
+  near(later.get(hurt)!.emotionBonus!, later.get(hurt)!.score - prior.get(hurt)!.score);
   const tuned = computeBrightnessMap(db, { ...options, nowMs: nowMs + 60 * day, emotionDecayStretch: 1, emotionMaxBonus: 0 });
   near(tuned.get(sad)!.score, Math.exp(-60 / (30 * (1 + legacySad))));
 });

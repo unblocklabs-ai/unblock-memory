@@ -31,8 +31,14 @@ function passageDeduper() {
     };
 }
 const hashPassage = (text) => createHash("sha256").update(text).digest("hex");
-function rankHits(entries, hitOf, brightness) {
+function rankHits(entries, hitOf, brightness, traceOf) {
     const baseline = (a, b) => hitOf(b).score - hitOf(a).score;
+    const baselineOrder = traceOf ? entries.toSorted(baseline) : undefined;
+    baselineOrder?.forEach((entry, index) => {
+        const trace = traceOf?.(entry);
+        if (trace)
+            trace.preBrightnessRank = index + 1;
+    });
     if (brightness?.lookup && brightness.recipe !== "off" && entries.length) {
         const { lookup, weight = DEFAULT_BRIGHTNESS_CONFIG.weight, maxBoost = DEFAULT_BRIGHTNESS_CONFIG.maxBoost } = brightness;
         if (weight > 0 && Number.isFinite(weight) && maxBoost >= 0) {
@@ -40,25 +46,33 @@ function rankHits(entries, hitOf, brightness) {
                 const { corpus, path } = hitOf(entry);
                 return memorySubjectId(corpus, path);
             });
-            let scores;
+            let evidence;
             try {
-                const evidence = lookup([...new Set(subjects)]);
-                if (evidence?.size) {
-                    scores = new Map(entries.map((entry, index) => {
-                        const normalized = evidence.get(subjects[index])?.normalized ?? 0;
-                        const boost = Number.isFinite(normalized) ? Math.max(-maxBoost, Math.min(maxBoost, weight * normalized)) : 0;
-                        return [entry, hitOf(entry).score + boost];
-                    }));
-                }
+                evidence = lookup([...new Set(subjects)]);
             }
             catch {
                 // Brightness is optional; a failed lookup keeps the baseline ranking.
             }
-            if (scores)
+            if (evidence?.size) {
+                const scores = new Map(entries.map((entry, index) => {
+                    const score = evidence.get(subjects[index]);
+                    const normalized = score?.normalized;
+                    const boost = normalized !== undefined && Number.isFinite(normalized)
+                        ? Math.max(-maxBoost, Math.min(maxBoost, weight * normalized)) : 0;
+                    const trace = traceOf?.(entry);
+                    if (trace) {
+                        trace.brightnessScore = normalized;
+                        trace.brightnessBoost = boost;
+                        trace.emotionSalience = score?.emotionSalience;
+                        trace.emotionBonus = score?.emotionBonus;
+                    }
+                    return [entry, hitOf(entry).score + boost];
+                }));
                 return entries.sort((a, b) => scores.get(b) - scores.get(a) || baseline(a, b));
+            }
         }
     }
-    return entries.sort(baseline);
+    return baselineOrder ?? entries.sort(baseline);
 }
 function isQueryList(queries) {
     return Array.isArray(queries);
@@ -309,7 +323,7 @@ export async function searchMemory(manager, queries, options) {
     };
     const fallback = (reason) => {
         // Retrieval scores are not decision model usefulness probabilities.
-        const ranked = rankHits(stillActive([...candidates], entry => entry.hit), entry => entry.hit, options.brightness).map(entry => entry.hit);
+        const ranked = rankHits(stillActive([...candidates], entry => entry.hit), entry => entry.hit, options.brightness, trackTrace ? entry => traceByCandidate.get(entry.hit) : undefined).map(entry => entry.hit);
         const limit = options.maxResults ?? 5;
         const results = ranked.slice(0, limit);
         if (trackTrace) {
@@ -396,7 +410,7 @@ export async function searchMemory(manager, queries, options) {
     observation.judgeMs = timings.judgeMs ?? 0;
     if (options.allowRetrievalFallback && judgePool.length && !observation.requestsSucceeded)
         return fallback("all_judgments_failed");
-    const ranked = rankHits(stillActive(judged.filter(({ result }) => result.score >= minUsefulness), entry => entry.result), entry => entry.result, options.brightness);
+    const ranked = rankHits(stillActive(judged.filter(({ result }) => result.score >= minUsefulness), entry => entry.result), entry => entry.result, options.brightness, trackTrace ? entry => entry.trace : undefined);
     const maxResults = options.maxResults ?? 5;
     const passed = topicCount
         ? reserveTopicFinalists(ranked, topicCount, maxResults)

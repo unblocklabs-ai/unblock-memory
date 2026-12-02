@@ -18,7 +18,7 @@ const exact = (value: unknown, fields: Record<string, Check>, optional: Record<s
   Object.keys(value).every(key => Object.hasOwn(fields, key) || Object.hasOwn(optional, key)) &&
   Object.entries(fields).every(([key, check]) => Object.hasOwn(value, key) && check(value[key])) &&
   Object.entries(optional).every(([key, check]) => !Object.hasOwn(value, key) || check(value[key]));
-const shape = (fields: Record<string, Check>): Check => value => exact(value, fields);
+const shape = (fields: Record<string, Check>, optional?: Record<string, Check>): Check => value => exact(value, fields, optional);
 const array = (check: Check): Check => value => Array.isArray(value) && value.every(check);
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 const count = (value: unknown): value is number => finite(value) && Number.isSafeInteger(value) && value >= 0;
@@ -46,7 +46,13 @@ const fallbackCountFields = {
   searches: enumRecord(TURN_SOURCES, enumRecord(FALLBACK_TOOLS, enumRecord(WHISPERER_STATES, count))),
   fallbackPer100TurnsBySource: enumRecord(TURN_SOURCES, nullable(nonnegative)),
 };
-const fallbackSearch = shape({ ...fallbackCountFields, byRecipe: keyed(isFleetRecipeHash, shape(fallbackCountFields)) });
+const fallbackStateFields = {
+  turnsBySourceAndState: enumRecord(TURN_SOURCES, enumRecord(WHISPERER_STATES, count)),
+  fallbackPer100TurnsBySourceAndState: enumRecord(TURN_SOURCES, enumRecord(WHISPERER_STATES, nullable(nonnegative))),
+};
+const fallbackSearch = shape({
+  ...fallbackCountFields, byRecipe: keyed(isFleetRecipeHash, shape(fallbackCountFields, fallbackStateFields)),
+}, fallbackStateFields);
 const driftMetric = (value: unknown) => SENTIMENT_DRIFT_METRICS.some(metric => metric === value);
 
 /** Exact wire shapes; aliases are capped at `maxAliasLength` (0 = unlimited). */

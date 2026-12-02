@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdir, realpath, rename, writeFile } from "node:fs/promises";
+import { mkdir, realpath, rename, utimes, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1339,6 +1339,47 @@ test("a configured insideOut.leaseMs sets the live work lease", async t => {
   assert.ok(leaseUntil >= before + 3_600_000 && leaseUntil <= Date.now() + 3_600_000, "the lease follows config");
   release(Response.json({ answers: Object.fromEntries(emotions.map(e => [e, { type: "noul", noul: 0.4 }])) }));
   await pass;
+});
+
+test("Inside Out sources prioritize live activity, then newest archives, then newest legacy files", async t => {
+  const root = await tempDir(t, "inside-out-source-order-"), sessionsDir = join(root, "sessions");
+  await mkdir(sessionsDir);
+  for (const [name, mtime] of [["z-old.jsonl", 100], ["a-new.jsonl", 200], ["b-new.jsonl", 200], ["published.jsonl", 300]] as const) {
+    const path = join(sessionsDir, name);
+    await writeFile(path, JSON.stringify({ type: "session", id: name }));
+    await utimes(path, mtime, mtime);
+  }
+  const databasePath = join(root, "agent.sqlite"), db = createAgentDatabase(databasePath);
+  t.after(() => db.close());
+  for (const id of ["active", "recent-a", "recent-b"]) insertSession(db, { sessionId: id, chatType: "direct" });
+  db.exec(`UPDATE session_windows SET started_at=2000 WHERE session_id='active';
+    UPDATE session_windows SET started_at=3000 WHERE session_id LIKE 'recent-%';
+    INSERT INTO transcript_events VALUES ('active', 1, '{}', 4000);
+    CREATE TABLE session_transcript_archives (session_id TEXT, session_key TEXT, generation TEXT, archive_name TEXT,
+      created_at INTEGER, archive_blob BLOB, encoding TEXT);
+    INSERT INTO session_transcript_archives VALUES
+      ('z', '', '1', 'old.jsonl', 1000, X'', 'identity'),
+      ('a', '', '1', 'published.jsonl', 5000, X'', 'identity'),
+      ('b', '', '1', 'b1.jsonl', 5000, X'', 'identity'),
+      ('b', '', '2', 'b2.jsonl', 5000, X'', 'identity');`);
+  const order = async () => {
+    const sources: string[] = [], errors: string[] = [];
+    for await (const reader of readInsideOutSources({ agentId: "main", databasePath, sessionsDir,
+      classifyUserTurn: userTurnClassifier() }, errors)) sources.push(reader.source);
+    assert.deepEqual(errors, []);
+    return sources;
+  };
+  const remaining = ["live:recent-b", "live:recent-a", "archive:b:2", "archive:b:1", "archive:a:1", "archive:z:1",
+    "file:b-new.jsonl", "file:a-new.jsonl", "file:z-old.jsonl"];
+  assert.deepEqual(await order(), ["live:active", ...remaining], "legacy schemas use transcript activity");
+  db.exec(`ALTER TABLE session_windows ADD COLUMN updated_at INTEGER;
+    UPDATE session_windows SET updated_at=3500 WHERE session_id='active';
+    UPDATE transcript_events SET created_at=1000 WHERE session_id='active';`);
+  assert.deepEqual(await order(), ["live:active", ...remaining], "the session update can be newer than the transcript tail");
+  db.exec(`ALTER TABLE session_windows ADD COLUMN transcript_updated_at INTEGER;
+    UPDATE session_windows SET transcript_updated_at=4500 WHERE session_id='recent-a';`);
+  assert.deepEqual(await order(), ["live:recent-a", "live:active", ...remaining.filter(source => source !== "live:recent-a")],
+    "host appends can advance the transcript clock without updating the session entry");
 });
 
 test("live sources stream: only gradeable text turns are retained, with full-event ids and the true last sequence", async t => {

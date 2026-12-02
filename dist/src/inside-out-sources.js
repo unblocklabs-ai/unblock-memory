@@ -6,7 +6,7 @@ import { createZstdDecompress, zstdDecompressSync } from "node:zlib";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { AgentTranscriptReader } from "./agent-transcript.js";
+import { AgentTranscriptReader, inspectTranscriptColumns } from "./agent-transcript.js";
 import { detachString, record } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
 import { messageText } from "./whisperer-context.js";
@@ -156,7 +156,7 @@ async function fileSessionId(path, fallback) {
     }
     return fallback;
 }
-/** No age cutoff. Each copy is read independently; stable message IDs deduplicate judgments. */
+/** No age cutoff. Visit live sessions, then archives, then files, newest first within each tier. */
 export async function* readInsideOutSources(paths, errors) {
     const metadata = new Map();
     const published = new Set();
@@ -164,31 +164,24 @@ export async function* readInsideOutSources(paths, errors) {
         const db = new DatabaseSync(paths.databasePath, { readOnly: true });
         try {
             db.exec(`PRAGMA busy_timeout=${DEFAULTS.sqlite.readerBusyTimeoutMs}`);
-            const transcripts = new AgentTranscriptReader(db, paths.agentId);
+            const columns = inspectTranscriptColumns(db);
+            const transcripts = new AgentTranscriptReader(db, paths.agentId, undefined, columns);
+            const windows = columns("session_windows");
+            // Some host appends advance the transcript clock without touching the session entry.
+            const clocks = ["updated_at", "transcript_updated_at"].filter(clock => windows.has(clock));
+            const activity = clocks.length
+                ? `MAX(${clocks.map(clock => `COALESCE(w.${clock},0)`).join(",")},COALESCE(w.started_at,0))`
+                : "COALESCE((SELECT e.created_at FROM transcript_events e WHERE e.session_id=w.session_id ORDER BY e.seq DESC LIMIT 1),w.started_at)";
             const sessions = db.prepare(`SELECT w.session_id sessionId, COALESCE(w.channel,c.channel,'local') channel,
         COALESCE(w.account_id,c.account_id,'') account, COALESCE(r.generation,'') revision,
         COALESCE((SELECT MAX(seq) FROM transcript_events WHERE session_id=w.session_id),0) tail,
         ${transcripts.coldSql("w.session_id")} cold FROM session_windows w
         LEFT JOIN conversations c ON c.conversation_id=w.primary_conversation_id
         LEFT JOIN transcript_rewrite_watermarks r ON r.session_id=w.session_id
-        WHERE (? IS NULL OR w.session_id=?) ORDER BY w.started_at,w.session_id`).all(paths.sessionId ?? null, paths.sessionId ?? null);
+        WHERE (? IS NULL OR w.session_id=?) ORDER BY ${activity} DESC,w.session_id DESC`)
+                .all(paths.sessionId ?? null, paths.sessionId ?? null);
             for (const s of sessions)
                 metadata.set(String(s.sessionId), { channel: String(s.channel), account: String(s.account) });
-            if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='session_transcript_archives'").get()) {
-                for (const archive of db.prepare(`SELECT session_id,session_key,generation,archive_name,created_at,length(archive_blob) bytes
-          FROM session_transcript_archives WHERE (? IS NULL OR session_id=?)
-          ORDER BY created_at,session_id,generation`).all(paths.sessionId ?? null, paths.sessionId ?? null)) {
-                    const sessionId = String(archive.session_id), source = `archive:${sessionId}:${archive.generation}`;
-                    published.add(String(archive.archive_name));
-                    const signature = JSON.stringify(archive);
-                    yield { source, sessionId, signature, revision: signature, read: () => {
-                            const row = db.prepare("SELECT archive_blob,encoding FROM session_transcript_archives WHERE session_id=? AND generation=?")
-                                .get(sessionId, archive.generation);
-                            const events = selectedBranch(parseLines(decode(row.archive_blob, row.encoding === "zstd")));
-                            return { sessionId, source, events, ...metadata.get(sessionId) ?? { channel: String(archive.session_key).split(":")[2] || "local", account: "" } };
-                        } };
-                }
-            }
             for (const s of sessions) {
                 const sessionId = String(s.sessionId), source = `live:${sessionId}`;
                 yield { source, sessionId, revision: String(s.revision), signature: JSON.stringify([s.revision, s.tail, s.cold]), read: () => {
@@ -213,13 +206,29 @@ export async function* readInsideOutSources(paths, errors) {
                         }
                     } };
             }
+            if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='session_transcript_archives'").get()) {
+                for (const archive of db.prepare(`SELECT session_id,session_key,generation,archive_name,created_at,length(archive_blob) bytes
+          FROM session_transcript_archives WHERE (? IS NULL OR session_id=?)
+          ORDER BY created_at DESC,session_id DESC,generation DESC`).all(paths.sessionId ?? null, paths.sessionId ?? null)) {
+                    const sessionId = String(archive.session_id), source = `archive:${sessionId}:${archive.generation}`;
+                    published.add(String(archive.archive_name));
+                    const signature = JSON.stringify(archive);
+                    yield { source, sessionId, signature, revision: signature, read: () => {
+                            const row = db.prepare("SELECT archive_blob,encoding FROM session_transcript_archives WHERE session_id=? AND generation=?")
+                                .get(sessionId, archive.generation);
+                            const events = selectedBranch(parseLines(decode(row.archive_blob, row.encoding === "zstd")));
+                            return { sessionId, source, events, ...metadata.get(sessionId) ?? { channel: String(archive.session_key).split(":")[2] || "local", account: "" } };
+                        } };
+                }
+            }
         }
         finally {
             db.close();
         }
     }
     if (paths.sessionsDir && existsSync(paths.sessionsDir)) {
-        for (const name of readdirSync(paths.sessionsDir).sort()) {
+        const files = [];
+        for (const name of readdirSync(paths.sessionsDir)) {
             if (!/\.jsonl(?:$|\.)/.test(name) || name.endsWith(".tmp") || published.has(name))
                 continue;
             try {
@@ -230,17 +239,20 @@ export async function* readInsideOutSources(paths, errors) {
                 const sessionId = paths.sessionId && filenameId !== paths.sessionId ? await fileSessionId(path, filenameId) : filenameId;
                 if (paths.sessionId && sessionId !== paths.sessionId)
                     continue;
-                const stat = statSync(path), source = `file:${name}`;
-                const signature = JSON.stringify([stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
-                yield { source, sessionId: paths.sessionId ? sessionId : undefined, signature, revision: signature, read: () => {
-                        const events = parseLines(decode(readFileSync(path), name.endsWith(".zst")));
-                        const sessionId = events.find(e => e.type === "session")?.id ?? name.split(".jsonl")[0];
-                        return { sessionId, source, events: selectedBranch(events), ...metadata.get(sessionId) ?? { channel: "local", account: "" } };
-                    } };
+                files.push({ name, path, sessionId, stat: statSync(path) });
             }
             catch {
                 errors.push(`file:${name}: unreadable transcript`);
             }
+        }
+        files.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs || (a.path < b.path ? 1 : a.path > b.path ? -1 : 0));
+        for (const { name, path, sessionId, stat } of files) {
+            const source = `file:${name}`, signature = JSON.stringify([stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
+            yield { source, sessionId: paths.sessionId ? sessionId : undefined, signature, revision: signature, read: () => {
+                    const events = parseLines(decode(readFileSync(path), name.endsWith(".zst")));
+                    const sessionId = events.find(e => e.type === "session")?.id ?? name.split(".jsonl")[0];
+                    return { sessionId, source, events: selectedBranch(events), ...metadata.get(sessionId) ?? { channel: "local", account: "" } };
+                } };
         }
     }
 }

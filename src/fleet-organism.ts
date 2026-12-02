@@ -45,7 +45,9 @@ type RecipeMetrics = OutcomeMetrics & { denominators: Denominators };
  * Counts only: turn sources, tools and whisperer states are fixed enums and recipes are safe labels or hashes. Query text,
  * paths and session keys from `fallback_search_events` never leave the node.
  */
-type FallbackSearchSnapshot = FallbackSearchCounts & { byRecipe: Record<string, FallbackSearchCounts> };
+type StateCounts = Pick<FallbackSearchCounts, "turnsBySourceAndState" | "fallbackPer100TurnsBySourceAndState">;
+type FallbackSnapshotCounts = Omit<FallbackSearchCounts, keyof StateCounts> & Partial<StateCounts>;
+type FallbackSearchSnapshot = FallbackSnapshotCounts & { byRecipe: Record<string, FallbackSnapshotCounts> };
 
 export type NodeTelemetrySnapshot = SnapshotIdentity & {
   sinceHours: number;
@@ -148,9 +150,7 @@ function readOutcomes(db: DatabaseSync | undefined, agentId: string, sinceMs: nu
 /** Same safe-recipe rule as outcomes: arbitrary operator labels are hashed before they leave the node. */
 function readFallbackSearch(db: DatabaseSync | undefined, agentId: string, sinceMs: number, untilMs: number): FallbackSearchSnapshot | undefined {
   if (!db || (!tableExists(db, "recall_turns") && !tableExists(db, "fallback_search_events"))) return undefined;
-  const { byRecipe, turnsBySource, searches, fallbackPer100TurnsBySource } =
-    summarizeFallbackSearchMetrics(db, { agentId, sinceMs, untilMs, normalizeRecipe: recipeLabel });
-  return { turnsBySource, searches, fallbackPer100TurnsBySource, byRecipe };
+  return summarizeFallbackSearchMetrics(db, { agentId, sinceMs, untilMs, normalizeRecipe: recipeLabel });
 }
 
 /** Pending proposals through the store's own reader (`skill-proposals-store.ts`); a missing table reads as none. */
@@ -278,7 +278,7 @@ type LeaderboardRecipe = {
   interactiveTurns: number; interactiveSearches: number;
 };
 
-const interactiveSearches = (counts: FallbackSearchCounts) =>
+const interactiveSearches = (counts: FallbackSnapshotCounts) =>
   WHISPERER_STATES.reduce((sum, state) => sum + counts.searches.interactive.memory_search[state], 0);
 
 /**
@@ -357,9 +357,11 @@ const METRIC_HELP = {
   skill_proposals_pending: "Pending skill proposals.",
   sentiment_drift_flagged: "Flagged sentiment drift reports.",
   quarantined_work_items: "Quarantined work items.",
-  turns_total: "Recorded agent turns in the collection window.",
-  fallback_searches_total: "Manual memory tool calls in the collection window.",
-  fallback_searches_per_100_turns: "memory_search fallback calls per 100 turns in the collection window.",
+  turns_total: "Recorded agent turns in the rolling collection window.",
+  fallback_searches_total: "Manual memory tool calls in the rolling collection window.",
+  fallback_searches_per_100_turns: "memory_search fallback calls per 100 turns in the rolling collection window.",
+  turns_by_state_total: "Recorded agent turns by Memory Whisperer state in the rolling collection window.",
+  fallback_searches_per_100_turns_by_state: "memory_search fallback calls per 100 turns by Memory Whisperer state in the rolling collection window.",
 };
 
 export function formatPrometheusMetrics(snapshots: readonly NodeTelemetrySnapshot[]): string {
@@ -405,6 +407,12 @@ export function formatPrometheusMetrics(snapshots: readonly NodeTelemetrySnapsho
         const labels = { ...node, recipe, turn_source };
         emit("turns_total", labels, row.turnsBySource?.[turn_source] ?? null);
         emit("fallback_searches_per_100_turns", labels, row.fallbackPer100TurnsBySource?.[turn_source] ?? null);
+        for (const whisperer_state of WHISPERER_STATES) {
+          const stateLabels = { ...labels, whisperer_state };
+          emit("turns_by_state_total", stateLabels, row.turnsBySourceAndState?.[turn_source]?.[whisperer_state] ?? null);
+          emit("fallback_searches_per_100_turns_by_state", stateLabels,
+            row.fallbackPer100TurnsBySourceAndState?.[turn_source]?.[whisperer_state] ?? null);
+        }
         for (const tool of FALLBACK_TOOLS) {
           for (const whisperer_state of WHISPERER_STATES) {
             emit("fallback_searches_total", { ...labels, tool, whisperer_state }, row.searches?.[turn_source]?.[tool]?.[whisperer_state] ?? null);

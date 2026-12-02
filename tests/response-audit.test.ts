@@ -34,6 +34,7 @@ import { ResponsePeople } from "../src/response-identity.js";
 const session = { sessionId: "s", accountId: "workspace", conversationId: "conversation-s", chatType: "direct" };
 const config = resolveConfig({ decisionModel: { apiKey: "fake-secret", timeoutMs: 1000 },
   responseAudit: { enabled: true, senderIds: ["owner"], intervalMinutes: 0 } });
+const legacySessionCaps = { maxSessionEvents: 2000, maxSessionBytes: 2_000_000 };
 const user = (text: string, extra: Record<string, unknown> = {}) => ({ role: "user", content: text,
   __openclaw: { senderId: "owner", senderIdentity: { senderKind: "human" }, transport: { channel: "slack", conversationRef: "conversation-s", threadId: "thread" } }, ...extra });
 const answer = (text: string, extra: Record<string, unknown> = {}) => ({ role: "assistant", content: [{ type: "text", text }], model: "agent-model", stopReason: "stop", ...extra });
@@ -84,13 +85,14 @@ test("response audit config is separately opted in and explicitly scopes humans 
   assert.equal(responseCohort(config.responseAudit), responseCohort({ ...config.responseAudit, intervalMinutes: 15 }));
 });
 
-test("unchanged v0.23.3 response limits preserve the cohort; each limit override changes it", () => {
+test("explicit v0.23.3 response limits preserve the legacy cohort; each limit override changes it", () => {
   const cohort = responseCohort(config.responseAudit);
-  assert.equal(cohort.split(":").at(-1), "858f812f9977e88e");
-  for (const key of ["maxSessionEvents", "maxSessionBytes", "maxEpisodeChars", "maxFollowupChars", "maxFollowupMessages",
-    "maxFeedbackMessages", "memoryCandidateMaxDocChars", "memoryCandidateLimit"] as const) {
+  const legacy = responseCohort({ ...config.responseAudit, ...legacySessionCaps });
+  assert.equal(legacy.split(":").at(-1), "858f812f9977e88e");
+  for (const [key, value] of Object.entries({ ...legacySessionCaps, maxEpisodeChars: 0, maxFollowupChars: 0,
+    maxFollowupMessages: 0, maxFeedbackMessages: 0, memoryCandidateMaxDocChars: 0, memoryCandidateLimit: 0 })) {
     assert.equal(responseCohort({ ...config.responseAudit, [key]: undefined }), cohort, key);
-    assert.notEqual(responseCohort({ ...config.responseAudit, [key]: 0 }), cohort, key);
+    assert.notEqual(responseCohort({ ...config.responseAudit, [key]: value }), cohort, key);
   }
 });
 
@@ -358,15 +360,12 @@ test("reconciliation retires whole removed branches, deleted sessions and disall
   }
 });
 
-test("the bundled per-pass session cap is 100 (and the pass cap is not part of the cohort)", () => {
-  assert.equal(DEFAULTS.responseAudit.maxSessionsPerPass, 100);
-  assert.equal(config.responseAudit.maxSessionsPerPass, 100);
+test("the per-pass session cap is not part of the cohort", () => {
   assert.equal(responseCohort({ ...config.responseAudit, maxSessionsPerPass: 2 }), responseCohort(config.responseAudit));
 });
 
 test("reconciliation verifies saved sessions beyond the inference cap without retiring valid evidence", async t => {
   const { db, options } = await fixture(t); t.after(() => db.close());
-  // The cap is configurable: a cap of 2 with 3 competing sessions is the same boundary as the bundled 100 with 101.
   const capped = { ...options, config: { ...config, responseAudit: { ...config.responseAudit, maxSessionsPerPass: 2 } } };
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json(payload(JSON.parse(String(init.body)))));
   await auditResponses(capped);
@@ -388,17 +387,32 @@ test("reconciliation verifies saved sessions beyond the inference cap without re
   assert.equal(store.report(responseCohort(config.responseAudit), 0).stored, 0);
 });
 
-test("oversized unseen sessions are reported and can be admitted after raising the budget", async t => {
+test("default Response Audit judges a long session that explicit event and byte caps skip", async t => {
   const { db, options } = await fixture(t); t.after(() => db.close());
-  const small = { ...options.config.responseAudit, maxSessionBytes: 1, maxSessionEvents: 1 };
-  const result = await auditResponses({ ...options, dryRun: true, config: { ...options.config, responseAudit: small } });
-  assert.equal(result.coverage?.sessionsOverBudget, 1);
-  assert.equal(result.coverage?.eligible, 0);
-  const unlimited = { ...small, maxSessionBytes: 0, maxSessionEvents: 0 };
-  const admitted = await auditResponses({ ...options, dryRun: true, config: { ...options.config, responseAudit: unlimited } });
-  assert.notEqual(admitted.cohort, result.cohort);
+  const toolEvent = JSON.stringify({ type: "message", message: { role: "toolResult", content: "x".repeat(1100) } });
+  const append = db.prepare("INSERT INTO transcript_events VALUES ('s', ?, ?, ?)");
+  const activate = db.prepare("INSERT INTO session_transcript_active_events VALUES ('s', ?, ?, ?)");
+  db.exec("BEGIN");
+  for (let seq = 5; seq <= 2001; seq++) {
+    append.run(seq, toolEvent, Date.now());
+    activate.run(seq - 1, seq, seq - 1);
+  }
+  db.exec("COMMIT");
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json(payload(JSON.parse(String(init.body)))));
+  const admitted = await auditResponses(options);
+  assert.equal(admitted.status, "ok");
   assert.equal(admitted.coverage?.sessionsOverBudget, 0);
-  assert.equal(admitted.coverage?.eligible, 1);
+  assert.equal(admitted.coverage?.evaluated, 1);
+  const store = new ResponseAuditStore(options.storePath); t.after(() => store.close());
+  assert.equal(store.report(responseCohort(config.responseAudit), 0).stored, 1);
+
+  for (const [key, value] of Object.entries(legacySessionCaps)) {
+    const cap = { [key]: value };
+    const capped = { ...options.config, responseAudit: { ...options.config.responseAudit, ...cap } };
+    const skipped = await auditResponses({ ...options, dryRun: true, config: capped });
+    assert.equal(skipped.status, "dry_run");
+    assert.deepEqual([skipped.coverage?.sessionsOverBudget, skipped.coverage?.eligible], [1, 0], key);
+  }
 });
 
 test("raising episode and follow-up limits reopens previously extracted checkpoints", async t => {
@@ -406,7 +420,8 @@ test("raising episode and follow-up limits reopens previously extracted checkpoi
   const reader = new ResponseTranscriptReader(options.databasePath, "main"); t.after(() => reader.close());
   const legacyRows = db.prepare("SELECT seq, event_json AS eventJson, created_at AS createdAt FROM transcript_events ORDER BY seq").all();
   const legacyRevision = jsonHash([RESPONSE_EXTRACTOR_VERSION, session, config.responseAudit.historyMessages, ["owner"], legacyRows]);
-  assert.deepEqual(reader.read(session, options.config.responseAudit, legacyRevision), { unchanged: true, revision: legacyRevision });
+  assert.deepEqual(reader.read(session, { ...options.config.responseAudit, ...legacySessionCaps }, legacyRevision),
+    { unchanged: true, revision: legacyRevision });
   const limited = { ...options.config.responseAudit, maxEpisodeChars: 1, maxFollowupChars: 1 };
   const skipped = reader.read(session, limited)!;
   assert.equal(skipped.coverage.oversized, 1);
@@ -421,13 +436,15 @@ test("raising episode and follow-up limits reopens previously extracted checkpoi
 
 test("oversized saved sessions defer reconciliation instead of masquerading as deleted", async t => {
   const { db, options } = await fixture(t); t.after(() => db.close());
+  const responseAudit = { ...config.responseAudit, maxSessionBytes: legacySessionCaps.maxSessionBytes };
+  const capped = { ...options, config: { ...config, responseAudit } };
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json(payload(JSON.parse(String(init.body)))));
-  await auditResponses(options);
+  await auditResponses(capped);
   db.prepare("UPDATE transcript_events SET event_json=? WHERE seq=4").run(JSON.stringify({ type: "message", message: answer("x".repeat(2_000_001)) }));
-  const result = await auditResponses(options);
+  const result = await auditResponses(capped);
   assert.equal(result.coverage?.reconciliationDeferred, 1);
   const store = new ResponseAuditStore(options.storePath); t.after(() => store.close());
-  assert.equal(store.report(responseCohort(config.responseAudit), 0).stored, 1);
+  assert.equal(store.report(responseCohort(responseAudit), 0).stored, 1);
 });
 
 test("unrelated later tool appends do not discard an unchanged episode or consume retries", async t => {
@@ -462,6 +479,7 @@ test("actual episode rewrites invalidate inference and immediately retry the new
 
 test("unverifiable snapshots do not permanently consume provider retry attempts", async t => {
   const { db, options } = await fixture(t); t.after(() => db.close());
+  const capped = { ...options, config: { ...config, responseAudit: { ...config.responseAudit, maxSessionBytes: legacySessionCaps.maxSessionBytes } } };
   let makeOversized = true;
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     if (makeOversized) {
@@ -472,7 +490,7 @@ test("unverifiable snapshots do not permanently consume provider retry attempts"
     return Response.json(payload(JSON.parse(String(init.body))));
   });
   for (let i = 0; i < 3; i++) {
-    const result = await auditResponses(options);
+    const result = await auditResponses(capped);
     assert.equal(result.coverage?.attempted, 1); assert.equal(result.coverage?.stale, 1);
     db.prepare("DELETE FROM session_transcript_active_events WHERE event_seq=5").run();
     // A genuinely new original answer requires inference again; unchanged successful
@@ -480,7 +498,7 @@ test("unverifiable snapshots do not permanently consume provider retry attempts"
     db.prepare("UPDATE transcript_events SET event_json=? WHERE seq=2").run(JSON.stringify({ type: "message", message: answer(`Revision ${i}`) }));
   }
   makeOversized = false;
-  assert.equal((await auditResponses(options)).coverage?.evaluated, 1);
+  assert.equal((await auditResponses(capped)).coverage?.evaluated, 1);
 });
 
 test("transcript changes during inference reject stale judgments", async t => {
@@ -524,7 +542,7 @@ test("dry-run discovery applies the session cap only to approved senders, includ
   assert.equal(existsSync(options.storePath), false);
 });
 
-test("zero session, episode and lookback limits process eligible old history past the first page", async t => {
+test("the default session limit visits past the first page with unlimited episode and lookback limits", async t => {
   const { db, options } = await fixture(t);
   t.after(() => db.close());
   for (let i = 0; i < 101; i++) {
@@ -532,7 +550,7 @@ test("zero session, episode and lookback limits process eligible old history pas
       message: { type: "message", message: user("Approved request without a reply") } });
   }
   db.prepare("UPDATE transcript_events SET created_at=?").run(Date.now() - 400 * 86_400_000);
-  const cfg = { ...config, responseAudit: { ...config.responseAudit, lookbackDays: 0, maxEpisodes: 0, maxSessionsPerPass: 0 } };
+  const cfg = { ...config, responseAudit: { ...config.responseAudit, lookbackDays: 0, maxEpisodes: 0 } };
   const preview = await auditResponses({ ...options, dryRun: true, config: { ...cfg, responseAudit: {
     ...cfg.responseAudit, maxSessionsPerPass: 2,
   } } });
@@ -549,15 +567,16 @@ test("zero session, episode and lookback limits process eligible old history pas
 
 test("reader budgets decoded UTF-8 bytes regardless of database encoding", async t => {
   const root = await tempDir(t, "response-encoding-");
+  const capped = { ...config.responseAudit, maxSessionBytes: legacySessionCaps.maxSessionBytes };
   for (const encoding of ["UTF-8", "UTF-16le"] as const) {
     const path = join(root, `${encoding}.sqlite`), db = createAgentDatabase(path, "main", "2026.8.1", 19, encoding);
     t.after(() => db.close());
     insertSession(db, { sessionId: "s", chatType: "direct",
       message: { type: "message", message: answer("x".repeat(1_100_000)) } });
     const reader = new ResponseTranscriptReader(path, "main"); t.after(() => reader.close());
-    assert.ok(reader.read(session, config.responseAudit), `${encoding}: below UTF-8 budget`);
+    assert.ok(reader.read(session, capped), `${encoding}: below UTF-8 budget`);
     db.prepare("UPDATE transcript_events SET event_json=?").run(JSON.stringify({ type: "message", message: answer("🦉".repeat(500_001)) }));
-    assert.equal(reader.read(session, config.responseAudit), undefined, `${encoding}: above UTF-8 budget`);
+    assert.equal(reader.read(session, capped), undefined, `${encoding}: above UTF-8 budget`);
   }
 });
 
@@ -578,11 +597,12 @@ test("reader discovers compressed human events, defers cold history and enforces
     "a reader opened before migration must not mistake newly cold history for empty history");
   db.exec("DELETE FROM session_transcript_cold_archives");
   db.exec("INSERT INTO session_transcript_active_events SELECT session_id,seq-1,seq,seq-1 FROM transcript_events");
+  const capped = { ...config.responseAudit, maxSessionBytes: legacySessionCaps.maxSessionBytes };
   db.prepare("UPDATE transcript_events SET event_utf8_bytes=2000001 WHERE seq=1").run();
-  assert.equal(reader.read(session, config.responseAudit), undefined);
+  assert.equal(reader.read(session, capped), undefined);
   // Plaintext uses bytes too: SQLite length(TEXT) would count these as only 500,001 characters.
   db.prepare("UPDATE transcript_events SET event_json=? WHERE seq=1").run("🦉".repeat(500_001));
-  assert.equal(reader.read(session, config.responseAudit), undefined);
+  assert.equal(reader.read(session, capped), undefined);
 });
 
 test("memory investigation limits to approved active whole documents before ranking", async t => {

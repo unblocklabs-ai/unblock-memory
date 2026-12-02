@@ -35,8 +35,10 @@ type RecipeMetrics = OutcomeMetrics & {
  * Counts only: turn sources, tools and whisperer states are fixed enums and recipes are safe labels or hashes. Query text,
  * paths and session keys from `fallback_search_events` never leave the node.
  */
-type FallbackSearchSnapshot = FallbackSearchCounts & {
-    byRecipe: Record<string, FallbackSearchCounts>;
+type StateCounts = Pick<FallbackSearchCounts, "turnsBySourceAndState" | "fallbackPer100TurnsBySourceAndState">;
+type FallbackSnapshotCounts = Omit<FallbackSearchCounts, keyof StateCounts> & Partial<StateCounts>;
+type FallbackSearchSnapshot = FallbackSnapshotCounts & {
+    byRecipe: Record<string, FallbackSnapshotCounts>;
 };
 export type NodeTelemetrySnapshot = SnapshotIdentity & {
     sinceHours: number;

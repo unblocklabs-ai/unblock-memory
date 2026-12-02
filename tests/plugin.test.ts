@@ -907,8 +907,16 @@ test("integration: brightness outcome_v1 re-orders live Memory Whisperer finalis
   try {
     assert.deepEqual(db.prepare("SELECT source, recipe_hash, outcome FROM recall_queries").all().map(row => ({ ...row })),
       [{ source: "whisperer", recipe_hash: "brightness:outcome_v1", outcome: "emitted" }]);
-    assert.deepEqual(db.prepare("SELECT source_path, final_rank FROM recall_hits WHERE disposition='emitted' ORDER BY final_rank").all()
-      .map(row => ({ ...row })), [{ source_path: beta, final_rank: 1 }, { source_path: alpha, final_rank: 2 }]);
+    const hits = db.prepare(`SELECT source_path, pre_brightness_rank, final_rank, brightness_score, brightness_boost,
+      emotion_salience, emotion_bonus FROM recall_hits WHERE disposition='emitted' ORDER BY final_rank`).all();
+    assert.deepEqual(hits.map(row => [row.source_path, row.pre_brightness_rank, row.final_rank]), [[beta, 2, 1], [alpha, 1, 2]]);
+    assert.ok(Number(hits[0]!.brightness_score) > 0);
+    assert.ok(Number(hits[1]!.brightness_score) < 0);
+    for (const hit of hits) {
+      assert.equal(hit.brightness_boost, Number(hit.brightness_score) * 0.08);
+      assert.equal(hit.emotion_salience, null);
+      assert.equal(hit.emotion_bonus, null);
+    }
   } finally { db.close(); }
 });
 
@@ -1091,8 +1099,10 @@ test("integration: memory_search / memory_get calls join their turn's source, wh
       { run_id: "run-c", turn_source: "cron", whisperer_state: "skipped", recipe_hash: "brightness:actr_v1", injected_paths_json: null },
       { run_id: "run-d", turn_source: "subagent", whisperer_state: "not_run", recipe_hash: "brightness:actr_v1", injected_paths_json: null },
     ]);
-    const events = db.prepare(`SELECT run_id, tool, turn_source, whisperer_state, recipe_hash, query_preview, result_count,
-      whisperer_paths_json, result_paths_json FROM fallback_search_events ORDER BY event_key`).all().map(row => ({ ...row }));
+    const events = db.prepare(`SELECT f.run_id, f.tool, f.turn_source, f.whisperer_state, f.recipe_hash, f.query_preview, f.result_count,
+      f.whisperer_paths_json, f.result_paths_json, t.run_id AS linked_run_id
+      FROM fallback_search_events f LEFT JOIN recall_turns t ON t.event_key = f.turn_event_key
+      ORDER BY f.event_key`).all().map(row => ({ ...row }));
     assert.deepEqual(events.map(row => [row.run_id, row.tool, row.turn_source, row.whisperer_state, row.result_count]), [
       ["orphan", "memory_get", "interactive", "not_run", 1],
       ["run-a", "memory_get", "interactive", "injected", 1],
@@ -1101,6 +1111,7 @@ test("integration: memory_search / memory_get calls join their turn's source, wh
       ["run-c", "memory_search", "cron", "skipped", 0],
       ["run-d", "memory_search", "subagent", "not_run", 0],
     ]);
+    assert.deepEqual(events.map(row => row.linked_run_id), [null, "run-a", "run-a", "run-b", "run-c", "run-d"]);
     const miss = events.find(row => row.run_id === "run-a" && row.tool === "memory_search")!;
     assert.deepEqual([miss.whisperer_paths_json, miss.result_paths_json], [JSON.stringify([launch]), JSON.stringify([launch])]);
     assert.ok(events.every(row => row.recipe_hash === "brightness:actr_v1"));

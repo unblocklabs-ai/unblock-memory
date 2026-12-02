@@ -456,6 +456,11 @@ function buildRecallHits(
       retrievalRank: trace.retrievalRank,
       retrievalScore: trace.retrievalScore,
       usefulnessScore: trace.usefulnessScore,
+      preBrightnessRank: trace.preBrightnessRank,
+      brightnessScore: trace.brightnessScore,
+      brightnessBoost: trace.brightnessBoost,
+      emotionSalience: trace.emotionSalience,
+      emotionBonus: trace.emotionBonus,
       disposition,
       finalRank,
     };

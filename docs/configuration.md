@@ -543,10 +543,10 @@ Pass the `revision` from `memory_people_inspect` as `expectedRevision` to
 | `responseAudit.chatTypes` | `['direct']` | Nonempty approved subset of direct/group/channel |
 | `responseAudit.historyMessages` | `6` | Preceding visible messages |
 | `responseAudit.lookbackDays` | `30` | `0` = all available transcript history |
-| `responseAudit.maxEpisodes` / `maxSessionsPerPass` | `20` / `100` | Episode judgments and sessions visited per pass; `0` removes the corresponding limit. |
+| `responseAudit.maxEpisodes` / `maxSessionsPerPass` | `20` / `0` | Episode judgments and sessions visited per pass; `0` removes the corresponding limit. |
 | `responseAudit.intervalMinutes` | `60` | `0` = manual-only; persisted per-agent due time |
 | `responseAudit.memoryCorpora` | `[]` | Optional file-only corpus approvals for current-index memory-gap investigation; separate from response transcript approval |
-| `responseAudit.maxSessionEvents` / `maxSessionBytes` | `2000` / `2000000` | Transcript events and bytes read per audited session; `0` = unlimited |
+| `responseAudit.maxSessionEvents` / `maxSessionBytes` | `0` / `0` | Transcript events and bytes read per audited session; `0` = unlimited |
 | `responseAudit.maxEpisodeChars` / `maxFollowupChars` | `24000` / `12000` | Characters per episode and per follow-up; `0` = unlimited |
 | `responseAudit.maxFollowupMessages` / `maxFeedbackMessages` | `6` / `6` | Follow-up and feedback messages per episode; `0` = unlimited |
 | `responseAudit.memoryCandidateMaxDocChars` / `memoryCandidateLimit` | `2000` / `3` | Memory-gap candidate size and count; `0` = unlimited |

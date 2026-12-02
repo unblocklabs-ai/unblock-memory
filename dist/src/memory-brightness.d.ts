@@ -16,6 +16,9 @@ export type BrightnessScore = {
     normalized: number;
     recipe: BrightnessRecipe;
     samples: number;
+    emotionSalience?: number;
+    /** Net additive contribution to the raw score, including stretched outcome decay. */
+    emotionBonus?: number;
 };
 export declare function brightnessRecipeHash(recipe: BrightnessRecipe): string;
 export declare function memorySubjectId(_corpus: string, path: string): string;

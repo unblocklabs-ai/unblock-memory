@@ -172,8 +172,8 @@
     "retryBackoffMs": 600000,
     "pollIntervalMs": 60000,
     "maxEpisodeChars": 24000,
-    "maxSessionEvents": 2000,
-    "maxSessionBytes": 2000000,
+    "maxSessionEvents": 0,
+    "maxSessionBytes": 0,
     "maxFollowupChars": 12000,
     "maxFollowupMessages": 6,
     "maxFeedbackMessages": 6,
@@ -186,7 +186,7 @@
     "defaultHistoryMessages": 6,
     "defaultLookbackDays": 30,
     "defaultMaxEpisodes": 20,
-    "maxSessionsPerPass": 100,
+    "maxSessionsPerPass": 0,
     "defaultIntervalMinutes": 60
   },
   "insideOut": {

@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 import { AgentTranscriptReader } from "../src/agent-transcript.js";
 import { resolveConfig } from "../src/config.js";
 import { jsonHash } from "../src/json-hash.js";
-import { auditResponses, responseCohort } from "../src/response-audit.js";
+import { auditResponses } from "../src/response-audit.js";
 import { responseEpisodeLimits, responseLimitOverrides, type ResponseAuditConfig } from "../src/response-config.js";
 import { RESPONSE_EXTRACTOR_VERSION, responseEpisodes, ResponseTranscriptReader, ResponseTranscriptSource,
   type ResponseSession } from "../src/response-episodes.js";
@@ -101,7 +101,6 @@ async function until(predicate: () => boolean): Promise<void> {
 
 test("response discovery and episode reads run off-thread with exact inline and legacy-collecting parity", async t => {
   const h = await audienceDatabase(t);
-  assert.equal(responseCohort(audit).split(":").at(-1), "858f812f9977e88e", "the bundled cohort is unchanged");
   // Expectations computed on this thread first: the legacy collecting read and the streaming inline reader.
   const inline = new ResponseTranscriptReader(h.databasePath, "main");
   // `structuredClone`: SQLite rows are null-prototype objects; a worker's reply arrives as plain ones.
