@@ -6,6 +6,22 @@ what it already knows with `memory_search` and check the source with `memory_get
 Results are ranked by how useful each passage is for the question, not only by
 keyword or vector similarity.
 
+## OODA
+
+Load `@unblocklabs/unblock-memory/ooda` (SDK v1) or use the packaged
+`ooda.plugin.json` manifest. The service indexes `MEMORY.md`, `memory/**/*.md`,
+`knowledge/**/*.md`, and visible messages from the host's committed active
+branches. Notes are workspace-wide; transcript recall stays in the caller's
+conversation. Search returns a `qmd://` path and, for messages, a
+`session_id:seq` citation accepted by `memory_get`.
+
+OODA plugin options: `lanes` (default: user, cron, heartbeat, subagent),
+`syncIntervalMs` (60 seconds), `embeddings: false` (BM25 only),
+`decisionModel: { enabled, endpoint, apiKey, apiKeyFile }`, and
+`people: { enabled: true }` (trusted-operator PeopleSQL tools). A configured
+decision provider receives the query and eligible excerpts for ranking; without
+a credential or on provider failure, recall uses local QMD retrieval.
+
 ## Quick start
 
 **Requirements:** Node.js 22+ and OpenClaw 2026.8.1-beta.3 or later.

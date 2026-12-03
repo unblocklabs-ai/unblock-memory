@@ -6,6 +6,14 @@
   "license": "MIT",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./ooda": { "types": "./dist/src/ooda-plugin.d.ts", "import": "./dist/src/ooda-plugin.js" },
+    "./dist/*": "./dist/*",
+    "./openclaw.plugin.json": "./openclaw.plugin.json",
+    "./ooda.plugin.json": "./ooda.plugin.json",
+    "./package.json": "./package.json"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/unblocklabs-ai/unblock-memory.git"
@@ -33,7 +41,8 @@
     "scripts/people-nightly-inventory.mjs",
     "scripts/people-review-coverage.mjs",
     "scripts/fleet-organism-hub.mjs",
-    "openclaw.plugin.json"
+    "openclaw.plugin.json",
+    "ooda.plugin.json"
   ],
   "scripts": {
     "build": "node node_modules/typescript/bin/tsc -p tsconfig.build.json",
