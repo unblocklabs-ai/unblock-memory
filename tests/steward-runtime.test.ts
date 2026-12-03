@@ -448,6 +448,54 @@ test("memory-steward crystals --run reports an unavailable memory index; the tic
   assert.equal(existsSync(h.dbPath), false);
 });
 
+test("the Crystals runtime sends one compact d1.2 noul request and reuses its skip on the CLI", async t => {
+  const at = new Date().toISOString();
+  const excerpts = ["Third-party service status", "Provider latency update", `API status api_key=sk-gate-secrets12345 ${"update ".repeat(100)}`];
+  const members = excerpts.map((text, index) => {
+    const path = `memory/${index}.md`;
+    return { text, hash: sha256(text), seq: 0, contentFingerprint: sha256(text), probability: 1, outlierScore: 0,
+      x: 0, y: 0, representativeRank: index + 1, sourceModifiedAt: at, eventTime: at, eventTimeBasis: "path" as const,
+      eventTimeSource: path, sourcePaths: [path], sourceCollections: ["memory"], chunkPos: 0, chunkLen: text.length };
+  });
+  const fetch = t.mock.method(globalThis, "fetch", async (..._params: Parameters<typeof globalThis.fetch>) =>
+    Response.json({ model: "liquid/d1.2-ultra", answers: { worthy: { type: "noul", noul: 0.2 } } }));
+  let synthesized = 0;
+  const runner: Pick<StewardRunner, "complete"> = {
+    async complete() { synthesized++; throw new Error("a gated cluster must not reach synthesis"); },
+  };
+  const fake = fakeMemory();
+  const h = harness(t, { ...OTHER_PASSES_OFF, crystals: { enabled: true }, skills: { enabled: false } }, () => ({
+    pluginConfig: resolveConfig({ decisionModel: { apiKey: "test-crystal-gate-key" } }),
+    createRunner: () => runner,
+    memory: () => ({
+      ...fake.memory,
+      async getMemorySearchManager(params) {
+        const { manager } = await fake.memory.getMemorySearchManager(params);
+        const meta = { status: "ok" as const, runId: "gate-run", stale: false, staleSince: null, analyzedAt: at };
+        return { manager: { ...manager!,
+          async listClusters() {
+            return { ...meta, clusters: [{ clusterId: "status", size: 3, availableSize: 3, meanProbability: 1 }], noise: null };
+          },
+          async fetchCluster() { return { ...meta, members }; },
+        } };
+      },
+    }),
+  }));
+  await h.runtime.tick();
+  assert.partialDeepStrictEqual(h.runtime.lastCrystalsResults().get("main"), { status: "ok", synthesized: 0 });
+  assert.partialDeepStrictEqual(await h.run("crystals", "--run", "true"), { status: "ok", synthesized: 0, skippedUnchanged: 1 });
+  assert.equal(synthesized, 0);
+  assert.equal(fetch.mock.callCount(), 1);
+  const [, init] = fetch.mock.calls[0]!.arguments;
+  assert.equal(new Headers(init?.headers).get("authorization"), "Bearer test-crystal-gate-key");
+  const request = JSON.parse(String(init?.body));
+  assert.equal(request.model, "liquid/d1.2-ultra");
+  assert.equal(request.questions.worthy.type, "noul");
+  assert.equal(request.state[0].members.length, 3);
+  assert.ok(request.state[0].members.every((preview: { text: string }) => preview.text.length <= 320));
+  assert.doesNotMatch(JSON.stringify(request.state), /sk-gate-secrets|memory\/\d/u);
+});
+
 function postmortemRunner(calls: string[]): Pick<StewardRunner, "complete"> {
   return {
     async complete<T>(request: StewardCompleteRequest<T>): Promise<StewardCompleteResult<T>> {

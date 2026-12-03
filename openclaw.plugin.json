@@ -2128,7 +2128,7 @@
           "crystals": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Memory Crystals pass: synthesizes workspace-audience STM crystals from QMD analysis clusters (Steward model), promotes STM to LTM on helped outcomes or whispered hits, and retires stale STM. Decay and promotion run without a model. Reclustering requires analysis.executable. Enabled by default.",
+            "description": "Memory Crystals pass: synthesizes workspace-audience STM crystals from QMD analysis clusters, retires stale STM, and optionally promotes on whispered hits. Reclustering requires analysis.executable. Enabled by default.",
             "properties": {
               "enabled": {
                 "type": "boolean"
@@ -2150,7 +2150,18 @@
               "minClusterSize": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Default 3."
+                "description": "Minimum authorized, non-duplicate evidence chunks. Default 3."
+              },
+              "minDistinctSources": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Minimum distinct source paths or calendar days. Default 2; 0 disables the check."
+              },
+              "minClusterWorthiness": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "Minimum decision-model worthiness score for synthesis, when available. Default 0.65; 0 disables the gate."
               },
               "maxClustersPerRun": {
                 "type": "integer",
@@ -2160,22 +2171,26 @@
               "maxMembersPerCluster": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Evidence members per synthesis, gathered across analysis pages. Salient excerpts are prioritized after corpus checks. Default 12; 0 = every member."
+                "description": "Evidence members per synthesis, gathered across analysis pages. Includes temporal endpoints and bounded salient evidence. Default 12; 0 = every eligible member."
               },
               "stmStaleAfterMinutes": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "STM crystals retire after this many minutes without re-verification. Default 20160 (14 days); 0 = never."
+                "description": "STM lifetime, renewed by new evidence or re-verification after a hit. Default 20160 (14 days); 0 = never."
+              },
+              "autoPromoteLtm": {
+                "type": "boolean",
+                "description": "Enable hit-based STM to LTM promotion. Default false."
               },
               "ltmPromoteMinHelped": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Promote to LTM after this many helped outcomes on member sources. Default 3."
+                "description": "Deprecated and ignored. The outcome ledger does not record Crystal verdicts. Default 0."
               },
               "ltmPromoteMinHits": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "...or after this many whispered hits. Default 5."
+                "description": "Whispered hits needed for promotion when autoPromoteLtm is enabled. Default 5; 0 disables the check."
               },
               "allowedCorpora": {
                 "type": "array",
@@ -2193,7 +2208,7 @@
               },
               "prioritizeEmotionalSalience": {
                 "type": "boolean",
-                "description": "Let high-salience (Flashbulb) evidence take a bounded share (at most 1/4, at least one) of a cluster's member slots and nudge synthesis order; representative members keep the rest. Default true."
+                "description": "Reserve a bounded share of evidence slots for high-salience (Flashbulb) evidence and nudge synthesis order. Default true."
               }
             }
           },

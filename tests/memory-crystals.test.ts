@@ -8,7 +8,8 @@ import test, { type TestContext } from "node:test";
 import { DEFAULTS } from "../src/defaults.js";
 import {
   ensureMemoryCrystalsSchema, findMatchingCrystalsReadOnly, listCoreMemories, MEMORY_CRYSTALS_COMPONENT, MemoryCrystalsStore,
-  recordCrystalHits, recordCrystalHitsAtPath, summarizeCrystals, type CrystalMemberInput, type UpsertCrystalInput,
+  recordCrystalHits, recordCrystalHitsAtPath, retireCrystalsAndCleanCoreMemories, summarizeCrystals,
+  type CrystalMemberInput, type UpsertCrystalInput,
 } from "../src/memory-crystals.js";
 import { compiledModule, runPlainNode } from "./helpers/plain-node.js";
 
@@ -55,7 +56,7 @@ test("plain Node loads the store without OpenClaw and registers memory_crystals 
     store.close();
     assert.equal(db.isOpen, true, "borrowed connections stay open");
     assert.equal(db.prepare("SELECT version FROM memory_schema WHERE component=?").get(MEMORY_CRYSTALS_COMPONENT)?.version, 1);
-    for (const table of ["memory_crystals", "memory_crystal_members", "core_memories"]) {
+    for (const table of ["memory_crystals", "memory_crystal_members", "memory_crystal_skips", "core_memories"]) {
       assert.equal(db.prepare("SELECT strict FROM pragma_table_list WHERE name=?").get(table)?.strict, 1, `${table} is STRICT`);
     }
     const indexes = db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND name LIKE 'idx_%' ORDER BY name").all().map(row => row.name);
@@ -65,7 +66,7 @@ test("plain Node loads the store without OpenClaw and registers memory_crystals 
       "title", "summary", "audience_key", "corpora_json", "status", "cluster_id", "input_digest", "recipe_hash", "brightness", "hit_count",
       "created_ms", "verified_ms", "stale_after_ms"]);
     assert.deepEqual(db.prepare("PRAGMA table_info(memory_crystal_members)").all().map(row => row.name), ["crystal_id", "ordinal", "corpus",
-      "source_path", "doc_hash", "chunk_pos", "chunk_len", "quote_sha256", "observed_ms"]);
+      "source_path", "doc_hash", "chunk_pos", "chunk_len", "quote_sha256", "observed_ms", "cited"]);
     assert.deepEqual(db.prepare("PRAGMA table_info(core_memories)").all().map(row => row.name), ["id", "agent_id", "source_kind", "target_id",
       "corpus", "source_path", "doc_hash", "quote_excerpt", "reason", "created_ms"]);
     assert.throws(() => db.exec(`INSERT INTO memory_crystals (id, agent_id, tier, title, summary, audience_key, corpora_json, status,
@@ -74,6 +75,19 @@ test("plain Node loads the store without OpenClaw and registers memory_crystals 
     db.exec("UPDATE memory_schema SET version=2 WHERE component='memory_crystals'");
     assert.throws(() => new MemoryCrystalsStore(db), /Unsupported memory_crystals schema version/);
   } finally { db.close(); }
+});
+
+test("additively upgrades pre-Phase-1 v1 databases without losing existing citations", t => {
+  const { db, store } = fixture(t);
+  store.upsertCrystal(base());
+  db.exec("ALTER TABLE memory_crystal_members DROP COLUMN cited; DROP TABLE memory_crystal_skips");
+  assert.deepEqual(store.getCrystal(base().id, "main")?.members?.map(item => item.cited), [true, true], "old read-only shape");
+  ensureMemoryCrystalsSchema(db);
+  ensureMemoryCrystalsSchema(db);
+  assert.equal(db.prepare("SELECT version FROM memory_schema WHERE component='memory_crystals'").get()?.version, 1);
+  assert.deepEqual(db.prepare("SELECT cited FROM memory_crystal_members").all().map(row => row.cited), [1, 1]);
+  assert.throws(() => db.exec("UPDATE memory_crystal_members SET cited=2"), /CHECK constraint/);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM memory_crystal_skips").get()?.n, 0);
 });
 
 test("create → verify (no revision bump) → revise bumps revision and retroactively anchors core memories", t => {
@@ -127,11 +141,14 @@ test("create → verify (no revision bump) → revise bumps revision and retroac
   assert.equal(again.coreMemory.id, core?.id);
   assert.equal(store.listCoreMemories({ agentId: "main" }).length, 1);
 
-  // Caller-specified triggering evidence overrides the computed set.
+  // Caller-specified triggering evidence narrows the set of new, cited members.
   const explicit = store.upsertCrystal(base({
     inputDigest: "digest-3", title: "Acme launch plan (legal)", nowMs: NOW + 4 * HOUR,
-    members: [memberOf("2026-11-25"), memberOf("2026-11-26")],
-    triggeringMembers: [{ corpus: "memory", sourcePath: "memory/2026-11-25.md", docHash: "hash-2026-11-25-v2", quoteExcerpt: "Legal signed off" }],
+    members: [memberOf("2026-11-25-v2"), memberOf("2026-11-26"), memberOf("uncited", { cited: false })],
+    triggeringMembers: [
+      { corpus: "memory", sourcePath: "memory/2026-11-25-v2.md", docHash: "hash-2026-11-25-v2", quoteExcerpt: "Legal signed off" },
+      { corpus: "memory", sourcePath: "memory/uncited.md", quoteExcerpt: "Not eligible" },
+    ],
     revisionReason: "Legal blocker cleared",
   }));
   assert.equal(explicit.action, "revised");
@@ -152,17 +169,44 @@ test("upsert validation, agent isolation and audience immutability", t => {
   assert.throws(() => store.upsertCrystal(base({ summary: "  " })), /summary/);
   assert.throws(() => store.upsertCrystal(base({ brightness: 1.5 })), /brightness/);
 
-  store.upsertCrystal(base({ members: [memberOf("a", { corpus: "sessions" })] }));
+  const original = store.upsertCrystal(base({ members: [memberOf("a", { corpus: "sessions" })] })).crystal;
   assert.deepEqual(store.getCrystal("crystal-acme-launch", "main")?.corpora, ["memory", "sessions"], "member corpora always join the ACL set");
 
-  const widened = store.upsertCrystal(base({ audienceKey: "workspace", inputDigest: "digest-2", summary: "Widened summary about Acme launch." }));
-  assert.equal(widened.action, "revised");
+  const widened = store.upsertCrystal(base({ audienceKey: "workspace", inputDigest: "digest-2", title: "Other audience title",
+    summary: "Other audience summary", corpora: ["knowledge"], members: [memberOf("other")], brightness: 1, nowMs: NOW + HOUR }));
+  assert.equal(widened.action, "ignored_audience");
   assert.equal(widened.audienceLocked, true);
-  assert.equal(widened.crystal.audienceKey, AUDIENCE, "an existing crystal's audience is never widened");
+  assert.deepEqual(widened.crystal, original, "an audience mismatch leaves the entire stored crystal untouched");
+  assert.deepEqual(store.listCoreMemories({ agentId: "main" }), []);
   assert.equal(store.listCrystals({ agentId: "main", audienceKey: "workspace" }).length, 0);
 
   assert.throws(() => store.upsertCrystal(base({ agentId: "other" })), /belongs to another agent/);
   assert.equal(store.getCrystal("crystal-acme-launch", "other"), undefined);
+});
+
+test("explicit retirement deletes only the matching active agent's Crystal anchors and rolls back on failure", t => {
+  const { store, db } = fixture(t);
+  for (const [id, agentId] of [["wanted", "main"], ["other", "main"], ["foreign", "other"]]) {
+    store.upsertCrystal(base({ id, agentId }));
+    store.recordCoreMemory({ agentId: agentId!, targetId: id!, sourceKind: "crystal_revision",
+      corpus: "memory", sourcePath: "guide.md", quoteExcerpt: "A guide", reason: "Revised" });
+  }
+  store.recordCoreMemory({ agentId: "main", targetId: "wanted", sourceKind: "dossier_revision",
+    corpus: "memory", sourcePath: "guide.md", quoteExcerpt: "A guide", reason: "Revised" });
+  assert.equal(retireCrystalsAndCleanCoreMemories(db, "main", []), 0);
+  db.exec(`CREATE TRIGGER block_retirement BEFORE UPDATE OF status ON memory_crystals
+    WHEN NEW.id='wanted' BEGIN SELECT RAISE(ABORT, 'blocked'); END;`);
+  assert.throws(() => retireCrystalsAndCleanCoreMemories(db, "main", ["wanted"]), /blocked/);
+  assert.equal(store.getCrystal("wanted", "main")?.status, "active");
+  assert.equal(store.listCoreMemories({ agentId: "main", sourceKind: "crystal_revision", targetId: "wanted" }).length, 1);
+  db.exec("DROP TRIGGER block_retirement");
+  assert.equal(retireCrystalsAndCleanCoreMemories(db, "main", ["wanted", "foreign"]), 1);
+  assert.equal(store.getCrystal("wanted", "main")?.status, "retired");
+  assert.deepEqual(store.listCoreMemories({ agentId: "main", targetId: "wanted" }).map(item => item.sourceKind), ["dossier_revision"]);
+  assert.equal(retireCrystalsAndCleanCoreMemories(db, "main"), 1);
+  assert.equal(store.getCrystal("other", "main")?.status, "retired");
+  assert.equal(store.getCrystal("foreign", "other")?.status, "active");
+  assert.equal(store.listCoreMemories({ agentId: "other" }).length, 1);
 });
 
 test("LTM promotion, retirement, brightness and list filters", t => {

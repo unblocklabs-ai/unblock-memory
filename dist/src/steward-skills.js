@@ -522,7 +522,7 @@ function readPitfallEvidence(db, agentId, since, skill, turns, routeRun, maxItem
 function readCrystalCandidates(db, agentId, allowedCorpora, allowedAudiences, minHits, minBrightness, nowMs) {
     if (!tableExists(db, "memory_crystals") || !tableExists(db, "memory_crystal_members"))
         return [];
-    const members = db.prepare("SELECT corpus,source_path FROM memory_crystal_members WHERE crystal_id=? ORDER BY ordinal");
+    const members = db.prepare("SELECT * FROM memory_crystal_members WHERE crystal_id=? ORDER BY ordinal");
     const anyAudience = allowedAudiences.has("*");
     return db.prepare(`SELECT id,revision,tier,title,summary,audience_key,corpora_json,brightness,hit_count FROM memory_crystals
     WHERE agent_id=? AND status='active' AND (tier='ltm' OR hit_count>=? OR brightness>=?)
@@ -540,8 +540,13 @@ function readCrystalCandidates(db, agentId, allowedCorpora, allowedAudiences, mi
         // ALL corpora must be allowed (and the members agree): one restricted source keeps the crystal out.
         if (!Array.isArray(corpora) || !corpora.length || !corpora.every(corpus => typeof corpus === "string" && allowedCorpora.has(corpus)))
             return [];
-        const cited = members.all(row.id).map(member => ({ corpus: String(member.corpus), sourcePath: String(member.source_path) }));
-        if (!cited.length || !cited.every(member => allowedCorpora.has(member.corpus)))
+        const evidence = members.all(row.id);
+        if (!evidence.every(member => allowedCorpora.has(String(member.corpus))))
+            return [];
+        // Pre-migration v1 rows only stored citations, so a missing flag is treated as cited.
+        const cited = evidence.filter(member => member.cited !== 0)
+            .map(member => ({ corpus: String(member.corpus), sourcePath: String(member.source_path) }));
+        if (!cited.length)
             return [];
         return [{ id: String(row.id), revision: Number(row.revision), tier: String(row.tier), title: String(row.title), summary: String(row.summary),
                 corpora: corpora, brightness: Number(row.brightness), hitCount: Number(row.hit_count), members: cited }];

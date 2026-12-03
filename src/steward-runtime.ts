@@ -2,13 +2,14 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { noul } from "@unblocklabs/decisions";
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { listAgentIds } from "openclaw/plugin-sdk/agent-runtime";
 import { resolveAgentWorkspaceDir } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
 import type { MemoryAnalysisSummary, MemoryClusterDetail, MemoryClusterList, MemoryClusterSort } from "./analysis.js";
 import type { UnblockMemoryConfig } from "./config.js";
-import { resolveDecisionCredential } from "./decision-client.js";
+import { decideWithModel, resolveDecisionCredential } from "./decision-client.js";
 import { runDeepThoughtInvestigation, type DeepThoughtDeps } from "./deep-thought.js";
 import { DEFAULTS } from "./defaults.js";
 import { EXPECTATION_STATUSES, ExpectationsStore, syncDeterministicExpectations } from "./expectations-store.js";
@@ -29,7 +30,7 @@ import {
 import { resolveSources } from "./sources.js";
 import { listOpenBlockers, runCaptainsLogPass, type CaptainsLogPassOptions, type CaptainsLogPassResult } from "./steward-captains-log.js";
 import type { StewardConfig } from "./steward-config.js";
-import { CRYSTALS_KIND, runCrystalsPass, type CrystalsAnalysis, type CrystalsPassOptions, type CrystalsPassResult } from "./steward-crystals.js";
+import { CRYSTAL_WORTHINESS_QUESTION, CRYSTALS_KIND, runCrystalsPass, type CrystalsAnalysis, type CrystalsPassOptions, type CrystalsPassResult } from "./steward-crystals.js";
 import {
   resolveExpectationsFromCaptainsLog, runExpectationsPass, type CaptainsLogDecide, type ExpectationsPassOptions, type ExpectationsPassResult,
   type ResolveFromCaptainsLogResult,
@@ -245,6 +246,7 @@ function crystalsAnalysis(manager: StewardMemoryManager, analysisExecutable: boo
   };
 }
 
+const crystalWorthiness = { worthy: noul({ question: CRYSTAL_WORTHINESS_QUESTION }) };
 /** One Crystals pass, shared by the background tick and `memory-steward crystals --run`. */
 function crystalsPassOptions(
   config: StewardConfig["crystals"],
@@ -254,24 +256,27 @@ function crystalsPassOptions(
   analysisExecutable: boolean,
   pluginConfig?: UnblockMemoryConfig,
 ): CrystalsPassOptions {
+  const decision = pluginConfig?.decisionModel;
+  let credential: ReturnType<typeof resolveDecisionCredential> | undefined;
+  const { enabled: _enabled, ltmPromoteMinHelped: _unsupported, ...tuning } = config;
   return {
     ...base,
+    ...tuning,
     analysis: crystalsAnalysis(manager, analysisExecutable),
     corpusForCollection: collection => manager.corpusForCollection(collection),
-    intervalMinutes: config.intervalMinutes,
-    reclusterMinIntervalMinutes: config.reclusterMinIntervalMinutes,
     // Without a runner nothing can be synthesized, so never pay for a recluster; decay and promotion still run.
     autoRecluster: config.autoRecluster && runner !== undefined,
-    minClusterSize: config.minClusterSize,
-    maxClustersPerRun: config.maxClustersPerRun,
-    maxMembersPerCluster: config.maxMembersPerCluster,
-    stmStaleAfterMinutes: config.stmStaleAfterMinutes,
-    ltmPromoteMinHelped: config.ltmPromoteMinHelped,
-    ltmPromoteMinHits: config.ltmPromoteMinHits,
-    allowedCorpora: config.allowedCorpora,
-    timeoutMs: config.timeoutMs,
-    prioritizeEmotionalSalience: config.prioritizeEmotionalSalience,
-    ...(pluginConfig ? { baselineMinInteractions: pluginConfig.insideOut.baselineMinInteractions } : {}),
+    baselineMinInteractions: pluginConfig?.insideOut.baselineMinInteractions,
+    syntheticInput: pluginConfig?.syntheticInput,
+    ...(decision?.enabled && config.minClusterWorthiness > 0 ? {
+      async clusterGate(previews, signal) {
+        const apiKey = await (credential ??= resolveDecisionCredential(decision).catch(() => undefined));
+        if (!apiKey || signal.aborted) return undefined;
+        const result = await decideWithModel({ apiKey, endpoint: decision.endpoint, model: decision.model,
+          timeoutMs: decision.timeoutMs || undefined, signal }, { members: previews }, crystalWorthiness);
+        return result.answers.worthy.noul;
+      },
+    } : {}),
     ...(runner ? { runner } : {}),
   };
 }

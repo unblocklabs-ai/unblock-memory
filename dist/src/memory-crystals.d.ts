@@ -14,8 +14,8 @@ import { DatabaseSync } from "node:sqlite";
  */
 export declare const MEMORY_CRYSTALS_COMPONENT = "memory_crystals";
 export declare const MEMORY_CRYSTALS_SCHEMA_VERSION = 1;
-/** Shared contract with Track P1-C (Steward crystallizer). Do not change without bumping the schema version. */
-export declare const MEMORY_CRYSTALS_SCHEMA = "CREATE TABLE IF NOT EXISTS memory_crystals (\n  id TEXT PRIMARY KEY,\n  agent_id TEXT NOT NULL,\n  tier TEXT NOT NULL CHECK(tier IN ('stm', 'ltm')),\n  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),\n  title TEXT NOT NULL,\n  summary TEXT NOT NULL,\n  audience_key TEXT NOT NULL,\n  corpora_json TEXT NOT NULL CHECK(json_valid(corpora_json)),\n  status TEXT NOT NULL CHECK(status IN ('active', 'retired')),\n  cluster_id TEXT,\n  input_digest TEXT NOT NULL,\n  recipe_hash TEXT NOT NULL DEFAULT 'default',\n  brightness REAL NOT NULL DEFAULT 0.5,\n  hit_count INTEGER NOT NULL DEFAULT 0 CHECK(hit_count >= 0),\n  created_ms INTEGER NOT NULL,\n  verified_ms INTEGER NOT NULL,\n  stale_after_ms INTEGER\n) STRICT;\n\nCREATE TABLE IF NOT EXISTS memory_crystal_members (\n  crystal_id TEXT NOT NULL REFERENCES memory_crystals(id) ON DELETE CASCADE,\n  ordinal INTEGER NOT NULL CHECK(ordinal >= 0),\n  corpus TEXT NOT NULL,\n  source_path TEXT NOT NULL,\n  doc_hash TEXT NOT NULL,\n  chunk_pos INTEGER NOT NULL CHECK(chunk_pos >= 0),\n  chunk_len INTEGER NOT NULL CHECK(chunk_len > 0),\n  quote_sha256 TEXT NOT NULL,\n  observed_ms INTEGER,\n  PRIMARY KEY (crystal_id, ordinal)\n) STRICT;\n\nCREATE TABLE IF NOT EXISTS core_memories (\n  id TEXT PRIMARY KEY,\n  agent_id TEXT NOT NULL,\n  source_kind TEXT NOT NULL CHECK(source_kind IN ('crystal_revision', 'dossier_revision', 'voltaire_shift', 'expectation_surprise')),\n  target_id TEXT NOT NULL,\n  corpus TEXT NOT NULL,\n  source_path TEXT NOT NULL,\n  doc_hash TEXT,\n  quote_excerpt TEXT NOT NULL,\n  reason TEXT NOT NULL,\n  created_ms INTEGER NOT NULL\n) STRICT;\n\nCREATE INDEX IF NOT EXISTS idx_memory_crystals_agent_status_tier ON memory_crystals(agent_id, status, tier, brightness);\nCREATE INDEX IF NOT EXISTS idx_memory_crystals_agent_audience ON memory_crystals(agent_id, status, audience_key);\nCREATE INDEX IF NOT EXISTS idx_memory_crystals_agent_digest ON memory_crystals(agent_id, input_digest);\nCREATE INDEX IF NOT EXISTS idx_core_memories_agent_time ON core_memories(agent_id, created_ms);\nCREATE INDEX IF NOT EXISTS idx_core_memories_agent_source ON core_memories(agent_id, corpus, source_path);";
+/** Shared contract with the Steward. Additive changes are installed on existing v1 databases. */
+export declare const MEMORY_CRYSTALS_SCHEMA = "CREATE TABLE IF NOT EXISTS memory_crystals (\n  id TEXT PRIMARY KEY,\n  agent_id TEXT NOT NULL,\n  tier TEXT NOT NULL CHECK(tier IN ('stm', 'ltm')),\n  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),\n  title TEXT NOT NULL,\n  summary TEXT NOT NULL,\n  audience_key TEXT NOT NULL,\n  corpora_json TEXT NOT NULL CHECK(json_valid(corpora_json)),\n  status TEXT NOT NULL CHECK(status IN ('active', 'retired')),\n  cluster_id TEXT,\n  input_digest TEXT NOT NULL,\n  recipe_hash TEXT NOT NULL DEFAULT 'default',\n  brightness REAL NOT NULL DEFAULT 0.5,\n  hit_count INTEGER NOT NULL DEFAULT 0 CHECK(hit_count >= 0),\n  created_ms INTEGER NOT NULL,\n  verified_ms INTEGER NOT NULL,\n  stale_after_ms INTEGER\n) STRICT;\n\nCREATE TABLE IF NOT EXISTS memory_crystal_members (\n  crystal_id TEXT NOT NULL REFERENCES memory_crystals(id) ON DELETE CASCADE,\n  ordinal INTEGER NOT NULL CHECK(ordinal >= 0),\n  corpus TEXT NOT NULL,\n  source_path TEXT NOT NULL,\n  doc_hash TEXT NOT NULL,\n  chunk_pos INTEGER NOT NULL CHECK(chunk_pos >= 0),\n  chunk_len INTEGER NOT NULL CHECK(chunk_len > 0),\n  quote_sha256 TEXT NOT NULL,\n  observed_ms INTEGER,\n  cited INTEGER NOT NULL DEFAULT 1 CHECK(cited IN (0, 1)),\n  PRIMARY KEY (crystal_id, ordinal)\n) STRICT;\n\nCREATE TABLE IF NOT EXISTS memory_crystal_skips (\n  agent_id TEXT NOT NULL,\n  audience_key TEXT NOT NULL,\n  input_digest TEXT NOT NULL,\n  recipe_hash TEXT NOT NULL,\n  skip_reason TEXT,\n  skipped_at_ms INTEGER NOT NULL,\n  PRIMARY KEY (agent_id, audience_key, input_digest, recipe_hash)\n) STRICT;\n\nCREATE TABLE IF NOT EXISTS core_memories (\n  id TEXT PRIMARY KEY,\n  agent_id TEXT NOT NULL,\n  source_kind TEXT NOT NULL CHECK(source_kind IN ('crystal_revision', 'dossier_revision', 'voltaire_shift', 'expectation_surprise')),\n  target_id TEXT NOT NULL,\n  corpus TEXT NOT NULL,\n  source_path TEXT NOT NULL,\n  doc_hash TEXT,\n  quote_excerpt TEXT NOT NULL,\n  reason TEXT NOT NULL,\n  created_ms INTEGER NOT NULL\n) STRICT;\n\nCREATE INDEX IF NOT EXISTS idx_memory_crystals_agent_status_tier ON memory_crystals(agent_id, status, tier, brightness);\nCREATE INDEX IF NOT EXISTS idx_memory_crystals_agent_audience ON memory_crystals(agent_id, status, audience_key);\nCREATE INDEX IF NOT EXISTS idx_memory_crystals_agent_digest ON memory_crystals(agent_id, input_digest);\nCREATE INDEX IF NOT EXISTS idx_core_memories_agent_time ON core_memories(agent_id, created_ms);\nCREATE INDEX IF NOT EXISTS idx_core_memories_agent_source ON core_memories(agent_id, corpus, source_path);";
 export declare const CRYSTAL_TIERS: readonly ["stm", "ltm"];
 export declare const CRYSTAL_STATUSES: readonly ["active", "retired"];
 export declare const CORE_MEMORY_SOURCE_KINDS: readonly ["crystal_revision", "dossier_revision", "voltaire_shift", "expectation_surprise"];
@@ -39,6 +39,8 @@ export type CrystalMemberInput = {
     /** Lowercase/uppercase hex sha256 of the exact quoted chunk text (stored lowercase). */
     quoteSha256: string;
     observedMs?: number | null;
+    /** Whether the synthesis cited this evidence. Defaults to true for callers supplying only citations. */
+    cited?: boolean;
     /**
      * Optional short excerpt of the quoted text. Never persisted on the member row (the contract stores only the hash);
      * used as `core_memories.quote_excerpt` when this member triggers a revision. Redacted before writing.
@@ -54,6 +56,7 @@ export type CrystalMember = {
     chunkLen: number;
     quoteSha256: string;
     observedMs: number | null;
+    cited: boolean;
 };
 export type MemoryCrystal = {
     id: string;
@@ -76,7 +79,7 @@ export type MemoryCrystal = {
     /** Present on `getCrystal` / `upsertCrystal` results (and matcher results with `includeMembers`). */
     members?: CrystalMember[];
 };
-/** Evidence the caller asserts triggered a revision (overrides the computed "new doc hash" set). */
+/** Evidence the caller asserts triggered a revision (must identify a new, cited member). */
 export type CrystalTriggeringEvidence = {
     corpus: string;
     sourcePath: string;
@@ -92,13 +95,13 @@ export type UpsertCrystalInput = {
     tier?: CrystalTier;
     title: string;
     summary: string;
-    /** Audience for a NEW crystal. Locked afterwards: a different value on an existing crystal is ignored. */
+    /** Audience for a NEW crystal. Locked afterwards: a mismatch rejects the whole write. */
     audienceKey: string;
     /** Corpora the crystal draws on. Every member's corpus is always added (the ACL must cover all evidence). */
     corpora: readonly string[];
     /** At least one member is required. Ordinals follow array order. */
     members: readonly CrystalMemberInput[];
-    /** Fingerprint of the crystallizer's inputs; unchanged digest = a pure re-verification. */
+    /** Evidence fingerprint. Matching both this and the recipe is a pure re-verification. */
     inputDigest: string;
     clusterId?: string | null;
     recipeHash?: string;
@@ -106,26 +109,27 @@ export type UpsertCrystalInput = {
     brightness?: number;
     /** `stm` expiry (epoch ms). Ignored (always `NULL`) for `ltm`. Omitted on an update = keep the current value. */
     staleAfterMs?: number | null;
-    /** Explicit evidence that caused this revision; when non-empty it replaces the computed new-doc-hash anchors. */
+    /** When supplied, restricts new cited anchors to these members and can customize their excerpts and reasons. */
     triggeringMembers?: readonly CrystalTriggeringEvidence[];
     /** Why the crystal changed (stored on each core memory). */
     revisionReason?: string;
     nowMs?: number;
 };
-export type UpsertCrystalAction = "created" | "verified" | "refreshed" | "revised" | "ignored_retired";
+export type UpsertCrystalAction = "created" | "verified" | "refreshed" | "revised" | "ignored_retired" | "ignored_audience";
 export type UpsertCrystalResult = {
     /**
      * - `created`: new crystal.
-     * - `verified`: same `inputDigest`; `verified_ms` / brightness / staleness touched, revision unchanged.
-     * - `refreshed`: digest changed but title and summary did not: members replaced, no revision bump, no core memory.
+     * - `verified`: same evidence and recipe; verification and brightness updated, decay extended only with hits.
+     * - `refreshed`: inputs changed but title and summary did not: members replaced, no revision bump or core memory.
      * - `revised`: title or summary changed: revision bumped, members replaced, core memories recorded.
      * - `ignored_retired`: the id names a retired crystal; nothing was written.
+     * - `ignored_audience`: the id names a crystal of another audience; nothing was written.
      */
     action: UpsertCrystalAction;
     crystal: MemoryCrystal;
     /** Core-memory anchors newly recorded by this call (retries that dedup are not counted). */
     coreMemoriesAdded: CoreMemory[];
-    /** True when the caller passed an `audienceKey` different from the locked one (it was ignored). */
+    /** True when the caller passed an `audienceKey` different from the locked one. */
     audienceLocked: boolean;
 };
 export type CoreMemory = {
@@ -208,7 +212,7 @@ export type CrystalMatch = {
     matchScore: number;
     sharedTokens: number;
 };
-/** Create the three tables + indexes and register `memory_schema('memory_crystals', 1)`. Idempotent; refuses unknown versions. */
+/** Create or additively migrate the v1 schema. Idempotent; refuses unknown versions. */
 export declare function ensureMemoryCrystalsSchema(db: DatabaseSync): void;
 /**
  * Open `path` read-only (never creating or migrating it), run `fn`, and close. A missing/non-regular file or an open
@@ -231,8 +235,9 @@ export type ReverifyCrystalInput = {
     id: string;
     agentId: string;
     audienceKey: string;
-    /** Only a crystal still built from exactly this input is renewed. */
+    /** Only a crystal still built from exactly this evidence and recipe is re-verified. */
     inputDigest: string;
+    recipeHash: string;
     /** `stm` expiry (epoch ms, `null` = never); always `NULL` for `ltm`. */
     staleAfterMs: number | null;
     /** Omitted keeps the current brightness. */
@@ -240,8 +245,8 @@ export type ReverifyCrystalInput = {
     nowMs: number;
 };
 /**
- * Pure re-verification: renew `verified_ms` and the `stm` decay clock of an ACTIVE crystal whose audience and input
- * digest still match. The single write path both `upsertCrystal` and the Crystal Steward use; false when nothing matched.
+ * Pure re-verification: update verification and brightness when audience, evidence and recipe still match.
+ * An unused STM keeps its previous expiry. False when nothing matched.
  */
 export declare function reverifyCrystal(db: DatabaseSync, input: ReverifyCrystalInput): boolean;
 /**
@@ -256,6 +261,8 @@ export declare function promoteCrystalToLtm(db: DatabaseSync, id: string, agentI
  * or already retired. `nowMs` is accepted for API symmetry; the schema has no retirement timestamp column.
  */
 export declare function retireCrystal(db: DatabaseSync, id: string, agentId: string, _nowMs?: number): boolean;
+/** Retire active crystals and remove their revision anchors atomically. Omitted ids means all for this agent; [] means none. */
+export declare function retireCrystalsAndCleanCoreMemories(db: DatabaseSync, agentId: string, ids?: readonly string[]): number;
 /** Set a crystal's brightness (`[0, 1]`). False when missing. `nowMs` is accepted for API symmetry. */
 export declare function updateCrystalBrightness(db: DatabaseSync, id: string, agentId: string, brightness: number, _nowMs?: number): boolean;
 /**

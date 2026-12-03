@@ -763,7 +763,8 @@ test("steward.crystals and steward.overnight are on by default; host manifest an
   const steward = resolveConfig(host.value).steward;
   assert.deepEqual(steward.crystals, {
     enabled: true, intervalMinutes: 360, reclusterMinIntervalMinutes: 720, autoRecluster: true, minClusterSize: 3, maxClustersPerRun: 0,
-    maxMembersPerCluster: 12, stmStaleAfterMinutes: 20_160, ltmPromoteMinHelped: 3, ltmPromoteMinHits: 5,
+    minDistinctSources: 2, minClusterWorthiness: 0.65, maxMembersPerCluster: 12, stmStaleAfterMinutes: 20_160,
+    autoPromoteLtm: false, ltmPromoteMinHelped: 0, ltmPromoteMinHits: 5,
     allowedCorpora: ["memory", "knowledge"], timeoutMs: 0, prioritizeEmotionalSalience: true,
   });
   assert.deepEqual(steward.overnight, {
@@ -774,7 +775,8 @@ test("steward.crystals and steward.overnight are on by default; host manifest an
   });
   const tuned = { steward: {
     crystals: { enabled: false, intervalMinutes: 30, reclusterMinIntervalMinutes: 0, autoRecluster: false, minClusterSize: 1,
-      maxClustersPerRun: 4, maxMembersPerCluster: 0, stmStaleAfterMinutes: 0, ltmPromoteMinHelped: 0, ltmPromoteMinHits: 0,
+      minDistinctSources: 0, minClusterWorthiness: 0, maxClustersPerRun: 4, maxMembersPerCluster: 0, stmStaleAfterMinutes: 0,
+      autoPromoteLtm: true, ltmPromoteMinHelped: 3, ltmPromoteMinHits: 0,
       allowedCorpora: ["memory", "knowledge", "sessions"], timeoutMs: 5000,
       prioritizeEmotionalSalience: false },
     overnight: { enabled: false, intervalMinutes: 60, quietHoursStartHour: 22, quietHoursEndHour: 6, voltaireEnabled: false,
@@ -796,6 +798,9 @@ test("steward.crystals and steward.overnight are on by default; host manifest an
     { steward: { crystals: { reclusterMinIntervalMinutes: -1 } } },
     { steward: { crystals: { autoRecluster: 1 } } },
     { steward: { crystals: { minClusterSize: 0 } } },
+    { steward: { crystals: { minDistinctSources: -1 } } },
+    { steward: { crystals: { minClusterWorthiness: 1.1 } } },
+    { steward: { crystals: { autoPromoteLtm: 1 } } },
     { steward: { crystals: { maxClustersPerRun: -1 } } },
     { steward: { crystals: { stmStaleAfterMinutes: 1.5 } } },
     { steward: { crystals: { allowedCorpora: "memory" } } },

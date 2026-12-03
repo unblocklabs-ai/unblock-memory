@@ -1311,29 +1311,22 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 - **Memory Crystals** (STM/LTM synthesis and core memories): every
   `intervalMinutes`, the pass reads the QMD analysis clusters (reclustering missing
   or stale analysis first only when `analysis.executable` is configured and at most
-  every `reclusterMinIntervalMinutes`), inspects every member of each cluster of at
-  least `minClusterSize` chunks, and skips a cluster outright if any member comes
-  from a corpus outside `allowedCorpora` or an unresolved collection (checked against
-  every active collection holding the chunk, not only the displayed aliases).
-  `allowedCorpora` is the only source of truth: the default `["memory", "knowledge"]`
-  excludes session transcripts, and listing `"sessions"` (for example on a 1:1
-  personal-assistant node) opts them in, so their syntheses become `workspace`
-  crystals. After these checks, salience prioritizes evidence slots and gives
-  clusters a small priority boost when the pass has a synthesis budget. The Steward model
-  distills up to `maxMembersPerCluster` excerpts into one titled summary that cites
-  only opaque handles; it is stored as a `workspace`-audience `stm` crystal in
-  `memory_crystals` with its exact evidence chunks (document hash, chunk span, quote
-  sha256) in `memory_crystal_members`. Unchanged evidence only re-verifies a crystal
-  (no model call) and renews its `stmStaleAfterMinutes` window. A model failure on
-  one cluster is reported in the pass's `errors` and never blocks the other clusters,
-  promotion or decay (a missing credential stops further model calls for that
-  pass). The pass and its memory index start only on a tick where it is due. When new evidence changes a crystal's summary, its revision is
-  bumped and the evidence that was new to that revision is recorded once in
-  `core_memories` (the shared `recordCoreMemory` writer). Without a model call, the
-  same pass promotes an `stm` crystal to `ltm` after `ltmPromoteMinHits` whispered
-  hits or `ltmPromoteMinHelped` `helped` outcomes on its member sources, and retires
-  `stm` crystals not re-verified within `stmStaleAfterMinutes`. Without a Steward
-  credential only decay and promotion run (and no recluster is attempted).
+  every `reclusterMinIntervalMinutes`). It drops members with any disallowed or
+  unresolved corpus alias, strips synthetic inputs, and collapses duplicate recaps.
+  The remaining cluster needs `minClusterSize` members and `minDistinctSources`
+  source paths or days. The default `allowedCorpora` excludes sessions; adding
+  `"sessions"` allows transcript evidence in `workspace`-audience crystals.
+  An available decision model optionally gates worthiness before the Steward
+  sees a chronological evidence sample and related active crystals. The Steward
+  skips by default and creates or updates only concrete local knowledge or changes.
+  The pass stores the full selected evidence window with citation flags. Quote
+  fingerprints and corpora identify the evidence; unchanged evidence and recipe
+  re-verify or reuse a cached skip without model calls. When a summary changes,
+  only newly cited evidence anchors the revision in `core_memories`.
+  Unused STM crystals expire even if re-verified; new evidence or verification
+  after a hit can renew them. Optional `autoPromoteLtm` uses Crystal hits only,
+  never outcomes for the files it cites. Without a Steward credential, only
+  lifecycle maintenance runs.
   `openclaw memory-steward crystals --agent main [--tier stm|ltm] [--limit <n>]`
   prints `{ agentId, summary, crystals }` read-only (counts by tier/status and
   core memories by kind; an absent database is never created or migrated); add
@@ -1491,15 +1484,18 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 | `steward.crystals.intervalMinutes` | `360` | `>= 1` minutes between passes |
 | `steward.crystals.reclusterMinIntervalMinutes` | `720` | `>= 0` minutes between automatic reclusters |
 | `steward.crystals.autoRecluster` | `true` | Recluster missing or stale analysis before synthesis (only with `analysis.executable` and a Steward credential) |
-| `steward.crystals.minClusterSize` | `3` | `>= 1` minimum available chunks in a cluster |
+| `steward.crystals.minClusterSize` | `3` | `>= 1` authorized, non-duplicate chunks in a cluster |
+| `steward.crystals.minDistinctSources` | `2` | Minimum distinct source paths or calendar days (`0` = disabled) |
+| `steward.crystals.minClusterWorthiness` | `0.65` | Minimum decision-model score for synthesis, if available (`0` = disabled) |
 | `steward.crystals.maxClustersPerRun` | `0` | `>= 0` synthesis model calls per pass (`0` = unlimited); unchanged, private or ineligible clusters never count |
 | `steward.crystals.maxMembersPerCluster` | `12` | `>= 0` evidence excerpts sent per synthesis, gathered across 50-row analysis pages (`0` = every member) |
-| `steward.crystals.stmStaleAfterMinutes` | `20160` | `>= 0` minutes an `stm` crystal survives without re-verification (`0` = never retire) |
-| `steward.crystals.ltmPromoteMinHelped` | `3` | `>= 0` `helped` outcomes on member sources that promote `stm` to `ltm` |
-| `steward.crystals.ltmPromoteMinHits` | `5` | `>= 0` whispered hits that promote `stm` to `ltm` |
+| `steward.crystals.stmStaleAfterMinutes` | `20160` | STM lifetime in minutes, renewed by new evidence or verification after a hit (`0` = no expiry) |
+| `steward.crystals.autoPromoteLtm` | `false` | Enable hit-based promotion to LTM |
+| `steward.crystals.ltmPromoteMinHelped` | `0` | Deprecated and ignored; the outcome ledger does not record Crystal verdicts |
+| `steward.crystals.ltmPromoteMinHits` | `5` | Minimum whispered hits for promotion when enabled (`0` = disabled) |
 | `steward.crystals.allowedCorpora` | `["memory", "knowledge"]` | Corpora crystals may cite — the only source of truth, nothing else is hardcoded. The default excludes `sessions`; add `"sessions"` to opt session transcripts in (e.g. on a 1:1 personal-assistant node). Unresolved native `source-…` collections are never eligible |
 | `steward.crystals.timeoutMs` | `0` | `>= 0` ms per model call (`0` = unlimited) |
-| `steward.crystals.prioritizeEmotionalSalience` | `true` | Let high-salience (Flashbulb) evidence — the same `highSalience` gate Captain's Log cues on — take a bounded share (at most a quarter, at least one) of a cluster's member slots and nudge synthesis order. Representative members keep the remaining slots in native order, so a new grade cannot churn the crystal input. `false` sends the representative sample only and reads no salience |
+| `steward.crystals.prioritizeEmotionalSalience` | `true` | Reserve a bounded share of slots for Flashbulb evidence and nudge synthesis order. With `false`, the pass still reserves temporal endpoints and fills from representative rank |
 | `steward.overnight.enabled` | `true` | Starts the Overnight Thinking loop on Gateway start (needs a Steward credential) |
 | `steward.overnight.intervalMinutes` | `720` | `>= 1` minutes between passes |
 | `steward.overnight.quietHoursStartHour` / `quietHoursEndHour` | Unset | `0..23`, set both or neither: run only inside `[start, end)` local hours (`22`/`6` wraps midnight; equal values = all day) |

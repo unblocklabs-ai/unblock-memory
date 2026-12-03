@@ -173,15 +173,21 @@ type StewardCrystalsConfig = {
   /** Recluster stale/missing analysis before synthesis (only with `analysis.executable`). */
   autoRecluster: boolean;
   minClusterSize: number;
+  /** Distinct evidence paths or calendar days after noise filtering (0 = disabled). */
+  minDistinctSources: number;
+  /** Minimum d1.2 worthiness score, when available (0 = disabled). */
+  minClusterWorthiness: number;
   /** Synthesis model calls per pass (`0` = unlimited); unchanged, private or ineligible clusters never count. */
   maxClustersPerRun: number;
   /** Evidence members sent per cluster, gathered across analysis pages (`0` = every member). */
   maxMembersPerCluster: number;
-  /** STM crystals retire after this many minutes without re-verification (`0` = never). */
+  /** STM lifetime, renewed by new evidence or by verifying a crystal with hits (`0` = never). */
   stmStaleAfterMinutes: number;
-  /** Promote STM → LTM after this many `helped` outcomes on member sources. */
+  /** Enable hit-based STM → LTM promotion. */
+  autoPromoteLtm: boolean;
+  /** Deprecated compatibility setting. The outcome ledger does not record crystal verdicts. */
   ltmPromoteMinHelped: number;
-  /** ... or after this many whispered hits. */
+  /** Minimum whispered hits for promotion when enabled (0 = disabled). */
   ltmPromoteMinHits: number;
   /**
    * Corpora crystals may draw evidence from — the ONLY source of truth (default `["memory","knowledge"]`; list
@@ -578,9 +584,12 @@ export function resolveStewardConfig(value: unknown): StewardConfig {
       reclusterMinIntervalMinutes: integer(cr.reclusterMinIntervalMinutes, 0, "crystals.reclusterMinIntervalMinutes"),
       autoRecluster: boolean(cr.autoRecluster, "steward.crystals.autoRecluster"),
       minClusterSize: integer(cr.minClusterSize, 1, "crystals.minClusterSize"),
+      minDistinctSources: integer(cr.minDistinctSources, 0, "crystals.minDistinctSources"),
+      minClusterWorthiness: unitInterval(cr.minClusterWorthiness, "crystals.minClusterWorthiness"),
       maxClustersPerRun: integer(cr.maxClustersPerRun, 0, "crystals.maxClustersPerRun"),
       maxMembersPerCluster: integer(cr.maxMembersPerCluster, 0, "crystals.maxMembersPerCluster"),
       stmStaleAfterMinutes: integer(cr.stmStaleAfterMinutes, 0, "crystals.stmStaleAfterMinutes"),
+      autoPromoteLtm: boolean(cr.autoPromoteLtm, "steward.crystals.autoPromoteLtm"),
       ltmPromoteMinHelped: integer(cr.ltmPromoteMinHelped, 0, "crystals.ltmPromoteMinHelped"),
       ltmPromoteMinHits: integer(cr.ltmPromoteMinHits, 0, "crystals.ltmPromoteMinHits"),
       allowedCorpora: corpusList(cr.allowedCorpora, "crystals.allowedCorpora"),

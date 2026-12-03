@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { createStore, type QMDStore } from "@unblocklabs/qmd";
 import { ensureMemoryAnalysisSchema, readCluster, readClusters, type MemoryAnalysisSummary, type MemoryClusterList } from "../src/analysis.js";
 import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
+import { upsertCrystal } from "../src/memory-crystals.js";
 import { CRYSTALS_KIND, runCrystalsPass, type CrystalSynthesis, type CrystalsAnalysis, type CrystalsPassOptions } from "../src/steward-crystals.js";
 import { resolveStewardConfig } from "../src/steward-config.js";
 import { createStewardRunner } from "../src/steward-runner.js";
@@ -20,7 +21,8 @@ const AT = new Date(START - MINUTE).toISOString();
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const config = resolveStewardConfig(undefined);
 type Member = NonNullable<Awaited<ReturnType<CrystalsAnalysis["fetchCluster"]>>["members"]>[number];
-type Prompt = { members: { handle: string; text: string; eventTime: string | null; sourceModifiedAt: string }[] };
+type Prompt = { existingCrystals: { id: string; title: string; summary: string }[];
+  members: { handle: string; text: string; eventTime: string | null; sourceModifiedAt: string }[] };
 type Cluster = { id: string; members: Member[] };
 
 function member(name: string, patch: Partial<Member> = {}): Member {
@@ -32,8 +34,8 @@ function member(name: string, patch: Partial<Member> = {}): Member {
 }
 
 const cluster = (id: string): Cluster => ({ id, members: [member(`${id}-a`), member(`${id}-b`), member(`${id}-c`)] });
-const synthesis = (citedHandles: string[], summary = "Release after the smoke test passes."): CrystalSynthesis =>
-  ({ shouldCrystallize: true, title: "Release gate", summary, citedHandles });
+const synthesis = (citedHandles: string[], summary = "Release after the smoke test passes.", title = "Release gate"): CrystalSynthesis =>
+  ({ action: "create", title, summary, citedHandles });
 
 const notAnalyzed: MemoryClusterList = { status: "not_analyzed", stale: true, staleSince: null, analyzedAt: null, clusters: [], noise: null };
 
@@ -68,7 +70,9 @@ function fixture(t: TestContext) {
     },
   };
   const prompts: Prompt[] = [];
-  let respond: (prompt: Prompt) => CrystalSynthesis | Promise<CrystalSynthesis> = () => synthesis(["m1", "m2", "m3"]);
+  const scopedSynthesis = ({ members }: Prompt) => synthesis(["m1", "m2", "m3"],
+    members.slice(0, 3).map(value => value.text.split(" ").at(-1)).join(" "), members[0]!.text.split(" ").at(-1));
+  let respond: (prompt: Prompt) => CrystalSynthesis | Promise<CrystalSynthesis> = scopedSynthesis;
   const runner = createStewardRunner({ config, resolveApiKey: async () => "fake-provider-credential", fetch: async (_url, init) => {
     const request: { input: [{ content: string }] } = JSON.parse(String(init?.body));
     const prompt: Prompt = JSON.parse(request.input[0].content);
@@ -84,7 +88,7 @@ function fixture(t: TestContext) {
   const time = () => now;
   const advance = (ms = INTERVAL) => { now += ms; };
   return { db, workStore, analysis, events, prompts, load, run, item, rows, time, advance,
-    setResponse: (fn: typeof respond) => { respond = fn; }, clearAnalysis: () => { state = undefined; } };
+    scopedSynthesis, setResponse: (fn: typeof respond) => { respond = fn; }, clearAnalysis: () => { state = undefined; } };
 }
 
 test("a stale analysis is reclustered under the lease, reread, and throttled by its durable watermark", async t => {
@@ -156,14 +160,15 @@ test("only grounded opaque handles persist; reordered inputs reverify without an
   assert.deepEqual(f.prompts[0]?.members.map(value => value.handle), ["[m1]", "[m2]", "[m3]"]);
   assert.deepEqual(f.prompts[0]?.members[0], { handle: "[m1]", text: "Use the release checklist. api_key=[redacted]", eventTime: AT, sourceModifiedAt: AT });
   assert.doesNotMatch(JSON.stringify(f.prompts), /sk-crystal|alpha\.md|beta\.md|source-123456789abc/u);
-  assert.deepEqual(f.rows("SELECT corpus,source_path,doc_hash,chunk_pos,chunk_len,quote_sha256 FROM memory_crystal_members ORDER BY ordinal"), [
-    { corpus: "memory", source_path: sourcePath, doc_hash: alpha.hash, chunk_pos: 7, chunk_len: raw.length, quote_sha256: hash(raw) },
-    { corpus: "memory", source_path: "qmd://memory/beta.md", doc_hash: beta.hash, chunk_pos: 0, chunk_len: beta.text.length, quote_sha256: hash(beta.text) },
+  assert.deepEqual(f.rows("SELECT corpus,source_path,doc_hash,chunk_pos,chunk_len,quote_sha256,cited FROM memory_crystal_members ORDER BY ordinal"), [
+    { corpus: "memory", source_path: sourcePath, doc_hash: alpha.hash, chunk_pos: 7, chunk_len: raw.length, quote_sha256: hash(raw), cited: 1 },
+    { corpus: "memory", source_path: "qmd://memory/beta.md", doc_hash: beta.hash, chunk_pos: 0, chunk_len: beta.text.length, quote_sha256: hash(beta.text), cited: 1 },
+    { corpus: "memory", source_path: "qmd://memory/gamma.md", doc_hash: gamma.hash, chunk_pos: 0, chunk_len: gamma.text.length, quote_sha256: hash(gamma.text), cited: 0 },
   ]);
   const [before] = f.rows("SELECT id,tier,input_digest,revision,verified_ms,stale_after_ms FROM memory_crystals");
   assert.match(String(before?.input_digest), /^[a-f0-9]{64}$/u);
   assert.notEqual(before?.input_digest, hash([alpha, beta, gamma].map(m => `${m.hash}:${m.seq}`).sort().join("\n")),
-    "the digest also covers corpus membership and the synthesis recipe");
+    "the digest covers quote fingerprints and corpus membership, not document IDs");
   assert.equal(before?.tier, "stm");
   assert.equal(before?.revision, 1);
   assert.equal(before?.stale_after_ms, START + 20_160 * MINUTE);
@@ -174,27 +179,30 @@ test("only grounded opaque handles persist; reordered inputs reverify without an
   assert.equal((await f.run(options)).skippedUnchanged, 1);
   assert.equal(f.prompts.length, 2);
   assert.deepEqual(f.rows("SELECT id,tier,input_digest,revision,verified_ms,stale_after_ms FROM memory_crystals"), [
-    { ...before, verified_ms: f.time(), stale_after_ms: f.time() + 20_160 * MINUTE },
-  ], "re-verification renews the STM decay clock");
+    { ...before, verified_ms: f.time() },
+  ], "re-verification leaves the zero-hit STM decay clock alone");
 });
 
-test("audience is checked before transport, including mixed aliases and a DM beyond the model sample", async t => {
+test("audience filtering crosses pages without hiding a private tail or poisoning the authorized cluster", async t => {
   const f = fixture(t);
   const tail = cluster("private-tail");
   tail.members[2] = member("dm", { text: "DM_TAIL_SENTINEL", sourcePaths: ["qmd://sessions/direct/dm.md"] });
+  tail.members.push(member("tail-c"), member("tail-d"));
   const alias = cluster("mixed-alias");
   alias.members[0] = member("alias", { text: "DM_ALIAS_SENTINEL", sourcePaths: ["memory/alias.md", "sessions/direct/alias.md"] });
   const shared = cluster("shared");
   shared.members[1] = member("policy", { eventTimeSource: "qmd://knowledge/policy.md", sourcePaths: ["knowledge/policy.md"] });
   f.load([tail, alias, shared]);
-  // Safe default allowedCorpora (memory, knowledge): a session alias anywhere in the cluster disqualifies it.
+  // A mixed-alias member is ineligible, but a private member does not disqualify unrelated public evidence.
   const result = await f.run({ maxMembersPerCluster: 2 });
-  assert.equal(result.skippedAudience, 2);
-  assert.equal(result.created, 1);
-  assert.equal(f.prompts.length, 1);
-  assert.equal(f.prompts[0]?.members.length, 2);
+  assert.equal(result.skippedAudience, 1);
+  assert.equal(result.created, 2);
+  assert.ok(f.events.includes("fetch:private-tail:4:2"), "the rejected member does not change the next offset");
+  assert.equal(f.prompts.length, 2);
+  assert.equal(f.prompts[1]?.members.length, 2);
   assert.doesNotMatch(JSON.stringify(f.prompts), /DM_.*_SENTINEL/u);
-  assert.deepEqual(f.rows("SELECT cluster_id,audience_key,corpora_json FROM memory_crystals"), [
+  assert.deepEqual(f.rows("SELECT cluster_id,audience_key,corpora_json FROM memory_crystals ORDER BY cluster_id"), [
+    { cluster_id: "private-tail", audience_key: "workspace", corpora_json: '["memory"]' },
     { cluster_id: "shared", audience_key: "workspace", corpora_json: '["knowledge","memory"]' },
   ]);
 });
@@ -224,6 +232,173 @@ test("a changed durable summary keeps the crystal identity and records only newl
   assert.ok(!f.rows("SELECT doc_hash FROM memory_crystal_members").some(row => row.doc_hash === previous.members[2]?.hash));
 });
 
+test("one citation in a twelve-member window preserves identity across appends, evidence changes, and recipe upgrades", async t => {
+  const f = fixture(t);
+  const members = Array.from({ length: 12 }, (_, index) => member(`daily-${index}`, {
+    text: `Smoke test receipt from rollout ${index}`,
+  }));
+  f.load([{ id: "first", members }]);
+  f.setResponse(() => synthesis(["m1"]));
+  assert.equal((await f.run()).created, 1);
+  const [original] = f.rows("SELECT id,input_digest,stale_after_ms FROM memory_crystals");
+  assert.deepEqual(f.rows("SELECT COUNT(*) AS n, SUM(cited) AS citations FROM memory_crystal_members"), [{ n: 12, citations: 1 }]);
+
+  const appended = members.map(item => ({ ...item, hash: hash(`header\n${item.text}\nappended notes`),
+    seq: 1, chunkPos: 7, chunkLen: item.text.length }));
+  f.load([{ id: "appended", members: appended }], false, "run-2");
+  f.advance();
+  assert.equal((await f.run()).skippedUnchanged, 1);
+  assert.equal(f.prompts.length, 1, "doc hashes, sequence and offsets do not change quote identity");
+
+  const cited = member("gate", { text: "The API canary must be green." });
+  const uncited = member("context", { text: "The release team coordinates with support." });
+  f.load([{ id: "reclustered", members: [...appended.slice(0, 10), cited, uncited] }], false, "run-3");
+  f.setResponse(() => synthesis(["m1", "m11"], "Canary approval is mandatory.", "Rollout approval"));
+  f.advance();
+  const revised = await f.run();
+  assert.equal(revised.created, 0, "ten shared quotes match even though the original synthesis cited only one");
+  assert.equal(revised.revised, 1);
+  const [updated] = f.rows("SELECT id,input_digest,stale_after_ms FROM memory_crystals");
+  assert.equal(updated?.id, original?.id);
+  assert.notEqual(updated?.input_digest, original?.input_digest);
+  assert.ok(Number(updated?.stale_after_ms) > Number(original?.stale_after_ms));
+  assert.deepEqual(f.rows("SELECT source_path FROM core_memories"), [{ source_path: "qmd://memory/gate.md" }]);
+
+  f.db.exec("UPDATE memory_crystals SET recipe_hash='outdated'");
+  f.setResponse(() => synthesis(["m11"], "Canary approval is mandatory before rollout.", "Rollout approval"));
+  f.advance();
+  const upgraded = await f.run();
+  assert.equal(upgraded.created, 0);
+  assert.equal(upgraded.revised, 1);
+  const [after] = f.rows("SELECT id,input_digest,recipe_hash,stale_after_ms FROM memory_crystals");
+  assert.equal(after?.id, original?.id);
+  assert.equal(after?.input_digest, updated?.input_digest);
+  assert.notEqual(after?.recipe_hash, "outdated");
+  assert.equal(after?.stale_after_ms, updated?.stale_after_ms, "recipe-only changes do not renew zero-hit STM");
+  assert.equal(f.rows("SELECT id FROM core_memories").length, 1);
+});
+
+test("each committed revision is visible in the same pass and lexical overlap converts create into update", async t => {
+  const f = fixture(t);
+  f.load([cluster("policy"), cluster("rollout"), cluster("regional")]);
+  f.setResponse(prompt => {
+    const theme = prompt.members[0]?.text;
+    if (theme?.includes("policy")) return synthesis(["m1"], "Catalog shipments require warehouse approval.", "Warehouse release approval");
+    if (theme?.includes("rollout")) return synthesis(["m1"], "Catalog shipments require warehouse approval and signed manifest.",
+      "Warehouse release approval");
+    return { action: "update", targetCrystalId: prompt.existingCrystals[0]?.id, citedHandles: ["m1"],
+      title: "Warehouse release approval", summary: "Catalog shipments require warehouse approval and a signed regional manifest." };
+  });
+  const pass = await f.run();
+  assert.equal(pass.created, 1);
+  assert.equal(pass.revised, 2);
+  assert.deepEqual(f.prompts[0]?.existingCrystals, []);
+  const [first] = f.prompts[1]!.existingCrystals;
+  const [second] = f.prompts[2]!.existingCrystals;
+  assert.equal(first?.id, second?.id);
+  assert.match(second?.summary ?? "", /signed manifest/);
+  assert.deepEqual(f.rows("SELECT id,revision,cluster_id FROM memory_crystals"), [{ id: first?.id, revision: 3, cluster_id: "regional" }]);
+});
+
+test("existing-crystal context is bounded by relevance and never admits a restricted update target", async t => {
+  const f = fixture(t);
+  const seed = (id: string, title: string, audienceKey = "workspace", corpus = "memory") => upsertCrystal(f.db, {
+    id, agentId: "main", audienceKey, title, summary: title, inputDigest: id, corpora: [corpus],
+    members: [{ corpus, sourcePath: "qmd://memory/old.md", docHash: hash(id), chunkPos: 0, chunkLen: 1, quoteSha256: hash(id) }],
+  });
+  for (let index = 0; index < 51; index++) seed(`unrelated-${index}`, `Weather station ${index}`);
+  seed("z-relevant", "Warehouse catalog shipments");
+  seed("private-id", "PRIVATE_CRYSTAL Warehouse catalog shipments", "direct:private");
+  seed("session-id", "PRIVATE_SESSION Warehouse catalog shipments", "workspace", "sessions");
+  seed("retired-id", "RETIRED Warehouse catalog shipments");
+  f.db.exec("UPDATE memory_crystals SET status='retired' WHERE id='retired-id'");
+  f.load(["private-id", "session-id", "retired-id"].map(id => ({ id, members: [
+    member(`${id}-a`, { text: `Warehouse catalog shipments use ${id} controls` }),
+    member(`${id}-b`, { text: "An approver verifies packaging." }),
+    member(`${id}-c`, { text: "Shipping teams retain the manifest." }),
+  ] })));
+  f.setResponse(prompt => ({ ...synthesis(["m1"], "An unrelated revision."), action: "update",
+    targetCrystalId: prompt.members[0]?.text.split(" ").at(-2) }));
+  const result = await f.run();
+  assert.deepEqual(result.errors, ["private-id:invalid_update_target", "session-id:invalid_update_target", "retired-id:invalid_update_target"]);
+  assert.equal(result.created + result.revised, 0);
+  for (const prompt of f.prompts) {
+    assert.equal(prompt.existingCrystals.length, 20);
+    assert.equal(prompt.existingCrystals[0]?.id, "z-relevant");
+    assert.doesNotMatch(JSON.stringify(prompt.existingCrystals), /PRIVATE_|RETIRED/);
+  }
+});
+
+test("synthetic inputs and repeated recaps cost zero calls; distinct substantive support must survive filtering", async t => {
+  const f = fixture(t);
+  const alerts = Array.from({ length: 15 }, (_, index) => {
+    const text = index % 2 ? "OpenAI Status reports elevated latency for API completions across customer accounts today"
+      : "OpenAI Status reports elevated latency for API completions across customer accounts";
+    const header = `Daily note ${index}\n`;
+    return member(`alert-${index}`, { text, hash: hash(header + text), chunkPos: header.length, chunkLen: text.length,
+      eventTime: new Date(START + index * MINUTE).toISOString() });
+  });
+  const synthetic = [
+    member("heartbeat", { text: "HEARTBEAT_OK" }),
+    member("cron", { text: "[cron:ship ship]\nRun the overnight job." }),
+    member("wake", { text: "Continue the OpenClaw runtime event." }),
+  ];
+  const oneFile = cluster("one-file");
+  oneFile.members = oneFile.members.map(item => ({ ...item, eventTimeSource: "memory/single.md", sourcePaths: ["memory/single.md"] }));
+  f.load([{ id: "alerts", members: [...alerts, ...synthetic] }, oneFile]);
+  let gateCalls = 0;
+  const clusterGate = async () => { gateCalls++; return 0.9; };
+  assert.equal((await f.run({ clusterGate })).synthesized, 0);
+  assert.equal(gateCalls, 0);
+
+  f.advance();
+  f.load([{ id: "eligible", members: [...alerts, ...synthetic, member("local-a", { text: "The API throttling limit is 300 RPM." }),
+    member("local-b", { text: "Escalate queue saturation to the on-call." })] }, oneFile]);
+  assert.equal((await f.run({ clusterGate, minDistinctSources: 0 })).created, 2);
+  const retained = f.prompts[0]!.members.map(item => item.text);
+  assert.equal(retained.length, 3);
+  assert.equal(retained.at(-1), alerts.at(-1)?.text, "only the newest recap is retained");
+  assert.equal(gateCalls, 2);
+});
+
+test("skip cache saves both calls across passes and invalidates on changed evidence or recipe", async t => {
+  const f = fixture(t);
+  const weak = cluster("weak"), noRule = cluster("no-rule");
+  f.load([weak, noRule]);
+  let gateCalls = 0;
+  const clusterGate: NonNullable<CrystalsPassOptions["clusterGate"]> = async previews => {
+    gateCalls++;
+    return previews[0]?.text.includes("weak") ? 0.1 : 0.65;
+  };
+  f.setResponse(() => ({ action: "skip", skipReason: "status chatter" }));
+  assert.equal((await f.run({ clusterGate })).synthesized, 1);
+  assert.equal(gateCalls, 2);
+  assert.deepEqual(f.rows("SELECT agent_id,audience_key,skip_reason FROM memory_crystal_skips ORDER BY skip_reason"), [
+    { agent_id: "main", audience_key: "workspace", skip_reason: "below_cluster_worthiness" },
+    { agent_id: "main", audience_key: "workspace", skip_reason: "status chatter" },
+  ]);
+  f.advance();
+  assert.equal((await f.run({ clusterGate })).skippedUnchanged, 2);
+  assert.equal(gateCalls, 2);
+  assert.equal(f.prompts.length, 1);
+
+  f.advance();
+  weak.members[2] = member("weak-fresh");
+  f.db.exec("UPDATE memory_crystal_skips SET recipe_hash='old' WHERE skip_reason='status chatter'");
+  assert.equal((await f.run({ clusterGate })).synthesized, 1);
+  assert.equal(gateCalls, 4);
+  assert.equal(f.prompts.length, 2);
+
+  f.advance();
+  f.load([cluster("offline")]);
+  f.setResponse(f.scopedSynthesis);
+  assert.equal((await f.run({ clusterGate: async () => { throw new Error("offline"); } })).created, 1, "fail open");
+  f.advance();
+  f.load([cluster("disabled")]);
+  assert.equal((await f.run({ clusterGate, minClusterWorthiness: 0 })).created, 1);
+  assert.equal(gateCalls, 4, "0 disables the gate");
+});
+
 test("disjoint chunks of the same documents produce distinct crystals", async t => {
   const f = fixture(t);
   const indexed = ["a", "b", "c"].map(name => {
@@ -245,13 +420,13 @@ test("disjoint chunks of the same documents produce distinct crystals", async t 
   assert.equal(f.rows("SELECT id FROM core_memories").length, 0);
 });
 
-test("empty analysis still promotes independently by helped outcomes and hit count, and retires stale STM", async t => {
+test("only opt-in, positive Crystal hit thresholds promote; file outcomes never promote", async t => {
   const f = fixture(t);
   f.load([cluster("helped"), cluster("hits"), cluster("stale"), cluster("no-expiry")]);
   assert.equal((await f.run({ stmStaleAfterMinutes: 1 })).created, 4);
   f.db.exec(`UPDATE memory_crystals SET hit_count=5 WHERE cluster_id='hits';
     UPDATE memory_crystals SET hit_count=3 WHERE cluster_id='stale';
-    UPDATE memory_crystals SET stale_after_ms=NULL WHERE cluster_id='no-expiry';`);
+    UPDATE memory_crystals SET stale_after_ms=NULL WHERE cluster_id IN ('no-expiry','helped','hits');`);
   new OutcomeLedgerStore(f.db);
   const outcome = f.db.prepare(`INSERT INTO memory_outcomes
     (id,agent_id,subject_kind,subject_id,verdict,confidence,evidence_turn_id,signals_json,measured_at)
@@ -266,13 +441,19 @@ test("empty analysis still promotes independently by helped outcomes and hit cou
   ] as const) outcome.run(id, agent, kind, path, verdict, id, START);
   f.advance();
   f.clearAnalysis();
-  const pass = await f.run({ runner: undefined });
+  const defaults = await f.run({ runner: undefined });
+  assert.equal(defaults.promoted, 0, "promotion defaults off");
+  assert.equal(defaults.retired, 1, "decay works without a runner");
+  f.advance();
+  const disabled = await f.run({ runner: undefined, autoPromoteLtm: true, ltmPromoteMinHits: 0 });
+  assert.equal(disabled.promoted, 0);
+  f.advance();
+  const pass = await f.run({ runner: undefined, autoPromoteLtm: true });
   assert.equal(pass.status, "ok");
-  assert.equal(pass.promoted, 2);
-  assert.equal(pass.retired, 1);
+  assert.equal(pass.promoted, 1);
   assert.equal(f.prompts.length, 4);
   assert.deepEqual(f.rows("SELECT cluster_id,tier,status,stale_after_ms FROM memory_crystals ORDER BY cluster_id"), [
-    { cluster_id: "helped", tier: "ltm", status: "active", stale_after_ms: null },
+    { cluster_id: "helped", tier: "stm", status: "active", stale_after_ms: null },
     { cluster_id: "hits", tier: "ltm", status: "active", stale_after_ms: null },
     { cluster_id: "no-expiry", tier: "stm", status: "active", stale_after_ms: null },
     { cluster_id: "stale", tier: "stm", status: "retired", stale_after_ms: START + MINUTE },
@@ -288,7 +469,7 @@ test("a superseded lease publishes neither late synthesis nor scheduled decay", 
   f.load([cluster("stale")]);
   assert.equal((await f.run({ stmStaleAfterMinutes: 1 })).created, 1);
   f.advance();
-  f.load([cluster("late-model-response")]);
+  f.load([cluster("late")]);
   f.setResponse(() => {
     assert.equal(f.workStore.interruptOwner("crystallizer-test", f.time()), 1);
     return synthesis(["m1"], "A superseded worker must not publish this.");
@@ -419,7 +600,11 @@ async function realAnalysis(t: TestContext) {
     db.prepare("INSERT INTO memory_analysis_clusters (run_id,cluster_id,size,mean_probability) VALUES ('run-real',?,?,0.9)").run(clusterId, names.length);
     return names.map((name, index) => {
       const header = `# ${name}\nUnrelated preamble for ${name}.\n`;
-      const chunk = `Deploys for ${name} require the green smoke test before release.`;
+      const chunk = [
+        `Deploys for ${name} require the green smoke test before release.`,
+        `The ${name} smoke-test report goes in the launch ledger.`,
+        `The on-call signs the readiness checklist after validating ${name}.`,
+      ][index % 3]!;
       const doc = `${header}${chunk}`;
       const docHash = hash(doc);
       db.prepare("INSERT INTO content(hash,doc,created_at) VALUES (?,?,?)").run(docHash, doc, AT);
@@ -489,7 +674,7 @@ test("one cluster's model failure is isolated: other crystals commit and promoti
   f.advance();
   f.load([cluster("good"), cluster("bad"), cluster("also-good")]);
   f.setResponse(prompt => prompt.members[0]?.text.includes("bad-a")
-    ? ({ shouldCrystallize: "yes" } as unknown as CrystalSynthesis) : synthesis(["m1", "m2"]));
+    ? ({ action: "yes" } as unknown as CrystalSynthesis) : f.scopedSynthesis(prompt));
   const result = await f.run({ stmStaleAfterMinutes: 1 });
   assert.equal(result.status, "ok", JSON.stringify(result));
   assert.equal(result.created, 2);
@@ -508,7 +693,7 @@ test("missing credentials stop further model calls but still re-verify, promote 
   const f = fixture(t);
   f.load([cluster("kept"), cluster("expiring")]);
   assert.equal((await f.run({ stmStaleAfterMinutes: 10 })).created, 2);
-  f.db.exec("UPDATE memory_crystals SET stale_after_ms=0 WHERE cluster_id='expiring'");
+  f.db.exec("UPDATE memory_crystals SET stale_after_ms=0 WHERE cluster_id='expiring'; UPDATE memory_crystals SET hit_count=1 WHERE cluster_id='kept'");
   f.advance();
   let calls = 0;
   const runner: CrystalsPassOptions["runner"] = { async complete() {
@@ -524,19 +709,21 @@ test("missing credentials stop further model calls but still re-verify, promote 
   assert.equal(result.retired, 1);
 });
 
-test("re-verifying an unchanged STM crystal renews stale_after_ms so it never retires on the pass that verified it", async t => {
+test("unchanged STM re-verification updates brightness and expires the unused Crystal but renews one with a hit", async t => {
   const f = fixture(t);
-  f.load([cluster("healthy")]);
-  assert.equal((await f.run({ stmStaleAfterMinutes: 10 })).created, 1);
+  f.load([cluster("unused"), cluster("healthy")]);
+  assert.equal((await f.run({ stmStaleAfterMinutes: 10 })).created, 2);
+  f.db.exec("UPDATE memory_crystals SET hit_count=1 WHERE cluster_id='healthy'; UPDATE memory_crystals SET brightness=0.1");
   f.advance(); // 6h later: far past the 10-minute STM window.
   const result = await f.run({ stmStaleAfterMinutes: 10 });
-  assert.equal(result.skippedUnchanged, 1);
-  assert.equal(result.retired, 0);
-  assert.deepEqual(f.rows("SELECT status,verified_ms,stale_after_ms FROM memory_crystals"),
-    [{ status: "active", verified_ms: f.time(), stale_after_ms: f.time() + 10 * MINUTE }]);
+  assert.equal(result.skippedUnchanged, 2);
+  assert.equal(result.retired, 1);
+  assert.deepEqual(f.rows("SELECT status,brightness,verified_ms,stale_after_ms FROM memory_crystals ORDER BY cluster_id"),
+    [{ status: "active", brightness: 0.9, verified_ms: f.time(), stale_after_ms: f.time() + 10 * MINUTE },
+     { status: "retired", brightness: 0.9, verified_ms: f.time(), stale_after_ms: START + 10 * MINUTE }]);
   f.advance();
   assert.equal((await f.run({ stmStaleAfterMinutes: 0 })).skippedUnchanged, 1);
-  assert.deepEqual(f.rows("SELECT stale_after_ms FROM memory_crystals"), [{ stale_after_ms: null }], "0 = never stale");
+  assert.deepEqual(f.rows("SELECT stale_after_ms FROM memory_crystals WHERE cluster_id='healthy'"), [{ stale_after_ms: null }], "0 = never stale");
 });
 
 test("maxClustersPerRun counts synthesis attempts only, never unchanged or private clusters", async t => {
@@ -575,11 +762,11 @@ test("Flashbulb evidence wins the synthesis budget and a representative slot onl
   assert.equal(result.synthesized, 1);
   assert.equal(result.created, 1);
   assert.deepEqual(f.prompts.map(prompt => prompt.members.map(member => member.text)),
-    [[salient.members[2]!.text, salient.members[0]!.text]]);
+    [[salient.members[0]!.text, salient.members[2]!.text]]);
   assert.deepEqual(f.rows("SELECT cluster_id, tier, corpora_json FROM memory_crystals"),
     [{ cluster_id: "salient", tier: "stm", corpora_json: '["memory"]' }]);
   assert.deepEqual(f.rows("SELECT source_path FROM memory_crystal_members ORDER BY ordinal"),
-    [{ source_path: publicPath }, { source_path: "qmd://memory/salient-a.md" }]);
+    [{ source_path: "qmd://memory/salient-a.md" }, { source_path: publicPath }]);
   assert.deepEqual(f.rows("SELECT id FROM core_memories"), [], "high salience alone cannot create a core memory");
 });
 
@@ -623,7 +810,7 @@ test("Flashbulb evidence takes at most a bounded, high-salience-only reserve; re
   const representative = big.members.slice(0, 8).map(entry => entry.text);
 
   assert.equal((await f.run({ maxMembersPerCluster: 8 })).status, "ok");
-  assert.deepEqual(texts(), [big.members[10]!.text, big.members[9]!.text, ...representative.slice(0, 6)],
+  assert.deepEqual(texts(), [...representative.slice(0, 6), big.members[9]!.text, big.members[10]!.text],
     "two of eight slots (a quarter) go to the strongest high-salience evidence; the routine 0.6 entry never moves");
   const digest = f.rows("SELECT input_digest FROM memory_crystals")[0]?.input_digest;
 
@@ -642,4 +829,21 @@ test("Flashbulb evidence takes at most a bounded, high-salience-only reserve; re
   assert.equal((await off.run({ maxMembersPerCluster: 8, prioritizeEmotionalSalience: false })).status, "ok");
   assert.deepEqual(off.prompts.at(-1)!.members.map(entry => entry.text), representative,
     "prioritizeEmotionalSalience: false sends the representative sample only");
+});
+
+test("chronological sample keeps oldest and newest evidence outside the representative window", async t => {
+  const f = fixture(t);
+  const day = (date: number) => `2026-11-${String(date).padStart(2, "0")}T19:00:00.000Z`;
+  const oldest = member("old-policy", { text: "Warehouse managers manually approved orders.", eventTime: day(1) });
+  const newest = member("new-policy", { text: "The warehouse approval bot now signs confirmed orders.",
+    eventTime: null, sourceModifiedAt: day(27) });
+  const representatives = Array.from({ length: 14 }, (_, index) => member(`support-${index}`, { eventTime: day(20 - index) }));
+  f.load([{ id: "policy-evolution", members: [...representatives, newest, oldest] }]);
+  f.setResponse(() => synthesis(["m1", "m12"], "As of Nov 27: the bot signs confirmed orders. Previously (Nov 1): managers approved manually."));
+  assert.equal((await f.run()).created, 1);
+  const sent = f.prompts[0]!.members;
+  assert.equal(sent.length, 12);
+  assert.deepEqual(sent.map(item => item.text), [oldest.text, ...representatives.slice(0, 10).reverse().map(item => item.text), newest.text]);
+  assert.equal(sent[0]?.eventTime, day(1));
+  assert.equal(sent[11]?.sourceModifiedAt, day(27));
 });

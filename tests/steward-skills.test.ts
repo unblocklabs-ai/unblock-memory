@@ -799,6 +799,9 @@ test("descriptions and crystal summaries are redacted and bounded before any mod
   const catalog = [{ ...f.catalog[0]!, description: secretDescription }];
   f.crystal("c-proc", { title: "Invoice reconciliation", corpora: ["memory"],
     summary: `Month-end reconcile invoices; password=hunter2hunter2 ${"long detail ".repeat(50)}` });
+  f.db.exec(`INSERT INTO memory_crystal_members (crystal_id,ordinal,corpus,source_path,doc_hash,chunk_pos,chunk_len,quote_sha256,cited)
+    SELECT crystal_id,1,corpus,'qmd://memory/context-only.md',doc_hash,chunk_pos,chunk_len,quote_sha256,0
+    FROM memory_crystal_members WHERE crystal_id='c-proc'`);
   const { runner, calls } = fakeRunner({ description: shipDraft, new_skill: RELEASE_DRAFT });
   const { scorer, seen } = recordingScorer();
   const result = await runStewardSkillsPass(f.options({ runner, catalog, scoreCatalog: scorer, enableDescriptionOptimizer: true,

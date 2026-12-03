@@ -21,7 +21,7 @@ import { immediateTransaction, openMemoryDatabase, tableExists } from "./memory-
  */
 export const MEMORY_CRYSTALS_COMPONENT = "memory_crystals";
 export const MEMORY_CRYSTALS_SCHEMA_VERSION = 1;
-/** Shared contract with Track P1-C (Steward crystallizer). Do not change without bumping the schema version. */
+/** Shared contract with the Steward. Additive changes are installed on existing v1 databases. */
 export const MEMORY_CRYSTALS_SCHEMA = `CREATE TABLE IF NOT EXISTS memory_crystals (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL,
@@ -52,7 +52,18 @@ CREATE TABLE IF NOT EXISTS memory_crystal_members (
   chunk_len INTEGER NOT NULL CHECK(chunk_len > 0),
   quote_sha256 TEXT NOT NULL,
   observed_ms INTEGER,
+  cited INTEGER NOT NULL DEFAULT 1 CHECK(cited IN (0, 1)),
   PRIMARY KEY (crystal_id, ordinal)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS memory_crystal_skips (
+  agent_id TEXT NOT NULL,
+  audience_key TEXT NOT NULL,
+  input_digest TEXT NOT NULL,
+  recipe_hash TEXT NOT NULL,
+  skip_reason TEXT,
+  skipped_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (agent_id, audience_key, input_digest, recipe_hash)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS core_memories (
@@ -147,7 +158,7 @@ function normalizeMembers(members) {
             corpus: requireText(raw.corpus, `members[${index}].corpus`),
             sourcePath: requireText(raw.sourcePath, `members[${index}].sourcePath`),
             docHash: requireText(raw.docHash, `members[${index}].docHash`),
-            chunkPos, chunkLen, quoteSha256,
+            chunkPos, chunkLen, quoteSha256, cited: raw.cited !== false,
             observedMs: optionalTime(raw.observedMs, `members[${index}].observedMs`),
             ...(typeof raw.quoteExcerpt === "string" && raw.quoteExcerpt.trim() ? { quoteExcerpt: raw.quoteExcerpt } : {}),
         };
@@ -180,7 +191,7 @@ function member(row) {
     return {
         ordinal: Number(row.ordinal), corpus: String(row.corpus), sourcePath: String(row.source_path), docHash: String(row.doc_hash),
         chunkPos: Number(row.chunk_pos), chunkLen: Number(row.chunk_len), quoteSha256: String(row.quote_sha256),
-        observedMs: nullableNumber(row.observed_ms),
+        observedMs: nullableNumber(row.observed_ms), cited: row.cited !== 0,
     };
 }
 function coreMemory(row) {
@@ -204,14 +215,15 @@ function hasTables(db, tables = TABLES) {
         return false;
     }
 }
-/** Create the three tables + indexes and register `memory_schema('memory_crystals', 1)`. Idempotent; refuses unknown versions. */
+/** Create or additively migrate the v1 schema. Idempotent; refuses unknown versions. */
 export function ensureMemoryCrystalsSchema(db) {
     db.exec("CREATE TABLE IF NOT EXISTS memory_schema (component TEXT PRIMARY KEY, version INTEGER NOT NULL) STRICT");
+    const hasCitedColumn = () => db.prepare("SELECT 1 FROM pragma_table_info('memory_crystal_members') WHERE name='cited'").get() !== undefined;
     const ready = () => {
         const version = db.prepare("SELECT version FROM memory_schema WHERE component=?").get(MEMORY_CRYSTALS_COMPONENT)?.version;
         if (version !== undefined && version !== MEMORY_CRYSTALS_SCHEMA_VERSION)
             throw new Error("Unsupported memory_crystals schema version");
-        return version === MEMORY_CRYSTALS_SCHEMA_VERSION && hasTables(db);
+        return version === MEMORY_CRYSTALS_SCHEMA_VERSION && hasTables(db) && tableExists(db, "memory_crystal_skips") && hasCitedColumn();
     };
     // Fast path avoids taking the write lock on every open.
     if (ready())
@@ -220,6 +232,8 @@ export function ensureMemoryCrystalsSchema(db) {
         if (ready())
             return;
         db.exec(MEMORY_CRYSTALS_SCHEMA);
+        if (!hasCitedColumn())
+            db.exec("ALTER TABLE memory_crystal_members ADD COLUMN cited INTEGER NOT NULL DEFAULT 1 CHECK(cited IN (0, 1))");
         db.prepare("INSERT OR IGNORE INTO memory_schema VALUES (?,?)").run(MEMORY_CRYSTALS_COMPONENT, MEMORY_CRYSTALS_SCHEMA_VERSION);
     });
 }
@@ -308,8 +322,8 @@ function readMembers(db, crystalId) {
 function writeMembers(db, crystalId, members) {
     db.prepare("DELETE FROM memory_crystal_members WHERE crystal_id=?").run(crystalId);
     const insert = db.prepare(`INSERT INTO memory_crystal_members
-    (crystal_id, ordinal, corpus, source_path, doc_hash, chunk_pos, chunk_len, quote_sha256, observed_ms) VALUES (?,?,?,?,?,?,?,?,?)`);
-    members.forEach((item, ordinal) => insert.run(crystalId, ordinal, item.corpus, item.sourcePath, item.docHash, item.chunkPos, item.chunkLen, item.quoteSha256, item.observedMs));
+    (crystal_id, ordinal, corpus, source_path, doc_hash, chunk_pos, chunk_len, quote_sha256, observed_ms, cited) VALUES (?,?,?,?,?,?,?,?,?,?)`);
+    members.forEach((item, ordinal) => insert.run(crystalId, ordinal, item.corpus, item.sourcePath, item.docHash, item.chunkPos, item.chunkLen, item.quoteSha256, item.observedMs, Number(item.cited)));
 }
 /** Crystal with members, or `undefined` when missing, owned by another agent, or the table is absent. */
 export function getCrystal(db, id, agentId) {
@@ -340,17 +354,17 @@ export function listCrystals(db, filter) {
     ORDER BY brightness DESC, verified_ms DESC, id LIMIT ?`).all(...params, limit || -1).map(crystal);
 }
 /**
- * Pure re-verification: renew `verified_ms` and the `stm` decay clock of an ACTIVE crystal whose audience and input
- * digest still match. The single write path both `upsertCrystal` and the Crystal Steward use; false when nothing matched.
+ * Pure re-verification: update verification and brightness when audience, evidence and recipe still match.
+ * An unused STM keeps its previous expiry. False when nothing matched.
  */
 export function reverifyCrystal(db, input) {
     if (!hasTables(db, ["memory_crystals"]))
         return false;
     const brightness = input.brightness === undefined ? null : requireBrightness(input.brightness);
     return Number(db.prepare(`UPDATE memory_crystals SET verified_ms=MAX(verified_ms,?), brightness=COALESCE(?,brightness),
-      stale_after_ms=CASE WHEN tier='ltm' THEN NULL ELSE ? END
-    WHERE id=? AND agent_id=? AND audience_key=? AND status='active' AND input_digest=?`)
-        .run(input.nowMs, brightness, optionalTime(input.staleAfterMs, "staleAfterMs"), input.id, input.agentId, input.audienceKey, input.inputDigest).changes) > 0;
+      stale_after_ms=CASE WHEN tier='ltm' THEN NULL WHEN hit_count>0 THEN ? ELSE stale_after_ms END
+    WHERE id=? AND agent_id=? AND audience_key=? AND status='active' AND input_digest=? AND recipe_hash=?`)
+        .run(input.nowMs, brightness, optionalTime(input.staleAfterMs, "staleAfterMs"), input.id, input.agentId, input.audienceKey, input.inputDigest, input.recipeHash).changes) > 0;
 }
 /**
  * Create, re-verify, refresh or revise a crystal (see `UpsertCrystalResult.action`). Atomic; joins a caller's open
@@ -395,16 +409,21 @@ export function upsertCrystal(db, input) {
         if (existing.status !== "active") {
             return { action: "ignored_retired", crystal: getCrystal(db, id, agentId), coreMemoriesAdded: [], audienceLocked };
         }
-        // `stale_after_ms`: LTM never goes stale; omitted keeps the current value; explicit `null` clears it.
-        const nextStale = existing.tier === "ltm" ? null : input.staleAfterMs === undefined ? existing.staleAfterMs : staleAfterMs;
+        if (audienceLocked) {
+            return { action: "ignored_audience", crystal: getCrystal(db, id, agentId), coreMemoriesAdded: [], audienceLocked };
+        }
         const nextBrightness = brightness ?? existing.brightness;
-        if (existing.inputDigest === inputDigest) {
-            reverifyCrystal(db, { id, agentId, audienceKey: existing.audienceKey, inputDigest, staleAfterMs: nextStale,
+        if (existing.inputDigest === inputDigest && existing.recipeHash === recipeHash) {
+            reverifyCrystal(db, { id, agentId, audienceKey, inputDigest, recipeHash,
+                staleAfterMs: input.staleAfterMs === undefined ? existing.staleAfterMs : staleAfterMs,
                 brightness: nextBrightness, nowMs: now });
             return { action: "verified", crystal: getCrystal(db, id, agentId), coreMemoriesAdded: [], audienceLocked };
         }
         const contentChanged = existing.title !== title || existing.summary !== summary;
-        const previousDocHashes = new Set(readMembers(db, id).map(item => item.docHash));
+        const previousQuotes = new Set(readMembers(db, id).map(item => item.quoteSha256));
+        const newEvidence = existing.inputDigest !== inputDigest && members.some(item => !previousQuotes.has(item.quoteSha256));
+        const nextStale = existing.tier === "ltm" ? null
+            : input.staleAfterMs !== undefined && (newEvidence || existing.hitCount > 0) ? staleAfterMs : existing.staleAfterMs;
         db.prepare(`UPDATE memory_crystals SET revision=revision + ?, title=?, summary=?, corpora_json=?, cluster_id=?, input_digest=?,
         recipe_hash=?, brightness=?, verified_ms=MAX(verified_ms, ?), stale_after_ms=? WHERE id=?`)
             .run(contentChanged ? 1 : 0, title, summary, JSON.stringify(corpora), clusterId ?? existing.clusterId, inputDigest, recipeHash, nextBrightness, now, nextStale, id);
@@ -412,18 +431,19 @@ export function upsertCrystal(db, input) {
         if (!contentChanged)
             return { action: "refreshed", crystal: getCrystal(db, id, agentId), coreMemoriesAdded: [], audienceLocked };
         const revision = existing.revision + 1;
-        const reason = revisionReason ?? `Crystal "${title}" revised to r${revision}: its title/summary changed on new evidence`;
-        const anchors = input.triggeringMembers?.length
-            ? [...input.triggeringMembers]
-            : members.filter(item => !previousDocHashes.has(item.docHash))
-                .map(item => ({ corpus: item.corpus, sourcePath: item.sourcePath, docHash: item.docHash,
-                quoteExcerpt: item.quoteExcerpt ?? `[quote sha256:${item.quoteSha256} @${item.chunkPos}+${item.chunkLen}]` }));
+        const reason = revisionReason ?? `Crystal "${title}" revised to r${revision}: its title or summary changed`;
         const coreMemoriesAdded = [];
-        for (const anchor of anchors) {
+        for (const item of members) {
+            if (!item.cited || previousQuotes.has(item.quoteSha256))
+                continue;
+            const anchor = input.triggeringMembers?.find(candidate => candidate.corpus === item.corpus &&
+                candidate.sourcePath === item.sourcePath && (!candidate.docHash || candidate.docHash === item.docHash));
+            if (input.triggeringMembers && !anchor)
+                continue;
             const recorded = recordCoreMemory(db, {
-                agentId, sourceKind: "crystal_revision", targetId: id, corpus: anchor.corpus, sourcePath: anchor.sourcePath,
-                docHash: anchor.docHash ?? null, quoteExcerpt: anchor.quoteExcerpt?.trim() ? anchor.quoteExcerpt : `[evidence ${anchor.sourcePath}]`,
-                reason: anchor.reason?.trim() ? anchor.reason : reason, nowMs: now,
+                agentId, sourceKind: "crystal_revision", targetId: id, corpus: item.corpus, sourcePath: item.sourcePath, docHash: item.docHash,
+                quoteExcerpt: anchor?.quoteExcerpt?.trim() || item.quoteExcerpt || `[quote sha256:${item.quoteSha256} @${item.chunkPos}+${item.chunkLen}]`,
+                reason: anchor?.reason?.trim() || reason, nowMs: now,
             });
             if (recorded.recorded)
                 coreMemoriesAdded.push(recorded.coreMemory);
@@ -447,6 +467,22 @@ export function retireCrystal(db, id, agentId, _nowMs = Date.now()) {
         return false;
     return Number(db.prepare("UPDATE memory_crystals SET status='retired' WHERE id=? AND agent_id=? AND status='active'")
         .run(id, agentId).changes) > 0;
+}
+/** Retire active crystals and remove their revision anchors atomically. Omitted ids means all for this agent; [] means none. */
+export function retireCrystalsAndCleanCoreMemories(db, agentId, ids) {
+    requireText(agentId, "agentId");
+    if (!hasTables(db, ["memory_crystals"]) || ids?.length === 0)
+        return 0;
+    const filter = ids === undefined ? "" : " AND id IN (SELECT value FROM json_each(?))";
+    const params = ids === undefined ? [agentId] : [agentId, JSON.stringify(ids)];
+    const where = `agent_id=? AND status='active'${filter}`;
+    return atomically(db, () => {
+        if (tableExists(db, "core_memories")) {
+            db.prepare(`DELETE FROM core_memories WHERE agent_id=? AND source_kind='crystal_revision'
+        AND target_id IN (SELECT id FROM memory_crystals WHERE ${where})`).run(agentId, ...params);
+        }
+        return Number(db.prepare(`UPDATE memory_crystals SET status='retired' WHERE ${where}`).run(...params).changes);
+    });
 }
 /** Set a crystal's brightness (`[0, 1]`). False when missing. `nowMs` is accepted for API symmetry. */
 export function updateCrystalBrightness(db, id, agentId, brightness, _nowMs = Date.now()) {

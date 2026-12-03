@@ -159,15 +159,21 @@ type StewardCrystalsConfig = {
     /** Recluster stale/missing analysis before synthesis (only with `analysis.executable`). */
     autoRecluster: boolean;
     minClusterSize: number;
+    /** Distinct evidence paths or calendar days after noise filtering (0 = disabled). */
+    minDistinctSources: number;
+    /** Minimum d1.2 worthiness score, when available (0 = disabled). */
+    minClusterWorthiness: number;
     /** Synthesis model calls per pass (`0` = unlimited); unchanged, private or ineligible clusters never count. */
     maxClustersPerRun: number;
     /** Evidence members sent per cluster, gathered across analysis pages (`0` = every member). */
     maxMembersPerCluster: number;
-    /** STM crystals retire after this many minutes without re-verification (`0` = never). */
+    /** STM lifetime, renewed by new evidence or by verifying a crystal with hits (`0` = never). */
     stmStaleAfterMinutes: number;
-    /** Promote STM → LTM after this many `helped` outcomes on member sources. */
+    /** Enable hit-based STM → LTM promotion. */
+    autoPromoteLtm: boolean;
+    /** Deprecated compatibility setting. The outcome ledger does not record crystal verdicts. */
     ltmPromoteMinHelped: number;
-    /** ... or after this many whispered hits. */
+    /** Minimum whispered hits for promotion when enabled (0 = disabled). */
     ltmPromoteMinHits: number;
     /**
      * Corpora crystals may draw evidence from — the ONLY source of truth (default `["memory","knowledge"]`; list
