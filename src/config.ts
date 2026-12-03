@@ -92,6 +92,7 @@ export type UnblockMemoryConfig = {
   /** Off by default: the sanitized fleet-wide Commons feed, projected into QMD as the searchable `"fleet"` corpus. */
   fleetCommons: FleetCommonsConfig;
   corpora: readonly CorpusConfig[];
+  eventsTools: typeof DEFAULTS.eventsTools & { chatTypes: readonly ChatType[] };
   retrieval: typeof RETRIEVAL_DEFAULTS;
   keepEmbeddingModelWarm: boolean;
   syntheticInput?: SyntheticInputFilterConfig;
@@ -678,11 +679,35 @@ function resolvePeople(value: unknown): UnblockMemoryConfig["people"] {
   };
 }
 
+function resolveEventsTools(value: unknown, corpora: readonly CorpusConfig[]): UnblockMemoryConfig["eventsTools"] {
+  const { enabled: fallbackEnabled, ...limits } = DEFAULTS.eventsTools;
+  const config = checkedConfig(value === undefined ? {} : value, ["enabled", "chatTypes", ...Object.keys(limits)], "eventsTools");
+  const enabled = config.enabled === undefined ? fallbackEnabled : config.enabled;
+  if (typeof enabled !== "boolean") throw new Error("unblock-memory eventsTools.enabled must be a boolean");
+  const chatTypes = config.chatTypes === undefined
+    ? corpora.find(corpus => corpus.kind === "sessions")?.chatTypes ?? ["channel", "group"]
+    : config.chatTypes;
+  const isChatType = (type: unknown): type is ChatType => CHAT_TYPES.some(valid => valid === type);
+  if (!Array.isArray(chatTypes) || !chatTypes.every(isChatType)) {
+    throw new Error("unblock-memory eventsTools.chatTypes must be an array of channel, group, or direct");
+  }
+  return {
+    enabled, chatTypes: [...new Set<ChatType>(chatTypes)],
+    defaultSearchLimit: integer(config.defaultSearchLimit, limits.defaultSearchLimit, "eventsTools.defaultSearchLimit"),
+    defaultSessionsLimit: integer(config.defaultSessionsLimit, limits.defaultSessionsLimit, "eventsTools.defaultSessionsLimit"),
+    defaultReadEvents: integer(config.defaultReadEvents, limits.defaultReadEvents, "eventsTools.defaultReadEvents"),
+    defaultReadRadius: integer(config.defaultReadRadius, limits.defaultReadRadius, "eventsTools.defaultReadRadius"),
+    defaultReadMaxChars: integer(config.defaultReadMaxChars, limits.defaultReadMaxChars, "eventsTools.defaultReadMaxChars"),
+    defaultReadMaxEvents: integer(config.defaultReadMaxEvents, limits.defaultReadMaxEvents, "eventsTools.defaultReadMaxEvents"),
+    defaultSnippetMaxChars: integer(config.defaultSnippetMaxChars, limits.defaultSnippetMaxChars, "eventsTools.defaultSnippetMaxChars"),
+  };
+}
+
 export function resolveConfig(value: unknown): UnblockMemoryConfig {
   if (value === undefined || value === null) value = {};
   const config = checkedConfig(
     value,
-    ["corpora", "retrieval", "keepEmbeddingModelWarm", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput"],
+    ["corpora", "eventsTools", "retrieval", "keepEmbeddingModelWarm", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput"],
     "config",
   );
   const corpora = resolveCorpora(config.corpora);
@@ -758,7 +783,8 @@ export function resolveConfig(value: unknown): UnblockMemoryConfig {
   if (fleetCommons.enabled && corpora.some(corpus => corpus.name === "fleet")) {
     throw new Error("unblock-memory fleetCommons reserves the derived corpus name fleet");
   }
-  return { corpora, retrieval, keepEmbeddingModelWarm, analysis: analysisConfig, people, peoplePrimer, skillWhisperer,
+  return { corpora, eventsTools: resolveEventsTools(config.eventsTools, corpora), retrieval,
+    keepEmbeddingModelWarm, analysis: analysisConfig, people, peoplePrimer, skillWhisperer,
     syntheticInput: resolveSyntheticInput(config.syntheticInput),
     myTurn: resolveMyTurn(config.myTurn),
     extraction,

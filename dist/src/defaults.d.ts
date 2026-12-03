@@ -276,6 +276,16 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         maxBytes: number;
         maxCompressedEventBytes: number;
     };
+    eventsTools: {
+        enabled: boolean;
+        defaultSearchLimit: number;
+        defaultSessionsLimit: number;
+        defaultReadEvents: number;
+        defaultReadRadius: number;
+        defaultReadMaxChars: number;
+        defaultReadMaxEvents: number;
+        defaultSnippetMaxChars: number;
+    };
     syntheticInput: {
         headerScanChars: number;
     };

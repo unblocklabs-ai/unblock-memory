@@ -49,9 +49,27 @@ export function assertAgentTranscriptIdentity(db, agentId, version, errorMessage
     }
 }
 const ACTIVE_EVENTS_FROM = `FROM session_transcript_active_events a
-  JOIN transcript_events e ON e.session_id=a.session_id AND e.seq=a.event_seq`;
+  CROSS JOIN transcript_events e ON e.session_id=a.session_id AND e.seq=a.event_seq`;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const bound = (limit) => limit && limit > 0 ? limit : Infinity;
+export function decodeStoredTranscriptRow(row, maxEventBytes = bound(DEFAULTS.transcripts.maxCompressedEventBytes)) {
+    if (typeof row.eventJson === "string")
+        return { kind: "ready", eventJson: row.eventJson };
+    const { compressed, rawBytes } = row;
+    if (!(compressed instanceof Uint8Array) || !compressed.byteLength ||
+        typeof rawBytes !== "number" || !Number.isSafeInteger(rawBytes) || rawBytes <= 0) {
+        return { kind: "unreadable" };
+    }
+    if (compressed.byteLength > maxEventBytes || rawBytes > maxEventBytes)
+        return { kind: "oversized" };
+    try {
+        const decoded = zstdDecompressSync(compressed, { maxOutputLength: rawBytes });
+        if (decoded.byteLength === rawBytes)
+            return { kind: "ready", eventJson: utf8.decode(decoded) };
+    }
+    catch { /* Invalid frame or UTF-8. */ }
+    return { kind: "unreadable" };
+}
 /**
  * One read-only storage boundary for full-fidelity active transcripts. The public
  * SDK's full reader may restore cold archives; its read-only catalog truncates and
@@ -67,6 +85,7 @@ export class AgentTranscriptReader {
     #utf8Storage;
     #indexed;
     #classified;
+    #messageRole;
     constructor(db, agentId, errorMessage, columns = inspectTranscriptColumns(db)) {
         this.db = db;
         const version = agentTranscriptSchemaVersion(db, errorMessage);
@@ -82,6 +101,7 @@ export class AgentTranscriptReader {
             throw new Error("Unsupported transcript capabilities: session_transcript_active_events");
         }
         this.#compressed = payload.has("event_zstd") && payload.has("event_utf8_bytes");
+        this.#messageRole = payload.has("message_role");
         if ((version >= 23 || payload.has("event_zstd") || payload.has("event_utf8_bytes")) && !this.#compressed) {
             throw new Error("Unsupported transcript compression capabilities");
         }
@@ -98,6 +118,15 @@ export class AgentTranscriptReader {
     /** Include storage availability in incremental fingerprints, not just hot row counts. */
     coldSql(sessionIdExpression) {
         return this.#cold ? `EXISTS (SELECT 1 FROM session_transcript_cold_archives cold WHERE cold.session_id=${sessionIdExpression})` : "0";
+    }
+    /** Use the same projection fence for search candidates and individual reads. */
+    currentProjectionSql(sessionId) {
+        const latest = `COALESCE((SELECT MAX(e.seq) FROM transcript_events e WHERE e.session_id=${sessionId}),-1)`;
+        const indexed = this.#indexed ? `COALESCE((SELECT s.needs_rebuild=0 AND s.indexed_seq=${latest}
+      FROM session_transcript_index_state s WHERE s.session_id=${sessionId}),${latest}=-1
+      AND NOT EXISTS (SELECT 1 FROM session_transcript_active_events a WHERE a.session_id=${sessionId}))` : "1";
+        return this.#classified ? `(${indexed}) AND NOT EXISTS (SELECT 1 FROM session_transcript_active_events a
+      WHERE a.session_id=${sessionId} AND a.context_eligible IS NULL)` : indexed;
     }
     /**
      * `0` while hot, else the archive's identity `cold:<generation>:<last_seq>` (absent columns read as empty), so an
@@ -126,6 +155,11 @@ export class AgentTranscriptReader {
      * the visited prefix was not the whole transcript. Caller owns the snapshot transaction.
      */
     forEachActiveEvent(sessionId, visit, limits = {}) {
+        const { maxEvents, maxBytes, minSeq, maxSeq, maxCompressedEventBytes } = limits;
+        // Whole-transcript consumers hash this row shape to identify unchanged content.
+        return this.forEachWindowEvent(sessionId, ({ seq, eventJson, createdAt }) => visit({ seq, eventJson, createdAt }), { maxEvents, maxBytes, minSeq, maxSeq, maxCompressedEventBytes });
+    }
+    forEachWindowEvent(sessionId, visit, limits = {}) {
         if (!this.db.isTransaction)
             throw new Error("Transcript read requires a snapshot transaction");
         // Long-lived audit/source readers may outlive a host migration. Reopen before
@@ -135,65 +169,59 @@ export class AgentTranscriptReader {
         if (this.#cold && this.db.prepare("SELECT 1 FROM session_transcript_cold_archives WHERE session_id=?").get(sessionId)) {
             return { kind: "cold" };
         }
-        if (this.#indexed) {
-            const state = this.db.prepare("SELECT indexed_seq,needs_rebuild FROM session_transcript_index_state WHERE session_id=?").get(sessionId);
-            const latest = this.db.prepare("SELECT COALESCE(MAX(seq),0) seq FROM transcript_events WHERE session_id=?").get(sessionId);
-            // A window that never received an event has no index-state row yet: that is ready-empty, not unreadable.
-            const empty = !state && latest.seq === 0 &&
-                !this.db.prepare("SELECT 1 FROM session_transcript_active_events WHERE session_id=? LIMIT 1").get(sessionId);
-            if (empty)
-                return { kind: "ready" };
-            if (!state || state.needs_rebuild !== 0 || state.indexed_seq !== latest.seq)
-                return { kind: "stale" };
-        }
-        if (this.#classified && this.db.prepare("SELECT 1 FROM session_transcript_active_events WHERE session_id=? AND context_eligible IS NULL LIMIT 1").get(sessionId)) {
+        if (!this.db.prepare(`SELECT 1 FROM (SELECT ? sessionId) w WHERE ${this.currentProjectionSql("w.sessionId")}`).get(sessionId)) {
             return { kind: "stale" };
         }
         // Omitted limits fall back to operational `transcripts.*` defaults (`0` = unlimited).
         const maxEvents = bound(limits.maxEvents ?? DEFAULTS.transcripts.maxEvents);
         const maxBytes = bound(limits.maxBytes ?? DEFAULTS.transcripts.maxBytes);
         const maxEventBytes = bound(limits.maxCompressedEventBytes ?? DEFAULTS.transcripts.maxCompressedEventBytes);
-        const maxSeq = limits.maxSeq ?? Number.MAX_SAFE_INTEGER;
+        const where = `WHERE a.session_id=? AND a.event_seq BETWEEN ? AND ? AND a.active_position BETWEEN ? AND ?
+      ${limits.messagesOnly ? "AND a.message_position IS NOT NULL" : ""}`;
+        const params = [sessionId, limits.minSeq ?? Number.MIN_SAFE_INTEGER, limits.maxSeq ?? Number.MAX_SAFE_INTEGER,
+            limits.minActivePosition ?? 0, limits.maxActivePosition ?? Number.MAX_SAFE_INTEGER];
+        const take = limits.takeActiveEvents || -1;
+        const order = limits.newestFirst ? "a.active_position DESC" : "a.active_position";
+        const anchor = limits.anchorPosition;
+        const roleFilter = limits.messagesOnly && this.#messageRole ? " AND e.message_role IN ('user','assistant')" : "";
+        const ordered = `${ACTIVE_EVENTS_FROM} ${where}${roleFilter} ORDER BY ${order} LIMIT ?`;
+        // Never put JSON or zstd blobs in the anchor's distance sorter.
+        const nearest = `SELECT a.event_seq seq,a.active_position activePosition FROM session_transcript_active_events a
+      ${where} ORDER BY abs(a.active_position-?),a.active_position LIMIT ?`;
+        const bind = anchor === undefined ? [...params, take] : [...params, anchor, take];
+        const payload = `e.event_json eventJson,e.created_at createdAt
+      ${this.#compressed ? ",e.event_zstd compressed,e.event_utf8_bytes rawBytes" : ""}`;
         if (Number.isFinite(maxEvents) || Number.isFinite(maxBytes)) {
             // Fail fast before decoding anything. SQLite's BLOB length measures the database encoding, not decoded UTF-8;
             // non-UTF-8 stores still enforce the byte budget during iteration.
             const bytes = !this.#utf8Storage ? "0" : this.#compressed
                 ? "COALESCE(length(CAST(e.event_json AS BLOB)),e.event_utf8_bytes,0)" : "length(CAST(e.event_json AS BLOB))";
-            const size = this.db.prepare(`SELECT COUNT(*) n,COALESCE(SUM(${bytes}),0) bytes
-        ${ACTIVE_EVENTS_FROM} WHERE a.session_id=? AND e.seq<=?`).get(sessionId, maxSeq);
+            const selection = anchor === undefined ? ordered
+                : `FROM (${nearest}) a CROSS JOIN transcript_events e ON e.session_id=? AND e.seq=a.seq`;
+            const size = this.db.prepare(`SELECT COUNT(*) n,COALESCE(SUM(bytes),0) bytes FROM (
+        SELECT ${bytes} bytes ${selection}
+      )`).get(...(anchor === undefined ? bind : [...bind, sessionId]));
             if (Number(size.n) > maxEvents || Number(size.bytes) > maxBytes)
                 return { kind: "oversized" };
         }
         let totalBytes = 0, events = 0;
-        for (const row of this.db.prepare(`SELECT e.seq,e.event_json eventJson,e.created_at createdAt
-      ${this.#compressed ? ",e.event_zstd compressed,e.event_utf8_bytes rawBytes" : ""}
-      ${ACTIVE_EVENTS_FROM} WHERE a.session_id=? AND e.seq<=? ORDER BY a.active_position`).iterate(sessionId, maxSeq)) {
-            let eventJson;
-            if (typeof row.eventJson === "string")
-                eventJson = row.eventJson;
-            else {
-                const compressed = row.compressed, rawBytes = row.rawBytes;
-                if (!(compressed instanceof Uint8Array) || !compressed.byteLength ||
-                    typeof rawBytes !== "number" || !Number.isSafeInteger(rawBytes) || rawBytes <= 0) {
-                    return { kind: "unreadable" };
-                }
-                if (compressed.byteLength > maxEventBytes || rawBytes > maxEventBytes)
-                    return { kind: "oversized" };
-                try {
-                    // The declared length bounds decompression; exact length plus fatal UTF-8 decoding prove integrity.
-                    const decoded = zstdDecompressSync(compressed, { maxOutputLength: rawBytes });
-                    if (decoded.byteLength !== rawBytes)
-                        return { kind: "unreadable" };
-                    eventJson = utf8.decode(decoded);
-                }
-                catch {
-                    return { kind: "unreadable" };
-                }
-            }
+        const point = anchor === undefined ? undefined
+            : this.db.prepare(`SELECT ${payload} FROM transcript_events e WHERE e.session_id=? AND e.seq=?`);
+        const rows = this.db.prepare(anchor === undefined
+            ? `SELECT a.event_seq seq,a.active_position activePosition,${payload} ${ordered}`
+            : nearest);
+        for (const position of rows.iterate(...bind)) {
+            const row = point ? point.get(sessionId, position.seq) : position;
+            if (!row)
+                return { kind: "unreadable" };
+            const decoded = decodeStoredTranscriptRow(row, maxEventBytes);
+            if (decoded.kind !== "ready")
+                return decoded;
+            const { eventJson } = decoded;
             totalBytes += Buffer.byteLength(eventJson);
             if (totalBytes > maxBytes || ++events > maxEvents)
                 return { kind: "oversized" };
-            if (visit({ seq: Number(row.seq), eventJson, createdAt: Number(row.createdAt) }) === false)
+            if (visit({ seq: Number(position.seq), activePosition: Number(position.activePosition), eventJson, createdAt: Number(row.createdAt) }) === false)
                 break;
         }
         return { kind: "ready" };

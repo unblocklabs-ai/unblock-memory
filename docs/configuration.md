@@ -49,6 +49,54 @@ response audit**. `peoplePrimer` controls automatic dossier-save review;
 `evidenceReview` is a different advisory tool. Disabling people injection does
 not disable people tools/storage or erase dossiers.
 
+## Transcript event tools
+
+`memory_events_sessions`, `memory_events_search`, and `memory_events_read` read
+the current agent's OpenClaw SQLite transcript store without altering its index
+or making model calls. Use them for exact phrases, IDs, first/latest mentions, and active
+thread context. Use `memory_search` for semantic recall and workspace Markdown.
+
+| `eventsTools` setting | Default |
+| --- | --- |
+| `enabled` | `true`; requires a SQLite transcript database at schema 17 or newer |
+| `chatTypes` | The `sessions` corpus's chat types, or `["channel", "group"]` without a sessions corpus |
+| `defaultSessionsLimit` | 25 sessions |
+| `defaultSearchLimit` | 20 hits |
+| `defaultSnippetMaxChars` | 600 characters per search hit |
+| `defaultReadEvents` | Latest 20 visible events without a range or anchor |
+| `defaultReadRadius` | 6 host message positions before and after the anchor |
+| `defaultReadMaxEvents` | 50 active events per read; counts visible events in latest mode without tools |
+| `defaultReadMaxChars` | 24,000 characters of message and tool content per read |
+
+Limits and character budgets accept `0` for unlimited; radius `0` reads only
+the anchor. All tools enforce OpenClaw's `tools.sessions.visibility`, sandbox
+policy, and the logical agent namespace, including on a shared `session.store`.
+Set `chatTypes: []` for own-conversation access only. Prior windows of the same
+conversation (including after `/new`) bypass the chat-type filter, not host
+visibility. Other DMs require explicit `direct` access; unclassified windows
+are private. Other automation sessions require `includeAutomation: true`. Incognito windows
+are never exposed to another session.
+
+Session dates filter last activity; search dates filter event timestamps.
+A date-only `until` includes the entire UTC day. ISO timestamps are exact.
+Search understands FTS5 phrases, Boolean operators and prefixes, with literal
+fallback for punctuated identifiers, symbols and emoji. Matches, scores and
+excerpts use only redacted visible text. Positive FTS queries can only find
+terms in the host index; an override may display text the host didn't index.
+Use `oldest` and `newest` to order by timestamp. Search reports excluded
+sessions in `skipped: { cold, stale }`.
+
+Read with zero-based inclusive `fromSeq`/`toSeq`, `fromPosition`/`toPosition`,
+or `aroundMessageId` (from a search hit). Omit selectors for latest mode, where
+`limit` counts visible events. Tool calls and results require `includeTools: true`.
+Reads return events in branch order, which may differ from sequence order.
+Continue forward with `fromPosition: activeRange.toPosition + 1`, or backward
+with only `toPosition: activeRange.fromPosition - 1`. An event marked
+`truncated: true` was clipped; re-read its position with a larger `maxChars`
+before advancing. Anchor reads spend their character budget on the anchor
+first. Cold, stale and unreadable transcripts are reported without repairing
+the index or restoring archives.
+
 ## Whisperer triggers
 
 `whispererTriggers` opts enabled whisperers into `cron`, `subagent`, and

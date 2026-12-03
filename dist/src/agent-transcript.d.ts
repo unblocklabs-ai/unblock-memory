@@ -17,6 +17,9 @@ type AgentTranscriptRow = {
     eventJson: string;
     createdAt: number;
 };
+type TranscriptWindowRow = AgentTranscriptRow & {
+    activePosition: number;
+};
 /**
  * `stale`: the host index has not caught up with the hot rows (or the schema migrated under a long-lived reader);
  * `unreadable`: the stored payload fails integrity checks; `oversized`: a caller-configured limit was exceeded.
@@ -38,9 +41,36 @@ type TranscriptSnapshot = {
 export type TranscriptReadLimits = {
     maxEvents?: number;
     maxBytes?: number;
+    minSeq?: number;
     maxSeq?: number;
     /** Per-event bound on stored compressed and declared decoded bytes. */
     maxCompressedEventBytes?: number;
+};
+export type TranscriptWindowLimits = TranscriptReadLimits & {
+    /** Zero-based host active positions, independent of durable event sequence. */
+    minActivePosition?: number;
+    maxActivePosition?: number;
+    /** Restrict payload reads to active user/assistant messages where roles are projected. */
+    messagesOnly?: boolean;
+    /** Take an ordered prefix, unlike maxEvents which rejects an oversized window. */
+    takeActiveEvents?: number;
+    newestFirst?: boolean;
+    /** Visit the anchor first, then alternate outward in branch order. */
+    anchorPosition?: number;
+};
+export declare function decodeStoredTranscriptRow(row: {
+    eventJson?: SQLOutputValue;
+    compressed?: SQLOutputValue;
+    rawBytes?: SQLOutputValue;
+}, maxEventBytes?: number): {
+    kind: "ready";
+    eventJson: string;
+} | {
+    kind: "unreadable";
+    eventJson?: undefined;
+} | {
+    kind: "oversized";
+    eventJson?: undefined;
 };
 /**
  * One read-only storage boundary for full-fidelity active transcripts. The public
@@ -54,6 +84,8 @@ export declare class AgentTranscriptReader {
     constructor(db: DatabaseSync, agentId: string, errorMessage?: string, columns?: (table: string) => ReadonlySet<SQLOutputValue>);
     /** Include storage availability in incremental fingerprints, not just hot row counts. */
     coldSql(sessionIdExpression: string): string;
+    /** Use the same projection fence for search candidates and individual reads. */
+    currentProjectionSql(sessionId: string): string;
     /**
      * `0` while hot, else the archive's identity `cold:<generation>:<last_seq>` (absent columns read as empty), so an
      * incremental fingerprint stays stable while a session stays archived and changes when it is re-archived or restored.
@@ -71,6 +103,9 @@ export declare class AgentTranscriptReader {
      * the visited prefix was not the whole transcript. Caller owns the snapshot transaction.
      */
     forEachActiveEvent(sessionId: string, visit: (row: AgentTranscriptRow) => boolean | void, limits?: TranscriptReadLimits): {
+        kind: "ready";
+    } | TranscriptUnavailable;
+    forEachWindowEvent(sessionId: string, visit: (row: TranscriptWindowRow) => boolean | void, limits?: TranscriptWindowLimits): {
         kind: "ready";
     } | TranscriptUnavailable;
 }

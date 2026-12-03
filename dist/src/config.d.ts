@@ -1,3 +1,4 @@
+import { DEFAULTS } from "./defaults.js";
 import { type ExtractionConfig } from "./extraction-config.js";
 import { type FleetCommonsConfig } from "./fleet-commons.js";
 import { type ResponseAuditConfig } from "./response-config.js";
@@ -74,6 +75,9 @@ export type UnblockMemoryConfig = {
     /** Off by default: the sanitized fleet-wide Commons feed, projected into QMD as the searchable `"fleet"` corpus. */
     fleetCommons: FleetCommonsConfig;
     corpora: readonly CorpusConfig[];
+    eventsTools: typeof DEFAULTS.eventsTools & {
+        chatTypes: readonly ChatType[];
+    };
     retrieval: typeof RETRIEVAL_DEFAULTS;
     keepEmbeddingModelWarm: boolean;
     syntheticInput?: SyntheticInputFilterConfig;

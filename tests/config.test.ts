@@ -82,6 +82,26 @@ async function manifestValidator(cacheKey: string) {
   });
 }
 
+test("event tool config inherits the session ACL, rejects invalid settings, and preserves unlimited caps", async () => {
+  const validate = await manifestValidator("unblock-memory:test:events-tools");
+  const corpora = [...DEFAULT_CORPORA, { name: "sessions", kind: "sessions", chatTypes: ["direct"] }];
+  assert.deepEqual(resolveConfig({}).eventsTools.chatTypes, ["channel", "group"]);
+  assert.equal(resolveConfig({}).eventsTools.enabled, true);
+  assert.deepEqual(resolveConfig({ corpora }).eventsTools.chatTypes, ["direct"]);
+  const eventsTools = {
+    enabled: false, chatTypes: [], defaultSearchLimit: 0, defaultSessionsLimit: 0,
+    defaultReadEvents: 0, defaultReadRadius: 0, defaultReadMaxChars: 0, defaultReadMaxEvents: 0, defaultSnippetMaxChars: 0,
+  };
+  const valid = validate({ corpora, eventsTools });
+  assert.equal(valid.ok, true, JSON.stringify(valid.errors));
+  assert.deepEqual(resolveConfig(valid.value).eventsTools, eventsTools);
+  for (const invalid of [null, [], { enabled: "yes" }, { chatTypes: ["public"] }, { chatTypes: null },
+    { defaultSessionsLimit: -1 }, { defaultSearchLimit: 1.5 }, { defaultReadMaxEvents: Number.MAX_SAFE_INTEGER + 1 }, { extra: 1 }]) {
+    assert.equal(validate({ eventsTools: invalid }).ok, false, JSON.stringify(invalid));
+    assert.throws(() => resolveConfig({ eventsTools: invalid }), /eventsTools/);
+  }
+});
+
 test("host and runtime reject the old provider key and unsafe endpoint forms", async () => {
   const validate = await manifestValidator("unblock-memory:test:manifest");
   for (const valid of [

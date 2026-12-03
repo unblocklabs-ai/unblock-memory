@@ -267,6 +267,16 @@
     "maxBytes": 0,
     "maxCompressedEventBytes": 0
   },
+  "eventsTools": {
+    "enabled": true,
+    "defaultSearchLimit": 20,
+    "defaultSessionsLimit": 25,
+    "defaultReadEvents": 20,
+    "defaultReadRadius": 6,
+    "defaultReadMaxChars": 24000,
+    "defaultReadMaxEvents": 50,
+    "defaultSnippetMaxChars": 600
+  },
   "syntheticInput": {
     "headerScanChars": 4096
   },

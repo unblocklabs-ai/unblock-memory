@@ -1,0 +1,692 @@
+var __addDisposableResource = (this && this.__addDisposableResource) || function (env, value, async) {
+    if (value !== null && value !== void 0) {
+        if (typeof value !== "object" && typeof value !== "function") throw new TypeError("Object expected.");
+        var dispose, inner;
+        if (async) {
+            if (!Symbol.asyncDispose) throw new TypeError("Symbol.asyncDispose is not defined.");
+            dispose = value[Symbol.asyncDispose];
+        }
+        if (dispose === void 0) {
+            if (!Symbol.dispose) throw new TypeError("Symbol.dispose is not defined.");
+            dispose = value[Symbol.dispose];
+            if (async) inner = dispose;
+        }
+        if (typeof dispose !== "function") throw new TypeError("Object not disposable.");
+        if (inner) dispose = function() { try { inner.call(this); } catch (e) { return Promise.reject(e); } };
+        env.stack.push({ value: value, dispose: dispose, async: async });
+    }
+    else if (async) {
+        env.stack.push({ async: true });
+    }
+    return value;
+};
+var __disposeResources = (this && this.__disposeResources) || (function (SuppressedError) {
+    return function (env) {
+        function fail(e) {
+            env.error = env.hasError ? new SuppressedError(e, env.error, "An error was suppressed during disposal.") : e;
+            env.hasError = true;
+        }
+        var r, s = 0;
+        function next() {
+            while (r = env.stack.pop()) {
+                try {
+                    if (!r.async && s === 1) return s = 0, env.stack.push(r), Promise.resolve().then(next);
+                    if (r.dispose) {
+                        var result = r.dispose.call(r.value);
+                        if (r.async) return s |= 2, Promise.resolve(result).then(next, function(e) { fail(e); return next(); });
+                    }
+                    else s |= 1;
+                }
+                catch (e) {
+                    fail(e);
+                }
+            }
+            if (s === 1) return env.hasError ? Promise.reject(env.error) : Promise.resolve();
+            if (env.hasError) throw env.error;
+        }
+        return next();
+    };
+})(typeof SuppressedError === "function" ? SuppressedError : function (error, suppressed, message) {
+    var e = new Error(message);
+    return e.name = "SuppressedError", e.error = error, e.suppressed = suppressed, e;
+});
+import { DatabaseSync } from "node:sqlite";
+import { AgentTranscriptReader, agentTranscriptSchemaVersion, assertAgentTranscriptIdentity, decodeStoredTranscriptRow, decodeTranscriptEvent, hostSessionCatalog, inspectTranscriptColumns, } from "./agent-transcript.js";
+import { isIncognitoSessionKey } from "openclaw/plugin-sdk/routing";
+import { DEFAULTS } from "./defaults.js";
+import { redactSecrets, redactStructured } from "./expectations-store.js";
+import { detachString, nonBlank, record } from "./guards.js";
+import { chatTypeFromSessionKey } from "./session-chat-type.js";
+const defaults = DEFAULTS.eventsTools;
+const MAX = Number.MAX_SAFE_INTEGER;
+const limitSql = (limit) => limit || -1;
+const headerNames = "(?:(?:proxy-)?authorization|(?:set-)?cookie|api-key|x-(?:[-\\w!#$%&'*+.^\\x60|~]+-)?(?:key|token|secret))";
+const sensitiveHeader = new RegExp("^" + headerNames + "$", "iu");
+const headerLine = new RegExp("(?<![\\p{L}\\p{N}\\p{M}_-])(" + headerNames + "[\\t ]*:[\\t ]*)[^\\r\\n]*(?:\\r?\\n[\\t ]+[^\\r\\n]*)*", "giu");
+const jsonHeader = new RegExp('("' + headerNames + '"\\s*:\\s*)"(?:[^"\\\\]|\\\\[\\s\\S])*"', "giu");
+const redactHeaderText = (text) => redactSecrets(text.replace(/[\u0000-\u0008\u000e-\u001f\u007f]/gu, "")
+    .replace(jsonHeader, '$1"[redacted]"').replace(headerLine, "$1[redacted]"));
+function redactText(text) {
+    if (/^\s*[[{]/u.test(text)) {
+        let parsed;
+        try {
+            parsed = JSON.parse(text);
+        }
+        catch {
+            return redactHeaderText(text);
+        }
+        const redacted = redactJson(parsed);
+        // Preserve whitespace only if no tokens changed (including duplicate keys discarded by JSON.parse).
+        const compact = text.replace(/"(?:[^"\\]|\\[\s\S])*"|[ \t\r\n]+/gu, token => token[0] === '"' ? token : "");
+        return redacted === compact ? text : redacted;
+    }
+    return redactHeaderText(text);
+}
+const nullableText = (value) => typeof value === "string" ? redactText(value) : null;
+const chatType = (value) => value === "direct" || value === "group" || value === "channel" ? value : null;
+function effectiveType(type, kind, key) {
+    const hints = [chatType(type), chatType(kind), chatTypeFromSessionKey(typeof key === "string" ? key : undefined)];
+    return hints.includes("direct") ? "direct" : hints.find(hint => hint != null) ?? null;
+}
+const trimmed = (value) => typeof value === "string" ? value.trim() || undefined : undefined;
+function snapshot(input, read) {
+    try {
+        const env_1 = { stack: [], error: void 0, hasError: false };
+        try {
+            const db = __addDisposableResource(env_1, new DatabaseSync(input.databasePath, { readOnly: true }), false);
+            db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=" + DEFAULTS.sqlite.readerBusyTimeoutMs + "; BEGIN");
+            const version = db.prepare("PRAGMA user_version").get()?.user_version;
+            if (typeof version !== "number" || version < 17)
+                return { status: "unavailable", reason: "schema_unsupported" };
+            assertAgentTranscriptIdentity(db, input.databaseAgentId ?? input.agentId, agentTranscriptSchemaVersion(db));
+            db.function("event_chat_type", { deterministic: true }, effectiveType);
+            db.function("event_interactive", { deterministic: true }, (key, hook, createdVia, heartbeatBase) => {
+                const sessionKey = typeof key === "string" ? key : "";
+                return Number(hook === null && !trimmed(heartbeatBase) && createdVia !== "cron" && createdVia !== "spawn"
+                    && !(createdVia === "internal" && /:heartbeat$/iu.test(sessionKey))
+                    && !/^agent:[^:]+:(?:(?:cron|subagent|heartbeat|hooks?|acp|acp-bridge|node):|node-|heartbeat$)/iu.test(sessionKey));
+            });
+            db.function("event_incognito", { deterministic: true }, key => Number(isIncognitoSessionKey(typeof key === "string" ? key : undefined)));
+            db.function("event_contains", { deterministic: true }, (value, needle) => Number(typeof value === "string" && typeof needle === "string" && redactText(value).toLowerCase().includes(needle.toLowerCase())));
+            db.function("event_visible", { deterministic: true }, (key, requester) => Number(typeof key === "string" && (input.sessionVisible?.({ key, requesterKey: trimmed(requester) }) ?? true)));
+            const result = read(db, inspectTranscriptColumns(db));
+            db.exec("COMMIT");
+            return result;
+        }
+        catch (e_1) {
+            env_1.error = e_1;
+            env_1.hasError = true;
+        }
+        finally {
+            __disposeResources(env_1);
+        }
+    }
+    catch {
+        // Closing rolls back an unfinished snapshot. Never echo SQL, host paths or user queries into a tool result.
+        return { status: "unavailable", reason: "transcript_database_unavailable" };
+    }
+}
+/** Every lookup uses this same host-owned authorization predicate, before joining or decoding payloads. */
+function authorizedWindows(input, columns) {
+    const fields = columns("session_windows");
+    const col = (name) => fields.has(name) ? "w." + name : "NULL";
+    const type = "event_chat_type(w.chat_type," + (columns("conversations").has("kind") ? "c.kind" : "NULL") + ",w.session_key)";
+    const channel = hostSessionCatalog.provider;
+    const allowed = input.allowedChatTypes.map(() => "?").join(",");
+    const agentScope = "agent:" + input.agentId + ":*";
+    const callerId = trimmed(input.callerSessionId) ?? null;
+    const callerKey = trimmed(input.callerSessionKey) ?? null;
+    const nodes = columns("session_nodes");
+    const node = (name) => nodes.has("session_key") && nodes.has(name) ? "n." + name : "NULL";
+    const ownStore = (input.databaseAgentId ?? input.agentId) === input.agentId;
+    const scope = "(w.session_key GLOB ?" + (ownStore ? " OR w.session_key='global' AND caller.key='global'" : "") + ")";
+    const sameConversation = "(w.session_id=caller.id OR w.session_key=caller.key"
+        + " OR w.primary_conversation_id=caller.conversation)";
+    const exactCaller = "(w.session_id=caller.id OR (caller.id IS NULL AND w.session_key=caller.key))";
+    const params = [callerId, agentScope, callerKey, callerKey, callerId, callerKey, agentScope, ...input.allowedChatTypes];
+    const where = [scope, "(w.session_key<>'global' OR " + exactCaller + ")",
+        "(" + sameConversation + (allowed ? " OR " + type + " IN (" + allowed + ")" : "") + ")",
+        "(CASE WHEN event_incognito(w.session_key)" + (fields.has("incognito") ? " OR w.incognito=1" : "")
+            + " THEN " + exactCaller + " ELSE event_visible(w.session_key,caller.key) END)"];
+    if (!input.includeAutomation) {
+        const entry = node("entry_json");
+        where.push("(" + exactCaller + " OR event_interactive(w.session_key," + col("hook_external_content_source")
+            + "," + node("created_via") + ",CASE WHEN json_valid(" + entry + ") THEN "
+            + "json_extract(" + entry + ",'$.heartbeatIsolatedBaseSessionKey') END))");
+    }
+    for (const [expression, value] of [["w.session_id", input.sessionId], [type, input.chatType], [channel, input.channel]]) {
+        if (value !== undefined) {
+            where.push(expression + "=?");
+            params.push(value);
+        }
+    }
+    const sql = "WITH requester AS (SELECT session_key,primary_conversation_id FROM session_windows "
+        + "WHERE session_id=? AND (session_key GLOB ?" + (ownStore ? " OR session_key='global'" : "")
+        + ") AND (? IS NULL OR session_key=?)) "
+        + "SELECT w.session_id sessionId,w.session_key sessionKey," + col("display_name") + " displayName,"
+        + channel + " channel," + type + " chatType,COALESCE(w.started_at,w.created_at) startedAt,"
+        + "COALESCE(" + col("transcript_updated_at") + "," + col("updated_at") + ",w.started_at,w.created_at) updatedAt "
+        + hostSessionCatalog.from + (nodes.has("session_key") ? " LEFT JOIN session_nodes n ON n.session_key=w.session_key" : "")
+        + " CROSS JOIN (SELECT ? id,COALESCE(?,(SELECT session_key FROM requester)) key,"
+        + "NULLIF(trim((SELECT primary_conversation_id FROM requester)),'') conversation) caller"
+        + " WHERE " + where.join(" AND ");
+    return { sql, params };
+}
+function dateBounds(filters) {
+    const parse = (value) => {
+        const date = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))?$/u;
+        const timestamp = Date.parse(value);
+        const day = Date.parse(value.slice(0, 10));
+        if (!date.test(value) || !Number.isFinite(timestamp) ||
+            !Number.isFinite(day) || new Date(day).toISOString().slice(0, 10) !== value.slice(0, 10)) {
+            throw new Error("since and until must be ISO 8601 dates or timestamps with a time zone");
+        }
+        return timestamp;
+    };
+    const since = filters.since === undefined ? undefined : parse(filters.since);
+    const until = filters.until === undefined ? undefined : parse(filters.until) + (filters.until.length === 10 ? 86_399_999 : 0);
+    if (since !== undefined && until !== undefined && since > until)
+        throw new Error("since must not come after until");
+    return { since, until };
+}
+function dates(filters, column, params) {
+    const { since, until } = dateBounds(filters);
+    let sql = "";
+    if (since !== undefined) {
+        sql += " AND " + column + ">=?";
+        params.push(since);
+    }
+    if (until !== undefined) {
+        sql += " AND " + column + "<=?";
+        params.push(until);
+    }
+    return sql;
+}
+export function listEventSessions(input) {
+    const values = [];
+    let where = " WHERE 1" + dates(input, "updatedAt", values);
+    if (input.nameContains !== undefined) {
+        where += " AND (event_contains(displayName,?) OR event_contains(sessionKey,?))";
+        values.push(input.nameContains, input.nameContains);
+    }
+    const offset = input.offset ?? 0;
+    return snapshot(input, (db, columns) => {
+        const { sql, params } = authorizedWindows(input, columns);
+        const transcripts = new AgentTranscriptReader(db, input.databaseAgentId ?? input.agentId, undefined, columns);
+        const from = " FROM (" + sql + ") w" + where;
+        const total = Number(db.prepare("SELECT COUNT(*) n" + from).get(...params, ...values)?.n);
+        const rows = db.prepare("SELECT w.*,(SELECT COUNT(*) FROM session_transcript_active_events a "
+            + "WHERE a.session_id=w.sessionId) activeEventCount," + transcripts.coldSql("w.sessionId") + " isCold"
+            + from + " ORDER BY updatedAt DESC,sessionId DESC LIMIT ? OFFSET ?")
+            .all(...params, ...values, limitSql(input.limit ?? defaults.defaultSessionsLimit), offset);
+        const sessions = rows.map(row => ({
+            sessionId: String(row.sessionId), sessionKey: nullableText(row.sessionKey),
+            displayName: nullableText(row.displayName), channel: nullableText(row.channel), chatType: chatType(row.chatType),
+            startedAt: Number(row.startedAt), updatedAt: Number(row.updatedAt),
+            activeEventCount: Number(row.activeEventCount), isCold: row.isCold === 1,
+        }));
+        return { status: "ok", sessions, total, hasMore: offset + sessions.length < total };
+    });
+}
+function matchSyntaxError(error) {
+    return error instanceof Error && /^(?:fts5:|no such column: |unterminated string|malformed MATCH expression|unknown special query:|expected integer)/iu.test(error.message);
+}
+/** Clip only after redaction; never split a surrogate pair. */
+function clip(text, limit) {
+    if (text.length <= limit)
+        return text;
+    const last = text.charCodeAt(limit - 1);
+    return detachString(text.slice(0, limit - Number(last >= 0xd800 && last <= 0xdbff)));
+}
+const MARK_OPEN = "\u0001\u001f";
+const MARK_CLOSE = "\u001f\u0002";
+function literalMatcher(query, prefix = false) {
+    const literal = new RegExp((prefix ? "(?<![\\p{L}\\p{N}\\p{Co}])" : "")
+        + query.replace(/[.*+?^$(){}|[\]\\]/gu, "\\$&"), "giu");
+    return {
+        mode: "literal_fallback",
+        match(text) {
+            const first = literal.exec(text);
+            if (!first)
+                return;
+            let count = 1;
+            while (literal.exec(text))
+                count++;
+            return { position: first.index, length: first[0].length, count };
+        },
+    };
+}
+/** Use SQLite's exact phrase/Boolean/prefix semantics against a single redacted visible document. */
+function transcriptMatcher(scratch, query) {
+    const quoted = /^"((?:[^"]|"")*)"$/u.exec(query)?.[1]?.replaceAll('""', '"');
+    const hasToken = /[\p{L}\p{N}\p{Co}]/u;
+    if (!hasToken.test(quoted ?? query))
+        return literalMatcher(quoted || query);
+    // Underscores split tokens in FTS5. Punctuated prefixes are literal up to the star.
+    if (/^[^\s"():*]+\*?$/u.test(query) && /[^\p{L}\p{N}\p{Co}*]/u.test(query)) {
+        return literalMatcher(query.replace(/\*$/u, ""), query.endsWith("*"));
+    }
+    scratch.exec("CREATE VIRTUAL TABLE visible USING fts5(text, tokenize='unicode61 remove_diacritics 2'); BEGIN");
+    const put = scratch.prepare("INSERT OR REPLACE INTO visible(rowid,text) VALUES (1,?)");
+    const get = scratch.prepare("SELECT highlight(visible,0,?,?) marked FROM visible WHERE visible MATCH ?");
+    const match = (text) => {
+        put.run(text);
+        const marked = get.get(MARK_OPEN, MARK_CLOSE, query)?.marked;
+        if (typeof marked !== "string")
+            return;
+        const position = marked.indexOf(MARK_OPEN);
+        if (position < 0)
+            return;
+        let count = 1;
+        for (let i = position; (i = marked.indexOf(MARK_OPEN, i + MARK_OPEN.length)) !== -1;)
+            count++;
+        return { position, length: marked.indexOf(MARK_CLOSE, position) - position - MARK_OPEN.length, count };
+    };
+    // Parse even when the authorized corpus is empty.
+    try {
+        match("syntax check");
+    }
+    catch (error) {
+        if (!matchSyntaxError(error))
+            throw error;
+        return literalMatcher(quoted || query);
+    }
+    return { mode: "fts5", query, match };
+}
+function matchExcerpt(text, maxChars, { position, length }) {
+    if (!maxChars || text.length <= maxChars)
+        return text;
+    const lead = Math.max(0, Math.floor((maxChars - length) / 2));
+    const start = Math.max(0, Math.min(position - lead, text.length - maxChars));
+    const first = text.charCodeAt(start);
+    const end = start + maxChars;
+    const last = text.charCodeAt(end - 1);
+    return detachString(text.slice(start + Number(first >= 0xdc00 && first <= 0xdfff), end - Number(last >= 0xd800 && last <= 0xdbff)));
+}
+function messageContent(message) {
+    if (typeof message.content === "string")
+        return message.content;
+    if (typeof message.text === "string")
+        return message.text;
+    if (!Array.isArray(message.content))
+        return;
+    const parts = message.content.flatMap(value => {
+        const block = record(value);
+        return block && (block.type === "text" || block.type === "input_text" || block.type === "output_text")
+            && typeof block.text === "string" ? [block.text] : [];
+    });
+    return parts.length ? parts.join("\n") : undefined;
+}
+/** Preserve whitespace; never fall back from a display override to the raw draft. */
+function visibleText(event) {
+    const message = event.type === "message" ? record(event.message) : undefined;
+    if (!message || (message.role !== "user" && message.role !== "assistant") ||
+        (message.role === "assistant" && message.channel === "analysis"))
+        return;
+    const display = message.role === "assistant" && Object.hasOwn(message, "openclawDisplayContent");
+    const content = display ? messageContent({ content: message.openclawDisplayContent }) : messageContent(message);
+    const text = content === undefined ? undefined : redactText(content);
+    return { role: message.role, text, message };
+}
+function timestamp(value) {
+    if (typeof value !== "number" && (typeof value !== "string" || !value.trim()))
+        return;
+    const numeric = Number(value);
+    const parsed = typeof value === "string" && !Number.isFinite(numeric) ? Date.parse(value) : numeric;
+    return Number.isFinite(parsed) ? parsed : undefined;
+}
+function eventTimestamp(event, createdAt) {
+    return timestamp(event.timestamp) ?? timestamp(record(event.message)?.timestamp)
+        ?? timestamp(createdAt) ?? 0;
+}
+function decodeCandidate(row) {
+    const decoded = decodeStoredTranscriptRow(row);
+    if (decoded.kind !== "ready")
+        return;
+    try {
+        return decodeTranscriptEvent(decoded);
+    }
+    catch {
+        return undefined;
+    }
+}
+export function searchEventTranscripts(input) {
+    const query = input.query.trim();
+    if (!query)
+        throw new Error("query must not be blank");
+    const { since, until } = dateBounds(input);
+    const offset = input.offset ?? 0;
+    const maxChars = input.maxExcerptChars ?? defaults.defaultSnippetMaxChars;
+    return snapshot(input, (db, columns) => {
+        const env_2 = { stack: [], error: void 0, hasError: false };
+        try {
+            const index = "session_transcript_fts";
+            if (!columns(index).has("text")) {
+                return { status: "unavailable", reason: "session_transcript_fts_unavailable" };
+            }
+            const scratch = __addDisposableResource(env_2, new DatabaseSync(":memory:"), false);
+            const matcher = transcriptMatcher(scratch, query);
+            const { sql, params } = authorizedWindows(input, columns);
+            const transcripts = new AgentTranscriptReader(db, input.databaseAgentId ?? input.agentId, undefined, columns);
+            const eventColumns = columns("transcript_events");
+            const payload = "e.event_json eventJson," + (eventColumns.has("event_zstd")
+                ? "e.event_zstd compressed,e.event_utf8_bytes rawBytes" : "NULL compressed,NULL rawBytes");
+            const roleFilter = eventColumns.has("message_role") ? " AND e.message_role IN ('user','assistant')" : "";
+            const windows = "WITH windows AS MATERIALIZED (SELECT w.*,CASE WHEN " + transcripts.coldSql("w.sessionId")
+                + " THEN 'cold' WHEN " + transcripts.currentProjectionSql("w.sessionId") + " THEN 'ready' ELSE 'stale' END state "
+                + "FROM (" + sql + ") w)";
+            const skipped = db.prepare(windows + " SELECT COUNT(*) FILTER (WHERE state='cold') cold,"
+                + "COUNT(*) FILTER (WHERE state='stale') stale FROM windows").get(...params);
+            const bindings = [...params];
+            const activeJoin = " CROSS JOIN session_transcript_active_events a ON a.session_id=w.sessionId";
+            const payloadJoin = " CROSS JOIN transcript_events e ON e.session_id=a.session_id AND e.seq=a.event_seq";
+            let matches = "", from = "FROM windows w" + activeJoin + payloadJoin;
+            let projectedId = "NULL", identityCheck = "";
+            // Redaction can reverse an exclusion. Ignore quoted NOTs, which are ordinary search terms.
+            if (matcher.mode === "fts5" && !/(?<![\p{L}\p{N}\p{Co}_])NOT(?![\p{L}\p{N}\p{Co}_])/u.test(matcher.query.replace(/"(?:[^"]|"")*"/gu, " "))) {
+                const map = columns("session_transcript_fts_rows");
+                const mapped = map.has("id") && map.has("message_id");
+                const source = mapped ? "m" : "f";
+                const join = mapped ? " CROSS JOIN session_transcript_fts_rows m ON m.id=f.rowid"
+                    : map.has("fts_rowid") ? " CROSS JOIN session_transcript_fts_rows m ON m.fts_rowid=f.rowid AND m.session_id=f.session_id" : "";
+                matches = ",raw_matches AS MATERIALIZED (SELECT DISTINCT " + source + ".session_id," + source
+                    + ".message_id FROM " + index + " f" + join + " WHERE " + index + " MATCH ?)";
+                bindings.push(matcher.query);
+                from = "FROM raw_matches p CROSS JOIN windows w ON w.sessionId=p.session_id AND w.state='ready'";
+                projectedId = "p.message_id";
+                // The row map owns the FTS rowid, not the event seq. Resolve the message ID through the host identity index.
+                const identities = columns("transcript_event_identities");
+                if (identities.has("event_id") && identities.has("seq")) {
+                    from += " CROSS JOIN transcript_event_identities i ON i.session_id=p.session_id AND i.event_id=p.message_id"
+                        + activeJoin + " AND a.event_seq=i.seq" + payloadJoin;
+                }
+                else {
+                    // Pre-identity stores can resolve plain JSON or compact navigation within matched sessions only.
+                    from += activeJoin + payloadJoin;
+                    const nav = eventColumns.has("navigation_json") ? "CASE WHEN json_valid(e.navigation_json) "
+                        + "THEN json_extract(e.navigation_json,'$.navigation.id') END," : "";
+                    identityCheck = " AND p.message_id=COALESCE(" + nav
+                        + "CASE WHEN json_valid(e.event_json) THEN trim(json_extract(e.event_json,'$.id')) END)";
+                }
+            }
+            const rows = db.prepare(windows + matches + " SELECT w.sessionId,w.channel,w.chatType,w.displayName,"
+                + "a.event_seq seq," + payload + ",e.created_at createdAt," + projectedId + " projectedId "
+                + from + " WHERE w.state='ready' AND a.message_position IS NOT NULL" + roleFilter + identityCheck);
+            const candidates = [];
+            for (const row of rows.iterate(...bindings)) {
+                const event = decodeCandidate(row);
+                if (!event)
+                    continue;
+                const visible = visibleText(event);
+                const messageId = trimmed(event.id);
+                if (!visible?.text || !messageId || (input.role !== undefined && visible.role !== input.role))
+                    continue;
+                if (projectedId !== "NULL" && row.projectedId !== messageId)
+                    continue;
+                const time = eventTimestamp(event, row.createdAt);
+                if ((since !== undefined && time < since) || (until !== undefined && time > until))
+                    continue;
+                const match = matcher.match(visible.text);
+                if (!match)
+                    continue;
+                candidates.push({
+                    sessionId: String(row.sessionId), seq: Number(row.seq), messageId, role: visible.role, timestamp: time,
+                    score: match.count / Math.log2(2 + visible.text.length), snippet: matchExcerpt(visible.text, maxChars, match),
+                    channel: row.channel, chatType: row.chatType, displayName: row.displayName,
+                });
+            }
+            candidates.sort((a, b) => (input.sort === "newest" || input.sort === "oldest" ? 0 : b.score - a.score)
+                || (input.sort === "oldest" ? a.timestamp - b.timestamp : b.timestamp - a.timestamp)
+                || (a.sessionId < b.sessionId ? 1 : a.sessionId > b.sessionId ? -1 : 0)
+                || (a.messageId < b.messageId ? 1 : a.messageId > b.messageId ? -1 : 0) || b.seq - a.seq);
+            const limit = input.limit ?? defaults.defaultSearchLimit;
+            const hits = candidates.slice(offset, limit ? offset + limit : undefined)
+                .map(({ seq, messageId, channel, chatType: type, displayName, ...hit }) => ({
+                ...hit, messageId: nullableText(messageId), channel: nullableText(channel),
+                chatType: chatType(type), displayName: nullableText(displayName),
+            }));
+            return { status: "ok", hits, totalMatched: candidates.length,
+                hasMore: offset + hits.length < candidates.length, queryMode: matcher.mode,
+                skipped: { cold: Number(skipped.cold), stale: Number(skipped.stale) } };
+        }
+        catch (e_2) {
+            env_2.error = e_2;
+            env_2.hasError = true;
+        }
+        finally {
+            __disposeResources(env_2);
+        }
+    });
+}
+function redactToolHeaders(value) {
+    if (typeof value === "string")
+        return redactHeaderText(value);
+    if (Array.isArray(value)) {
+        if (value.length === 2 && typeof value[0] === "string" && sensitiveHeader.test(value[0].trim())) {
+            return [value[0], "[redacted]"];
+        }
+        return value.map(redactToolHeaders);
+    }
+    const object = record(value);
+    if (!object)
+        return value;
+    const namedHeader = typeof object.name === "string" && sensitiveHeader.test(object.name.trim());
+    return Object.fromEntries(Object.entries(object).map(([key, item]) => [
+        key, sensitiveHeader.test(key.trim()) || (namedHeader && key === "value") ? "[redacted]" : redactToolHeaders(item),
+    ]));
+}
+function redactJson(value) {
+    return JSON.stringify(redactStructured(redactToolHeaders(value)), (_key, entry) => {
+        const object = record(entry);
+        return object ? Object.fromEntries(Object.entries(object).map(([key, item]) => [redactText(key), item])) : entry;
+    });
+}
+function eventPayload(event, includeTools, spend) {
+    const visible = visibleText(event);
+    if (visible) {
+        const { message, text, role } = visible;
+        const toolCalls = [];
+        if (includeTools && message.role === "assistant" && Array.isArray(message.content)) {
+            for (const value of message.content) {
+                const block = record(value);
+                if (block?.type === "toolCall" && typeof block.name === "string") {
+                    toolCalls.push({ toolName: block.name, args: block.arguments });
+                }
+            }
+        }
+        if (!text && !toolCalls.length)
+            return;
+        return {
+            role, ...(text ? { text: spend(text) } : {}),
+            ...(toolCalls.length ? { toolCalls: toolCalls.flatMap(call => {
+                    const toolName = spend(redactText(call.toolName));
+                    if (!toolName)
+                        return [];
+                    const args = call.args === undefined ? undefined : spend(redactJson(call.args));
+                    return [{ toolName, ...(args === undefined ? {} : { args }) }];
+                }) } : {}),
+        };
+    }
+    const message = event.type === "message" ? record(event.message) : undefined;
+    if (includeTools && message?.role === "toolResult") {
+        const toolName = typeof message.toolName === "string" ? spend(redactText(message.toolName)) : undefined;
+        const text = messageContent(message);
+        return { role: "toolResult", toolName, ...(text ? { text: spend(redactText(text)) } : {}) };
+    }
+}
+/** The identity index avoids reading payloads just to locate an anchor, even for compressed rows. */
+function anchorSequence(transcripts, columns, sessionId, id) {
+    const { db } = transcripts;
+    if (columns("transcript_event_identities").has("event_id")) {
+        const row = db.prepare("SELECT a.event_seq seq FROM transcript_event_identities i JOIN session_transcript_active_events a "
+            + "ON a.session_id=i.session_id AND a.event_seq=i.seq WHERE i.session_id=? AND i.event_id=? "
+            + "AND a.message_position IS NOT NULL").get(sessionId, id);
+        if (row)
+            return { kind: "ready", seq: Number(row.seq) };
+    }
+    // Older host schemas without the identity index can locate a hot anchor from navigation or plain JSON.
+    const payload = columns("transcript_events");
+    const nav = payload.has("navigation_json") ? "e.navigation_json" : "NULL";
+    const row = db.prepare("SELECT a.event_seq seq FROM session_transcript_active_events a JOIN transcript_events e "
+        + "ON e.session_id=a.session_id AND e.seq=a.event_seq WHERE a.session_id=? AND a.message_position IS NOT NULL "
+        + "AND (CASE WHEN json_valid(" + nav + ") THEN json_extract(" + nav + ",'$.navigation.id') END=? "
+        + "OR CASE WHEN json_valid(e.event_json) THEN trim(json_extract(e.event_json,'$.id')) END=?) LIMIT 1").get(sessionId, id, id);
+    if (row || !payload.has("event_zstd")) {
+        return { kind: "ready", seq: row ? Number(row.seq) : undefined };
+    }
+    // Legacy compressed payloads may have no stored identity/navigation. Resolve only active message rows.
+    let seq;
+    for (const candidate of db.prepare("SELECT e.seq,e.event_zstd compressed,e.event_utf8_bytes rawBytes "
+        + "FROM session_transcript_active_events a CROSS JOIN transcript_events e ON e.session_id=a.session_id AND e.seq=a.event_seq "
+        + "WHERE a.session_id=? AND a.message_position IS NOT NULL AND e.event_json IS NULL "
+        + "AND (CASE WHEN json_valid(" + nav + ") THEN json_extract(" + nav + ",'$.navigation.id') END) IS NULL").iterate(sessionId)) {
+        const decoded = decodeStoredTranscriptRow(candidate);
+        if (decoded.kind !== "ready")
+            return { kind: decoded.kind };
+        if (trimmed(decodeTranscriptEvent(decoded)?.id) === id) {
+            seq = Number(candidate.seq);
+            break;
+        }
+    }
+    return { kind: "ready", seq };
+}
+export function readSessionEvents(input) {
+    const bySeq = input.fromSeq !== undefined || input.toSeq !== undefined;
+    const byPosition = input.fromPosition !== undefined || input.toPosition !== undefined;
+    if (Number(bySeq) + Number(byPosition) + Number(input.aroundMessageId !== undefined) > 1) {
+        throw new Error("Use one of a sequence range, active-position range, or aroundMessageId");
+    }
+    if (input.fromSeq !== undefined && input.toSeq !== undefined && input.fromSeq > input.toSeq) {
+        throw new Error("fromSeq must not come after toSeq");
+    }
+    if (input.radius !== undefined && input.aroundMessageId === undefined)
+        throw new Error("radius requires aroundMessageId");
+    if (input.fromPosition !== undefined && input.toPosition !== undefined && input.fromPosition > input.toPosition) {
+        throw new Error("fromPosition must not come after toPosition");
+    }
+    return snapshot(input, (db, columns) => {
+        const { sql, params } = authorizedWindows(input, columns);
+        if (!db.prepare("SELECT 1 FROM (" + sql + ")").get(...params))
+            return { status: "not_found" };
+        const transcripts = new AgentTranscriptReader(db, input.databaseAgentId ?? input.agentId, undefined, columns);
+        const { sessionId } = input;
+        const limits = { maxBytes: 0, maxEvents: 0 };
+        const active = " FROM session_transcript_active_events WHERE session_id=?";
+        // Check cold/stale even if the anchor or requested range would otherwise be empty.
+        const state = transcripts.forEachWindowEvent(sessionId, () => { }, { ...limits, maxActivePosition: -1 });
+        if (state.kind !== "ready")
+            return { status: state.kind };
+        const totalActiveEvents = Number(db.prepare("SELECT COUNT(*) n" + active).get(sessionId)?.n);
+        const latestMode = input.aroundMessageId === undefined && !bySeq && !byPosition;
+        if (input.aroundMessageId !== undefined) {
+            let anchor;
+            try {
+                anchor = anchorSequence(transcripts, columns, sessionId, input.aroundMessageId);
+            }
+            catch {
+                return { status: "unreadable" };
+            }
+            if (anchor.kind !== "ready")
+                return { status: anchor.kind };
+            if (anchor.seq === undefined)
+                return { status: "anchor_not_found" };
+            const position = db.prepare("SELECT active_position,message_position" + active + " AND event_seq=?").get(sessionId, anchor.seq);
+            if (typeof position?.message_position !== "number" || typeof position.active_position !== "number") {
+                return { status: "stale" };
+            }
+            limits.anchorPosition = position.active_position;
+            const radius = input.radius ?? defaults.defaultReadRadius;
+            if (radius) {
+                const start = db.prepare("SELECT active_position" + active + " AND message_position>=? ORDER BY message_position LIMIT 1")
+                    .get(sessionId, Math.max(0, position.message_position - radius));
+                const end = db.prepare("SELECT active_position" + active + " AND message_position<=? ORDER BY message_position DESC LIMIT 1")
+                    .get(sessionId, Math.min(MAX, position.message_position + radius));
+                limits.minActivePosition = Number(start?.active_position);
+                limits.maxActivePosition = Number(end?.active_position);
+            }
+            else {
+                limits.minActivePosition = limits.maxActivePosition = position.active_position;
+            }
+        }
+        else if (bySeq) {
+            limits.minSeq = input.fromSeq ?? 0;
+            limits.maxSeq = input.toSeq;
+        }
+        else if (byPosition) {
+            limits.minActivePosition = input.fromPosition;
+            limits.maxActivePosition = input.toPosition;
+            limits.newestFirst = input.fromPosition === undefined;
+        }
+        else {
+            limits.newestFirst = true;
+            limits.messagesOnly = input.includeTools !== true;
+        }
+        const maxEvents = input.maxEvents ?? defaults.defaultReadMaxEvents;
+        const visibleBudget = latestMode && limits.messagesOnly;
+        const countFrom = visibleBudget && columns("transcript_events").has("message_role")
+            ? " FROM session_transcript_active_events a CROSS JOIN transcript_events e "
+                + "ON e.session_id=a.session_id AND e.seq=a.event_seq WHERE a.session_id=? AND e.message_role IN ('user','assistant')"
+            : active;
+        const selected = Number(db.prepare("SELECT COUNT(*) n" + countFrom + " AND event_seq BETWEEN ? AND ? "
+            + "AND active_position BETWEEN ? AND ?" + (limits.messagesOnly ? " AND message_position IS NOT NULL" : ""))
+            .get(sessionId, limits.minSeq ?? 0, limits.maxSeq ?? MAX, limits.minActivePosition ?? 0, limits.maxActivePosition ?? MAX)?.n);
+        limits.takeActiveEvents = visibleBudget ? 0 : maxEvents;
+        const events = [];
+        const latest = latestMode ? input.limit ?? defaults.defaultReadEvents : 0;
+        let truncated = false, eventClipped = false;
+        let remaining = input.maxChars ?? defaults.defaultReadMaxChars;
+        if (remaining === 0)
+            remaining = Infinity;
+        const spend = (text) => {
+            if (text.length > remaining)
+                truncated = eventClipped = true;
+            const bounded = clip(text, remaining);
+            remaining -= bounded.length;
+            return bounded;
+        };
+        const range = { fromSeq: null, toSeq: null };
+        const activeRange = { fromPosition: null, toPosition: null };
+        let visited = 0, invalid = false;
+        const read = transcripts.forEachWindowEvent(sessionId, row => {
+            let event;
+            try {
+                event = decodeTranscriptEvent(row);
+            }
+            catch {
+                invalid = true;
+                return false;
+            }
+            if (!event) {
+                invalid = true;
+                return false;
+            }
+            range.fromSeq = Math.min(range.fromSeq ?? row.seq, row.seq);
+            range.toSeq = Math.max(range.toSeq ?? row.seq, row.seq);
+            activeRange.fromPosition = Math.min(activeRange.fromPosition ?? row.activePosition, row.activePosition);
+            activeRange.toPosition = Math.max(activeRange.toPosition ?? row.activePosition, row.activePosition);
+            visited++;
+            eventClipped = false;
+            const payload = eventPayload(event, input.includeTools === true, spend);
+            if (payload)
+                events.push({
+                    seq: row.seq, activePosition: row.activePosition, messageId: nullableText(nonBlank(event.id)),
+                    timestamp: eventTimestamp(event, row.createdAt), ...payload, ...(eventClipped ? { truncated: true } : {}),
+                });
+            if (latest && events.length >= latest)
+                return false;
+            if (remaining === 0) {
+                truncated ||= visited < selected;
+                return false;
+            }
+            if (visibleBudget && maxEvents && events.length >= maxEvents)
+                return false;
+        }, limits);
+        if (invalid)
+            return { status: "unreadable" };
+        if (read.kind !== "ready")
+            return { status: read.kind };
+        truncated ||= visited < selected && (!latest || events.length < latest);
+        events.sort((a, b) => a.activePosition - b.activePosition);
+        return { status: "ok", events, truncated, range, activeRange, totalActiveEvents };
+    });
+}

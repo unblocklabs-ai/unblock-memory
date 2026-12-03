@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
@@ -16,6 +17,7 @@ import { registerUnblockMemory, resolveFlushPlan } from "../src/plugin.js";
 import type { QmdMemoryRuntime } from "../src/runtime.js";
 import { runExpectationsPass } from "../src/steward-expectations.js";
 import { WorkStore } from "../src/work-store.js";
+import { createEventsDatabase, insertEventSession } from "./helpers/session-database.js";
 import { tempDir } from "./helpers/temp-dir.js";
 
 test("cold plugin loading does not start the QMD backend", () => {
@@ -137,6 +139,9 @@ test("registers exactly the clean memory tool contract and validates every tool 
       "memory_people_learning",
       "memory_search",
       "memory_get",
+      "memory_events_sessions",
+      "memory_events_search",
+      "memory_events_read",
       "memory_sync_sessions",
       "memory_sync_status",
       "memory_recluster",
@@ -234,6 +239,137 @@ test("registers exactly the clean memory tool contract and validates every tool 
   for (const [name, params] of invalidCalls) {
     await assert.rejects(tool(name).execute("call", params));
   }
+});
+
+function captureEventToolFactories(pluginConfig?: unknown) {
+  const factories = new Map<string, (ctx: OpenClawPluginToolContext) => Tool | null>();
+  registerUnblockMemory({
+    pluginConfig, on() {}, registerCli() {}, registerService() {}, registerGatewayMethod() {}, registerMemoryCapability() {},
+    registerTool(factory: (ctx: OpenClawPluginToolContext) => Tool | null, options: { names: string[] }) {
+      for (const name of options.names) factories.set(name, factory);
+    },
+  } as unknown as OpenClawPluginApi);
+  return factories;
+}
+
+test("transcript tools use the host agent DB and caller, with configured defaults and disable", async t => {
+  const agentDir = await tempDir(t, "plugin-events-");
+  const stateDir = await tempDir(t, "plugin-events-state-");
+  const previousStateDir = process.env.OPENCLAW_STATE_DIR;
+  process.env.OPENCLAW_STATE_DIR = stateDir;
+  t.after(() => {
+    if (previousStateDir === undefined) delete process.env.OPENCLAW_STATE_DIR;
+    else process.env.OPENCLAW_STATE_DIR = previousStateDir;
+  });
+  {
+    using db = createEventsDatabase(join(agentDir, "openclaw-agent.sqlite"), "bill");
+    for (const [id, type] of [["own", "direct"], ["private", "direct"], ["team", "channel"]] as const) {
+      insertEventSession(db, { id, type, key: "agent:bill:slack:" + type + ":" + id, rows: [
+        { seq: 0, id: "start", message: { role: "user", content: "context" } },
+        { seq: 2, id: "match", compressed: true, message: { role: "assistant", content: "ORD-1234 password=private" } },
+      ] });
+    }
+  }
+  const ctx = { agentId: "bill", sessionId: "own", sessionKey: "agent:bill:slack:direct:own",
+    config: { agents: { entries: { bill: { agentDir } } } } } satisfies OpenClawPluginToolContext;
+  const tools = captureEventToolFactories({ eventsTools: { defaultSessionsLimit: 1, defaultSearchLimit: 1, defaultReadEvents: 1,
+    defaultReadRadius: 0, defaultSnippetMaxChars: 8, defaultReadMaxChars: 0 } });
+  for (const name of ["memory_events_sessions", "memory_events_search", "memory_events_read"]) {
+    const properties = tools.get(name)!(ctx)!.parameters.properties!;
+    for (const [parameter, schema] of Object.entries(properties)) {
+      assert.ok((schema as { description?: string }).description, name + "." + parameter);
+    }
+  }
+  const call = async (name: string, params: unknown) => parseJsonResult(await tools.get(name)!(ctx)!.execute("event", params));
+  const listed = await call("memory_events_sessions", {});
+  assert.equal(listed.total, 2);
+  assert.equal(listed.hasMore, true);
+  assert.equal((listed.sessions as unknown[]).length, 1);
+  const search = await call("memory_events_search", { query: "ORD-1234", sessionId: "own" });
+  assert.deepEqual((search.hits as Array<{ messageId: string; snippet: string }>).map(hit => [hit.messageId, hit.snippet]),
+    [["match", "ORD-1234"]]);
+  const page = await call("memory_events_search", { query: "ORD-1234" });
+  assert.equal(page.totalMatched, 2);
+  assert.equal(page.hasMore, true);
+  assert.deepEqual(await call("memory_events_read", { sessionId: "private" }), { status: "not_found" });
+  await assert.rejects(call("memory_events_read", { sessionId: "private", callerSessionId: "private" }));
+  await assert.rejects(call("memory_events_search", { query: "ORD-1234", allowedChatTypes: ["direct"], databaseAgentId: "other" }));
+  await assert.rejects(call("memory_events_read", { sessionId: "own", radius: -1 }));
+  await assert.rejects(call("memory_events_search", { query: " " }));
+  await assert.rejects(call("memory_events_read", { sessionId: "own", aroundMessageId: "match", fromSeq: 1 }));
+  const around = await call("memory_events_read", { sessionId: "own", aroundMessageId: "match" });
+  assert.deepEqual((around.events as Array<{ text: string }>).map(event => event.text), ["ORD-1234 password=[redacted]"]);
+  assert.deepEqual((await call("memory_events_read", { sessionId: "own", fromSeq: 0, toSeq: 0 })).range, { fromSeq: 0, toSeq: 0 });
+  const latest = await call("memory_events_read", { sessionId: "own" });
+  assert.deepEqual(latest.range, { fromSeq: 2, toSeq: 2 });
+  assert.equal(tools.get("memory_events_read")!({ ...ctx, config: { agents: { entries: { bill: { agentDir: join(agentDir, "absent") } } } } }), null);
+  const optedIn = captureEventToolFactories({ eventsTools: { chatTypes: ["direct"] } }).get("memory_events_read")!(ctx)!;
+  assert.equal(parseJsonResult(await optedIn.execute("event", { sessionId: "private" })).status, "ok");
+  assert.equal(captureEventToolFactories({ eventsTools: { enabled: false } }).has("memory_events_read"), false);
+  const defaultAgentDir = join(stateDir, "agents", "bill", "agent");
+  mkdirSync(defaultAgentDir, { recursive: true });
+  {
+    using db = createEventsDatabase(join(defaultAgentDir, "openclaw-agent.sqlite"), "bill");
+    insertEventSession(db, { id: "host-default", key: "agent:bill:slack:channel:default" });
+  }
+  const hostDefault = await call("memory_events_sessions", {});
+  assert.deepEqual((hostDefault.sessions as Array<{ sessionId: string }>).map(w => w.sessionId), ["host-default"]);
+});
+
+test("transcript tools use the configured host store and filter host visibility before paging", async t => {
+  const agentDir = await tempDir(t, "plugin-events-shared-");
+  const storePath = join(agentDir, "shared.sqlite");
+  {
+    using stale = createEventsDatabase(join(agentDir, "openclaw-agent.sqlite"), "bill");
+    insertEventSession(stale, { id: "stale-guess", key: "agent:bill:slack:channel:stale" });
+    using db = createEventsDatabase(storePath, "main");
+    for (const [id, key] of [
+      ["own", "agent:bill:main"], ["reset", "agent:bill:main"],
+      ["child", "agent:bill:slack:channel:child"], ["peer", "agent:bill:slack:channel:peer"],
+      ["foreign", "agent:main:slack:channel:foreign"],
+    ] as const) insertEventSession(db, { id, key, rows: [{ seq: 0, id, message: { role: "user", content: "receipt" } }] });
+    db.exec("UPDATE session_nodes SET parent_session_key='agent:bill:main',spawned_by='agent:bill:main' "
+      + "WHERE session_key='agent:bill:slack:channel:child'");
+  }
+  const tools = captureEventToolFactories();
+  const ctx = { agentId: "bill", sessionId: "own", sessionKey: "agent:bill:main" };
+  type HostConfig = NonNullable<OpenClawPluginToolContext["config"]>;
+  const call = async (name: string, input: unknown, config: HostConfig, sandboxed = false) =>
+    parseJsonResult(await tools.get("memory_events_" + name)!({ ...ctx, config, sandboxed })!.execute("event", input));
+  for (const [visibility, sandboxed, sandboxScope, expected] of [
+    ["self", false, "spawned", ["own", "reset"]],
+    ["tree", false, "spawned", ["child", "own", "peer", "reset"]],
+    ["agent", false, "spawned", ["child", "own", "peer", "reset"]],
+    ["all", false, "spawned", ["child", "own", "peer", "reset"]],
+    ["all", true, "spawned", ["own", "reset"]],
+    ["all", true, "all", ["child", "own", "peer", "reset"]],
+  ] as const) {
+    const config: HostConfig = { session: { store: storePath }, tools: { sessions: { visibility } },
+      agents: { entries: { bill: { agentDir } }, defaults: { sandbox: { sessionToolsVisibility: sandboxScope } } } };
+    const list = await call("sessions", { limit: 0 }, config, sandboxed);
+    assert.deepEqual((list.sessions as Array<{ sessionId: string }>).map(w => w.sessionId).sort(), expected);
+    const search = await call("search", { query: "receipt", limit: 1, offset: 1 }, config, sandboxed);
+    assert.equal(search.totalMatched, expected.length);
+    assert.equal(search.hasMore, expected.length > 2);
+    assert.deepEqual(await call("read", { sessionId: "foreign" }, config, sandboxed), { status: "not_found" });
+    assert.equal((await call("read", { sessionId: "child" }, config, sandboxed)).status,
+      expected.some(id => id === "child") ? "ok" : "not_found");
+    assert.equal((await call("read", { sessionId: "peer" }, config, sandboxed)).status,
+      expected.some(id => id === "peer") ? "ok" : "not_found");
+  }
+  const config: HostConfig = { session: { store: storePath }, tools: { sessions: { visibility: "all" } } };
+  let runtimeConfig = config;
+  const list = tools.get("memory_events_sessions")!({ ...ctx, getRuntimeConfig: () => runtimeConfig })!;
+  runtimeConfig = { ...config, tools: { sessions: { visibility: "self" } } };
+  assert.equal(parseJsonResult(await list.execute("event", {})).total, 2);
+  // A configured legacy store resolves to the host-owned sibling, not the guessed agentDir.
+  const legacyStore = join(agentDir, "history.json");
+  {
+    using db = createEventsDatabase(join(agentDir, "history.bill.2.sqlite"), "bill");
+    insertEventSession(db, { id: "legacy", key: "agent:bill:slack:channel:legacy" });
+  }
+  const legacy = await call("sessions", {}, { ...config, session: { store: legacyStore } });
+  assert.deepEqual((legacy.sessions as Array<{ sessionId: string }>).map(s => s.sessionId), ["legacy"]);
 });
 
 test("memory search compacts judged results without changing evidence or request context internally", async t => {

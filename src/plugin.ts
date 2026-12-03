@@ -49,6 +49,7 @@ import type { WorkerTracker } from "./worker-threads.js";
 import { FallbackSearchTracker } from "./fallback-search.js";
 import { classifySyntheticInput } from "./synthetic-input.js";
 import { queryUserText } from "./response-text.js";
+import { registerEventsTools } from "./events-tools.js";
 
 function managerUnavailable(error?: string) {
   return jsonResult({ status: "unavailable", error: error ?? "memory unavailable" });
@@ -1013,6 +1014,7 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
   api.registerTool((ctx) => createSearchTool(runtime, ctx, config.decisionModel, config.retrieval, diagnostics, searchLedger,
     fallbackSearch), { names: ["memory_search"] });
   api.registerTool((ctx) => createGetTool(runtime, ctx, recallLedger, fallbackSearch), { names: ["memory_get"] });
+  registerEventsTools(api, config.eventsTools);
   api.registerTool((ctx) => createSyncSessionsTool(runtime, ctx), {
     names: ["memory_sync_sessions"],
   });

@@ -514,10 +514,34 @@ function resolvePeople(value) {
         slackDirectory: { maxEntriesPerRun: integer(directory.maxEntriesPerRun, DEFAULTS.people.slackMaxEntriesPerRun, "people.slackDirectory.maxEntriesPerRun") },
     };
 }
+function resolveEventsTools(value, corpora) {
+    const { enabled: fallbackEnabled, ...limits } = DEFAULTS.eventsTools;
+    const config = checkedConfig(value === undefined ? {} : value, ["enabled", "chatTypes", ...Object.keys(limits)], "eventsTools");
+    const enabled = config.enabled === undefined ? fallbackEnabled : config.enabled;
+    if (typeof enabled !== "boolean")
+        throw new Error("unblock-memory eventsTools.enabled must be a boolean");
+    const chatTypes = config.chatTypes === undefined
+        ? corpora.find(corpus => corpus.kind === "sessions")?.chatTypes ?? ["channel", "group"]
+        : config.chatTypes;
+    const isChatType = (type) => CHAT_TYPES.some(valid => valid === type);
+    if (!Array.isArray(chatTypes) || !chatTypes.every(isChatType)) {
+        throw new Error("unblock-memory eventsTools.chatTypes must be an array of channel, group, or direct");
+    }
+    return {
+        enabled, chatTypes: [...new Set(chatTypes)],
+        defaultSearchLimit: integer(config.defaultSearchLimit, limits.defaultSearchLimit, "eventsTools.defaultSearchLimit"),
+        defaultSessionsLimit: integer(config.defaultSessionsLimit, limits.defaultSessionsLimit, "eventsTools.defaultSessionsLimit"),
+        defaultReadEvents: integer(config.defaultReadEvents, limits.defaultReadEvents, "eventsTools.defaultReadEvents"),
+        defaultReadRadius: integer(config.defaultReadRadius, limits.defaultReadRadius, "eventsTools.defaultReadRadius"),
+        defaultReadMaxChars: integer(config.defaultReadMaxChars, limits.defaultReadMaxChars, "eventsTools.defaultReadMaxChars"),
+        defaultReadMaxEvents: integer(config.defaultReadMaxEvents, limits.defaultReadMaxEvents, "eventsTools.defaultReadMaxEvents"),
+        defaultSnippetMaxChars: integer(config.defaultSnippetMaxChars, limits.defaultSnippetMaxChars, "eventsTools.defaultSnippetMaxChars"),
+    };
+}
 export function resolveConfig(value) {
     if (value === undefined || value === null)
         value = {};
-    const config = checkedConfig(value, ["corpora", "retrieval", "keepEmbeddingModelWarm", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput"], "config");
+    const config = checkedConfig(value, ["corpora", "eventsTools", "retrieval", "keepEmbeddingModelWarm", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput"], "config");
     const corpora = resolveCorpora(config.corpora);
     const rawRetrieval = checkedConfig(config.retrieval === undefined ? {} : config.retrieval, Object.keys(RETRIEVAL_DEFAULTS), "retrieval");
     const retrieval = {
@@ -585,7 +609,8 @@ export function resolveConfig(value) {
     if (fleetCommons.enabled && corpora.some(corpus => corpus.name === "fleet")) {
         throw new Error("unblock-memory fleetCommons reserves the derived corpus name fleet");
     }
-    return { corpora, retrieval, keepEmbeddingModelWarm, analysis: analysisConfig, people, peoplePrimer, skillWhisperer,
+    return { corpora, eventsTools: resolveEventsTools(config.eventsTools, corpora), retrieval,
+        keepEmbeddingModelWarm, analysis: analysisConfig, people, peoplePrimer, skillWhisperer,
         syntheticInput: resolveSyntheticInput(config.syntheticInput),
         myTurn: resolveMyTurn(config.myTurn),
         extraction,

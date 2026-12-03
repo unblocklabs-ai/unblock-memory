@@ -51,7 +51,7 @@ const unlimited = new Set([
     "transcripts.maxEvents", "transcripts.maxBytes", "transcripts.maxCompressedEventBytes",
     "syntheticInput.headerScanChars", "loggie.maxSpeakerLabelChars", "sessionSync.maxConcurrentWorkers",
 ]);
-const unlimitedSections = ["steward.peopleShadow."];
+const unlimitedSections = ["steward.peopleShadow.", "eventsTools."];
 const ranges = {
     "decisionModel.timeoutMs": [1, 60_000],
     "decisionModel.unboundedTimeoutMs": [1, 60_000],
@@ -139,6 +139,8 @@ function validUrl(value, http) {
     }
 }
 function validLeaf(base, value, path, key) {
+    if (path === "eventsTools.enabled")
+        return typeof value === "boolean";
     if (typeof base === "number" && typeof value === "number") {
         if (probabilities.has(key))
             return Number.isFinite(value) && value >= 0 && value <= 1;

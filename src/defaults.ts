@@ -57,7 +57,7 @@ const unlimited = new Set([
   "transcripts.maxEvents", "transcripts.maxBytes", "transcripts.maxCompressedEventBytes",
   "syntheticInput.headerScanChars", "loggie.maxSpeakerLabelChars", "sessionSync.maxConcurrentWorkers",
 ]);
-const unlimitedSections = ["steward.peopleShadow."];
+const unlimitedSections = ["steward.peopleShadow.", "eventsTools."];
 const ranges: Record<string, readonly [number, number]> = {
   "decisionModel.timeoutMs": [1, 60_000],
   "decisionModel.unboundedTimeoutMs": [1, 60_000],
@@ -145,6 +145,7 @@ function validUrl(value: string, http: "none" | "loopback" | "any"): boolean {
 }
 
 function validLeaf(base: unknown, value: unknown, path: string, key: string): boolean {
+  if (path === "eventsTools.enabled") return typeof value === "boolean";
   if (typeof base === "number" && typeof value === "number") {
     if (probabilities.has(key)) return Number.isFinite(value) && value >= 0 && value <= 1;
     const [min, max] = ranges[path] ?? (unlimited.has(path) || unlimitedSections.some(prefix => path.startsWith(prefix))
