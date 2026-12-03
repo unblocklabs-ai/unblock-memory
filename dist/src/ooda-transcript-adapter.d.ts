@@ -1,4 +1,4 @@
-import type { CanonicalEvent, ChatType, OodaTranscriptReader, VisibleDeltaOptions } from "./ooda-sdk-contract.js";
+import type { CanonicalEvent, ChatType, OodaTranscriptReader } from "@unblocklabs/ooda-sdk";
 export interface OodaSession {
     sessionId: string;
     sessionKey: string;
@@ -15,6 +15,9 @@ export interface OodaSession {
     createdAt: number;
     updatedAt: number;
 }
+export type OodaSessionSnapshot = OodaSession & {
+    maxSeq: number;
+};
 export type OodaTranscriptEntry = Pick<CanonicalEvent, "eventId" | "seq" | "role" | "senderId" | "senderName" | "occurredAt" | "observedAt" | "visibility"> & {
     kind: CanonicalEvent["kind"];
     text: string;
@@ -42,13 +45,13 @@ export declare class OodaSqliteTranscriptAdapter {
     private readonly source;
     constructor(source: string | OodaTranscriptReader);
     listSessions(): OodaSession[];
-    /** Cheap delivery fence for an already projected snapshot. */
-    isCurrent(session: OodaSession): boolean;
+    /** A same-generation append leaves the indexed prefix valid. */
+    isCurrent(snapshot: OodaSessionSnapshot): boolean;
     readActiveBranch(sessionId: string): {
-        session: OodaSession;
+        session: OodaSessionSnapshot;
         entries: OodaTranscriptEntry[];
     } | null;
     /** maxBytes bounds UTF-8 text bytes. An indivisible oversized message can be retried with a larger budget. */
-    readVisibleDelta({ sessionId, cursor, maxMessages, maxBytes }: VisibleDeltaOptions): OodaVisibleDelta;
+    readVisibleDelta({ sessionId, cursor, maxMessages, maxBytes }: Parameters<OodaTranscriptReader["readVisibleDelta"]>[0]): OodaVisibleDelta;
     close(): void;
 }

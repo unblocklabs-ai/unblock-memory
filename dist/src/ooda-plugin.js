@@ -1,7 +1,7 @@
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { createStore } from "@unblocklabs/qmd";
-import manifest from "../ooda.plugin.json" with { type: "json" };
 import { resolveDecisionCredential, DEFAULT_DECISION_MODEL } from "./decision-client.js";
 import { nonBlank, record } from "./guards.js";
 import { WORKSPACE_AUDIENCE } from "./expectations-store.js";
@@ -10,6 +10,8 @@ import { HOT_PATH_BUSY_TIMEOUT_MS, MEMORY_DATABASE } from "./memory-database.js"
 import { renderPeopleDossier } from "./people-background.js";
 import { PeopleStore, peopleStoreOptions } from "./people-database.js";
 import { OodaSqliteTranscriptAdapter, projectOodaSession } from "./ooda-transcript-adapter.js";
+const adjacentManifest = new URL("../ooda.plugin.json", import.meta.url);
+const manifest = JSON.parse(readFileSync(existsSync(adjacentManifest) ? adjacentManifest : new URL("../../ooda.plugin.json", import.meta.url), "utf8"));
 const WORKSPACE = "workspace";
 const SESSIONS = "ooda-sessions";
 const COLLECTIONS = [WORKSPACE, SESSIONS];
@@ -63,8 +65,7 @@ function register(api) {
     let lifecycle;
     let opening;
     let stopping;
-    let unsubscribeTurn;
-    let unsubscribePeople;
+    let unsubscribeCommitted;
     let timer;
     let scheduled;
     let syncJob;
@@ -110,9 +111,9 @@ function register(api) {
             signal.throwIfAborted();
             const next = new Map();
             const sessions = source.listSessions();
-            function* documents(reader) {
+            const documents = function* () {
                 for (const { sessionId } of sessions) {
-                    const branch = reader.readActiveBranch(sessionId);
+                    const branch = source.readActiveBranch(sessionId);
                     if (!branch)
                         continue;
                     const { session, entries } = branch;
@@ -125,8 +126,8 @@ function register(api) {
                     group.push({ session, docs: refs });
                     next.set(session.conversationId, group);
                 }
-            }
-            const projected = await index.syncProjectedCollection(SESSIONS, documents(source), { signal });
+            };
+            const projected = await index.syncProjectedCollection(SESSIONS, documents(), { signal });
             catalog = next;
             if (workspace.needsEmbedding || projected.upserted || embeddingStatus !== "ready")
                 embed(index);
@@ -160,7 +161,7 @@ function register(api) {
     }
     function observePerson(principal) {
         if (!people || principal.isBot || principal.medium !== "slack" || !principal.accountId || !principal.userId ||
-            principal.chatType === "internal")
+            (principal.chatType !== "direct" && principal.chatType !== "channel"))
             return;
         try {
             people.observeIdentity({ provider: principal.medium, accountScope: principal.accountId, externalId: principal.userId,
@@ -190,9 +191,12 @@ function register(api) {
             adapter = new OodaSqliteTranscriptAdapter(host.transcripts);
             if (peopleEnabled)
                 people = new PeopleStore(memoryPath, { ...peopleStoreOptions(), busyTimeoutMs: HOT_PATH_BUSY_TIMEOUT_MS });
-            unsubscribeTurn = host.onTurnEnded(scheduleSync);
-            if (people)
-                unsubscribePeople = host.onMessageCommitted(({ principal }) => observePerson(principal));
+            unsubscribeCommitted = host.transcripts.onCommitted(ev => {
+                if (ev.kind === "user" || ev.kind === "assistant" || ev.kind === "compaction")
+                    scheduleSync();
+                if (ev.kind === "user" && ev.principal)
+                    observePerson(ev.principal);
+            });
             timer = setInterval(scheduleSync, integer(config.syncIntervalMs, 60_000, 1_000, 2_147_483_647));
             timer.unref();
             await sync().catch(() => host.logger.warn("Unblock Memory initial sync unavailable"));
@@ -212,17 +216,24 @@ function register(api) {
         clearInterval(timer);
         clearTimeout(scheduled);
         timer = scheduled = undefined;
-        unsubscribeTurn?.();
-        unsubscribePeople?.();
-        unsubscribeTurn = unsubscribePeople = undefined;
+        unsubscribeCommitted?.();
+        unsubscribeCommitted = undefined;
         stopping = (async () => {
             await Promise.allSettled([opening, syncJob, embeddingJob, ...active]);
-            adapter?.close();
-            people?.close();
-            const index = store;
+            const index = store, reader = adapter, personStore = people;
             adapter = people = store = undefined;
             catalog.clear();
-            await index?.close();
+            try {
+                reader?.close();
+            }
+            finally {
+                try {
+                    personStore?.close();
+                }
+                finally {
+                    await index?.close();
+                }
+            }
         })().finally(() => { lifecycle = undefined; stopping = undefined; });
         return stopping;
     }
@@ -345,27 +356,35 @@ function register(api) {
             const signal = ctx.signal ? AbortSignal.any([deadline, ctx.signal]) : deadline;
             try {
                 return await use({ ...ctx, signal }, async (index, running) => {
-                    const matches = findMatchingCrystalsReadOnly(memoryPath, {
-                        agentId: host.agentId, queryText: query, audienceKeys: [WORKSPACE_AUDIENCE, `ooda:${ctx.conversationId}`],
-                        allowedCorpora: COLLECTIONS, maxResults: 2, includeMembers: true,
-                    });
-                    const hits = await search(index, query, 4, ctx, running);
-                    const crystals = [];
-                    for (const { crystal } of matches) {
-                        const sources = [];
-                        for (const member of crystal.members ?? []) {
-                            const expected = uri(member.corpus, "");
-                            const path = member.sourcePath.startsWith("qmd://") ? member.sourcePath : expected + member.sourcePath;
-                            if (!path.startsWith(expected) || (!path.startsWith(uri(WORKSPACE, "")) && !liveDocuments(ctx).has(path)))
-                                break;
-                            const doc = await index.get(path);
-                            if (!("hash" in doc) || doc.filepath !== path || doc.hash !== member.docHash)
-                                break;
-                            sources.push(path);
-                        }
-                        if (sources.length && sources.length === crystal.members?.length)
-                            crystals.push({ summary: crystal.summary, sources });
+                    let hits = [];
+                    try {
+                        hits = await search(index, query, 4, ctx, running);
                     }
+                    catch { /* Continue with other recall sources. */ }
+                    running.throwIfAborted();
+                    const crystals = [];
+                    try {
+                        const matches = findMatchingCrystalsReadOnly(memoryPath, {
+                            agentId: host.agentId, queryText: query, audienceKeys: [WORKSPACE_AUDIENCE, `ooda:${ctx.conversationId}`],
+                            allowedCorpora: COLLECTIONS, maxResults: 2, includeMembers: true,
+                        });
+                        for (const { crystal } of matches) {
+                            const sources = [];
+                            for (const member of crystal.members ?? []) {
+                                const expected = uri(member.corpus, "");
+                                const path = member.sourcePath.startsWith("qmd://") ? member.sourcePath : expected + member.sourcePath;
+                                if (!path.startsWith(expected) || (!path.startsWith(uri(WORKSPACE, "")) && !liveDocuments(ctx).has(path)))
+                                    break;
+                                const doc = await index.get(path);
+                                if (!("hash" in doc) || doc.filepath !== path || doc.hash !== member.docHash)
+                                    break;
+                                sources.push(path);
+                            }
+                            if (sources.length && sources.length === crystal.members?.length)
+                                crystals.push({ summary: crystal.summary, sources });
+                        }
+                    }
+                    catch { /* An unverified crystal must not suppress available QMD recall. */ }
                     running.throwIfAborted();
                     const live = liveDocuments(ctx);
                     const lines = crystals.flatMap(({ summary, sources }) => sources.every(path => path.startsWith(uri(WORKSPACE, "")) || live.has(path))
@@ -376,18 +395,21 @@ function register(api) {
                         }
                     }
                     const contextBlocks = lines.length ? [`<memory_recall>\n${lines.join("\n")}\n</memory_recall>`] : [];
-                    const { principal } = ctx;
-                    if (people && ctx.lane === "user" && principal.chatType === "direct" && principal.medium === "slack" &&
-                        principal.accountId && principal.userId && !principal.isBot) {
-                        const identity = people.findIdentity(principal.medium, principal.accountId, principal.userId);
-                        const person = identity && people.getPerson(identity.personId);
-                        const dossier = person?.status === "active" && person.injectionEnabled && people.getDossier(person.id);
-                        if (dossier) {
-                            const recall = renderPeopleDossier(dossier.dossier, Date.now(), people.agentLessonMaxTtlMs, 1_200);
-                            if (recall)
-                                contextBlocks.push(`<people>${xml(recall)}</people>`);
+                    try {
+                        const { principal } = ctx;
+                        if (people && ctx.lane === "user" && principal.chatType === "direct" && principal.medium === "slack" &&
+                            principal.accountId && principal.userId && !principal.isBot) {
+                            const identity = people.findIdentity(principal.medium, principal.accountId, principal.userId);
+                            const person = identity && people.getPerson(identity.personId);
+                            const dossier = person?.status === "active" && person.injectionEnabled && people.getDossier(person.id);
+                            if (dossier) {
+                                const recall = renderPeopleDossier(dossier.dossier, Date.now(), people.agentLessonMaxTtlMs, 1_200);
+                                if (recall)
+                                    contextBlocks.push(`<people>${xml(recall)}</people>`);
+                            }
                         }
                     }
+                    catch { /* Continue without a PeopleSQL dossier. */ }
                     return contextBlocks.length ? { contextBlocks } : null;
                 });
             }

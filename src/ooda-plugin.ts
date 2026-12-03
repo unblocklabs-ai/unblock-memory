@@ -1,7 +1,9 @@
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import type { OodaPluginApi, OodaPluginDefinition, OodaTool, Principal, ToolCallContext, TurnLane, WakeContext } from "@unblocklabs/ooda-sdk";
 import { createStore, type HybridQueryResult, type QMDStore } from "@unblocklabs/qmd";
-import manifest from "../ooda.plugin.json" with { type: "json" };
+import type pluginManifest from "../ooda.plugin.json";
 import { resolveDecisionCredential, DEFAULT_DECISION_MODEL } from "./decision-client.js";
 import { nonBlank, record } from "./guards.js";
 import { WORKSPACE_AUDIENCE } from "./expectations-store.js";
@@ -9,8 +11,11 @@ import { findMatchingCrystalsReadOnly } from "./memory-crystals.js";
 import { HOT_PATH_BUSY_TIMEOUT_MS, MEMORY_DATABASE } from "./memory-database.js";
 import { renderPeopleDossier } from "./people-background.js";
 import { PeopleStore, peopleStoreOptions } from "./people-database.js";
-import type { OodaPluginApi, OodaPluginDefinition, OodaTool, Principal, ToolCallContext, TurnLane, WakeContext } from "./ooda-sdk-contract.js";
-import { OodaSqliteTranscriptAdapter, projectOodaSession, type OodaSession } from "./ooda-transcript-adapter.js";
+import { OodaSqliteTranscriptAdapter, projectOodaSession, type OodaSessionSnapshot } from "./ooda-transcript-adapter.js";
+
+const adjacentManifest = new URL("../ooda.plugin.json", import.meta.url);
+const manifest: typeof pluginManifest = JSON.parse(readFileSync(
+  existsSync(adjacentManifest) ? adjacentManifest : new URL("../../ooda.plugin.json", import.meta.url), "utf8"));
 
 const WORKSPACE = "workspace";
 const SESSIONS = "ooda-sessions";
@@ -22,7 +27,7 @@ const string = { type: "string", minLength: 1 } as const;
 const count = { type: "integer", minimum: 1 } as const;
 type Request = Pick<ToolCallContext, "agentId" | "conversationId" | "principal" | "signal">;
 type Doc = Omit<ReturnType<typeof projectOodaSession>[number], "content" | "title">;
-type Projection = { session: OodaSession; docs: Doc[] };
+type Projection = { session: OodaSessionSnapshot; docs: Doc[] };
 type Handler = (params: Record<string, unknown>, ctx: ToolCallContext) => Record<string, unknown> | Promise<Record<string, unknown>>;
 
 function integer(value: unknown, fallback: number, min: number, max: number): number {
@@ -74,8 +79,7 @@ function register(api: OodaPluginApi): void {
   let lifecycle: AbortController | undefined;
   let opening: Promise<void> | undefined;
   let stopping: Promise<void> | undefined;
-  let unsubscribeTurn: (() => void) | undefined;
-  let unsubscribePeople: (() => void) | undefined;
+  let unsubscribeCommitted: (() => void) | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   let scheduled: ReturnType<typeof setTimeout> | undefined;
   let syncJob: Promise<Record<string, unknown>> | undefined;
@@ -120,9 +124,9 @@ function register(api: OodaPluginApi): void {
       signal.throwIfAborted();
       const next = new Map<string, Projection[]>();
       const sessions = source.listSessions();
-      function* documents(reader: OodaSqliteTranscriptAdapter) {
+      const documents = function* () {
         for (const { sessionId } of sessions) {
-          const branch = reader.readActiveBranch(sessionId);
+          const branch = source.readActiveBranch(sessionId);
           if (!branch) continue;
           const { session, entries } = branch;
           const group = next.get(session.conversationId) ?? [];
@@ -134,8 +138,8 @@ function register(api: OodaPluginApi): void {
           group.push({ session, docs: refs });
           next.set(session.conversationId, group);
         }
-      }
-      const projected = await index.syncProjectedCollection(SESSIONS, documents(source), { signal });
+      };
+      const projected = await index.syncProjectedCollection(SESSIONS, documents(), { signal });
       catalog = next;
       if (workspace.needsEmbedding || projected.upserted || embeddingStatus !== "ready") embed(index);
       return lastSync = { status: "ok", completedAt: new Date().toISOString(), sessions: sessions.length, workspace, projected };
@@ -162,7 +166,7 @@ function register(api: OodaPluginApi): void {
 
   function observePerson(principal: Principal) {
     if (!people || principal.isBot || principal.medium !== "slack" || !principal.accountId || !principal.userId ||
-      principal.chatType === "internal") return;
+      (principal.chatType !== "direct" && principal.chatType !== "channel")) return;
     try {
       people.observeIdentity({ provider: principal.medium, accountScope: principal.accountId, externalId: principal.userId,
         displayName: principal.userName });
@@ -186,8 +190,10 @@ function register(api: OodaPluginApi): void {
       store.internal.db.exec("PRAGMA secure_delete = ON");
       adapter = new OodaSqliteTranscriptAdapter(host.transcripts);
       if (peopleEnabled) people = new PeopleStore(memoryPath, { ...peopleStoreOptions(), busyTimeoutMs: HOT_PATH_BUSY_TIMEOUT_MS });
-      unsubscribeTurn = host.onTurnEnded(scheduleSync);
-      if (people) unsubscribePeople = host.onMessageCommitted(({ principal }) => observePerson(principal));
+      unsubscribeCommitted = host.transcripts.onCommitted(ev => {
+        if (ev.kind === "user" || ev.kind === "assistant" || ev.kind === "compaction") scheduleSync();
+        if (ev.kind === "user" && ev.principal) observePerson(ev.principal);
+      });
       timer = setInterval(scheduleSync, integer(config.syncIntervalMs, 60_000, 1_000, 2_147_483_647));
       timer.unref();
       await sync().catch(() => host.logger.warn("Unblock Memory initial sync unavailable"));
@@ -205,17 +211,18 @@ function register(api: OodaPluginApi): void {
     clearInterval(timer);
     clearTimeout(scheduled);
     timer = scheduled = undefined;
-    unsubscribeTurn?.();
-    unsubscribePeople?.();
-    unsubscribeTurn = unsubscribePeople = undefined;
+    unsubscribeCommitted?.();
+    unsubscribeCommitted = undefined;
     stopping = (async () => {
       await Promise.allSettled([opening, syncJob, embeddingJob, ...active]);
-      adapter?.close();
-      people?.close();
-      const index = store;
+      const index = store, reader = adapter, personStore = people;
       adapter = people = store = undefined;
       catalog.clear();
-      await index?.close();
+      try { reader?.close(); }
+      finally {
+        try { personStore?.close(); }
+        finally { await index?.close(); }
+      }
     })().finally(() => { lifecycle = undefined; stopping = undefined; });
     return stopping;
   }
@@ -334,24 +341,29 @@ function register(api: OodaPluginApi): void {
       const signal = ctx.signal ? AbortSignal.any([deadline, ctx.signal]) : deadline;
       try {
         return await use({ ...ctx, signal }, async (index, running) => {
-          const matches = findMatchingCrystalsReadOnly(memoryPath, {
-            agentId: host.agentId, queryText: query, audienceKeys: [WORKSPACE_AUDIENCE, `ooda:${ctx.conversationId}`],
-            allowedCorpora: COLLECTIONS, maxResults: 2, includeMembers: true,
-          });
-          const hits = await search(index, query, 4, ctx, running);
+          let hits: Awaited<ReturnType<typeof search>> = [];
+          try { hits = await search(index, query, 4, ctx, running); }
+          catch { /* Continue with other recall sources. */ }
+          running.throwIfAborted();
           const crystals: Array<{ summary: string; sources: string[] }> = [];
-          for (const { crystal } of matches) {
-            const sources: string[] = [];
-            for (const member of crystal.members ?? []) {
-              const expected = uri(member.corpus, "");
-              const path = member.sourcePath.startsWith("qmd://") ? member.sourcePath : expected + member.sourcePath;
-              if (!path.startsWith(expected) || (!path.startsWith(uri(WORKSPACE, "")) && !liveDocuments(ctx).has(path))) break;
-              const doc = await index.get(path);
-              if (!("hash" in doc) || doc.filepath !== path || doc.hash !== member.docHash) break;
-              sources.push(path);
+          try {
+            const matches = findMatchingCrystalsReadOnly(memoryPath, {
+              agentId: host.agentId, queryText: query, audienceKeys: [WORKSPACE_AUDIENCE, `ooda:${ctx.conversationId}`],
+              allowedCorpora: COLLECTIONS, maxResults: 2, includeMembers: true,
+            });
+            for (const { crystal } of matches) {
+              const sources: string[] = [];
+              for (const member of crystal.members ?? []) {
+                const expected = uri(member.corpus, "");
+                const path = member.sourcePath.startsWith("qmd://") ? member.sourcePath : expected + member.sourcePath;
+                if (!path.startsWith(expected) || (!path.startsWith(uri(WORKSPACE, "")) && !liveDocuments(ctx).has(path))) break;
+                const doc = await index.get(path);
+                if (!("hash" in doc) || doc.filepath !== path || doc.hash !== member.docHash) break;
+                sources.push(path);
+              }
+              if (sources.length && sources.length === crystal.members?.length) crystals.push({ summary: crystal.summary, sources });
             }
-            if (sources.length && sources.length === crystal.members?.length) crystals.push({ summary: crystal.summary, sources });
-          }
+          } catch { /* An unverified crystal must not suppress available QMD recall. */ }
           running.throwIfAborted();
           const live = liveDocuments(ctx);
           const lines = crystals.flatMap(({ summary, sources }) => sources.every(path => path.startsWith(uri(WORKSPACE, "")) || live.has(path))
@@ -362,17 +374,19 @@ function register(api: OodaPluginApi): void {
             }
           }
           const contextBlocks = lines.length ? [`<memory_recall>\n${lines.join("\n")}\n</memory_recall>`] : [];
-          const { principal } = ctx;
-          if (people && ctx.lane === "user" && principal.chatType === "direct" && principal.medium === "slack" &&
-            principal.accountId && principal.userId && !principal.isBot) {
-            const identity = people.findIdentity(principal.medium, principal.accountId, principal.userId);
-            const person = identity && people.getPerson(identity.personId);
-            const dossier = person?.status === "active" && person.injectionEnabled && people.getDossier(person.id);
-            if (dossier) {
-              const recall = renderPeopleDossier(dossier.dossier, Date.now(), people.agentLessonMaxTtlMs, 1_200);
-              if (recall) contextBlocks.push(`<people>${xml(recall)}</people>`);
+          try {
+            const { principal } = ctx;
+            if (people && ctx.lane === "user" && principal.chatType === "direct" && principal.medium === "slack" &&
+              principal.accountId && principal.userId && !principal.isBot) {
+              const identity = people.findIdentity(principal.medium, principal.accountId, principal.userId);
+              const person = identity && people.getPerson(identity.personId);
+              const dossier = person?.status === "active" && person.injectionEnabled && people.getDossier(person.id);
+              if (dossier) {
+                const recall = renderPeopleDossier(dossier.dossier, Date.now(), people.agentLessonMaxTtlMs, 1_200);
+                if (recall) contextBlocks.push(`<people>${xml(recall)}</people>`);
+              }
             }
-          }
+          } catch { /* Continue without a PeopleSQL dossier. */ }
           return contextBlocks.length ? { contextBlocks } : null;
         });
       } catch { return null; }

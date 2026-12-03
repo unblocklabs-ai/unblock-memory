@@ -72,6 +72,7 @@
     "@openclaw/plugin-inspector": "^0.3.10",
     "@types/node": "^24.6.0",
     "@types/picomatch": "^4.0.2",
+    "@unblocklabs/ooda-sdk": "file:../../unblocked/ooda-harness/packages/ooda-sdk",
     "knip": "^6.32.2",
     "openclaw": "2026.11.5",
     "tsx": "^4.20.6",
@@ -79,9 +80,13 @@
     "typescript-fast": "npm:typescript@7.0.2"
   },
   "peerDependencies": {
+    "@unblocklabs/ooda-sdk": "^0.1.0 || ^1.0.0",
     "openclaw": ">=2026.8.1-beta.3"
   },
   "peerDependenciesMeta": {
+    "@unblocklabs/ooda-sdk": {
+      "optional": true
+    },
     "openclaw": {
       "optional": true
     }

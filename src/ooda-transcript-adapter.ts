@@ -1,9 +1,7 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
+import type { CanonicalEvent, ChatType, ConversationRecord, EventVisibility, OodaTranscriptReader, SessionRecord } from "@unblocklabs/ooda-sdk";
 import { record } from "./guards.js";
-import type {
-  CanonicalEvent, ChatType, ConversationRecord, EventVisibility, OodaTranscriptReader, SessionRecord, VisibleDeltaOptions,
-} from "./ooda-sdk-contract.js";
 
 export interface OodaSession {
   sessionId: string;
@@ -21,6 +19,8 @@ export interface OodaSession {
   createdAt: number;
   updatedAt: number;
 }
+
+export type OodaSessionSnapshot = OodaSession & { maxSeq: number };
 
 export type OodaTranscriptEntry = Pick<CanonicalEvent,
   "eventId" | "seq" | "role" | "senderId" | "senderName" | "occurredAt" | "observedAt" | "visibility"
@@ -137,17 +137,20 @@ export class OodaSqliteTranscriptAdapter {
     });
   }
 
-  /** Cheap delivery fence for an already projected snapshot. */
-  isCurrent(session: OodaSession): boolean {
+  /** A same-generation append leaves the indexed prefix valid. */
+  isCurrent(snapshot: OodaSessionSnapshot): boolean {
     if (this.#closed) return false;
     const source = this.source;
-    const live = typeof source === "string"
-      ? this.#database(source).prepare(`SELECT conversation_id AS conversationId,
-          rewrite_generation AS rewriteGeneration, active_leaf_event_id AS activeLeafEventId, updated_at AS updatedAt
-          FROM sessions WHERE session_id = ?`).get(session.sessionId)
-      : source.getSession(session.sessionId);
-    return !!live && live.conversationId === session.conversationId && live.rewriteGeneration === session.rewriteGeneration &&
-      live.activeLeafEventId === session.activeLeafEventId && live.updatedAt === session.updatedAt;
+    if (typeof source === "string") {
+      const live = this.#database(source).prepare(`SELECT s.conversation_id, s.rewrite_generation, s.status, COALESCE(e.seq, 0) AS max_seq
+        FROM sessions s LEFT JOIN events e ON e.event_id = s.active_leaf_event_id AND e.session_id = s.session_id
+        WHERE s.session_id = ?`).get(snapshot.sessionId);
+      return !!live && live.conversation_id === snapshot.conversationId && live.status !== "archived" &&
+        String(live.rewrite_generation) === snapshot.rewriteGeneration && Number(live.max_seq) >= snapshot.maxSeq;
+    }
+    const live = source.readActiveBranch(snapshot.sessionId, { fromSeq: snapshot.maxSeq, limit: 1 });
+    return !!live && live.session.conversationId === snapshot.conversationId && live.session.status !== "archived" &&
+      live.rewriteGeneration === snapshot.rewriteGeneration && live.maxSeq >= snapshot.maxSeq;
   }
 
   #sqlSnapshot<T>(db: DatabaseSync, sessionId: string,
@@ -158,11 +161,8 @@ export class OodaSqliteTranscriptAdapter {
       if (!row) return null;
       const session = sqlSession(row);
       const leaf = session.activeLeafEventId;
-      let order: string[];
-      if (leaf === null) {
-        order = db.prepare("SELECT event_id FROM events WHERE session_id = ? ORDER BY seq").all(sessionId)
-          .map(row => String(row.event_id));
-      } else {
+      const order: string[] = [];
+      if (leaf !== null) {
         // UNION deduplicates IDs even if corruption introduces a cycle. Load only linkage here;
         // a bounded delta should not pull every historical payload into JavaScript.
         const rows = db.prepare(`WITH RECURSIVE branch(event_id) AS (
@@ -173,7 +173,6 @@ export class OodaSqliteTranscriptAdapter {
         ) SELECT e.event_id, e.parent_event_id FROM branch b JOIN events e ON e.event_id = b.event_id
           WHERE e.session_id = ?`).all(leaf, sessionId, sessionId);
         const byId = new Map(rows.map(e => [e.event_id, nullable(e.parent_event_id)]));
-        order = [];
         for (let id: string | null = leaf; id !== null;) {
           const parent = byId.get(id);
           if (parent === undefined) throw new Error("Incomplete or cyclic OODA active branch");
@@ -194,21 +193,25 @@ export class OodaSqliteTranscriptAdapter {
     }
   }
 
-  readActiveBranch(sessionId: string): { session: OodaSession; entries: OodaTranscriptEntry[] } | null {
+  readActiveBranch(sessionId: string): { session: OodaSessionSnapshot; entries: OodaTranscriptEntry[] } | null {
     if (this.#closed) throw new Error("OODA transcript adapter is closed");
     if (typeof this.source === "string") {
-      return this.#sqlSnapshot(this.#database(this.source), sessionId, (session, order, load) =>
-        ({ session, entries: order.map(load) }));
+      return this.#sqlSnapshot(this.#database(this.source), sessionId, (session, order, load) => {
+        const entries = order.map(load);
+        return { session: { ...session, maxSeq: entries.at(-1)?.seq ?? 0 }, entries };
+      });
     }
     const snapshot = this.source.readActiveBranch(sessionId);
     return snapshot && {
-      session: normalize({ ...snapshot.session, rewriteGeneration: snapshot.rewriteGeneration }, snapshot.conversation),
+      session: { ...normalize(snapshot.session, snapshot.conversation),
+        rewriteGeneration: snapshot.rewriteGeneration, maxSeq: snapshot.maxSeq },
       entries: snapshot.events.map(entry),
     };
   }
 
   /** maxBytes bounds UTF-8 text bytes. An indivisible oversized message can be retried with a larger budget. */
-  readVisibleDelta({ sessionId, cursor, maxMessages = 100, maxBytes = 256_000 }: VisibleDeltaOptions): OodaVisibleDelta {
+  readVisibleDelta({ sessionId, cursor, maxMessages = 100, maxBytes = 256_000 }:
+    Parameters<OodaTranscriptReader["readVisibleDelta"]>[0]): OodaVisibleDelta {
     const empty = { cursor: null, hasMore: false, entries: [] };
     if (![maxMessages, maxBytes].every(n => Number.isSafeInteger(n) && n > 0)) {
       throw new RangeError("OODA delta limits must be positive safe integers");
