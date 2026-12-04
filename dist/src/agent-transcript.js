@@ -119,14 +119,22 @@ export class AgentTranscriptReader {
     coldSql(sessionIdExpression) {
         return this.#cold ? `EXISTS (SELECT 1 FROM session_transcript_cold_archives cold WHERE cold.session_id=${sessionIdExpression})` : "0";
     }
+    hasColdArchives() {
+        return this.#cold && Boolean(this.db.prepare("SELECT 1 FROM session_transcript_cold_archives LIMIT 1").get());
+    }
+    hasPendingContext() {
+        return this.#classified && Boolean(this.db.prepare("SELECT 1 FROM session_transcript_active_events WHERE context_eligible IS NULL LIMIT 1").get());
+    }
     /** Use the same projection fence for search candidates and individual reads. */
-    currentProjectionSql(sessionId) {
+    currentProjectionSql(sessionId, options) {
         const latest = `COALESCE((SELECT MAX(e.seq) FROM transcript_events e WHERE e.session_id=${sessionId}),-1)`;
         const indexed = this.#indexed ? `COALESCE((SELECT s.needs_rebuild=0 AND s.indexed_seq=${latest}
-      FROM session_transcript_index_state s WHERE s.session_id=${sessionId}),${latest}=-1
+      FROM session_transcript_index_state s WHERE s.session_id=${sessionId}),
+      NOT EXISTS (SELECT 1 FROM transcript_events e WHERE e.session_id=${sessionId})
       AND NOT EXISTS (SELECT 1 FROM session_transcript_active_events a WHERE a.session_id=${sessionId}))` : "1";
-        return this.#classified ? `(${indexed}) AND NOT EXISTS (SELECT 1 FROM session_transcript_active_events a
-      WHERE a.session_id=${sessionId} AND a.context_eligible IS NULL)` : indexed;
+        return this.#classified && options?.checkContext !== false
+            ? `(${indexed}) AND NOT EXISTS (SELECT 1 FROM session_transcript_active_events a WHERE a.session_id=${sessionId} AND a.context_eligible IS NULL)`
+            : indexed;
     }
     /**
      * `0` while hot, else the archive's identity `cold:<generation>:<last_seq>` (absent columns read as empty), so an

@@ -182,9 +182,9 @@ test("FTS phrases, Boolean operators, prefixes, literal punctuation, filters, or
   assert.equal(tail.hasMore, false);
 });
 
-test("positive FTS decodes exactly its active message matches; v38 scans skip tool blobs", t => {
+test("positive FTS and punctuated literals decode only FTS matches; v38 fallback scans skip tool blobs", t => {
   const { db, access } = fixture(t);
-  insertEventSession(db, { id: "match", rows: [{ ...message(0, "one", "relevant ORD-12"), compressed: true }] });
+  insertEventSession(db, { id: "match", rows: [{ ...message(0, "one", "relevant ORD-12 café"), compressed: true }] });
   insertEventSession(db, { id: "unrelated", rows: [
     { ...message(0, "other", "unrelated"), compressed: true },
     { ...message(1, "tool", "relevant ORD-12", "toolResult"), compressed: true, fts: "relevant" },
@@ -198,8 +198,13 @@ test("positive FTS decodes exactly its active message matches; v38 scans skip to
     assert.deepEqual(ok(searchEventTranscripts({ ...access, query: "relevant" })).hits.map(h => h.messageId), ["one"]);
     assert.equal(decode.mock.callCount(), 1);
     decode.mock.resetCalls();
+    assert.deepEqual(ok(searchEventTranscripts({ ...access, query: "cafe" })).hits.map(h => h.messageId), ["one"]);
+    assert.equal(decode.mock.callCount(), 1, "ASCII fast path still folds diacritics on non-ASCII messages");
+    decode.mock.resetCalls();
     assert.deepEqual(ok(searchEventTranscripts({ ...access, sessionId: "unrelated", query: "ORD-12" })).hits, []);
-    assert.equal(decode.mock.callCount(), 1, "only the corrupt user message is considered during the fallback scan");
+    assert.equal(decode.mock.callCount(), 0, "punctuated literals prefilter through FTS before decoding");
+    assert.deepEqual(ok(searchEventTranscripts({ ...access, sessionId: "unrelated", query: "++" })).hits, []);
+    assert.equal(decode.mock.callCount(), 1, "only the corrupt user message is considered during a tokenless fallback scan");
   } finally {
     decode.mock.restore();
     syncBuiltinESMExports();

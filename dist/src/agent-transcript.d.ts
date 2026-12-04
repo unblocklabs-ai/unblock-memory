@@ -84,8 +84,12 @@ export declare class AgentTranscriptReader {
     constructor(db: DatabaseSync, agentId: string, errorMessage?: string, columns?: (table: string) => ReadonlySet<SQLOutputValue>);
     /** Include storage availability in incremental fingerprints, not just hot row counts. */
     coldSql(sessionIdExpression: string): string;
+    hasColdArchives(): boolean;
+    hasPendingContext(): boolean;
     /** Use the same projection fence for search candidates and individual reads. */
-    currentProjectionSql(sessionId: string): string;
+    currentProjectionSql(sessionId: string, options?: {
+        checkContext?: boolean;
+    }): string;
     /**
      * `0` while hot, else the archive's identity `cold:<generation>:<last_seq>` (absent columns read as empty), so an
      * incremental fingerprint stays stable while a session stays archived and changes when it is re-archived or restored.

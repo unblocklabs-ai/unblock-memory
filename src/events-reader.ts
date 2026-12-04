@@ -86,7 +86,8 @@ function snapshot<T>(input: Access, read: (db: DatabaseSync, columns: ReturnType
 }
 
 /** Every lookup uses this same host-owned authorization predicate, before joining or decoding payloads. */
-function authorizedWindows(input: Access & WindowFilters, columns: ReturnType<typeof inspectTranscriptColumns>) {
+function authorizedWindows(input: Access & WindowFilters, columns: ReturnType<typeof inspectTranscriptColumns>,
+  driveFrom?: string) {
   const fields = columns("session_windows");
   const col = (name: string) => fields.has(name) ? "w." + name : "NULL";
   const type = "event_chat_type(w.chat_type," + (columns("conversations").has("kind") ? "c.kind" : "NULL") + ",w.session_key)";
@@ -116,13 +117,16 @@ function authorizedWindows(input: Access & WindowFilters, columns: ReturnType<ty
   for (const [expression, value] of [["w.session_id", input.sessionId], [type, input.chatType], [channel, input.channel]] as const) {
     if (value !== undefined) { where.push(expression + "=?"); params.push(value); }
   }
+  const from = driveFrom
+    ? "FROM " + driveFrom + " LEFT JOIN conversations c ON c.conversation_id=w.primary_conversation_id"
+    : hostSessionCatalog.from;
   const sql = "WITH requester AS (SELECT session_key,primary_conversation_id FROM session_windows "
     + "WHERE session_id=? AND (session_key GLOB ?" + (ownStore ? " OR session_key='global'" : "")
     + ") AND (? IS NULL OR session_key=?)) "
     + "SELECT w.session_id sessionId,w.session_key sessionKey," + col("display_name") + " displayName,"
     + channel + " channel," + type + " chatType,COALESCE(w.started_at,w.created_at) startedAt,"
     + "COALESCE(" + col("transcript_updated_at") + "," + col("updated_at") + ",w.started_at,w.created_at) updatedAt "
-    + hostSessionCatalog.from + (nodes.has("session_key") ? " LEFT JOIN session_nodes n ON n.session_key=w.session_key" : "")
+    + from + (nodes.has("session_key") ? " LEFT JOIN session_nodes n ON n.session_key=w.session_key" : "")
     + " CROSS JOIN (SELECT ? id,COALESCE(?,(SELECT session_key FROM requester)) key,"
     + "NULLIF(trim((SELECT primary_conversation_id FROM requester)),'') conversation) caller"
     + " WHERE " + where.join(" AND ");
@@ -195,20 +199,25 @@ function clip(text: string, limit: number): string {
 const MARK_OPEN = "\u0001\u001f";
 const MARK_CLOSE = "\u001f\u0002";
 type Match = { position: number; length: number; count: number };
-type Matcher = ({ mode: "fts5"; query: string } | { mode: "literal_fallback" }) & { match: (text: string) => Match | undefined };
+type Matcher = ({ mode: "fts5"; query: string } | { mode: "literal_fallback"; ftsPrefilter?: string })
+  & { match: (text: string) => Match | undefined };
 
-function literalMatcher(query: string, prefix = false): Matcher {
+function regexMatch(regex: RegExp, text: string): Match | undefined {
+  regex.lastIndex = 0;
+  const first = regex.exec(text);
+  if (!first) return;
+  let count = 1;
+  while (regex.exec(text)) count++;
+  return { position: first.index, length: first[0].length, count };
+}
+
+function literalMatcher(query: string, prefix = false, ftsPrefilter?: string): Matcher {
   const literal = new RegExp((prefix ? "(?<![\\p{L}\\p{N}\\p{Co}])" : "")
     + query.replace(/[.*+?^$(){}|[\]\\]/gu, "\\$&"), "giu");
   return {
     mode: "literal_fallback",
-    match(text) {
-      const first = literal.exec(text);
-      if (!first) return;
-      let count = 1;
-      while (literal.exec(text)) count++;
-      return { position: first.index, length: first[0].length, count };
-    },
+    ...(ftsPrefilter ? { ftsPrefilter } : {}),
+    match: text => regexMatch(literal, text),
   };
 }
 
@@ -219,12 +228,19 @@ function transcriptMatcher(scratch: DatabaseSync, query: string): Matcher {
   if (!hasToken.test(quoted ?? query)) return literalMatcher(quoted || query);
   // Underscores split tokens in FTS5. Punctuated prefixes are literal up to the star.
   if (/^[^\s"():*]+\*?$/u.test(query) && /[^\p{L}\p{N}\p{Co}*]/u.test(query)) {
-    return literalMatcher(query.replace(/\*$/u, ""), query.endsWith("*"));
+    const prefix = query.endsWith("*");
+    const body = query.replace(/\*$/u, "");
+    const ftsPrefilter = '"' + body.replaceAll('"', '""') + '"' + (prefix ? "*" : "");
+    return literalMatcher(body, prefix, ftsPrefilter);
   }
   scratch.exec("CREATE VIRTUAL TABLE visible USING fts5(text, tokenize='unicode61 remove_diacritics 2'); BEGIN");
   const put = scratch.prepare("INSERT OR REPLACE INTO visible(rowid,text) VALUES (1,?)");
   const get = scratch.prepare("SELECT highlight(visible,0,?,?) marked FROM visible WHERE visible MATCH ?");
-  const match = (text: string): Match | undefined => {
+  const simpleAscii = /^([A-Za-z0-9]+)(\*)?$/u.exec(query);
+  const fastAscii = simpleAscii
+    ? new RegExp("(?<![\\p{L}\\p{N}\\p{Co}])" + simpleAscii[1] + (simpleAscii[2] ? "" : "(?![\\p{L}\\p{N}\\p{Co}])"), "giu")
+    : undefined;
+  const ftsMatch = (text: string): Match | undefined => {
     put.run(text);
     const marked = get.get(MARK_OPEN, MARK_CLOSE, query)?.marked;
     if (typeof marked !== "string") return;
@@ -235,11 +251,13 @@ function transcriptMatcher(scratch: DatabaseSync, query: string): Matcher {
     return { position, length: marked.indexOf(MARK_CLOSE, position) - position - MARK_OPEN.length, count };
   };
   // Parse even when the authorized corpus is empty.
-  try { match("syntax check"); }
+  try { ftsMatch("syntax check"); }
   catch (error) {
     if (!matchSyntaxError(error)) throw error;
     return literalMatcher(quoted || query);
   }
+  const match = (text: string): Match | undefined =>
+    fastAscii && !/[^\x00-\x7f]/u.test(text) ? regexMatch(fastAscii, text) : ftsMatch(text);
   return { mode: "fts5", query, match };
 }
 
@@ -311,53 +329,74 @@ export function searchEventTranscripts(input: Access & Filters & Page & {
     }
     using scratch = new DatabaseSync(":memory:");
     const matcher = transcriptMatcher(scratch, query);
-    const { sql, params } = authorizedWindows(input, columns);
+    const { sql: allWindowsSql, params: allWindowsParams } = authorizedWindows(input, columns);
     const transcripts = new AgentTranscriptReader(db, input.databaseAgentId ?? input.agentId, undefined, columns);
     const eventColumns = columns("transcript_events");
     const payload = "e.event_json eventJson," + (eventColumns.has("event_zstd")
       ? "e.event_zstd compressed,e.event_utf8_bytes rawBytes" : "NULL compressed,NULL rawBytes");
-    const roleFilter = eventColumns.has("message_role") ? " AND e.message_role IN ('user','assistant')" : "";
-    const windows = "WITH windows AS MATERIALIZED (SELECT w.*,CASE WHEN " + transcripts.coldSql("w.sessionId")
-      + " THEN 'cold' WHEN " + transcripts.currentProjectionSql("w.sessionId") + " THEN 'ready' ELSE 'stale' END state "
-      + "FROM (" + sql + ") w)";
-    const skipped = db.prepare(windows + " SELECT COUNT(*) FILTER (WHERE state='cold') cold,"
-      + "COUNT(*) FILTER (WHERE state='stale') stale FROM windows").get(...params)!;
-    const bindings = [...params];
+    const hasRoleColumn = eventColumns.has("message_role");
+    const roleFilter = hasRoleColumn ? (input.role ? " AND e.message_role=?" : " AND e.message_role IN ('user','assistant')") : "";
+    const roleParams: SQLInputValue[] = hasRoleColumn && input.role ? [input.role] : [];
+    const hasCold = transcripts.hasColdArchives();
+    const hasPendingContext = transcripts.hasPendingContext();
+    const coldExpr = hasCold ? transcripts.coldSql("w.sessionId") : "0";
+    const readyExpr = transcripts.currentProjectionSql("w.sessionId", { checkContext: hasPendingContext });
+    const skipped = db.prepare("SELECT COUNT(*) FILTER (WHERE " + coldExpr + ") cold,"
+      + "COUNT(*) FILTER (WHERE NOT (" + coldExpr + ") AND NOT (" + readyExpr + ")) stale "
+      + "FROM (" + allWindowsSql + ") w").get(...allWindowsParams)!;
     const activeJoin = " CROSS JOIN session_transcript_active_events a ON a.session_id=w.sessionId";
     const payloadJoin = " CROSS JOIN transcript_events e ON e.session_id=a.session_id AND e.seq=a.event_seq";
-    let matches = "", from = "FROM windows w" + activeJoin + payloadJoin;
-    let projectedId = "NULL", identityCheck = "";
     // Redaction can reverse an exclusion. Ignore quoted NOTs, which are ordinary search terms.
-    if (matcher.mode === "fts5" && !/(?<![\p{L}\p{N}\p{Co}_])NOT(?![\p{L}\p{N}\p{Co}_])/u.test(
-      matcher.query.replace(/"(?:[^"]|"")*"/gu, " "),
-    )) {
+    const ftsCandidateQuery = matcher.mode === "fts5"
+      ? (!/(?<![\p{L}\p{N}\p{Co}_])NOT(?![\p{L}\p{N}\p{Co}_])/u.test(matcher.query.replace(/"(?:[^"]|"")*"/gu, " "))
+        ? matcher.query : undefined)
+      : matcher.ftsPrefilter;
+    let mainSql: string;
+    let bindings: SQLInputValue[];
+    let hasProjectedId = false;
+    if (ftsCandidateQuery !== undefined) {
+      hasProjectedId = true;
       const map = columns("session_transcript_fts_rows");
       const mapped = map.has("id") && map.has("message_id");
       const source = mapped ? "m" : "f";
-      const join = mapped ? " CROSS JOIN session_transcript_fts_rows m ON m.id=f.rowid"
+      const ftsJoin = mapped ? " CROSS JOIN session_transcript_fts_rows m ON m.id=f.rowid"
         : map.has("fts_rowid") ? " CROSS JOIN session_transcript_fts_rows m ON m.fts_rowid=f.rowid AND m.session_id=f.session_id" : "";
-      matches = ",raw_matches AS MATERIALIZED (SELECT DISTINCT " + source + ".session_id," + source
-        + ".message_id FROM " + index + " f" + join + " WHERE " + index + " MATCH ?)";
-      bindings.push(matcher.query);
-      from = "FROM raw_matches p CROSS JOIN windows w ON w.sessionId=p.session_id AND w.state='ready'";
-      projectedId = "p.message_id";
-      // The row map owns the FTS rowid, not the event seq. Resolve the message ID through the host identity index.
+      const { sql: matchedWindowsSql, params: matchedWindowsParams } = authorizedWindows(
+        input, columns, "matched_sessions ms CROSS JOIN session_windows w ON w.session_id=ms.session_id",
+      );
       const identities = columns("transcript_event_identities");
+      let tail: string;
+      let identityCheck = "";
       if (identities.has("event_id") && identities.has("seq")) {
-        from += " CROSS JOIN transcript_event_identities i ON i.session_id=p.session_id AND i.event_id=p.message_id"
+        tail = " CROSS JOIN transcript_event_identities i ON i.session_id=p.session_id AND i.event_id=p.message_id"
           + activeJoin + " AND a.event_seq=i.seq" + payloadJoin;
       } else {
-        // Pre-identity stores can resolve plain JSON or compact navigation within matched sessions only.
-        from += activeJoin + payloadJoin;
+        tail = activeJoin + payloadJoin;
         const nav = eventColumns.has("navigation_json") ? "CASE WHEN json_valid(e.navigation_json) "
           + "THEN json_extract(e.navigation_json,'$.navigation.id') END," : "";
         identityCheck = " AND p.message_id=COALESCE(" + nav
           + "CASE WHEN json_valid(e.event_json) THEN trim(json_extract(e.event_json,'$.id')) END)";
       }
+      mainSql = "WITH raw_matches AS MATERIALIZED (SELECT DISTINCT " + source + ".session_id," + source
+        + ".message_id FROM " + index + " f" + ftsJoin + " WHERE " + index + " MATCH ?),"
+        + "matched_sessions AS MATERIALIZED (SELECT DISTINCT session_id FROM raw_matches),"
+        + "ready_windows AS MATERIALIZED (SELECT w.* FROM (" + matchedWindowsSql + ") w "
+        + "WHERE NOT (" + coldExpr + ") AND (" + readyExpr + ")) "
+        + "SELECT w.sessionId,w.channel,w.chatType,w.displayName,a.event_seq seq," + payload
+        + ",e.created_at createdAt,p.message_id projectedId "
+        + "FROM raw_matches p CROSS JOIN ready_windows w ON w.sessionId=p.session_id"
+        + tail + " WHERE a.message_position IS NOT NULL" + roleFilter + identityCheck;
+      bindings = [ftsCandidateQuery, ...matchedWindowsParams, ...roleParams];
+    } else {
+      mainSql = "WITH ready_windows AS MATERIALIZED (SELECT w.* FROM (" + allWindowsSql + ") w "
+        + "WHERE NOT (" + coldExpr + ") AND (" + readyExpr + ")) "
+        + "SELECT w.sessionId,w.channel,w.chatType,w.displayName,a.event_seq seq," + payload
+        + ",e.created_at createdAt,NULL projectedId "
+        + "FROM ready_windows w" + activeJoin + payloadJoin
+        + " WHERE a.message_position IS NOT NULL" + roleFilter;
+      bindings = [...allWindowsParams, ...roleParams];
     }
-    const rows = db.prepare(windows + matches + " SELECT w.sessionId,w.channel,w.chatType,w.displayName,"
-      + "a.event_seq seq," + payload + ",e.created_at createdAt," + projectedId + " projectedId "
-      + from + " WHERE w.state='ready' AND a.message_position IS NOT NULL" + roleFilter + identityCheck);
+    const rows = db.prepare(mainSql);
     const candidates = [];
     for (const row of rows.iterate(...bindings)) {
       const event = decodeCandidate(row);
@@ -365,14 +404,14 @@ export function searchEventTranscripts(input: Access & Filters & Page & {
       const visible = visibleText(event);
       const messageId = trimmed(event.id);
       if (!visible?.text || !messageId || (input.role !== undefined && visible.role !== input.role)) continue;
-      if (projectedId !== "NULL" && row.projectedId !== messageId) continue;
+      if (hasProjectedId && row.projectedId !== messageId) continue;
       const time = eventTimestamp(event, row.createdAt);
       if ((since !== undefined && time < since) || (until !== undefined && time > until)) continue;
       const match = matcher.match(visible.text);
       if (!match) continue;
       candidates.push({
         sessionId: String(row.sessionId), seq: Number(row.seq), messageId, role: visible.role, timestamp: time,
-        score: match.count / Math.log2(2 + visible.text.length), snippet: matchExcerpt(visible.text, maxChars, match),
+        score: match.count / Math.log2(2 + visible.text.length), text: visible.text, match,
         channel: row.channel, chatType: row.chatType, displayName: row.displayName,
       });
     }
@@ -383,9 +422,9 @@ export function searchEventTranscripts(input: Access & Filters & Page & {
       || (a.messageId < b.messageId ? 1 : a.messageId > b.messageId ? -1 : 0) || b.seq - a.seq);
     const limit = input.limit ?? defaults.defaultSearchLimit;
     const hits = candidates.slice(offset, limit ? offset + limit : undefined)
-      .map(({ seq, messageId, channel, chatType: type, displayName, ...hit }) => ({
-        ...hit, messageId: nullableText(messageId), channel: nullableText(channel),
-        chatType: chatType(type), displayName: nullableText(displayName),
+      .map(({ seq, messageId, text, match, channel, chatType: type, displayName, ...hit }) => ({
+        ...hit, messageId: nullableText(messageId), snippet: matchExcerpt(text, maxChars, match),
+        channel: nullableText(channel), chatType: chatType(type), displayName: nullableText(displayName),
       }));
     return { status: "ok" as const, hits, totalMatched: candidates.length,
       hasMore: offset + hits.length < candidates.length, queryMode: matcher.mode,

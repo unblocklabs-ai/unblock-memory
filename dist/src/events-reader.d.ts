@@ -63,6 +63,7 @@ export declare function searchEventTranscripts(input: Access & Filters & Page & 
     status: "ok";
     hits: {
         messageId: string | null;
+        snippet: string;
         channel: string | null;
         chatType: "channel" | "group" | "direct" | null;
         displayName: string | null;
@@ -70,7 +71,6 @@ export declare function searchEventTranscripts(input: Access & Filters & Page & 
         role: "user" | "assistant";
         timestamp: number;
         score: number;
-        snippet: string;
     }[];
     totalMatched: number;
     hasMore: boolean;
