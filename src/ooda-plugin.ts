@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { OodaPluginApi, OodaPluginDefinition, OodaTool, Principal, ToolCallContext, TurnLane, WakeContext } from "@unblocklabs/ooda-sdk";
 import { createStore, type HybridQueryResult, type QMDStore } from "@unblocklabs/qmd";
 import type pluginManifest from "../ooda.plugin.json";
@@ -70,9 +71,16 @@ function register(api: OodaPluginApi): void {
     apiKey: nonBlank(decision?.apiKey), apiKeyFile: nonBlank(decision?.apiKeyFile) };
   const embeddings = config.embeddings !== false;
   const peopleEnabled = record(config.people)?.enabled === true;
-  const stateDir = join(host.stateDir, "unblock-memory");
-  const indexPath = join(stateDir, "qmd.sqlite");
+  const includeLegacyCollections = config.includeLegacyCollections !== false;
+  const configuredStateDir = nonBlank(config.stateDir);
+  const stateDir = configuredStateDir ?? join(host.stateDir, "unblock-memory");
+  const configuredIndexFile = nonBlank(config.indexFile);
+  const indexPath = join(
+    stateDir,
+    configuredIndexFile ?? (existsSync(join(stateDir, "index.sqlite")) ? "index.sqlite" : "qmd.sqlite"),
+  );
   const memoryPath = join(stateDir, MEMORY_DATABASE);
+  let legacyCollections: string[] = [];
   let store: QMDStore | undefined;
   let adapter: OodaSqliteTranscriptAdapter | undefined;
   let people: PeopleStore | undefined;
@@ -179,9 +187,37 @@ function register(api: OodaPluginApi): void {
     const controller = lifecycle = new AbortController();
     opening = (async () => {
       await mkdir(stateDir, { recursive: true, mode: 0o700 });
+      const preservedCollections: Record<string, { path?: string; pattern?: string; projected?: boolean }> = {};
+      legacyCollections = [];
+      if (includeLegacyCollections && existsSync(indexPath)) {
+        let probe: DatabaseSync | undefined;
+        try {
+          probe = new DatabaseSync(indexPath, { readOnly: true });
+          const rows = probe.prepare("SELECT name, path, pattern, projected FROM store_collections").all() as Array<{
+            name?: unknown; path?: unknown; pattern?: unknown; projected?: unknown;
+          }>;
+          for (const row of rows) {
+            const name = typeof row.name === "string" ? row.name : "";
+            if (!name || name === WORKSPACE || name === SESSIONS) continue;
+            legacyCollections.push(name);
+            const isProjected = Number(row.projected) === 1;
+            preservedCollections[name] = isProjected
+              ? { projected: true, ...(typeof row.pattern === "string" && row.pattern ? { pattern: row.pattern } : {}) }
+              : {
+                  path: typeof row.path === "string" ? row.path : "",
+                  ...(typeof row.pattern === "string" && row.pattern ? { pattern: row.pattern } : {}),
+                };
+          }
+        } catch {
+          legacyCollections = [];
+        } finally {
+          probe?.close();
+        }
+      }
       store = await createStore({
         dbPath: indexPath,
         config: { collections: {
+          ...preservedCollections,
           [WORKSPACE]: { path: host.workspace, pattern: "MEMORY.md,memory/**/*.md,knowledge/**/*.md" },
           [SESSIONS]: { projected: true },
         } },
@@ -239,9 +275,19 @@ function register(api: OodaPluginApi): void {
     return docs;
   }
 
+  function isLegacyAllowed(fileUri: string): boolean {
+    return legacyCollections.some(col => fileUri.startsWith(uri(col, "")));
+  }
+
+  function nativeAudienceKey(principal: Principal): string | null {
+    if (!principal.medium || !principal.channelId) return null;
+    return `${principal.medium}:${principal.chatType}:${principal.accountId ?? "default"}:${principal.channelId}`;
+  }
+
   async function search(index: QMDStore, query: string, limit: number, ctx: Request, signal: AbortSignal) {
     const allowedPaths = { [SESSIONS]: [...liveDocuments(ctx).values()].map(doc => doc.path) };
-    const options = { query, limit, collections: COLLECTIONS, allowedPaths };
+    const collections = [...COLLECTIONS, ...legacyCollections];
+    const options = { query, limit, collections, allowedPaths };
     let hits: HybridQueryResult[] | undefined;
     try {
       const apiKey = await resolveDecisionCredential(decisionConfig);
@@ -258,14 +304,14 @@ function register(api: OodaPluginApi): void {
       try { hits = await index.search({ ...options, signal, rerank: false }); }
       catch { signal.throwIfAborted(); }
     }
-    hits ??= (await index.discoverCandidates({ ...options, collection: COLLECTIONS, signal, lane: "lex" }))
+    hits ??= (await index.discoverCandidates({ ...options, collection: collections, signal, lane: "lex" }))
       .map(hit => ({ ...hit, score: 1 / (1 + hit.rank) }));
     signal.throwIfAborted();
     const live = liveDocuments(ctx);
     const seen = new Set<string>();
     return hits.flatMap(hit => {
       const doc = live.get(hit.file);
-      if (seen.has(hit.file) || (!doc && !hit.file.startsWith(uri(WORKSPACE, "")))) return [];
+      if (seen.has(hit.file) || (!doc && !hit.file.startsWith(uri(WORKSPACE, "")) && !isLegacyAllowed(hit.file))) return [];
       seen.add(hit.file);
       return [{ path: hit.file, citation: doc?.citation ?? hit.ref?.path ?? hit.displayPath,
         snippet: hit.bestChunk.slice(0, 1_200), score: hit.score, occurredAt: doc?.createdAt, observedAt: doc?.modifiedAt }];
@@ -285,7 +331,7 @@ function register(api: OodaPluginApi): void {
       const live = liveDocuments(ctx);
       const path = live.has(requested) ? requested : [...live].find(([, doc]) => doc.citation === requested)?.[0] ??
         (requested.startsWith("qmd://") ? requested : uri(WORKSPACE, requested));
-      if (!live.has(path) && !path.startsWith(uri(WORKSPACE, ""))) return { status: "missing" };
+      if (!live.has(path) && !path.startsWith(uri(WORKSPACE, "")) && !isLegacyAllowed(path)) return { status: "missing" };
       const found = await index.get(path, { includeBody: true });
       signal.throwIfAborted();
       const doc = live.has(path) ? liveDocuments(ctx).get(path) : undefined;
@@ -347,16 +393,18 @@ function register(api: OodaPluginApi): void {
           running.throwIfAborted();
           const crystals: Array<{ summary: string; sources: string[] }> = [];
           try {
+            const nativeKey = nativeAudienceKey(ctx.principal);
+            const audienceKeys = [WORKSPACE_AUDIENCE, `ooda:${ctx.conversationId}`, ...(nativeKey ? [nativeKey] : [])];
             const matches = findMatchingCrystalsReadOnly(memoryPath, {
-              agentId: host.agentId, queryText: query, audienceKeys: [WORKSPACE_AUDIENCE, `ooda:${ctx.conversationId}`],
-              allowedCorpora: COLLECTIONS, maxResults: 2, includeMembers: true,
+              agentId: host.agentId, queryText: query, audienceKeys,
+              allowedCorpora: [...COLLECTIONS, ...legacyCollections], maxResults: 2, includeMembers: true,
             });
             for (const { crystal } of matches) {
               const sources: string[] = [];
               for (const member of crystal.members ?? []) {
                 const expected = uri(member.corpus, "");
                 const path = member.sourcePath.startsWith("qmd://") ? member.sourcePath : expected + member.sourcePath;
-                if (!path.startsWith(expected) || (!path.startsWith(uri(WORKSPACE, "")) && !liveDocuments(ctx).has(path))) break;
+                if (!path.startsWith(expected) || (!path.startsWith(uri(WORKSPACE, "")) && !isLegacyAllowed(path) && !liveDocuments(ctx).has(path))) break;
                 const doc = await index.get(path);
                 if (!("hash" in doc) || doc.filepath !== path || doc.hash !== member.docHash) break;
                 sources.push(path);
@@ -366,10 +414,10 @@ function register(api: OodaPluginApi): void {
           } catch { /* An unverified crystal must not suppress available QMD recall. */ }
           running.throwIfAborted();
           const live = liveDocuments(ctx);
-          const lines = crystals.flatMap(({ summary, sources }) => sources.every(path => path.startsWith(uri(WORKSPACE, "")) || live.has(path))
+          const lines = crystals.flatMap(({ summary, sources }) => sources.every(path => path.startsWith(uri(WORKSPACE, "")) || isLegacyAllowed(path) || live.has(path))
             ? [`- ${xml(summary.slice(0, 400))} (${sources.slice(0, 3).map(path => xml(live.get(path)?.citation ?? path)).join(", ")})`] : []);
           for (const hit of hits) {
-            if (hit.path.startsWith(uri(WORKSPACE, "")) || live.has(hit.path)) {
+            if (hit.path.startsWith(uri(WORKSPACE, "")) || isLegacyAllowed(hit.path) || live.has(hit.path)) {
               lines.push(`- ${xml(hit.snippet.replace(/\s+/gu, " ").slice(0, 400))} (${xml(hit.citation)})`);
             }
           }
