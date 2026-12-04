@@ -21,12 +21,10 @@ export declare function recordPurgeDebt(db: MaintenanceDb, mode: QmdPurgeMode): 
  * after a purge snapshot and then dies still leaves debt. Once the mutation settles the token flips to `ready`; a
  * mutation that changed nothing releases only its own token. A failed mutation may have partially committed: `ready`.
  */
-export declare function mutateOwingPurge<T>(db: MaintenanceDb | undefined, mode: QmdPurgeMode, mutate: () => Promise<T>, changed: (result: T) => boolean): Promise<T>;
+export declare function mutateOwingPurge<T>(db: MaintenanceDb | undefined, mode: QmdPurgeMode, mutate: () => Promise<T>, changed: (result: T) => boolean | QmdPurgeMode): Promise<T>;
 /**
- * Runs QMD's file-backed `update()` owing the `removed` purge BEFORE it can rewrite or delete indexed plaintext (as the
- * session retract and full-reconcile paths do): a crash right after QMD commits leaves retried debt, never superseded
- * FTS/content residue with none. An update that changed nothing releases only its own token, so a clean store still
- * never spawns the purge worker and a concurrent writer's debt always survives; a failed update keeps it.
+ * File updates owe full erasure until QMD reports whether any paths were removed. A completed in-place edit can
+ * safely downgrade to superseded cleanup; crashes and partial failures keep the stronger obligation.
  */
 export declare function updateOwingPurge<T extends {
     updated: number;

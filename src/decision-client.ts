@@ -78,6 +78,23 @@ export async function resolveDecisionCredential(
   }));
 }
 
+/** One build's consumers share credential I/O, but their abort signals and later builds stay independent. */
+export function promptDecisionCredential(config: Parameters<typeof resolveDecisionCredential>[0]) {
+  let pending: ReturnType<typeof resolveDecisionCredential> | undefined;
+  return () => pending ??= resolveDecisionCredential(config);
+}
+
+/** Stop inference before the delivery deadline so completed answers can be ranked and rendered. */
+export function decisionStageDeadline(signal: AbortSignal, budgetMs: number) {
+  if (budgetMs === 0) return { signal, clear: () => {} };
+  const renderReserveMs = Math.max(1, Math.min(25, Math.ceil(budgetMs * 0.05)));
+  const stage = new AbortController();
+  const timer = setTimeout(() => stage.abort(new DOMException("Decision stage deadline", "TimeoutError")),
+    Math.max(0, budgetMs - renderReserveMs));
+  timer.unref();
+  return { signal: AbortSignal.any([signal, stage.signal]), clear: () => clearTimeout(timer) };
+}
+
 function requestClient(params: DecisionRequestOptions, timeoutMs: number) {
   return createDecisionClient({
     endpoint: params.endpoint ?? DEFAULTS.decisionModel.endpoint,

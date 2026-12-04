@@ -30,7 +30,7 @@ type RecallSource = "whisperer" | "tool" | "drift_rerun";
 type RecallRankingMode = "decision" | "retrieval";
 type RecallFallbackReason = "key_unavailable" | "all_judgments_failed";
 export type RecallQueryOutcome = "emitted" | "rejected" | "empty" | "tool_ok" | "degraded" | "partial" | "missing_key" | "unavailable" | "timed_out" | "cancelled" | "skipped" | "failed";
-export type RecallHitDisposition = "emitted" | "returned" | "rank_limit" | "below_threshold" | "judge_failed" | "unjudged_cap" | "cooldown" | "redundant" | "payload_limit";
+export type RecallHitDisposition = "emitted" | "returned" | "rank_limit" | "below_threshold" | "judge_failed" | "unjudged_cap" | "unjudged_deadline" | "cooldown" | "redundant" | "payload_limit";
 type ObservedAtBasis = "extracted" | "session_message" | "filename_date" | "unknown";
 export type RecallHitLocator = {
     rawLeafId: string;

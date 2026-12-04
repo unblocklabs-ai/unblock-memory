@@ -6,7 +6,8 @@ import { nonBlank } from "./guards.js";
 declare const apiTypes: OpenClawPluginApi;
 type PromptHook = Parameters<typeof apiTypes.on<"before_prompt_build">>[1];
 export type WhispererSurface = "user" | keyof WhispererTriggersConfig;
-export type WhispererPrompt = (...args: [...Parameters<PromptHook>, surface?: WhispererSurface]) => ReturnType<PromptHook>;
+type PromptCredential = () => Promise<string | undefined>;
+export type WhispererPrompt = (...args: [...Parameters<PromptHook>, surface?: WhispererSurface, credential?: PromptCredential]) => ReturnType<PromptHook>;
 
 /**
  * One whisperer's contribution. `finalize` is an optional, synchronous re-render invoked once every admitted whisperer has
@@ -77,6 +78,7 @@ export function registerWhispererPrompt(
   triggers: WhispererTriggersConfig,
   observeTurn?: WhispererTurnObserver,
   pinTurn?: WhispererTurnPin,
+  credentialForBuild?: () => PromptCredential,
 ): void {
   const ordered = ORDER.flatMap(name => {
     const handler = whisperers[name];
@@ -99,9 +101,10 @@ export function registerWhispererPrompt(
 
   async function buildPrompt(surface: WhispererSurface, event: Parameters<PromptHook>[0], context: Parameters<PromptHook>[1]) {
     const admitted = surface === "user" ? ordered : ordered.filter(({ name }) => triggers[surface].includes(name));
+    const credential = credentialForBuild?.();
     const settled = await Promise.all(admitted.map(async ({ name, handler }) => {
       try {
-        return { name, result: await handler(event, context, surface) as WhispererContribution | undefined | void };
+        return { name, result: await handler(event, context, surface, credential) as WhispererContribution | undefined | void };
       } catch {
         // One unavailable whisperer must not discard the others' context. Safety records its own failures first.
         api.logger.warn(`unblock-memory ${name} whisperer contribution failed`);

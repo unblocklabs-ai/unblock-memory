@@ -53,15 +53,22 @@ export function registerExtraction(
       // Keep the extraction tokenizer/model modules out of normal plugin startup.
       const execute = deps?.runExtraction ?? (await import("./extraction-worker.js")).runExtraction;
       signal.throwIfAborted();
-      const result = await execute({ ...opts, signal, since, scheduled, sessionId });
-      if (result.status === "completed" && config.extraction.publish && runtime) {
-        signal.throwIfAborted();
-        const { manager, error } = await runtime.getMemorySearchManager({ cfg, agentId });
-        if (!manager) throw new Error(error ?? "Extraction index unavailable");
-        signal.throwIfAborted();
-        await manager.syncExtracted();
+      let extractionFailed = true;
+      try {
+        const result = await execute({ ...opts, signal, since, scheduled, sessionId });
+        extractionFailed = false;
+        return result;
+      } finally {
+        // Fact commits and publication have separate receipts. Repair publication even if a model batch
+        // wasn't due, lacked a credential, or failed (unless the gateway is stopping).
+        if (config.extraction.enabled && config.extraction.publish && runtime && !signal.aborted) {
+          const publication = runtime.syncExtracted({ cfg, agentId }, signal);
+          if (!extractionFailed) await publication;
+          else await publication.catch(error => {
+            if (!signal.aborted) api.logger.warn(`unblock-memory extraction publication unavailable ${JSON.stringify(extractionFailureLog(agentId, error))}`);
+          });
+        }
       }
-      return result;
     })());
   api.registerCli(({ program, config: cfg }) => {
     const root = program.command("memory-extract").description("Optional session fact extraction; no daily Markdown writes");
@@ -127,7 +134,8 @@ export function registerExtraction(
     if (timer) clearInterval(timer);
     timer = undefined;
     if (lifetime.signal.aborted) lifetime = new AbortController();
-    if (!config.extraction.enabled || !config.extraction.intervalMinutes || !config.decisionModel.enabled) return;
+    if (!config.extraction.enabled || !config.extraction.intervalMinutes ||
+        (!config.decisionModel.enabled && !config.extraction.publish)) return;
     // Staggered against the other gateway_start schedulers so boot doesn't stampede SQLite.
     cancelStart = afterStartupJitter("extraction", () => {
       if (lifetime.signal.aborted) return;

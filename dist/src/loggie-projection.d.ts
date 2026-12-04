@@ -7,18 +7,20 @@ type Meeting = {
     complete: boolean;
 };
 export declare function projectLoggieMessage(text: string, accountId?: string): Meeting | undefined;
-export declare function meetingRevisionAnnotation(content: string, position: number): string | undefined;
-/** Spans stay in source coordinates; headings and assistant replies stop expansion. */
-export declare function meetingSpeakerSpans(content: string, position: number, end?: number): {
-    header: string;
-    start: number;
-    message: {
+/** Index speaker spans and revision annotations once for the Loggie document, in source coordinates. */
+export declare function indexMeetingPassages(content: string): {
+    annotation(position: number): string | undefined;
+    speaker(position: number, end?: number): {
+        header: string;
         start: number;
-        end: number;
-    };
-    turn: {
-        start: number;
-        end: number;
-    };
-} | undefined;
+        message: {
+            start: number;
+            end: number;
+        };
+        turn: {
+            start: number;
+            end: number;
+        };
+    } | undefined;
+};
 export {};

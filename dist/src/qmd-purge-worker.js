@@ -2,22 +2,8 @@ import { existsSync } from "node:fs";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { resolveWorkerSpec, spawnWorker } from "./worker-threads.js";
 const TASK_KIND = "unblock-memory:qmd-purge";
-const ORPHAN_VECTORS_SQL = `SELECT COUNT(*) AS n FROM content_vectors cv
-  WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = cv.hash AND d.active = 1)`;
-/**
- * Embedding rows whose hash no active document references. Reads `content_vectors` directly, so a worker connection
- * without sqlite-vec (whose `cleanupOrphanedVectors` silently returns 0) can never certify a cleanup it skipped.
- */
-function countOrphanVectors(db) {
-    try {
-        return Number(db.prepare(ORPHAN_VECTORS_SQL).get()?.n ?? 0);
-    }
-    catch (error) {
-        if (/no such table/iu.test(error instanceof Error ? error.message : String(error)))
-            return 0;
-        throw error;
-    }
-}
+const ORPHAN_VECTORS_SQL = `SELECT 1 FROM content_vectors cv
+  WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = cv.hash AND d.active = 1) LIMIT 1`;
 function exists(db, sql) {
     try {
         return db.prepare(sql).get() !== undefined;
@@ -36,8 +22,7 @@ export function hasInactiveDocuments(db) {
 export function hasPendingPurgeRows(db) {
     return hasInactiveDocuments(db) ||
         exists(db, "SELECT 1 FROM content c WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = c.hash) LIMIT 1") ||
-        exists(db, `SELECT 1 FROM content_vectors cv
-      WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = cv.hash AND d.active = 1) LIMIT 1`);
+        exists(db, ORPHAN_VECTORS_SQL);
 }
 /**
  * `PRAGMA wal_checkpoint(TRUNCATE)` reports `busy` when a reader or writer blocked it and `checkpointed < log` when
@@ -51,7 +36,8 @@ function truncateWal(db) {
 function verify(db, cleaned) {
     if (hasInactiveDocuments(db))
         return { cleaned, completed: false, reason: "inactive_documents_remain" };
-    if (countOrphanVectors(db) > 0)
+    // Probe the backing rows directly: cleanup may be unavailable on a connection without sqlite-vec.
+    if (exists(db, ORPHAN_VECTORS_SQL))
         return { cleaned, completed: false, reason: "orphan_vectors_remain" };
     if (!truncateWal(db))
         return { cleaned, completed: false, reason: "wal_checkpoint_busy" };

@@ -12,7 +12,7 @@ type RuntimeParams = {
 type SkillWhispererRuntime = {
     listSkills?(params: RuntimeParams): Promise<SkillCatalogEntry[]>;
     memoryDatabasePath?(agentId: string): string;
-    searchSkills(params: RuntimeParams, query: string, minScore: number, limit: number): Promise<SkillSearchCandidate[]>;
+    searchSkills(params: RuntimeParams, query: string, minScore: number, limit: number, signal?: AbortSignal): Promise<SkillSearchCandidate[]>;
     resolveSkillPath(params: RuntimeParams, path: string): string | undefined;
 };
 /** Fingerprint the effective routing settings; the legacy cooldown no longer affects routing.

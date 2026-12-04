@@ -88,6 +88,10 @@ export declare class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
         manager: QmdMemoryManager;
         error?: undefined;
     }>;
+    syncExtracted(params: {
+        cfg: OpenClawConfig;
+        agentId: string;
+    }, signal: AbortSignal): Promise<void>;
     resolveMemoryBackendConfig(): {
         backend: "builtin";
     };
@@ -106,7 +110,11 @@ export declare class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     searchSkills(params: {
         cfg: OpenClawConfig;
         agentId: string;
-    }, query: string, minScore: number, limit: number): Promise<import("./manager.js").SkillSearchCandidate[]>;
+    }, query: string, minScore: number, limit: number, signal?: AbortSignal): Promise<import("./manager.js").SkillSearchCandidate[]>;
+    committedCollectionGenerations(params: {
+        cfg: OpenClawConfig;
+        agentId: string;
+    }, corpora: readonly string[]): Promise<Record<string, number> | undefined>;
     listSkills(params: {
         cfg: OpenClawConfig;
         agentId: string;

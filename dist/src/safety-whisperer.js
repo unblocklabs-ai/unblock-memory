@@ -88,7 +88,7 @@ function scenarioQuestion(policy) {
 async function judgeSafetyScenarios(apiKey, signal, state, scenarios, options) {
     const key = (index) => `scenario_${index}`;
     const questions = Object.fromEntries(scenarios.map((scenario, index) => [key(index), scenarioQuestion(scenario.instructions)]));
-    const result = await requestDecision({ apiKey, endpoint: options?.endpoint, model: options?.model, signal }, state, questions);
+    const result = await requestDecision({ apiKey, ...options, signal }, state, questions);
     const answers = record(record(result)?.answers) ?? {};
     return scenarios.map((_scenario, index) => {
         const answer = answers[key(index)];
@@ -156,7 +156,7 @@ export function registerSafetyWhisperer(api, plugin, diagnostics) {
     const activeControllers = new Map();
     let warnedMissingKey = false, warnedMissingIdentity = false;
     const warn = (fields) => api.logger.warn("unblock-memory safety_whisperer " + JSON.stringify(fields));
-    const check = async (event, context, agentId, controller) => {
+    const check = async (event, context, agentId, controller, credential) => {
         const { signal } = controller;
         const recordOutcome = (outcome) => diagnostics?.record(agentId, "safety", outcome);
         const turn = trustedWhispererOrigin(context);
@@ -190,7 +190,7 @@ export function registerSafetyWhisperer(api, plugin, diagnostics) {
                 recordOutcome("empty_request");
                 return;
             }
-            const apiKey = await abortable(resolveDecisionCredential(decisionModel), signal);
+            const apiKey = await abortable(credential(), signal);
             if (!apiKey) {
                 recordOutcome(decisionModel.enabled ? "missing_key" : "decision_disabled");
                 if (!warnedMissingKey) {
@@ -200,7 +200,7 @@ export function registerSafetyWhisperer(api, plugin, diagnostics) {
                 return;
             }
             warnedMissingKey = false;
-            const probabilities = await abortable(judgeSafetyScenarios(apiKey, signal, state, scenarios, { endpoint: decisionModel.endpoint, model: decisionModel.model }), signal);
+            const probabilities = await abortable(judgeSafetyScenarios(apiKey, signal, state, scenarios, { endpoint: decisionModel.endpoint, model: decisionModel.model, timeoutMs: decisionModel.timeoutMs }), signal);
             const unanswered = probabilities.filter(probability => probability === undefined).length;
             const matched = scenarios.filter((scenario, index) => (probabilities[index] ?? -1) >= scenario.minProbability);
             if (!matched.length) {
@@ -238,7 +238,7 @@ export function registerSafetyWhisperer(api, plugin, diagnostics) {
             activeControllers.delete(controller);
         }
     };
-    const beforePrompt = async (event, context, surface) => {
+    const beforePrompt = async (event, context, surface, credential) => {
         const agentId = nonBlank(context.agentId), runId = nonBlank(context.runId);
         if (!hasWhispererTrigger(context.trigger, surface) || !agentId)
             return;
@@ -251,7 +251,7 @@ export function registerSafetyWhisperer(api, plugin, diagnostics) {
             return previous.result;
         }
         const controller = new AbortController();
-        const result = check(event, context, agentId, controller);
+        const result = check(event, context, agentId, controller, credential ?? (() => resolveDecisionCredential(decisionModel)));
         // Every new human turn is checked; without a run identity the result is not reused.
         if (scope && runId) {
             const entry = runs ?? new Map();

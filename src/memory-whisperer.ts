@@ -2,7 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { UnblockMemoryConfig } from "./config.js";
 import type { CorpusMemorySearchResult } from "./contracts.js";
-import { resolveDecisionCredential, DecisionRequestError } from "./decision-client.js";
+import { decisionStageDeadline, resolveDecisionCredential, DecisionRequestError } from "./decision-client.js";
 import { complementaryIndices, reviewMemoryRedundancy } from "./decision-review.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
 import { ApiQueryGenerator, fallbackQueries, QueryApiError, visibleQueryConversation } from "./query-generator.js";
@@ -13,6 +13,7 @@ import { prepareQueryConversation, QueryInputBudgetError, type QueryConversation
 import { searchMemory, memoryPassageId, type MemoryCandidateManager, type RecallCandidateTrace } from "./memory-search.js";
 import { startTiming, timeStage } from "./retrieval-timing.js";
 import { abortable, abortedByTimeout } from "./abortable.js";
+import { setImmediate as yieldTurn } from "node:timers/promises";
 import { nonBlank } from "./guards.js";
 import type { RecallHitDisposition, RecallHitRecord, RecallLedgerWriter, RecallQueryOutcome } from "./recall-ledger.js";
 import { hasWhispererTrigger, trustedWhispererOrigin, type WhispererContribution, type WhispererPrompt } from "./whisperer-prompt.js";
@@ -32,7 +33,7 @@ import { WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { computeBrightnessMap, type BrightnessConfig } from "./memory-brightness.js";
 import { findMatchingCrystalsReadOnly, recordCrystalHitsAtPath, type CrystalMatch, type CrystalTier } from "./memory-crystals.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
-import { FLEET_COMMONS_PREFIX, filterActiveFleetCitations } from "./fleet-commons.js";
+import { filterActiveFleetCitations } from "./fleet-commons.js";
 import type { WhispererTurnOutcome } from "./fallback-search.js";
 
 const MAX_GENERATION_TIMEOUT_MS = DEFAULTS.memoryWhisperer.maxQueryGenMs;
@@ -86,7 +87,8 @@ type DerivedObservationWhisperOptions = {
   /** The agent's memory database holding `derived_observations` (opened read-only; missing = nothing to whisper). */
   dbPathForAgent: (agentId: string) => string;
   /** Current QMD collection generations covering exactly `corpora` (same contract as `deep_thought`). */
-  getCollectionGenerations: (agentId: string, corpora: readonly string[]) => Promise<Record<string, number>> | Record<string, number>;
+  getCollectionGenerations: (agentId: string, corpora: readonly string[]) =>
+    Record<string, number> | undefined | Promise<Record<string, number> | undefined>;
   /**
    * Must produce the exact key `deep_thought` saved under. Default: `deepThoughtAudienceKey` over the hook context
    * (agent + session key + provider + account, plus sender outside group/channel sessions). A blank result disables
@@ -250,39 +252,25 @@ type TurnTelemetry = {
   topicCount?: number;
   requestsSucceeded: number;
   requestsFailed: number;
+  judgmentsDeadline?: number;
   measurement: Parameters<WhispererDiagnostics["measureMemory"]>[1];
 };
 
 type TurnLogger = (level: "info" | "warn", event: string, fields: Record<string, string | number | boolean | undefined>) => void;
 
 function startOptionalLookup<T>(signal: AbortSignal, log: TurnLogger, event: string, lookup?: () => T[] | Promise<T[]>) {
-  let settled = false;
-  let matches: T[] = [];
-  const ready = lookup ? (async () => {
+  const result = { matches: [] as T[], pending: Boolean(lookup) };
+  if (lookup) void (async () => {
     try {
       await Promise.resolve(); // Let normal retrieval start before the synchronous local read.
+      if (signal.aborted) return;
       const found = lookup();
-      matches = Array.isArray(found) ? found : await found;
+      result.matches = Array.isArray(found) ? found : await found;
     } catch (error) {
       if (!signal.aborted) log("warn", event, failureFields(error));
-    } finally {
-      settled = true;
-    }
-  })() : Promise.resolve();
-  return {
-    get matches() { return matches; },
-    /** Wait at most until the turn deadline (or cancellation). */
-    async settle() {
-      if (settled) return true;
-      await new Promise<void>(resolve => {
-        if (signal.aborted) return resolve();
-        const onAbort = () => resolve();
-        signal.addEventListener("abort", onAbort, { once: true });
-        void ready.finally(() => { signal.removeEventListener("abort", onAbort); resolve(); });
-      });
-      return !signal.aborted;
-    },
-  };
+    } finally { result.pending = false; }
+  })();
+  return result;
 }
 
 async function generateQueriesWithFallback(params: {
@@ -387,22 +375,23 @@ async function selectComplementaryHints(params: {
   decisionModel: UnblockMemoryConfig["decisionModel"];
   apiKey: string;
   signal: AbortSignal;
+  stageSignal: AbortSignal;
   turn: TurnTelemetry;
   agentId: string;
   diagnostics?: WhispererDiagnostics;
   log: TurnLogger;
 }): Promise<{ selected: RankedHint[]; redundant: number[] }> {
-  const { ranked, config, decisionModel, apiKey, signal, turn, agentId, diagnostics, log } = params;
+  const { ranked, config, decisionModel, apiKey, signal, stageSignal, turn, agentId, diagnostics, log } = params;
   const baseline = { selected: ranked.slice(0, config.maxHints), redundant: [] };
-  if (!config.complementaryHints || config.maxHints <= 1 || ranked.length <= 1) {
+  if (!config.complementaryHints || config.maxHints <= 1 || ranked.length <= 1 || stageSignal.aborted) {
     return baseline;
   }
   turn.stage = "redundancy";
   try {
-    const pairs = await reviewMemoryRedundancy({
-      apiKey, endpoint: decisionModel.endpoint, model: decisionModel.model, timeoutMs: decisionModel.timeoutMs, signal,
+    const pairs = await abortable(reviewMemoryRedundancy({
+      apiKey, endpoint: decisionModel.endpoint, model: decisionModel.model, timeoutMs: decisionModel.timeoutMs, signal: stageSignal,
       excerpts: ranked.slice(0, DEFAULTS.review.maxRedundancyCandidates).map(candidate => candidate.excerpt),
-    });
+    }), stageSignal);
     const { selected, redundant } = complementaryIndices(ranked.length, pairs, config.maxHints);
     return {
       selected: selected.map(index => ranked[index]!),
@@ -493,20 +482,12 @@ export function registerMemoryWhisperer(
     maxTopics: config.maxTopics, gateTimeoutMs: config.gateTimeoutMs, extractTimeoutMs: config.extractTimeoutMs,
     planningTurnShare: config.planningTurnShare, planningTimeoutMs: config.planningTimeoutMs,
   };
-  const replayChecks = new WeakMap<WhisperResult, () => WhisperResult | undefined>();
   /**
    * An admitted (considered) build that delivers no memory: `skipped`, carried on an empty contribution so the combined
    * prompt reports it at its own delivery. Builds never admitted return nothing (`not_run`).
    */
   const skipped = (): WhispererContribution => ({ appendContext: "", telemetry: { whispererState: "skipped", injectedPaths: [] } });
-  /**
-   * A result with a live recheck (raw Fleet hits, derived citations) exposes it as `finalize`, so the combined prompt
-   * re-checks at its OWN delivery boundary: a Fleet hit retired while sibling whisperers were still finishing is dropped,
-   * and the turn outcome is read from what `finalize` returns (a dropped or throwing recheck delivers nothing: `skipped`).
-   */
-  const withFinalize = (result: WhisperResult, check: () => WhisperResult | undefined): WhispererContribution =>
-    ({ ...result, finalize: check });
-  const sessions = new WhispererAdmissionTracker<SessionData, WhisperResult>({
+  const sessions = new WhispererAdmissionTracker<SessionData, WhispererContribution>({
     maxSessions: MAX_SESSIONS, maxRunsPerSession: MAX_SEEN_RUNS,
   });
   // v2 never constructs the query-model client, even when an old config still names its endpoint.
@@ -519,8 +500,9 @@ export function registerMemoryWhisperer(
     }));
   }
 
-  const beforePrompt: WhispererPrompt = async (event, context, surface) => {
+  const beforePrompt: WhispererPrompt = async (event, context, surface, credential) => {
     const { agentId, runId, sessionId, sessionKey } = context;
+    const hostSignal = (context as Record<string, unknown>).abortSignal;
     const scope = sessionId || sessionKey;
     if (!hasWhispererTrigger(context.trigger, surface) || !agentId || !runId || !scope) return;
     const corpora = config.corpora;
@@ -540,13 +522,8 @@ export function registerMemoryWhisperer(
       // before the original build finalizes), never the original build's render.
       const result = await admission.result;
       if (!result) return skipped();
-      const check = replayChecks.get(result);
-      if (!check) return result;
-      let current: WhisperResult | undefined;
-      try { current = check(); }
-      // Delivers nothing; the combined prompt logs the failure at its delivery boundary and records `skipped`.
-      catch (error) { return { ...skipped(), finalize: () => { throw error; } }; }
-      return current ? withFinalize(current, check) : skipped();
+      return hostSignal instanceof AbortSignal && result.finalize
+        ? { ...result, finalize: () => hostSignal.aborted ? undefined : result.finalize!() } : result;
     }
     // A delayed rebuild of an already-superseded run was considered, but delivers no memory.
     if (admission.kind === "superseded") return skipped();
@@ -572,8 +549,9 @@ export function registerMemoryWhisperer(
     const { passages, syntheses, crystals: recentCrystals } = state.state;
     pruneCooldown(passages, state.turn, config.cooldownTurns);
     pruneCooldown(recentCrystals, state.turn, config.cooldownTurns);
-    const { signal } = state;
-    const clearDeadline = sessions.deadline(state, config.timeoutMs, "Memory deadline");
+    const signal = hostSignal instanceof AbortSignal ? AbortSignal.any([state.signal, hostSignal]) : state.signal;
+    const judgment = decisionStageDeadline(signal, config.timeoutMs);
+    const clearDeadline = config.timeoutMs ? sessions.deadline(state, config.timeoutMs, "Memory deadline") : () => {};
     const createdAtMs = Date.now();
     const rawMessageId = nonBlank((event as Record<string, unknown>).currentUserMessageId);
     const eventKey = `whisperer:${scope}:${rawMessageId ?? runId}`;
@@ -620,10 +598,10 @@ export function registerMemoryWhisperer(
         },
       });
     };
-    // Fresh verified deep_thought syntheses: started up front, in parallel, off the retrieval critical path.
+    // Verify syntheses only after credential and recall admission, in parallel with ordinary retrieval.
     const derivedCooldownTurns = derivedObservations?.cooldownTurns ?? config.cooldownTurns;
     pruneCooldown(syntheses, state.turn, derivedCooldownTurns);
-    const derivedLookup = startOptionalLookup(signal, log, "derived_unavailable", derivedObservations ? () => {
+    const lookupDerived = derivedObservations ? () => {
       const audience = derivedAudienceContext(hostContext, agentId, sessionKey);
       const audienceKey = nonBlank((derivedObservations.audienceKey ?? deepThoughtAudienceKey)(audience));
       if (!audienceKey) return [];
@@ -632,7 +610,9 @@ export function registerMemoryWhisperer(
         allowExpired: runtime.fleetCommonsAllowExpired,
         isCoolingDown: id => syntheses.has(id),
       });
-    } : undefined);
+    } : undefined;
+    let derivedLookup: { matches: DerivedObservationMatch[]; pending: boolean } | undefined;
+    let readyManager: MemoryCandidateManager | undefined;
     // Memory Crystals: one local read-only lookup (zero model calls), also off the retrieval critical path.
     const crystalLookup = startOptionalLookup(signal, log, "crystals_unavailable", crystals ? () => {
       const audience = derivedAudienceContext(hostContext, agentId, sessionKey);
@@ -647,32 +627,17 @@ export function registerMemoryWhisperer(
       const maxHints = crystals.maxHints ?? DEFAULT_CRYSTAL_MAX_HINTS;
       return maxHints > 0 ? matches.slice(0, maxHints) : matches;
     } : undefined);
-    let memoryHints: string[] = [];
-    /** Raw hits behind `memoryHints`, and the live-cache recheck for any Fleet Commons hit among them. */
     let rawEmitted: RankedHint[] = [];
+    let recallSelection: Map<string, RecallSelection> | undefined;
+    let recallRanking: "decision" | "retrieval" = "decision";
     const withSources = ({ appendContext }: { appendContext: string }, sources: readonly string[]): WhisperResult =>
       ({ appendContext, telemetry: { whispererState: "injected", injectedPaths: [...sources] } });
     const rawPaths = (hints: readonly RankedHint[]) => hints.map(({ hit }) => hit.path);
-    let liveRaw: ((hints: readonly RankedHint[]) => RankedHint[]) | undefined;
     const activeRaw = (hints: readonly RankedHint[]) => {
-      if (!liveRaw || !hints.some(({ hit }) => hit.path.startsWith(FLEET_COMMONS_PREFIX))) return [...hints];
-      return liveRaw(hints);
-    };
-    /**
-     * `memoryHints` as they may be delivered NOW: a raw Fleet hit retired, superseded or expired (under the running
-     * `allowExpired` policy) since it was rendered is dropped. The very same array when nothing changed.
-     */
-    const liveRawPack = () => {
-      const active = activeRaw(rawEmitted);
-      return active.length === rawEmitted.length ? { encoded: memoryHints, emitted: rawEmitted } : packHints(active, memoryHint, maxPayloadChars);
-    };
-    const liveMemoryHints = () => liveRawPack().encoded;
-    const rawFleetEmitted = () => rawEmitted.some(({ hit }) => hit.path.startsWith(FLEET_COMMONS_PREFIX));
-    /** The raw-only result rechecked at delivery: `normal` itself when nothing changed. */
-    const liveNormal = (normal: WhisperResult | undefined): WhisperResult | undefined => {
-      const { encoded: hints, emitted } = liveRawPack();
-      if (hints === memoryHints) return normal;
-      return hints.length ? withSources({ appendContext: renderHints(hints) }, rawPaths(emitted)) : undefined;
+      const check = readyManager?.activeMemoryHits ?? readyManager?.activeFleetHits;
+      if (!check || !hints.length) return hints;
+      const active = new Set(check.call(readyManager, hints.map(({ hit }) => hit)));
+      return hints.filter(({ hit }) => active.has(hit));
     };
     const run = async () => {
       const visible = visibleQueryConversation(event.prompt, event.messages, currentRequest, options.syntheticInput);
@@ -683,7 +648,7 @@ export function registerMemoryWhisperer(
         ? prepareQueryConversation(visible.history, visible.currentRequest).conversation
         : undefined;
       turn.stage = "credentials";
-      const apiKey = await timeStage("setupMs", turn.measurement, signal, () => resolveDecisionCredential(decisionModel));
+      const apiKey = await timeStage("setupMs", turn.measurement, signal, credential ?? (() => resolveDecisionCredential(decisionModel)));
       if (signal.aborted) return;
       if (!apiKey) {
         turn.reason = "missing_key";
@@ -719,6 +684,7 @@ export function registerMemoryWhisperer(
         turn.topicCount = plan.topics.length;
         turn.queryCount = plan.topics.length * 2;
       }
+      derivedLookup = startOptionalLookup(signal, log, "derived_unavailable", lookupDerived);
       turn.stage = "retrieval";
       const { manager } = await timeStage("setupMs", turn.measurement, signal,
         () => runtime.getMemorySearchManager({ cfg: api.config, agentId }));
@@ -729,8 +695,10 @@ export function registerMemoryWhisperer(
         recordLedger("unavailable");
         return;
       }
+      readyManager = manager;
       const search = await searchMemory(manager, queries, {
         corpora: searchedCorpora, signal, apiKey, endpoint: decisionModel.endpoint, model: decisionModel.model, timeoutMs: decisionModel.timeoutMs, conversation: judgeConversation,
+        judgmentSignal: judgment.signal,
         asOf, timings: turn.measurement, minUsefulness: config.minUsefulness, maxResults: maxFinalists,
         ...(maxJudgeCandidates !== undefined ? { maxJudgeCandidates } : {}), excludedPassages: passages,
         ...(brightness ? { brightness: {
@@ -747,6 +715,9 @@ export function registerMemoryWhisperer(
           turn.measurement.eligible = observation.eligible;
           turn.measurement.outcome = "empty";
           turn.stage = "judgment";
+          // From here inference is bounded by the soft deadline. The hard timer must not erase
+          // completed judgments if both timers become runnable in the same event-loop tick.
+          clearDeadline();
         },
         onJudgment: ({ candidateIndex, elapsedMs, error }) => {
           const fields = { stage: "judgment", candidateIndex, elapsedMs, timeoutMs: decisionModel.timeoutMs };
@@ -763,6 +734,8 @@ export function registerMemoryWhisperer(
       });
       if (signal.aborted || !sessions.isCurrent(state)) return;
       turn.measurement.judgeMs = search.judgeMs;
+      turn.judgmentsDeadline = search.judgmentsDeadline;
+      turn.judgmentsDeadline = search.judgmentsDeadline;
       judgeUsage = {
         ...(search.inputTokens !== undefined ? { inputTokens: search.inputTokens } : {}),
         ...(search.outputTokens !== undefined ? { outputTokens: search.outputTokens } : {}),
@@ -784,6 +757,12 @@ export function registerMemoryWhisperer(
         return;
       }
       if (!search.requestsSucceeded) {
+        if (abortedByTimeout(judgment.signal)) {
+          turn.reason = "judgment_deadline"; turn.measurement.outcome = "timed_out";
+          diagnostics?.record(agentId, "memory", "timed_out");
+          recordLedger("timed_out", search.rankingMode);
+          return;
+        }
         turn.reason = "all_candidates_failed"; turn.measurement.outcome = "failed";
         diagnostics?.record(agentId, "memory", "failed");
         recordLedger("failed", search.rankingMode);
@@ -797,18 +776,11 @@ export function registerMemoryWhisperer(
         return;
       }
       const { selected, redundant } = await selectComplementaryHints({
-        ranked, config, decisionModel, apiKey, signal, turn, agentId, diagnostics, log,
+        ranked, config, decisionModel, apiKey, signal, stageSignal: judgment.signal,
+        turn, agentId, diagnostics, log,
       });
       if (signal.aborted || !sessions.isCurrent(state)) return;
       turn.stage = "render";
-      // Judging is async: a raw Fleet entry retired or expired meanwhile is dropped before it can be rendered.
-      if (manager.activeFleetHits) {
-        const check = manager.activeFleetHits.bind(manager);
-        liveRaw = hints => {
-          const active = new Set(check(hints.map(({ hit }) => hit)));
-          return hints.filter(({ hit }) => active.has(hit));
-        };
-      }
       const deliverable = activeRaw(selected);
       const { emitted, encoded } = packHints(deliverable, memoryHint, maxPayloadChars);
       let selection: Map<string, RecallSelection> | undefined;
@@ -816,7 +788,6 @@ export function registerMemoryWhisperer(
         selection = new Map();
         for (const index of redundant) selection.set(ranked[index]!.id, { disposition: "redundant" });
         for (const { id } of selected) selection.set(id, { disposition: "payload_limit" });
-        for (const [index, { id }] of emitted.entries()) selection.set(id, { disposition: "emitted", finalRank: index + 1 });
       }
       if (!emitted.length) {
         turn.reason = "payload_limit";
@@ -824,88 +795,96 @@ export function registerMemoryWhisperer(
         recordLedger("rejected", search.rankingMode, selection);
         return;
       }
-      for (const candidate of emitted) passages.set(candidate.id, state.turn);
-      memoryHints = encoded;
       rawEmitted = emitted;
-      diagnostics?.record(agentId, "memory", "emitted");
-      const appendContext = renderHints(memoryHints);
-      turn.measurement.outcome = "ok";
-      turn.reason = "emitted";
-      turn.measurement.results = emitted.length;
-      turn.measurement.contextChars = appendContext.length;
-      recordLedger("emitted", search.rankingMode, selection);
-      return withSources({ appendContext }, rawPaths(emitted));
+      recallSelection = selection;
+      recallRanking = search.rankingMode;
     };
     let derivedEmitted = 0;
     let crystalsEmitted = 0;
-    let derivedWaitAborted = false;
-    /**
-     * Folds verified syntheses (first), then matched crystals, into the same `<memory>` block ahead of raw chunks;
-     * without any, the normal result is returned as-is. An abort here never discards the normal result.
-     */
-    const withDerived = async (normal: WhisperResult | undefined): Promise<WhisperResult | undefined> => {
-      if ((!derivedObservations && !crystals) || signal.aborted) return liveNormal(normal);
-      if (!await derivedLookup.settle() || !await crystalLookup.settle()) {
-        derivedWaitAborted = true;
-        return liveNormal(normal);
-      }
-      if ((!derivedLookup.matches.length && !crystalLookup.matches.length) || !sessions.isCurrent(state)) return liveNormal(normal);
-      const activeDerived = (matches: readonly DerivedObservationMatch[]) => derivedObservations && matches.length
-        ? filterActiveFleetCitations(derivedObservations.dbPathForAgent(agentId), matches,
-          match => match.observation.citations.map(citation => citation.source), runtime.fleetCommonsAllowExpired)
-        : [];
-      const matches = activeDerived(derivedLookup.matches);
+    const activeDerived = (matches: readonly DerivedObservationMatch[]) => {
+      const readGenerations = readyManager?.currentCollectionGenerations?.bind(readyManager);
+      if (!derivedObservations || !readGenerations || !matches.length) return [];
+      const snapshots = new Map<string, Record<string, number> | undefined>();
+      const fresh = matches.filter(({ observation }) => {
+        const corpora = canonicalCorpora(observation.corpora);
+        const key = JSON.stringify(corpora);
+        if (!snapshots.has(key)) {
+          try { snapshots.set(key, readGenerations(corpora)); }
+          catch { snapshots.set(key, undefined); } // Fail closed for this synthesis only.
+        }
+        return derivedObservationGenerationsFresh(observation.collectionGenerations, snapshots.get(key));
+      });
+      return filterActiveFleetCitations(derivedObservations.dbPathForAgent(agentId), fresh,
+        match => match.observation.citations.map(citation => citation.source), runtime.fleetCommonsAllowExpired);
+    };
+    const withOptionalHints = (): WhispererContribution | undefined => {
+      if (signal.aborted || !sessions.isCurrent(state)) return;
+      const matches = activeDerived(derivedLookup?.matches ?? []);
       const maxHints = derivedObservations?.maxHints ?? DEFAULT_DERIVED_MAX_HINTS;
-      const budget = derivedObservations?.maxPayloadChars ?? maxPayloadChars;
-      // Raw hints, derived observations and crystals share ONE remaining `maxInjectedChars` budget (not one each).
-      const { encoded: rawHints, emitted: rawLive } = liveRawPack();
-      const derived = packHints(maxHints > 0 ? matches.slice(0, maxHints) : matches, derivedHint, budget,
-        { maxChars: maxPayloadChars, used: rawHints });
-      const crystal = packHints(crystalLookup.matches, crystalHint, crystals?.maxPayloadChars ?? maxPayloadChars,
-        { maxChars: maxPayloadChars, used: [...rawHints, ...derived.encoded] });
-      if (!derived.emitted.length && !crystal.emitted.length) return liveNormal(normal);
-      for (const match of derived.emitted) syntheses.set(match.observation.id, state.turn);
-      for (const match of crystal.emitted) recentCrystals.set(match.crystal.id, state.turn);
-      derivedEmitted = derived.emitted.length;
-      crystalsEmitted = crystal.emitted.length;
-      const crystalSources = crystal.emitted.map(match => crystalHint(match).source);
-      const derivedSources = (matches: readonly DerivedObservationMatch[]) => matches.map(match => derivedHint(match).source);
-      if (crystal.emitted.length) {
-        // Real hit counts feed STM→LTM promotion; best-effort and off the hook's return path.
-        const ids = crystal.emitted.map(match => match.crystal.id);
-        setImmediate(() => {
+      const pack = (raw: readonly RankedHint[], derived: readonly DerivedObservationMatch[], crystal: readonly CrystalMatch[]) => {
+        const r = packHints(raw, memoryHint, maxPayloadChars);
+        const d = packHints(derived, derivedHint, derivedObservations?.maxPayloadChars ?? maxPayloadChars,
+          { maxChars: maxPayloadChars, used: r.encoded });
+        const c = packHints(crystal, crystalHint, crystals?.maxPayloadChars ?? maxPayloadChars,
+          { maxChars: maxPayloadChars, used: [...r.encoded, ...d.encoded] });
+        const sources = [...d.emitted.map(match => derivedHint(match).source),
+          ...c.emitted.map(match => crystalHint(match).source), ...rawPaths(r.emitted)];
+        const result = sources.length ? withSources({ appendContext: renderHints([...d.encoded, ...c.encoded, ...r.encoded]) }, sources) : undefined;
+        return { raw: r.emitted, derived: d.emitted, crystal: c.emitted, result };
+      };
+      const preview = pack(activeRaw(rawEmitted), maxHints > 0 ? matches.slice(0, maxHints) : matches, crystalLookup.matches);
+      if (!preview.result) {
+        if (rawEmitted.length) recordLedger("rejected", recallRanking, recallSelection);
+        return;
+      }
+      derivedEmitted = preview.derived.length;
+      crystalsEmitted = preview.crystal.length;
+      turn.reason = preview.raw.length ? "emitted" : derivedEmitted ? "derived_emitted" : "crystal_emitted";
+      turn.measurement.outcome = "ok";
+      turn.measurement.results = preview.result.telemetry.injectedPaths.length;
+      turn.measurement.contextChars = preview.result.appendContext.length;
+      const countedCrystals = new Set<string>();
+      let delivered = false;
+      return Object.defineProperty(preview.result, "finalize", { value: () => {
+        if (!sessions.isCurrent(state) || (hostSignal instanceof AbortSignal && hostSignal.aborted)) return;
+        const live = pack(activeRaw(preview.raw), activeDerived(preview.derived), preview.crystal);
+        if (!live.result) {
+          if (rawEmitted.length) recordLedger("rejected", recallRanking, recallSelection);
+          return;
+        }
+        for (const { id } of live.raw) passages.set(id, state.turn);
+        for (const match of live.derived) syntheses.set(match.observation.id, state.turn);
+        const ids: string[] = [];
+        for (const { crystal } of live.crystal) {
+          recentCrystals.set(crystal.id, state.turn);
+          if (!countedCrystals.has(crystal.id)) ids.push(crystal.id);
+          countedCrystals.add(crystal.id);
+        }
+        if (ids.length) setImmediate(() => {
           try { recordCrystalHits(agentId, ids); }
           catch (error) { log("warn", "crystal_hits_unrecorded", failureFields(error)); }
         });
-      }
-      if (!normal) {
-        diagnostics?.record(agentId, "memory", "emitted");
-        turn.reason = derived.emitted.length ? "derived_emitted" : "crystal_emitted";
-      }
-      const appendContext = renderHints([...derived.encoded, ...crystal.encoded, ...rawHints]);
-      turn.measurement.outcome = "ok";
-      turn.measurement.results = rawHints.length + derived.emitted.length + crystal.emitted.length;
-      turn.measurement.contextChars = appendContext.length;
-      const result = withSources({ appendContext }, [...derivedSources(derived.emitted), ...crystalSources, ...rawPaths(rawLive)]);
-      if (derived.emitted.length || rawFleetEmitted()) replayChecks.set(result, () => {
-        const active = activeDerived(derived.emitted);
-        const { encoded: raw, emitted: rawNow } = liveRawPack();
-        if (active.length === derived.emitted.length && raw === rawHints) return result;
-        const fresh = packHints(active, derivedHint, budget, { maxChars: maxPayloadChars, used: [...raw, ...crystal.encoded] });
-        if (!fresh.emitted.length && !crystal.emitted.length) return liveNormal(normal);
-        return withSources({ appendContext: renderHints([...fresh.encoded, ...crystal.encoded, ...raw]) },
-          [...derivedSources(fresh.emitted), ...crystalSources, ...rawPaths(rawNow)]);
-      });
-      return result;
+        if (!delivered) {
+          delivered = true;
+          diagnostics?.record(agentId, "memory", "emitted");
+        }
+        if (rawEmitted.length) {
+          for (const [index, { id }] of live.raw.entries()) recallSelection?.set(id, { disposition: "emitted", finalRank: index + 1 });
+          recordLedger(live.raw.length ? "emitted" : "rejected", recallRanking, recallSelection);
+        }
+        return live.result.appendContext === preview.result!.appendContext ? preview.result : live.result;
+      } });
     };
     // Prompt rebuilds need the same context, not another retrieval or an empty hook result.
     state.result = (async () => {
       try {
-        const normal = await abortable(run(), signal);
-        const result = await withDerived(normal);
-        // Same-run prompt replay rechecks raw Fleet hits too: one retired after this render is never replayed.
-        if (result && !replayChecks.has(result) && rawFleetEmitted()) replayChecks.set(result, () => liveNormal(result));
-        return result;
+        await abortable(run(), signal);
+        // With nothing ready, let an already-started local snapshot settle on this loop turn (including a cached
+        // dynamic import). Never wait for the lookup itself, and never hold ready raw hints or crystals for it.
+        if (!rawEmitted.length && !crystalLookup.matches.length && derivedLookup?.pending) {
+          await yieldTurn(undefined, { signal });
+        }
+        return withOptionalHints();
       } catch (error) {
         if (signal.aborted) return;
         if (error instanceof QueryInputBudgetError) {
@@ -924,7 +903,7 @@ export function registerMemoryWhisperer(
       } finally {
         turn.measurement.elapsedMs = performance.now() - started;
         const timedOut = abortedByTimeout(signal);
-        if (signal.aborted && !derivedWaitAborted) {
+        if (signal.aborted) {
           turn.measurement.outcome = timedOut ? "timed_out" : "cancelled";
           turn.reason = timedOut ? "deadline" : "cancelled";
           if (sessions.isCurrent(state)) recordLedger(timedOut ? "timed_out" : "cancelled");
@@ -941,7 +920,8 @@ export function registerMemoryWhisperer(
           requestsSucceeded: turn.requestsSucceeded,
           requestsFailed: turn.requestsFailed,
           judgedCandidates: turn.requestsSucceeded,
-          partial: turn.requestsSucceeded > 0 && turn.requestsFailed > 0,
+          judgmentsDeadline: turn.judgmentsDeadline ?? 0,
+          partial: turn.requestsSucceeded > 0 && (turn.requestsFailed > 0 || (turn.judgmentsDeadline ?? 0) > 0),
           timeoutMs: config.timeoutMs,
           requestTimeoutMs: decisionModel.timeoutMs,
           ...(derivedObservations ? { derivedEmitted } : {}),
@@ -949,8 +929,9 @@ export function registerMemoryWhisperer(
           ...(brightness ? { brightnessRecipe: brightness.recipe } : {}),
           ...(recipeHash ? { recipeHash } : {}),
         });
-        if (signal.aborted && !derivedWaitAborted) diagnostics?.record(agentId, "memory", timedOut ? "timed_out" : "cancelled");
+        if (signal.aborted) diagnostics?.record(agentId, "memory", timedOut ? "timed_out" : "cancelled");
         clearDeadline();
+        judgment.clear();
         // Stop sibling provider/worker work after an error or an empty early result too.
         state.controller.abort();
       }
@@ -958,9 +939,8 @@ export function registerMemoryWhisperer(
     // The admitted build's telemetry rides on its own contribution and is read at the combined prompt's delivery: a
     // contribution whose only hit was retired before then is `skipped` with no paths, never `injected` with it.
     return state.result.then(result => {
-      if (!result) return skipped();
-      const check = replayChecks.get(result);
-      return check ? withFinalize(result, check) : result;
+      if (!result || !sessions.isCurrent(state)) return skipped();
+      return result;
     });
   };
 

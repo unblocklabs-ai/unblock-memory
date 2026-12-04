@@ -333,13 +333,43 @@ test("per-mutation debt: Writer A's no-op releases only its own token, never Wri
     });
     assert.equal(writerB!.updated, 1, "Writer B superseded indexed plaintext");
     const debt = readPurgeDebt(db);
-    assert.equal(debt?.mode, "removed", "Writer B's debt survives Writer A's no-op release");
+    assert.equal(debt?.mode, "superseded", "Writer B's edit debt survives Writer A's no-op release");
     assert.equal(debt?.tokens.length, 1);
     await purgeWithDebt(store, "removed", 0);
     assert.equal(readPurgeDebt(db), undefined);
   } finally {
     await store.close();
   }
+});
+
+test("in-place edits skip VACUUM; a deletion whose settlement failed is purged once by the still-live PID", async t => {
+  const root = await tempDir(t, "unblock-memory-file-purge-mode-");
+  const note = join(root, "note.md");
+  await writeFile(note, "zqxeditold original plaintext\n");
+  const store = await createStore({ dbPath: ":memory:", config: { collections: { memory: { path: root, pattern: "*.md" } } } });
+  try {
+    const { db } = store.internal;
+    const vacuum = t.mock.method(store.internal, "vacuumDatabase");
+    await store.update();
+    await writeFile(note, "zqxdeleted replacement plaintext\n");
+    await updateOwingPurge(db, () => store.update());
+    await purgeWithDebt(store, "superseded");
+    const residue = (word: string) => db.prepare("SELECT 1 FROM documents_fts_data WHERE instr(block, CAST(? AS BLOB)) > 0").get(word);
+    assert.equal(residue("zqxeditold"), undefined);
+    assert.equal(vacuum.mock.callCount(), 0);
+
+    db.exec(`CREATE TRIGGER fail_settlement BEFORE UPDATE ON unblock_memory_purge_debt
+      BEGIN SELECT RAISE(ABORT, 'settlement unavailable'); END`);
+    await unlink(note);
+    await assert.rejects(updateOwingPurge(db, () => store.update()), /settlement unavailable/);
+    assert.deepEqual(debtStates(db), ["pending"]);
+    db.exec("DROP TRIGGER fail_settlement");
+    await purgeWithDebt(store, "superseded");
+    await purgeWithDebt(store, "superseded");
+    assert.equal(vacuum.mock.callCount(), 1);
+    assert.equal(residue("zqxdeleted"), undefined);
+    assert.equal(readPurgeDebt(db), undefined);
+  } finally { await store.close(); }
 });
 
 test("a verified purge clears only the debt it snapshotted, never a token a concurrent writer records mid-purge", async () => {
@@ -472,32 +502,36 @@ test("legacy debt rows without state/owner migrate as ready and clear after a ve
   }
 });
 
-test("a projected batch write owes its own pending token: a purge between batch writes cannot erase the next write's debt", async (t) => {
+test("one pending token protects a whole projection batch, including from purges between writes", async (t) => {
   const { backing, manager } = await sessionFixture(t);
   try {
     await manager.start();
+    using agent = new DatabaseSync(join(dirname(backing.dbPath), "openclaw-agent.sqlite"));
+    insertSession(agent, { sessionId: "second", chatType: "channel",
+      message: { type: "message", message: { role: "user", content: "Another session to rewrite" } } });
     await manager.syncSessions();
     assert.equal(readPurgeDebt(backing.internal.db), undefined);
-    const agent = new DatabaseSync(join(dirname(backing.dbPath), "openclaw-agent.sqlite"));
-    agent.prepare("UPDATE transcript_rewrite_watermarks SET generation = 'generation-2' WHERE session_id = 'fenced'").run();
-    agent.prepare("INSERT INTO transcript_events VALUES ('fenced', 2, ?, 4000)").run(JSON.stringify({
-      type: "message", message: { role: "assistant", content: "Rewritten projection" } }));
-    agent.prepare("INSERT INTO session_transcript_active_events VALUES ('fenced', 1, 2, 1)").run();
-    agent.close();
+    for (const id of ["fenced", "second"]) {
+      agent.prepare("UPDATE transcript_rewrite_watermarks SET generation = 'generation-2' WHERE session_id = ?").run(id);
+      agent.prepare("INSERT INTO transcript_events VALUES (?, 2, ?, 4000)").run(id, JSON.stringify({
+        type: "message", message: { role: "assistant", content: `Rewritten projection for ${id}` } }));
+      agent.prepare("INSERT INTO session_transcript_active_events VALUES (?, 1, 2, 1)").run(id);
+    }
     const upsert = backing.upsertDocument.bind(backing);
-    const states: string[][] = [];
+    const tokens = new Set<string>();
+    let writes = 0;
     t.mock.method(backing, "upsertDocument", async (...args: Parameters<typeof upsert>) => {
       // A concurrent purge (another manager or process on this index) lands while this write is in flight.
       await purgeWithDebt(backing, "superseded", 0, false);
-      states.push(debtStates(backing.internal.db));
+      assert.deepEqual(debtStates(backing.internal.db), ["pending"]);
+      tokens.add(readPurgeDebt(backing.internal.db)!.tokens[0]!);
       const result = await upsert(...args);
       assert.equal(result.changed, true);
-      states.push(debtStates(backing.internal.db));
-      throw new Error("crash after upsert commit");
+      if (++writes === 2) throw new Error("crash after upsert commit");
+      return result;
     });
     await assert.rejects(manager.syncSessions(), /crash after upsert commit/u);
-    // Before the fix the batch reused one token: the concurrent purge cleared it and the committed write owed nothing.
-    assert.deepEqual(states, [["pending"], ["pending"]], "the concurrent purge never certified the in-flight write");
+    assert.equal(tokens.size, 1, "both writes owe the same fenced batch token");
   } finally {
     await manager.close();
   }
@@ -539,6 +573,27 @@ async function extractedFixture(t: AfterContext, token: string) {
   const record = { id: "fact-1", revision: 1, observedAt: 1_800_000_000_000, text: `${token} decided the launch` } as ExtractedRecord;
   return { qmd, db, sync, residue, count, record };
 }
+
+test("committed cleanup with foreign pending debt erases FTS residue without releasing live tokens", async t => {
+  for (const ownerKind of ["live foreign PID", "this PID from a previous boot"]) {
+    await t.test(ownerKind, async t => {
+      const { qmd, db, sync, residue, count, record } = await extractedFixture(t, "zqxbootdebtxyz");
+      try {
+        const kept = { path: "kept/1", content: "Keep this unrelated extraction." };
+        await sync(EXTRACTED_COLLECTION, [kept, { path: "withdrawn/1", content: record.text }]);
+        const token = recordPurgeDebt(db, "removed");
+        const pid = ownerKind === "live foreign PID" ? process.ppid : process.pid;
+        db.prepare("UPDATE unblock_memory_purge_debt SET state='pending', owner=? WHERE token=?").run(`${pid}:previous-owner`, token);
+        await sync(EXTRACTED_COLLECTION, [kept], { cleanup: true });
+        assert.equal(count("SELECT count(*) n FROM documents"), 1);
+        assert.ok(residue() > 0, "cleanup committed, but FTS still contains the withdrawn fact");
+        await purgeWithDebt(qmd, "superseded");
+        assert.equal(residue(), 0, "pending removed debt forces full physical erasure");
+        assert.deepEqual(readPurgeDebt(db)?.tokens, ownerKind === "live foreign PID" ? [token] : undefined);
+      } finally { await qmd.close(); }
+    });
+  }
+});
 
 test("a cleanup-only projection withdrawal (already-inactive extraction, zero debt) keeps its debt and purges FTS residue", async (t) => {
   const { qmd, db, sync, residue, count, record } = await extractedFixture(t, "zqxcleanuponlytoken");

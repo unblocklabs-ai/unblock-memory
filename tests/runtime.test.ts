@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { lstatSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { FSWatcher } from "chokidar";
+import { createStore } from "@unblocklabs/qmd";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/plugin-entry";
 import { QmdMemoryManager } from "../src/manager.js";
 import { QmdMemoryRuntime } from "../src/runtime.js";
@@ -68,6 +69,31 @@ const sessionCorpora = [{
   maxExpandedTokens: 500,
   syncIntervalMinutes: 15,
 }] as const;
+
+test("cold skill search embeds the catalog without creating the memory index", async t => {
+  const root = await tempDir(t, "unblock-memory-cold-skill-");
+  const path = join(root, "skills", "deploy", "SKILL.md");
+  await mkdir(join(root, "skills", "deploy"), { recursive: true });
+  await writeFile(path, "---\nname: deploy\ndescription: Deploy a release.\n---\n");
+  await writeFile(join(root, "MEMORY.md"), "An unindexed memory.");
+  const qmd = await createStore({ dbPath: ":memory:" });
+  const prototype = Object.getPrototypeOf(qmd.internal.llm);
+  await qmd.close();
+  const embedding = { embedding: [1, 0], model: "test" };
+  t.mock.method(prototype, "embedBatch", async (texts: string[]) => texts.map(() => embedding));
+  t.mock.method(prototype, "embed", async () => embedding);
+  const runtime = new QmdMemoryRuntime([
+    { name: "memory", kind: "files", paths: ["MEMORY.md"] },
+    { name: "skills", kind: "skills", paths: ["skills/**/SKILL.md"] },
+  ], { stateRoot: root });
+  try {
+    const params = { cfg: { agents: { defaults: { workspace: root } } }, agentId: "main" };
+    assert.equal(await runtime.committedCollectionGenerations(params, ["memory"]), undefined);
+    const matches = await runtime.searchSkills(params, "Deploy this release", 0.9, 1);
+    assert.deepEqual(matches.map(skill => skill.name), ["deploy"]);
+    assert.equal(existsSync(join(stateDirFor(root), "index.sqlite")), false);
+  } finally { await runtime.close(); }
+});
 
 test("closes failed startup attempts before retrying and preserves the startup error", async t => {
   const root = await tempDir(t, "unblock-memory-startup-");
@@ -629,7 +655,7 @@ test("concurrent contenders reclaiming an expired WorkStore lease admit strictly
   assert.equal((await observer.sessionSyncStatus(active.agentId)).status, "completed");
 });
 
-test("gateway_stop releases the session-sync lease at once with 0 strikes and fences the drained run", async t => {
+test("gateway_stop fences publication immediately and releases the drained session-sync lease with zero strikes", async t => {
   const stateRoot = await tempDir(t, "unblock-memory-runtime-drain-");
   const stateDir = stateDirFor(stateRoot);
   const runtime = new QmdMemoryRuntime(sessionCorpora, { stateRoot });
@@ -665,19 +691,21 @@ test("gateway_stop releases the session-sync lease at once with 0 strikes and fe
 
     let closeDone = false;
     const closing = runtime.close().then(() => { closeDone = true; });
-    // Released synchronously inside close(), before the in-flight run drains: no strike, no lease.
-    const released = sessionSyncRow(stateDir);
-    assert.deepEqual({ status: released?.status, owner: released?.owner, leaseUntil: released?.leaseUntil, strikes: released?.strikes },
-      { status: "pending", owner: null, leaseUntil: 0, strikes: 0 });
+    const draining = sessionSyncRow(stateDir);
+    assert.equal(draining?.status, "running");
+    assert.ok(draining.owner && draining.leaseUntil > Date.now(), "the draining embed still owns the lease");
     await delay(20);
     assert.equal(closeDone, false, "runtime.close() still drains the owned session sync");
     assert.deepEqual(events, ["sync:start"]);
 
     releaseSync();
     await closing;
+    const released = sessionSyncRow(stateDir);
+    assert.deepEqual({ status: released?.status, owner: released?.owner, leaseUntil: released?.leaseUntil, strikes: released?.strikes },
+      { status: "pending", owner: null, leaseUntil: 0, strikes: 0 });
     assert.deepEqual(events, ["sync:start", "sync:end", "manager:close"]);
     assert.equal(signalAborted, true);
-    assert.ok(persistError instanceof WorkFenceLostError, "a released attempt can never publish its manifest");
+    assert.match(String(persistError), /memory runtime is closing/, "a cancelled attempt cannot publish while draining");
     const status = await runtime.sessionSyncStatus(active.agentId);
     assert.equal(status.status, "failed");
     if (status.status === "failed") assert.equal(status.error, "session sync interrupted by Gateway restart");
@@ -686,6 +714,8 @@ test("gateway_stop releases the session-sync lease at once with 0 strikes and fe
     assert.deepEqual(await runtime.getMemorySearchManager(active), { manager: null, error: "memory runtime is closing" });
     assert.deepEqual(await runtime.startSessionSync(active), { status: "unavailable", error: "memory runtime is closing" });
   } finally {
+    releaseSync();
+    await runtime.close();
     QmdMemoryManager.prototype.start = originalCreate;
     QmdMemoryManager.prototype.syncSessions = originalSync;
     QmdMemoryManager.prototype.close = originalClose;

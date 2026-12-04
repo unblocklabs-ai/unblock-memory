@@ -16,7 +16,7 @@ import { searchMemory } from "../src/memory-search.js";
 import { registerMemoryWhisperer } from "../src/memory-whisperer.js";
 import { QmdMemoryRuntime } from "../src/runtime.js";
 import { resolveSource } from "../src/sources.js";
-import { registerWhispererPrompt, type WhispererPrompt } from "../src/whisperer-prompt.js";
+import { registerWhispererPrompt, type WhispererContribution, type WhispererPrompt } from "../src/whisperer-prompt.js";
 import { purgeCapable } from "./helpers/purge-capable.js";
 
 const endpoint = "https://fleet.example.test/api/v1/commons";
@@ -298,16 +298,20 @@ function fleetWhisperer(dbPath: string, allowExpired: boolean, searchCandidates:
   });
   const runtime = new QmdMemoryRuntime(config.corpora, { fleetCommons: config.fleetCommons });
   const api = { config: {}, on() {}, logger: { warn() {}, info() {} } } as unknown as OpenClawPluginApi;
+  const currentCollectionGenerations = () => ({ [FLEET_COMMONS_COLLECTION]: 1 });
   const whisper = registerMemoryWhisperer(api, {
     fleetCommonsAllowExpired: runtime.fleetCommonsAllowExpired,
-    async getMemorySearchManager() { return { manager: { searchCandidates } }; },
+    async getMemorySearchManager() { return { manager: { searchCandidates, currentCollectionGenerations } }; },
   }, config.memoryWhisperer, config.decisionModel, undefined, undefined, { derivedObservations: {
     dbPathForAgent: () => dbPath, audienceKey: () => "aud",
-    getCollectionGenerations: async () => ({ [FLEET_COMMONS_COLLECTION]: 1 }),
+    getCollectionGenerations: currentCollectionGenerations,
   } });
   assert.ok(whisper);
-  return (runId: string) => whisper({ prompt: "How should deploy retries back off?", messages: [] },
-    { trigger: "user", agentId: "main", sessionKey: "agent:main:main", runId });
+  return async (runId: string) => {
+    const result = await whisper({ prompt: "How should deploy retries back off?", messages: [] },
+      { trigger: "user", agentId: "main", sessionKey: "agent:main:main", runId }) as WhispererContribution | undefined;
+    return result?.finalize ? result.finalize() ?? SKIPPED : result;
+  };
 }
 
 async function derivedFleetFixture(t: test.TestContext) {
@@ -380,8 +384,11 @@ test("a raw Fleet hit retired while async judging ran is dropped at delivery and
   const whisper = registerMemoryWhisperer(api, { async getMemorySearchManager() { return { manager: raw }; } },
     config.memoryWhisperer, config.decisionModel);
   assert.ok(whisper);
-  const ask = (runId: string, sessionKey = "agent:main:main") => whisper({ prompt: "How should deploy retries back off?", messages: [] },
-    { trigger: "user", agentId: "main", sessionKey, runId });
+  const ask = async (runId: string, sessionKey = "agent:main:main") => {
+    const result = await whisper({ prompt: "How should deploy retries back off?", messages: [] },
+      { trigger: "user", agentId: "main", sessionKey, runId }) as WhispererContribution | undefined;
+    return result?.finalize ? result.finalize() ?? SKIPPED : result;
+  };
 
   // Delivered while live; a same-run rebuild replays it.
   const live = await ask("live", "agent:main:live");

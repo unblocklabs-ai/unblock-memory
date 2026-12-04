@@ -3,8 +3,11 @@ import { selectJudgeConversation } from "./judge-context.js";
 import { DEFAULT_BRIGHTNESS_CONFIG, memorySubjectId } from "./memory-brightness.js";
 import { MEMORY_PASSAGE_CHARS } from "./memory-passage.js";
 import { judgeMemoryPassage, memoryUsefulnessRequest } from "./decision-ranking.js";
+import { abortable } from "./abortable.js";
 import { startTiming, retrievalParts, unaccounted } from "./retrieval-timing.js";
 import { parseDailyFilenameDateMs } from "./recall-ledger.js";
+/** Internal delivery check; copied with a hit but never serialized into tool or prompt output. */
+export const SESSION_HIT_HASH = Symbol("session-hit-hash");
 export function memoryPassageId(text) {
     return hashPassage(normalizePassage(text));
 }
@@ -204,15 +207,17 @@ function reserveTopicFinalists(ranked, topicCount, limit) {
 /** Default judgments in flight per search: an unlimited candidate pool must not open thousands of requests at once. */
 export const DEFAULT_MAX_CONCURRENT_JUDGMENTS = 8;
 /** Order-preserving `map` with at most `concurrency` calls in flight (`0` = unlimited). */
-async function mapConcurrent(items, concurrency, fn) {
+async function mapConcurrent(items, concurrency, signal, fn) {
     if (!Number.isSafeInteger(concurrency) || concurrency < 0)
         throw new RangeError("maxConcurrentJudgments must be a non-negative integer");
     const results = new Array(items.length);
     let next = 0;
-    const worker = async () => { while (next < items.length) {
-        const index = next++;
-        results[index] = await fn(items[index], index);
-    } };
+    const worker = async () => {
+        while (!signal?.aborted && next < items.length) {
+            const index = next++;
+            results[index] = await fn(items[index], index);
+        }
+    };
     await Promise.all(Array.from({ length: concurrency === 0 ? items.length : Math.min(concurrency, items.length) }, worker));
     return results;
 }
@@ -316,15 +321,17 @@ export async function searchMemory(manager, queries, options) {
      * dropped right before results are returned (to `memory_search`, `deep_thought` and the whisperer alike).
      */
     const stillActive = (entries, hitOf) => {
-        if (!manager.activeFleetHits || !entries.length)
+        const check = manager.activeMemoryHits ?? manager.activeFleetHits;
+        if (!check || !entries.length)
             return entries;
-        const active = new Set(manager.activeFleetHits(entries.map(hitOf)));
+        // Ranked results are copies of the retrieved hits.
+        const active = new Set(check.call(manager, entries.map(hitOf)));
         return entries.filter(entry => active.has(hitOf(entry)));
     };
     const fallback = (reason) => {
         // Retrieval scores are not decision model usefulness probabilities.
         const ranked = rankHits(stillActive([...candidates], entry => entry.hit), entry => entry.hit, options.brightness, trackTrace ? entry => traceByCandidate.get(entry.hit) : undefined).map(entry => entry.hit);
-        const limit = options.maxResults ?? 5;
+        const limit = (options.maxResults ?? 5) || Infinity;
         const results = ranked.slice(0, limit);
         if (trackTrace) {
             for (const [index, candidate] of results.entries()) {
@@ -350,7 +357,7 @@ export async function searchMemory(manager, queries, options) {
             options.onTrace?.(traces);
         return { ...timings, ...observation, rankingMode: "decision", results: [] };
     }
-    const maxJudge = typeof options.maxJudgeCandidates === "number" && Number.isFinite(options.maxJudgeCandidates)
+    const maxJudge = options.maxJudgeCandidates && Number.isFinite(options.maxJudgeCandidates)
         ? Math.max(0, Math.floor(options.maxJudgeCandidates))
         : undefined;
     const judgePool = maxJudge === undefined
@@ -360,14 +367,16 @@ export async function searchMemory(manager, queries, options) {
             : [...candidates].sort((a, b) => b.hit.score - a.hit.score).slice(0, maxJudge);
     const minUsefulness = options.minUsefulness ?? 0.7;
     const apiKey = options.apiKey;
+    const judgmentSignal = signal && options.judgmentSignal ? AbortSignal.any([signal, options.judgmentSignal])
+        : options.judgmentSignal ?? signal;
     const endJudge = startTiming("judgeMs", timings, signal);
     let judged;
     try {
-        judged = (await mapConcurrent(judgePool, options.maxConcurrentJudgments ?? DEFAULT_MAX_CONCURRENT_JUDGMENTS, async ({ hit, topicRanks }, candidateIndex) => {
+        judged = (await mapConcurrent(judgePool, options.maxConcurrentJudgments ?? DEFAULT_MAX_CONCURRENT_JUDGMENTS, judgmentSignal, async ({ hit, topicRanks }, candidateIndex) => {
             const requestStarted = performance.now();
             const trace = trackTrace ? traceByCandidate.get(hit) : undefined;
             try {
-                const { probability, usage } = await judgeMemoryPassage(memoryUsefulnessRequest(conversation, {
+                const request = memoryUsefulnessRequest(conversation, {
                     excerpt: hit.snippet, corpus: hit.corpus, sourcePath: hit.path,
                     // Observation dates let the judge order contradictory dated observations (e.g. 2025 vs 2026).
                     dates: [...new Set([
@@ -375,7 +384,8 @@ export async function searchMemory(manager, queries, options) {
                             ...(hit.sessionMessages?.flatMap(message => message.timestamp ? [message.timestamp] : [])
                                 ?? (hit.messageTimestamp ? [hit.messageTimestamp] : [])),
                         ])],
-                }, asOf, options.model), { ...options, apiKey });
+                }, asOf, options.model);
+                const { probability, usage } = await abortable(judgeMemoryPassage(request, { ...options, apiKey, signal: judgmentSignal }), judgmentSignal);
                 if (usage) {
                     observation.inputTokens = (observation.inputTokens ?? 0) + usage.input_tokens;
                     observation.outputTokens = (observation.outputTokens ?? 0) + usage.output_tokens;
@@ -393,7 +403,7 @@ export async function searchMemory(manager, queries, options) {
                 return [{ result: scored, trace, topicRanks }];
             }
             catch (error) {
-                if (signal?.aborted)
+                if (judgmentSignal?.aborted)
                     return [];
                 observation.requestsFailed++;
                 if (trace)
@@ -407,11 +417,20 @@ export async function searchMemory(manager, queries, options) {
         endJudge();
     }
     signal?.throwIfAborted();
+    if (options.judgmentSignal?.aborted) {
+        observation.judgmentsDeadline = judgePool.length - observation.requestsSucceeded - observation.requestsFailed;
+        if (trackTrace)
+            for (const { hit } of judgePool) {
+                const trace = traceByCandidate.get(hit);
+                if (trace?.disposition === "unjudged_cap")
+                    trace.disposition = "unjudged_deadline";
+            }
+    }
     observation.judgeMs = timings.judgeMs ?? 0;
     if (options.allowRetrievalFallback && judgePool.length && !observation.requestsSucceeded)
         return fallback("all_judgments_failed");
     const ranked = rankHits(stillActive(judged.filter(({ result }) => result.score >= minUsefulness), entry => entry.result), entry => entry.result, options.brightness, trackTrace ? entry => entry.trace : undefined);
-    const maxResults = options.maxResults ?? 5;
+    const maxResults = (options.maxResults ?? 5) || Infinity;
     const passed = topicCount
         ? reserveTopicFinalists(ranked, topicCount, maxResults)
         : ranked.slice(0, maxResults);

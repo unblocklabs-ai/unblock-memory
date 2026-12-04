@@ -254,6 +254,12 @@ export class QmdMemoryRuntime {
     getMemorySearchManager(params) {
         return this.#getManager(params, true);
     }
+    async syncExtracted(params, signal) {
+        const { manager, error } = await this.#getManager(params, false);
+        if (!manager)
+            throw new Error(error ?? "Extraction index unavailable");
+        await manager.syncExtracted(signal);
+    }
     async #getManager(params, startMemory) {
         while (true) {
             const blocked = this.#admissionBlockedReason();
@@ -366,8 +372,7 @@ export class QmdMemoryRuntime {
     async #runSessionSync(params, force, run) {
         const { work, state, claim, startedAt } = run;
         const abort = new AbortController();
-        const tracked = { work, abort };
-        this.#runningSyncs.add(tracked);
+        this.#runningSyncs.add(abort);
         const heartbeat = startWorkHeartbeat(work, claim, {
             intervalMs: DEFAULTS.sessionSync.heartbeatMs,
             leaseMs: DEFAULTS.sessionSync.leaseMs,
@@ -405,10 +410,14 @@ export class QmdMemoryRuntime {
                     signal: abort.signal,
                     beforeWrite,
                     workers: this.#sessionSyncWorkers,
-                    // A fenced-out (reclaimed or interrupted) attempt can never publish its manifest.
-                    persist: (manifest) => work.withFence(claim, () => state.writeManifest(manifest)),
+                    // We still hold the lease while draining, but a cancelled attempt may not publish.
+                    persist: (manifest) => {
+                        abort.signal.throwIfAborted();
+                        work.withFence(claim, () => state.writeManifest(manifest));
+                    },
                 });
             }
+            abort.signal.throwIfAborted();
             const completed = { status: "completed", startedAt, completedAt: new Date().toISOString(), ...result };
             work.commitWithDomain(claim, { nextDueAt: 0 }, () => state.writeReceipt(completed));
             // SQLite now owns a certified manifest: retire the Markdown-transport sidecars and plaintext projections, unless
@@ -418,7 +427,7 @@ export class QmdMemoryRuntime {
             }
         }
         catch (error) {
-            // Released by gateway_stop or reclaimed elsewhere: the lease is gone, so record nothing here.
+            // Cancelled by gateway_stop or reclaimed elsewhere: do not record a failed attempt here.
             if (error instanceof WorkFenceLostError || abort.signal.aborted)
                 return;
             const message = error instanceof Error ? error.message : String(error);
@@ -432,7 +441,14 @@ export class QmdMemoryRuntime {
         }
         finally {
             heartbeat.stop();
-            this.#runningSyncs.delete(tracked);
+            // Even when QMD cannot cancel a native embed, keep renewing the lease until it drains.
+            if (abort.signal.aborted && this.#shutdownStarted) {
+                try {
+                    work.interruptOwner(this.#workOwner);
+                }
+                catch { /* A busy store lets the lease expire. */ }
+            }
+            this.#runningSyncs.delete(abort);
             work.close();
         }
     }
@@ -462,15 +478,9 @@ export class QmdMemoryRuntime {
             work.close();
         }
     }
-    /** Synchronous graceful release for gateway_stop: free the lease (0 strikes), then stop in-flight syncs. */
+    /** Abort immediately on gateway_stop; each sync releases its lease after draining. */
     #interruptSessionSyncs() {
-        for (const { work } of this.#runningSyncs) {
-            try {
-                work.interruptOwner(this.#workOwner);
-            }
-            catch { /* A busy store keeps its lease; it expires and the abort below still stops the run. */ }
-        }
-        for (const { abort } of this.#runningSyncs)
+        for (const abort of this.#runningSyncs)
             abort.abort(new Error("memory runtime is closing"));
     }
     async #drainSessionSyncs() {
@@ -628,11 +638,16 @@ export class QmdMemoryRuntime {
         this.#closePromise = closing;
         return closing;
     }
-    async searchSkills(params, query, minScore, limit) {
-        const { manager, error } = await this.getMemorySearchManager(params);
+    async searchSkills(params, query, minScore, limit, signal) {
+        signal?.throwIfAborted();
+        const { manager, error } = await this.#getManager(params, false);
         if (!manager)
             throw new Error(error ?? "memory unavailable");
-        return manager.searchSkills(query, minScore, limit);
+        return manager.searchSkills(query, minScore, limit, signal);
+    }
+    async committedCollectionGenerations(params, corpora) {
+        const { manager } = await this.#getManager(params, false);
+        return manager?.committedCollectionGenerations(corpora);
     }
     async listSkills(params) {
         // The first-use memory sync can load QMD embeddings; the catalog does not need it.

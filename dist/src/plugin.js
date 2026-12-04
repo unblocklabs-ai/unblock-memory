@@ -24,7 +24,9 @@ import { resolveTimezone } from "./session-projector.js";
 import { searchMemory } from "./memory-search.js";
 import { prepareQueryConversation, QueryInputBudgetError } from "./query-contract.js";
 import { selectJudgeConversation } from "./judge-context.js";
-import { resolveDecisionCredential } from "./decision-client.js";
+import { promptDecisionCredential, resolveDecisionCredential } from "./decision-client.js";
+import { QmdLaneQueryError, validateLaneQuery } from "./memory-candidates.js";
+import { scheduleO200kWarmup } from "./o200k.js";
 import { abortedByTimeout } from "./abortable.js";
 import { registerExtraction } from "./extraction-runtime.js";
 import { registerPeopleLearning, registerPeopleLearningCli } from "./people-learning-runtime.js";
@@ -247,6 +249,8 @@ function createSearchTool(runtime, ctx, decisionModel, retrieval, diagnostics, r
                 request.sessionFilterJson = sessionFilter ? JSON.stringify(sessionFilter) : undefined;
                 request.minUsefulness = minUsefulness;
                 // Reject oversized explicit inputs before credential resolution, query capture, or any service call.
+                validateLaneQuery(queries.lex, "lex");
+                validateLaneQuery(queries.vec, "vec");
                 prepareQueryConversation([], queries.lex);
                 const { conversation } = prepareQueryConversation([], queries.vec);
                 // Only an admitted query is kept (redacted, bounded) in the local fallback preview; a rejected one never is.
@@ -299,7 +303,7 @@ function createSearchTool(runtime, ctx, decisionModel, retrieval, diagnostics, r
                 return formatSearchResponse(search);
             }
             catch (error) {
-                if (error instanceof QueryInputBudgetError) {
+                if (error instanceof QueryInputBudgetError || error instanceof QmdLaneQueryError) {
                     measurement.outcome = "skipped";
                     enqueueToolQuery("skipped", "decision");
                 }
@@ -699,6 +703,12 @@ export function registerUnblockMemory(api) {
         registerExtraction(api, config);
         return;
     }
+    let cancelTokenizerWarmup = () => { };
+    api.on("gateway_start", () => {
+        cancelTokenizerWarmup();
+        cancelTokenizerWarmup = scheduleO200kWarmup();
+    });
+    api.on("gateway_stop", () => cancelTokenizerWarmup());
     // These consumers compare against a numeric cap; normalize the public zero sentinel at registration.
     const extraction = config.extraction.maxBatches === 0 ? { ...config.extraction, maxBatches: Infinity } : config.extraction;
     const runtime = new QmdMemoryRuntime(config.corpora.map(corpus => corpus.kind === "sessions" && corpus.maxExpandedTokens === 0
@@ -821,7 +831,7 @@ export function registerUnblockMemory(api) {
                     minTokenOverlap: whisperer.derivedMinTokenOverlap,
                     minSharedTokens: whisperer.derivedMinSharedTokens,
                     // Same per-agent index snapshot deep_thought stamps on a synthesis; any advance retires the whisper.
-                    getCollectionGenerations: async (agentId, corpora) => collectionGenerations(api.config, agentId, corpora),
+                    getCollectionGenerations: (agentId, corpora) => runtime.committedCollectionGenerations({ cfg: api.config, agentId }, corpora),
                 },
             } : {}),
             ...(whisperer.crystalsEnabled ? {
@@ -854,7 +864,7 @@ export function registerUnblockMemory(api) {
     }, config.whispererTriggers, observeTurn, 
     // Every in-flight build pins its run so a late overlapping build stays ignored past turnContextTtlMs; the last release
     // sweeps the expired observed-run marker.
-    fallbackSearch && (context => fallbackSearch.beginTurn(context.agentId, nonBlank(context.runId))));
+    fallbackSearch && (context => fallbackSearch.beginTurn(context.agentId, nonBlank(context.runId))), () => promptDecisionCredential(config.decisionModel));
     api.on("gateway_stop", () => runtime.close());
     // memory_search never applies Brightness, so it never carries a label derived from the whisperer's brightness recipe.
     const searchRecipeHash = brightness && whisperer.recipeHash === brightnessRecipeHash(brightness.recipe)

@@ -99,10 +99,10 @@ function scenarioQuestion(policy: string) {
 /** One request with one independent yes/no question per scenario; an invalid answer is undefined. */
 async function judgeSafetyScenarios(apiKey: string, signal: AbortSignal,
   state: ReturnType<typeof safetyConversation>, scenarios: readonly SafetyScenario[],
-  options?: { endpoint?: string; model?: string }): Promise<(number | undefined)[]> {
+  options: { endpoint?: string; model?: string; timeoutMs?: number }): Promise<(number | undefined)[]> {
   const key = (index: number) => `scenario_${index}`;
   const questions = Object.fromEntries(scenarios.map((scenario, index) => [key(index), scenarioQuestion(scenario.instructions)]));
-  const result = await requestDecision({ apiKey, endpoint: options?.endpoint, model: options?.model, signal }, state, questions);
+  const result = await requestDecision({ apiKey, ...options, signal }, state, questions);
   const answers = record(record(result)?.answers) ?? {};
   return scenarios.map((_scenario, index) => {
     const answer = answers[key(index)];
@@ -177,7 +177,7 @@ export function registerSafetyWhisperer(
   const warn = (fields: Record<string, unknown>) => api.logger.warn("unblock-memory safety_whisperer " + JSON.stringify(fields));
 
   const check = async (event: { prompt: string; messages: unknown[] }, context: Record<string, unknown>,
-    agentId: string, controller: AbortController): Promise<SafetyContext | undefined> => {
+    agentId: string, controller: AbortController, credential: () => Promise<string | undefined>): Promise<SafetyContext | undefined> => {
     const { signal } = controller;
     const recordOutcome = (outcome: Parameters<WhispererDiagnostics["record"]>[2]) => diagnostics?.record(agentId, "safety", outcome);
     const turn = trustedWhispererOrigin(context);
@@ -202,7 +202,7 @@ export function registerSafetyWhisperer(
       if (!scenarios.length) { recordOutcome("no_scenarios"); return; }
       const state = safetyConversation(event.prompt, event.messages, config.historyMessages, turn.senderId);
       if (!state.currentRequest) { recordOutcome("empty_request"); return; }
-      const apiKey = await abortable(resolveDecisionCredential(decisionModel), signal);
+      const apiKey = await abortable(credential(), signal);
       if (!apiKey) {
         recordOutcome(decisionModel.enabled ? "missing_key" : "decision_disabled");
         if (!warnedMissingKey) {
@@ -213,7 +213,7 @@ export function registerSafetyWhisperer(
       }
       warnedMissingKey = false;
       const probabilities = await abortable(judgeSafetyScenarios(apiKey, signal, state, scenarios,
-        { endpoint: decisionModel.endpoint, model: decisionModel.model }), signal);
+        { endpoint: decisionModel.endpoint, model: decisionModel.model, timeoutMs: decisionModel.timeoutMs }), signal);
       const unanswered = probabilities.filter(probability => probability === undefined).length;
       const matched = scenarios.filter((scenario, index) => (probabilities[index] ?? -1) >= scenario.minProbability);
       if (!matched.length) {
@@ -247,7 +247,7 @@ export function registerSafetyWhisperer(
     }
   };
 
-  const beforePrompt: WhispererPrompt = async (event, context, surface) => {
+  const beforePrompt: WhispererPrompt = async (event, context, surface, credential) => {
     const agentId = nonBlank(context.agentId), runId = nonBlank(context.runId);
     if (!hasWhispererTrigger(context.trigger, surface) || !agentId) return;
     const scope = nonBlank(context.sessionId) ?? nonBlank(context.sessionKey);
@@ -259,7 +259,8 @@ export function registerSafetyWhisperer(
       return previous.result;
     }
     const controller = new AbortController();
-    const result = check(event, context as Record<string, unknown>, agentId, controller);
+    const result = check(event, context as Record<string, unknown>, agentId, controller,
+      credential ?? (() => resolveDecisionCredential(decisionModel)));
     // Every new human turn is checked; without a run identity the result is not reused.
     if (scope && runId) {
       const entry = runs ?? new Map<string, Run>();

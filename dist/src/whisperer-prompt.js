@@ -29,7 +29,7 @@ export function whispererSurface(context) {
         return trigger;
 }
 /** One host contribution keeps every whisperer after the user in a stable order; safety stays closest to the reply. */
-export function registerWhispererPrompt(api, whisperers, triggers, observeTurn, pinTurn) {
+export function registerWhispererPrompt(api, whisperers, triggers, observeTurn, pinTurn, credentialForBuild) {
     const ordered = ORDER.flatMap(name => {
         const handler = whisperers[name];
         return handler ? [{ name, handler }] : [];
@@ -61,9 +61,10 @@ export function registerWhispererPrompt(api, whisperers, triggers, observeTurn, 
     });
     async function buildPrompt(surface, event, context) {
         const admitted = surface === "user" ? ordered : ordered.filter(({ name }) => triggers[surface].includes(name));
+        const credential = credentialForBuild?.();
         const settled = await Promise.all(admitted.map(async ({ name, handler }) => {
             try {
-                return { name, result: await handler(event, context, surface) };
+                return { name, result: await handler(event, context, surface, credential) };
             }
             catch {
                 // One unavailable whisperer must not discard the others' context. Safety records its own failures first.

@@ -302,7 +302,7 @@ test("opening a legacy whispered skill preserves its provenance; an independent 
   } finally { db.close(); }
 });
 
-test("a routing deadline records completed batches without emitting late suggestions", async t => {
+test("a routing deadline emits only skills from completed batches", async t => {
   await using directory = await mkdtempDisposable(join(tmpdir(), "skill-deadline-"));
   const dbPath = join(directory.path, "memory.sqlite");
   const writer = new RecallLedgerWriter();
@@ -318,8 +318,8 @@ test("a routing deadline records completed batches without emitting late suggest
   try {
     const pending = h.prompt(prompt(), ctx("deadline"));
     await new Promise(resolve => setImmediate(resolve));
-    t.mock.timers.tick(DEFAULTS.skillWhisperer.timeoutMs);
-    assert.equal(await pending, undefined);
+    t.mock.timers.tick(DEFAULTS.skillWhisperer.timeoutMs - 20);
+    assert.match((await pending)?.appendContext ?? "", /name="0"/);
   } finally {
     release(new Response(null, { status: 503 }));
     t.mock.timers.reset();
@@ -328,11 +328,73 @@ test("a routing deadline records completed batches without emitting late suggest
   const db = openRecallLedger(dbPath);
   try {
     const route = db.prepare("SELECT * FROM skill_routing_events").get()!;
-    assert.equal(route.outcome, "timed_out");
-    assert.deepEqual(JSON.parse(String(route.emitted_json)), []);
+    assert.equal(route.outcome, "partial");
+    const emitted: string[] = JSON.parse(String(route.emitted_json));
+    assert.ok(emitted.length && emitted.every(path => path !== entries.at(-1)!.path));
     assert.equal(JSON.parse(String(route.scores_json)).length, entries.length - 1);
     assert.deepEqual([route.input_tokens, route.output_tokens], [120, 32]);
+    assert.equal(h.diagnostics.snapshot("main").skill.judge_candidate_failed, undefined);
+    assert.ok(!h.warnings.some(message => message.includes("batch_failed")));
   } finally { db.close(); }
+});
+
+test("an empty live catalog never falls back to embedding search without credentials", async () => {
+  const h = harness(catalogRuntime([]), local);
+  try {
+    assert.equal(await h.prompt(prompt(), ctx("empty-catalog")), undefined);
+    assert.equal(h.diagnostics.snapshot("main").skill.failed, undefined);
+  } finally { h.stop(); }
+});
+
+test("steady active skills refresh persisted retention at most hourly", async t => {
+  await using directory = await mkdtempDisposable(join(tmpdir(), "skill-retention-touch-"));
+  const dbPath = join(directory.path, "memory.sqlite");
+  const entries = [hit("deploy")];
+  const store = new SkillSessionStore(dbPath);
+  const h = harness({ ...catalogRuntime(entries, async () => entries), memoryDatabasePath: () => dbPath }, local);
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  try {
+    assert.ok(await h.prompt(prompt(), ctx("added")));
+    t.mock.timers.tick(59 * 60_000);
+    assert.ok(await h.prompt(prompt(), ctx("steady")));
+    assert.equal(store.list("thread")[0]!.lastUsedAtMs, start);
+    t.mock.timers.tick(60_000);
+    assert.ok(await h.prompt(prompt(), ctx("refresh")));
+    assert.equal(store.list("thread")[0]!.lastUsedAtMs, start + 60 * 60_000);
+  } finally { h.stop(); store.close(); }
+});
+
+test("reusing a skill saves changed metadata immediately and survives retention near a restart", async t => {
+  await using directory = await mkdtempDisposable(join(tmpdir(), "skill-retention-metadata-"));
+  const dbPath = join(directory.path, "memory.sqlite");
+  const entries = [hit("deploy")];
+  let matches = entries;
+  const open = () => harness({ ...catalogRuntime(entries, async () => matches), memoryDatabasePath: () => dbPath }, local);
+  const start = Date.now(), hour = 3_600_000, retention = DEFAULTS.skillWhisperer.sessionRetentionDays * 24 * hour;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const store = new SkillSessionStore(dbPath);
+  let h = open();
+  try {
+    assert.ok(await h.prompt(prompt(), ctx("added")));
+    t.mock.timers.tick(10 * 60_000);
+    entries[0] = { ...entries[0]!, name: "deploy-safe", description: "Updated deployment instructions." };
+    assert.match((await h.prompt(prompt(), ctx("changed")))?.appendContext ?? "", /Updated deployment instructions/);
+    assert.deepEqual(store.list("thread").map(entry => [entry.name, entry.description, entry.lastUsedAtMs]),
+      [["deploy-safe", "Updated deployment instructions.", Date.now()]]);
+    t.mock.timers.tick(hour / 2);
+    assert.ok(await h.prompt(prompt(), ctx("reused")));
+    assert.equal(store.list("thread")[0]!.lastUsedAtMs, start + 10 * 60_000, "a pure touch can lag");
+    h.stop();
+    t.mock.timers.tick(retention - hour / 4);
+    matches = [];
+    h = open();
+    assert.match((await h.prompt(prompt(), ctx("restart")))?.appendContext ?? "", /deploy-safe/,
+      "a recently used skill does not expire solely because its last touch was throttled");
+    t.mock.timers.tick(retention + hour + 1);
+    assert.equal(await h.prompt(prompt(), ctx("expired")), undefined);
+    assert.deepEqual(store.list("thread"), []);
+  } finally { h.stop(); store.close(); }
 });
 
 test("oversized and no-key catalogs use the right QMD fallback and filter pinned, invalid and weak hits", async t => {
@@ -384,9 +446,9 @@ test("active skills survive provider errors/timeouts but never supersession or s
   }));
   const timedOut = h.before(prompt(), ctx("timeout"));
   const timeoutSignal = await timeoutWaiting;
-  t.mock.timers.tick(2999);
+  t.mock.timers.tick(2900);
   assert.equal(timeoutSignal?.aborted, false);
-  t.mock.timers.tick(1);
+  t.mock.timers.tick(90);
   assert.equal(timeoutSignal?.reason?.name, "TimeoutError");
   assert.deepEqual(await timedOut, first);
   t.mock.timers.reset();

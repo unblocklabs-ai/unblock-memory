@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS recall_hits (
   usefulness_score    REAL CHECK (usefulness_score IS NULL OR (usefulness_score >= 0.0 AND usefulness_score <= 1.0)),
   disposition         TEXT NOT NULL CHECK (disposition IN (
     'emitted', 'returned', 'rank_limit', 'below_threshold', 'judge_failed',
-    'unjudged_cap', 'cooldown', 'redundant', 'payload_limit'
+    'unjudged_cap', 'unjudged_deadline', 'cooldown', 'redundant', 'payload_limit'
   )),
   final_rank          INTEGER CHECK (final_rank IS NULL OR final_rank >= 1),
   pre_brightness_rank INTEGER,
@@ -240,8 +240,11 @@ function ensureRecallLedgerSchema(db) {
     });
     const indexExists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?");
     const unlinkExists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='unlink_fallback_turn'");
+    const supportsJudgmentDeadline = () => String(db.prepare("SELECT sql FROM sqlite_schema WHERE name='recall_hits'").get()?.sql)
+        .includes("'unjudged_deadline'");
     const complete = () => ADDITIVE_TABLES.every(table => tableExists(db, table)) &&
-        pendingColumns().length === 0 && ADDITIVE_INDEXES.every(name => indexExists.get(name) !== undefined) && unlinkExists.get() !== undefined;
+        pendingColumns().length === 0 && ADDITIVE_INDEXES.every(name => indexExists.get(name) !== undefined) &&
+        unlinkExists.get() !== undefined && supportsJudgmentDeadline();
     // Fast path avoids the write lock on every open.
     if (version.get()?.version === RECALL_LEDGER_SCHEMA_VERSION && complete())
         return;
@@ -255,6 +258,15 @@ function ensureRecallLedgerSchema(db) {
         db.exec(SCHEMA_SQL);
         for (const alter of pendingColumns())
             db.exec(alter);
+        if (!supportsJudgmentDeadline()) {
+            // SQLite cannot alter a CHECK constraint. Copy by name: old additive columns may be in a different order.
+            const columns = db.prepare("PRAGMA table_info(recall_hits)").all().map(row => `"${String(row.name).replaceAll('"', '""')}"`).join(", ");
+            db.exec("ALTER TABLE recall_hits RENAME TO recall_hits_before_deadline");
+            db.exec(SCHEMA_SQL);
+            db.exec(`INSERT INTO recall_hits (${columns}) SELECT ${columns} FROM recall_hits_before_deadline;
+        DROP TABLE recall_hits_before_deadline;`);
+            db.exec(SCHEMA_SQL); // Recreate its indexes after the old names are released.
+        }
         // Turn and tool events can be missing or arrive out of order, so don't enforce a foreign key.
         // Erase the link (which can encode the run ID), not the surviving fallback event or its attribution.
         db.exec(`CREATE INDEX IF NOT EXISTS idx_fallback_search_turn ON fallback_search_events (turn_event_key)

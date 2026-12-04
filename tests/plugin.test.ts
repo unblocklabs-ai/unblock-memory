@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
+import { createStore } from "@unblocklabs/qmd";
 import type {
   OpenClawConfig,
   OpenClawPluginApi,
@@ -14,24 +17,44 @@ import { MemoryCrystalsStore } from "../src/memory-crystals.js";
 import { OutcomeLedgerStore, runOutcomeLedgerPass } from "../src/outcome-ledger.js";
 import { purgeRecallPerson } from "../src/recall-ledger.js";
 import { registerUnblockMemory, resolveFlushPlan } from "../src/plugin.js";
+import { QmdMemoryManager } from "../src/manager.js";
 import type { QmdMemoryRuntime } from "../src/runtime.js";
+import { resolveSource } from "../src/sources.js";
 import { runExpectationsPass } from "../src/steward-expectations.js";
 import { WorkStore } from "../src/work-store.js";
 import { createEventsDatabase, insertEventSession } from "./helpers/session-database.js";
 import { tempDir } from "./helpers/temp-dir.js";
 
-test("cold plugin loading does not start the QMD backend", () => {
+test("plugin registration defers tokenizer construction and failed warmup never starts QMD or crashes the gateway", async t => {
+  const state = await tempDir(t, "unblock-memory-cold-plugin-");
   const entry = new URL("../index.ts", import.meta.url).href;
   const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
     import { registerHooks } from "node:module";
+    globalThis.tokenizersBuilt = 0;
+    const tokenizer = "data:text/javascript," + encodeURIComponent(
+      "export class Tiktoken { constructor() { globalThis.tokenizersBuilt++; throw new Error('warmup failed'); } }");
     registerHooks({ resolve(specifier, context, next) {
       if (specifier === "@unblocklabs/qmd") throw new Error("QMD loaded before a memory operation");
+      if (specifier === "js-tiktoken/lite") return { url: tokenizer, shortCircuit: true };
       return next(specifier, context);
     }});
     const entry = await import(${JSON.stringify(entry)});
     if (!entry.default) throw new Error("Plugin entry did not load");
-    await new Promise(resolve => setTimeout(resolve, 100));
-  `], { encoding: "utf8", timeout: 30_000 });
+    const hooks = new Map();
+    const noop = () => {};
+    entry.default.register({
+      config: {}, registrationMode: "full",
+      pluginConfig: { corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] }], steward: { enabled: false } },
+      logger: { info: noop, warn: noop, error: noop, debug: noop },
+      on: (name, handler) => hooks.set(name, [...(hooks.get(name) ?? []), handler]),
+      registerCli: noop, registerService: noop, registerGatewayMethod: noop, registerMemoryCapability: noop, registerTool: noop,
+    });
+    if (globalThis.tokenizersBuilt !== 0) throw new Error("Tokenizer constructed during registration");
+    for (const hook of hooks.get("gateway_start") ?? []) await hook({}, {});
+    await new Promise(resolve => setImmediate(resolve));
+    if (globalThis.tokenizersBuilt !== 1) throw new Error("Deferred tokenizer warmup did not run");
+    for (const hook of hooks.get("gateway_stop") ?? []) await hook({}, {});
+  `], { env: { ...process.env, OPENCLAW_STATE_DIR: state }, encoding: "utf8", timeout: 30_000 });
   assert.equal(child.status, 0, child.stderr || child.error?.message);
 });
 
@@ -893,25 +916,29 @@ test("integration: a Captain's Log [BLOCKED] entry is ingested by the Expectatio
 
 test("integration: a saved deep_thought synthesis is whispered by the Memory Whisperer until its QMD generation advances", async t => {
   const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ model: "liquid/d1.2-ultra-20261116", answers: {} }));
+  const sourcePath = join(await tempDir(t, "deep-thought-memory-"), "MEMORY.md");
   const plugin = await integrationPlugin(t, {
-    corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] }],
+    corpora: [{ name: "memory", kind: "files", paths: [sourcePath] }],
     decisionModel: { apiKey: "fake-secret", timeoutMs: 1000 },
     memoryWhisperer: { enabled: true, corpora: ["memory"], recipeHash: "mem-b" },
     expectationsWhisperer: { enabled: false },
   });
-  let generation = 3;
-  Object.defineProperty(plugin.runtime, "getMemorySearchManager", {
-    value: async () => ({ manager: {
-      async searchCandidates() { return []; },
-      async getCollectionGenerations() { return { "memory-collection": generation }; },
-    } }),
-  });
+  const { collection } = resolveSource(dirname(sourcePath), sourcePath);
   // Saved under the key deep_thought derives from a host-shaped TOOL context in this channel (see deep-thought.ts):
   // the tool sees the native-case channel id and the asker; the hook below sees neither.
   const toolIdentity = { agentId: "bill", sessionKey: CHANNEL_SESSION, provider: "slack", accountId: "workspace", senderId: "U-alice" };
   const store = new DeepThoughtStore(plugin.dbPath);
+  const index = await createStore({ dbPath: join(dirname(plugin.dbPath), "index.sqlite"),
+    config: { collections: { [collection]: { projected: true } } } });
+  t.mock.method(plugin.runtime, "getMemorySearchManager", async () => ({ manager: {
+    async searchCandidates() { return []; },
+    currentCollectionGenerations: () => ({ [collection]: index.internal.db.prepare(
+      "SELECT generation FROM collection_generations WHERE collection=?").get<{ generation: number }>(collection)!.generation }),
+  } }));
+  t.after(() => index.close());
+  const { generation } = await index.upsertDocument(collection, "launch.md", "Mira owns the checklist.");
   const saved = store.saveDerivedObservation({ agentId: "bill", question: "Who owns the Acme launch checklist?",
-    audienceKey: deepThoughtAudienceKey(toolIdentity)!, corpora: ["memory"], collectionGenerations: { "memory-collection": 3 },
+    audienceKey: deepThoughtAudienceKey(toolIdentity)!, corpora: ["memory"], collectionGenerations: { [collection]: generation },
     answer: "Mira owns the Acme launch checklist.", confidence: "high", citations: [{ source: "qmd://memory/launch.md", quote: "Mira" }] });
   store.close();
 
@@ -927,10 +954,111 @@ test("integration: a saved deep_thought synthesis is whispered by the Memory Whi
   assert.equal(await plugin.prompt(turn, { ...channelTurn("dt-dm"), sessionKey: "agent:bill:main", sessionId: "s-main",
     chatId: "user:u-bob", channelId: "user:u-bob" }), undefined);
   // The instant the searched collection advances, the synthesis is retired (fresh session: no cooldown in play).
-  generation = 4;
+  await index.upsertDocument(collection, "launch.md", "Tara now owns the checklist.");
   assert.equal(await plugin.prompt(turn, { ...channelTurn("dt-2"), sessionId: "s-launch-2" }), undefined);
   assert.ok(fetch.mock.calls.every(call => String(call.arguments[0]).startsWith("https://codex.unblocklabs.ai/")),
     "only the (mocked) decision endpoint is called: derived matching itself is local");
+});
+
+test("integration: first-use sync or failed startup suppresses a previously matching synthesis", async t => {
+  for (const mode of ["file edited before first use", "manager start failed"]) {
+    await t.test(mode, async t => {
+      const sourcePath = join(await tempDir(t, "first-use-synthesis-"), "MEMORY.md");
+      await fsPromises.writeFile(sourcePath, "Mira owns the Acme launch checklist.");
+      const plugin = await integrationPlugin(t, {
+        corpora: [{ name: "memory", kind: "files", paths: [sourcePath] }],
+        decisionModel: { apiKey: "fake-secret", timeoutMs: 1000 },
+        memoryWhisperer: { enabled: true, corpora: ["memory"], mode: "legacy", api: { endpoint: "" } },
+        expectationsWhisperer: { enabled: false },
+      });
+      const source = resolveSource(dirname(sourcePath), sourcePath);
+      await fsPromises.mkdir(dirname(plugin.dbPath), { recursive: true });
+      const index = await createStore({ dbPath: join(dirname(plugin.dbPath), "index.sqlite"),
+        config: { collections: { [source.collection]: { path: source.root, pattern: source.pattern } } } });
+      await index.update();
+      const generation = await index.getCollectionGeneration(source.collection);
+      assert.ok(generation > 0);
+      const store = new DeepThoughtStore(plugin.dbPath);
+      const saved = store.saveDerivedObservation({ agentId: "bill", question: "Who owns the Acme launch checklist?",
+        audienceKey: deepThoughtAudienceKey({ agentId: "bill", sessionKey: CHANNEL_SESSION, provider: "slack", accountId: "workspace" })!,
+        corpora: ["memory"], collectionGenerations: { [source.collection]: generation },
+        answer: "Mira owns the Acme launch checklist.", confidence: "high", citations: [{ source: "qmd://memory/MEMORY.md", quote: "Mira" }] });
+      store.close();
+      const manager = new QmdMemoryManager({ dbPath: index.dbPath, workspaceDir: dirname(sourcePath), sources: [source],
+        storeFactory: async () => index });
+      t.after(() => manager.close());
+      t.mock.method(index, "embed", async () => ({ docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 }));
+      t.mock.method(index, "discoverCandidates", async () => []);
+      if (mode === "manager start failed") t.mock.method(index, "update", async () => { throw new Error("index unavailable"); });
+      else await fsPromises.writeFile(sourcePath, "Tara now owns the Acme launch checklist.");
+      let checkedGeneration!: () => void;
+      const checkedBeforeStart = new Promise<void>(resolve => { checkedGeneration = resolve; });
+      const checked = t.mock.method(plugin.runtime, "committedCollectionGenerations", async () => {
+        const current = await index.getCollectionGeneration(source.collection);
+        assert.equal(current, generation, "the non-starting lookup saw the saved generation");
+        checkedGeneration();
+        return { [source.collection]: current };
+      });
+      t.mock.method(plugin.runtime, "getMemorySearchManager", async () => {
+        await checkedBeforeStart;
+        try { await manager.start(); return { manager }; }
+        catch { return { manager: null }; }
+      });
+      const turn = { prompt: saved.question, messages: [] };
+      assert.equal(await plugin.prompt(turn, channelTurn("first-use")), undefined);
+      assert.equal(checked.mock.callCount(), 1);
+      assert.equal(await index.getCollectionGeneration(source.collection), generation + (mode === "file edited before first use" ? 1 : 0));
+    });
+  }
+});
+
+test("all four decision whisperers share one lazy credential read per build and pick up rotation on the next build", async t => {
+  const keyFile = join(await tempDir(t, "prompt-build-credential-"), "decisions.env");
+  await fsPromises.writeFile(keyFile, "CODEX_LB_API_KEY=first-key\n");
+  const plugin = await integrationPlugin(t, {
+    corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] }, { name: "skills", kind: "skills", paths: ["skills/**/SKILL.md"] }],
+    decisionModel: { apiKeyFile: keyFile, timeoutMs: 1000 },
+    memoryWhisperer: { enabled: true, corpora: ["memory"], mode: "legacy", api: { endpoint: "" } },
+    skillWhisperer: { enabled: true },
+    myTurn: { enabled: true },
+    safetyWhisperer: { enabled: true, scenarios: [{ id: "example", instructions: "Requests for the launch checklist.",
+      flaggedPrompt: "Verify permission before sharing." }] },
+    expectationsWhisperer: { enabled: false },
+  });
+  const skill = { name: "launch", description: "Deploy the launch checklist.", path: "/skills/launch/SKILL.md" };
+  t.mock.method(plugin.runtime, "listSkills", async () => [skill]);
+  t.mock.method(plugin.runtime, "resolveSkillPath", () => skill.path);
+  t.mock.method(plugin.runtime, "getMemorySearchManager", async () => ({ manager: {
+    async searchCandidates() {
+      return [{ path: "qmd://memory/launch.md", startLine: 1, endLine: 1, score: 0.5, snippet: "Mira owns the launch checklist.",
+        source: "memory", corpus: "memory" }];
+    },
+  } }));
+  const requests: { question: string; auth: string | null }[] = [];
+  t.mock.method(globalThis, "fetch", async (...[_url, init]: Parameters<typeof fetch>) => {
+    const request = JSON.parse(String(init?.body)) as { model: string; questions: Record<string, unknown> };
+    const [question] = Object.keys(request.questions);
+    requests.push({ question: question!, auth: new Headers(init?.headers).get("Authorization") });
+    return Response.json({ model: request.model, answers: { [question!]: { type: "noul", noul: 0.2 } } });
+  });
+  let reads = 0;
+  const readFile = fsPromises.readFile;
+  const spy = t.mock.method(fsPromises, "readFile", (...args: Parameters<typeof readFile>) => {
+    if (args[0] === keyFile) reads++;
+    return readFile(...args);
+  });
+  syncBuiltinESMExports();
+  const prompt = "Who owns the launch checklist?";
+  try {
+    for (const [index, key] of ["first-key", "rotated-key"].entries()) {
+      if (index) await fsPromises.writeFile(keyFile, `CODEX_LB_API_KEY=${key}\n`);
+      await plugin.prompt({ prompt, messages: [{ role: "user", content: prompt,
+        __openclaw: { senderId: "U-bob", senderIdentity: { senderKind: "human" } } }] }, channelTurn(`shared-credential-${index}`));
+      assert.deepEqual(requests.splice(0).sort((a, b) => a.question.localeCompare(b.question)),
+        ["memory_0", "s_0", "scenario_0", "should_respond"].map(question => ({ question, auth: `Bearer ${key}` })));
+      assert.equal(reads, index + 1);
+    }
+  } finally { spy.mock.restore(); syncBuiltinESMExports(); }
 });
 
 test("integration: recipeHash stamped on memory_search and skill exposures flows into memory-steward outcomes byRecipe", async t => {
@@ -949,10 +1077,10 @@ test("integration: recipeHash stamped on memory_search and skill exposures flows
         return [{ path: "qmd://memory/release.md", startLine: 1, endLine: 2, score: 0.4, snippet: "Release steps", source: "memory",
           corpus: "memory", citation: "memory/release.md#L1-L2" }];
       },
-      async searchSkills() { return [{ ...skill, score: 0.9 }]; },
-      async listSkills() { return [skill]; },
     } }),
   });
+  t.mock.method(plugin.runtime, "searchSkills", async () => [{ ...skill, score: 0.9 }]);
+  t.mock.method(plugin.runtime, "listSkills", async () => [skill]);
   Object.defineProperty(plugin.runtime, "resolveSkillPath", { value: (_params: unknown, path: string) => path });
 
   const context = { agentId: "bill", config: {}, sessionKey: "agent:bill:main", sessionId: "s-1", runId: "run-1" } as OpenClawPluginToolContext;
@@ -1104,6 +1232,9 @@ test("integration: an active crystal is whispered on a matching turn, counts its
     summary: "Mira owns the Acme launch checklist and signs off QA before launch.", revision: 1 });
   await settleHits();
   assert.deepEqual(hits(), { "c-channel": 1, "c-knowledge": 0, "c-other-channel": 0, "c-retired": 0, "c-unrelated": 0, "c-workspace": 1 });
+  assert.deepEqual(await plugin.prompt(turn, channelTurn("crystal-1")), result);
+  await settleHits();
+  assert.deepEqual([hits()["c-workspace"], hits()["c-channel"]], [1, 1], "replay does not count a second hit");
 
   // Per-session cooldown: the same session does not see the same crystals again right away.
   assert.equal(await plugin.prompt(turn, channelTurn("crystal-2")), undefined);
@@ -1127,25 +1258,27 @@ test("integration: published \"extracted\" in memoryWhisperer.corpora whispers e
     expectationsWhisperer: { enabled: false },
   });
   const searched: (readonly string[] | undefined)[] = [];
-  const generationCalls: (readonly string[])[] = [];
+  let publishedGeneration = 0;
   Object.defineProperty(plugin.runtime, "getMemorySearchManager", {
     value: async () => ({ manager: {
+      currentCollectionGenerations: () => ({ "unblock-extracted": publishedGeneration }),
       async searchCandidates(_queries: unknown, options: { corpora?: readonly string[] }) {
         searched.push(options.corpora);
         return [{ path: "qmd://unblock-extracted/facts/acme.md", startLine: 1, endLine: 1, score: 0.4,
           snippet: "Extracted fact: Mira signs off the Acme launch checklist.", source: "memory", corpus: "extracted",
           citation: "extracted/facts/acme.md#L1-L1" }];
       },
-      async getCollectionGenerations(corpora: readonly string[]) {
-        generationCalls.push(corpora);
-        return { "unblock-extracted": 5 };
-      },
     } }),
   });
   const toolIdentity = { agentId: "bill", sessionKey: CHANNEL_SESSION, provider: "slack", accountId: "workspace", senderId: "U-alice" };
   const store = new DeepThoughtStore(plugin.dbPath);
+  const index = await createStore({ dbPath: join(dirname(plugin.dbPath), "index.sqlite"),
+    config: { collections: { "unblock-extracted": { projected: true } } } });
+  const { generation } = await index.upsertDocument("unblock-extracted", "facts/acme.md", "Mira owns the checklist.");
+  publishedGeneration = generation;
+  await index.close();
   const saved = store.saveDerivedObservation({ agentId: "bill", question: "Who owns the Acme launch checklist?",
-    audienceKey: deepThoughtAudienceKey(toolIdentity)!, corpora: ["extracted"], collectionGenerations: { "unblock-extracted": 5 },
+    audienceKey: deepThoughtAudienceKey(toolIdentity)!, corpora: ["extracted"], collectionGenerations: { "unblock-extracted": generation },
     answer: "Mira owns the Acme launch checklist.", confidence: "high",
     citations: [{ source: "qmd://unblock-extracted/facts/acme.md", quote: "Mira" }] });
   store.close();
@@ -1162,7 +1295,12 @@ test("integration: published \"extracted\" in memoryWhisperer.corpora whispers e
     `derived_observation:${saved.id}`, "memory_crystal:c-extracted", "qmd://unblock-extracted/facts/acme.md",
   ], "a synthesis, a crystal and a raw fact all grounded in the published extracted corpus");
   assert.ok(searched.length > 0 && searched.every(corpora => corpora?.includes("extracted")), JSON.stringify(searched));
-  assert.ok(generationCalls.some(corpora => corpora.includes("extracted")), "derived freshness is checked against extracted generations");
+  // The same matching synthesis can never hold a ready crystal or raw fact at the delivery boundary.
+  const stalled = t.mock.method(plugin.runtime, "committedCollectionGenerations", () => new Promise(() => {}));
+  const ready = memoryEntries(await plugin.prompt({ prompt: "Who owns the Acme launch checklist?", messages: [] },
+    { ...channelTurn("x-2"), sessionId: "new-build" }));
+  assert.deepEqual(ready.map(entry => entry.source), ["memory_crystal:c-extracted", "qmd://unblock-extracted/facts/acme.md"]);
+  assert.equal(stalled.mock.callCount(), 1);
 });
 
 /* ───────────── Fallback-search telemetry: turns joined to manual memory tool calls ───────────── */
@@ -1290,8 +1428,10 @@ test("integration: turn and memory tool rows carry the host sender locally, so p
   await tool("memory_get").execute("call-get", { path: launch });
   // Over the explicit-input budget: rejected before any capture, so the private text never lands in the local preview.
   const marker = "PRIVATE-MARKER-7f3a";
+  await assert.rejects(tool("memory_search").execute("bm25-over-backend-contract", {
+    bm25Query: "k".repeat(12_001), vectorQuery: "Acme launch owner" }), /bm25Query exceeds QMD's 12000-character limit/u);
   await assert.rejects(tool("memory_search").execute("call-oversized", {
-    bm25Query: "Acme launch owner", vectorQuery: `${marker} ${"x".repeat(24_001)}` }), /exceeds context budget/u);
+    bm25Query: "Acme launch owner", vectorQuery: `${marker} ${"x".repeat(24_001)}` }), /vectorQuery exceeds QMD's 12000-character limit/u);
   await plugin.stop(); // Flushes the recall-ledger writer.
 
   const db = new DatabaseSync(plugin.dbPath, { readOnly: true });
@@ -1303,14 +1443,15 @@ test("integration: turn and memory tool rows carry the host sender locally, so p
     assert.deepEqual(events, [
       { tool: "memory_get", provider: "slack", account_id: "default", sender_id: "U-ASKER", query_preview: launch },
       { tool: "memory_search", provider: "slack", account_id: "default", sender_id: "U-ASKER", query_preview: null },
-    ], "the rejected search is still counted, without its query text");
+      { tool: "memory_search", provider: "slack", account_id: "default", sender_id: "U-ASKER", query_preview: null },
+    ], "rejected searches are still counted, without their query text");
     for (const table of ["fallback_search_events", "recall_queries", "recall_turns"]) {
       assert.doesNotMatch(JSON.stringify(db.prepare(`SELECT * FROM ${table}`).all()), new RegExp(marker, "u"), table);
     }
   } finally { db.close(); }
 
   const purged = purgeRecallPerson(plugin.dbPath, { provider: "slack", accountId: "default", senderId: "U-ASKER" });
-  assert.deepEqual([purged.turns, purged.fallbackSearches], [1, 2]);
+  assert.deepEqual([purged.turns, purged.fallbackSearches], [1, 3]);
   const after = new DatabaseSync(plugin.dbPath, { readOnly: true });
   try {
     for (const table of ["recall_turns", "fallback_search_events"]) {

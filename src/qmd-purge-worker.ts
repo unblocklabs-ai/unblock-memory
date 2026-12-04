@@ -26,20 +26,8 @@ type PurgeReply = { outcome: QmdPurgeOutcome } | { error: string };
 
 const TASK_KIND = "unblock-memory:qmd-purge";
 
-const ORPHAN_VECTORS_SQL = `SELECT COUNT(*) AS n FROM content_vectors cv
-  WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = cv.hash AND d.active = 1)`;
-
-/**
- * Embedding rows whose hash no active document references. Reads `content_vectors` directly, so a worker connection
- * without sqlite-vec (whose `cleanupOrphanedVectors` silently returns 0) can never certify a cleanup it skipped.
- */
-function countOrphanVectors(db: MaintenanceDb): number {
-  try { return Number((db.prepare(ORPHAN_VECTORS_SQL).get() as { n?: unknown } | undefined)?.n ?? 0); }
-  catch (error) {
-    if (/no such table/iu.test(error instanceof Error ? error.message : String(error))) return 0;
-    throw error;
-  }
-}
+const ORPHAN_VECTORS_SQL = `SELECT 1 FROM content_vectors cv
+  WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = cv.hash AND d.active = 1) LIMIT 1`;
 
 function exists(db: MaintenanceDb, sql: string): boolean {
   try { return db.prepare(sql).get() !== undefined; }
@@ -58,8 +46,7 @@ export function hasInactiveDocuments(db: MaintenanceDb): boolean {
 export function hasPendingPurgeRows(db: MaintenanceDb): boolean {
   return hasInactiveDocuments(db) ||
     exists(db, "SELECT 1 FROM content c WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = c.hash) LIMIT 1") ||
-    exists(db, `SELECT 1 FROM content_vectors cv
-      WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = cv.hash AND d.active = 1) LIMIT 1`);
+    exists(db, ORPHAN_VECTORS_SQL);
 }
 
 /**
@@ -75,7 +62,8 @@ function truncateWal(db: MaintenanceDb): boolean {
 
 function verify(db: MaintenanceDb, cleaned: number): QmdPurgeOutcome {
   if (hasInactiveDocuments(db)) return { cleaned, completed: false, reason: "inactive_documents_remain" };
-  if (countOrphanVectors(db) > 0) return { cleaned, completed: false, reason: "orphan_vectors_remain" };
+  // Probe the backing rows directly: cleanup may be unavailable on a connection without sqlite-vec.
+  if (exists(db, ORPHAN_VECTORS_SQL)) return { cleaned, completed: false, reason: "orphan_vectors_remain" };
   if (!truncateWal(db)) return { cleaned, completed: false, reason: "wal_checkpoint_busy" };
   return { cleaned, completed: true };
 }

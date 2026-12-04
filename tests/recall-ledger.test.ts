@@ -15,6 +15,7 @@ import { MEMORY_DATABASE, openMemoryDatabase } from "../src/memory-database.js";
 import { QmdMemoryManager } from "../src/manager.js";
 import { memoryPassageId, searchMemory, type RecallCandidateTrace } from "../src/memory-search.js";
 import { registerMemoryWhisperer } from "../src/memory-whisperer.js";
+import type { WhispererContribution } from "../src/whisperer-prompt.js";
 import { registerUnblockMemory } from "../src/plugin.js";
 import {
   openRecallLedger,
@@ -162,6 +163,10 @@ test("openRecallLedger migrates a populated v1 database without losing hits and 
     writeRecallBatch(dbPath, [{ kind: "query", record: sampleQuery({ eventKey: "legacy" }) }]);
     const legacy = new DatabaseSync(dbPath);
     try {
+      const { sql } = legacy.prepare("SELECT sql FROM sqlite_schema WHERE name='recall_hits'").get()!;
+      legacy.exec(`ALTER TABLE recall_hits RENAME TO old_recall_hits;
+        ${String(sql).replace("'unjudged_deadline', ", "")};
+        INSERT INTO recall_hits SELECT * FROM old_recall_hits; DROP TABLE old_recall_hits;`);
       legacy.exec(`ALTER TABLE recall_queries DROP COLUMN input_tokens;
         ALTER TABLE recall_queries DROP COLUMN output_tokens;
         ALTER TABLE recall_hits DROP COLUMN pre_brightness_rank;
@@ -173,7 +178,7 @@ test("openRecallLedger migrates a populated v1 database without losing hits and 
         UPDATE memory_schema SET version = 1 WHERE component = 'recall_ledger'`);
     } finally { legacy.close(); }
     const record = sampleQuery({ eventKey: "new", inputTokens: 80, outputTokens: 0 });
-    record.hits = [{ ...record.hits[0]!, preBrightnessRank: 2, brightnessScore: 0.25, brightnessBoost: 0.03,
+    record.hits = [{ ...record.hits[0]!, disposition: "unjudged_deadline", preBrightnessRank: 2, brightnessScore: 0.25, brightnessBoost: 0.03,
       emotionSalience: 0.8, emotionBonus: -0.04 }];
     writeRecallBatch(dbPath, [{ kind: "query", record }]);
     const db = openRecallLedger(dbPath);
@@ -186,9 +191,9 @@ test("openRecallLedger migrates a populated v1 database without losing hits and 
       for (const table of ["skill_routing_events", "skill_open_events"]) {
         assert.ok(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table), `${table} healed on open`);
       }
-      assert.deepEqual(db.prepare(`SELECT event_key, input_tokens, output_tokens FROM recall_queries q
-        JOIN recall_hits h ON h.query_id = q.id ORDER BY q.id`).all().map(row => [row.event_key, row.input_tokens, row.output_tokens]),
-        [["legacy", null, null], ["new", 80, 0]]);
+      assert.deepEqual(db.prepare(`SELECT event_key, input_tokens, output_tokens, disposition FROM recall_queries q
+        JOIN recall_hits h ON h.query_id = q.id ORDER BY q.id`).all().map(Object.values),
+        [["legacy", null, null, "emitted"], ["new", 80, 0, "unjudged_deadline"]]);
       assert.deepEqual(db.prepare(`SELECT event_key, pre_brightness_rank, brightness_score, brightness_boost, emotion_salience,
         emotion_bonus FROM recall_hits h JOIN recall_queries q ON q.id = h.query_id ORDER BY q.id`).all().map(Object.values),
         [["legacy", null, null, null, null, null], ["new", 2, 0.25, 0.03, 0.8, -0.04]]);
@@ -615,7 +620,7 @@ test("registerMemoryWhisperer writes emitted, rank_limit (when complementaryHint
         channelId: "C123:thread:1700.01",
       } as never,
     );
-    assert.ok(res && "appendContext" in res);
+    assert.ok((res as WhispererContribution | undefined)?.finalize?.());
     await writer.close();
 
     const db = openRecallLedger(dbPath);
@@ -734,10 +739,11 @@ test("registerMemoryWhisperer with complementaryHints=true labels redundant hits
       { writer, dbPathForAgent: () => dbPath },
     );
     assert.ok(hook);
-    await hook(
+    const res = await hook(
       { prompt: "Tell me everything", messages: [] } as never,
       { trigger: "user", agentId: "bill", runId: "run-c-1", sessionId: "sess-c-1" } as never,
     );
+    assert.ok((res as WhispererContribution | undefined)?.finalize?.());
     await writer.close();
 
     const db = openRecallLedger(dbPath);

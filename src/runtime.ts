@@ -89,7 +89,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
   readonly #pendingSessionSyncStarts = new Set<Promise<unknown>>();
   /** Lease owner for this runtime's session syncs; `close()` (gateway_stop) releases it with 0 strikes. */
   readonly #workOwner = `session-sync:${process.pid}:${randomUUID()}`;
-  readonly #runningSyncs = new Set<{ work: WorkStore; abort: AbortController }>();
+  readonly #runningSyncs = new Set<AbortController>();
   /** This runtime's session-sync threads: shutdown drains only these, never another runtime's. */
   readonly #sessionSyncWorkers = createSessionSyncWorkerTracker();
   /** This runtime's Response Audit transcript threads (handed to its scheduler); shutdown drains them with the rest. */
@@ -302,6 +302,12 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     return this.#getManager(params, true);
   }
 
+  async syncExtracted(params: { cfg: OpenClawConfig; agentId: string }, signal: AbortSignal) {
+    const { manager, error } = await this.#getManager(params, false);
+    if (!manager) throw new Error(error ?? "Extraction index unavailable");
+    await manager.syncExtracted(signal);
+  }
+
   async #getManager(params: { cfg: OpenClawConfig; agentId: string }, startMemory: boolean) {
     while (true) {
       const blocked = this.#admissionBlockedReason();
@@ -426,8 +432,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
   ): Promise<void> {
     const { work, state, claim, startedAt } = run;
     const abort = new AbortController();
-    const tracked = { work, abort };
-    this.#runningSyncs.add(tracked);
+    this.#runningSyncs.add(abort);
     const heartbeat = startWorkHeartbeat(work, claim, {
       intervalMs: DEFAULTS.sessionSync.heartbeatMs,
       leaseMs: DEFAULTS.sessionSync.leaseMs,
@@ -458,10 +463,14 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
           signal: abort.signal,
           beforeWrite,
           workers: this.#sessionSyncWorkers,
-          // A fenced-out (reclaimed or interrupted) attempt can never publish its manifest.
-          persist: (manifest) => work.withFence(claim, () => state.writeManifest(manifest)),
+          // We still hold the lease while draining, but a cancelled attempt may not publish.
+          persist: (manifest) => {
+            abort.signal.throwIfAborted();
+            work.withFence(claim, () => state.writeManifest(manifest));
+          },
         });
       }
+      abort.signal.throwIfAborted();
       const completed: SessionSyncReceipt = { status: "completed", startedAt, completedAt: new Date().toISOString(), ...result };
       work.commitWithDomain(claim, { nextDueAt: 0 }, () => state.writeReceipt(completed));
       // SQLite now owns a certified manifest: retire the Markdown-transport sidecars and plaintext projections, unless
@@ -470,7 +479,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
         removeLegacySessionSyncArtifacts(run.directory);
       }
     } catch (error) {
-      // Released by gateway_stop or reclaimed elsewhere: the lease is gone, so record nothing here.
+      // Cancelled by gateway_stop or reclaimed elsewhere: do not record a failed attempt here.
       if (error instanceof WorkFenceLostError || abort.signal.aborted) return;
       const message = error instanceof Error ? error.message : String(error);
       try {
@@ -481,7 +490,11 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
       }
     } finally {
       heartbeat.stop();
-      this.#runningSyncs.delete(tracked);
+      // Even when QMD cannot cancel a native embed, keep renewing the lease until it drains.
+      if (abort.signal.aborted && this.#shutdownStarted) {
+        try { work.interruptOwner(this.#workOwner); } catch { /* A busy store lets the lease expire. */ }
+      }
+      this.#runningSyncs.delete(abort);
       work.close();
     }
   }
@@ -510,13 +523,9 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     }
   }
 
-  /** Synchronous graceful release for gateway_stop: free the lease (0 strikes), then stop in-flight syncs. */
+  /** Abort immediately on gateway_stop; each sync releases its lease after draining. */
   #interruptSessionSyncs(): void {
-    for (const { work } of this.#runningSyncs) {
-      try { work.interruptOwner(this.#workOwner); }
-      catch { /* A busy store keeps its lease; it expires and the abort below still stops the run. */ }
-    }
-    for (const { abort } of this.#runningSyncs) abort.abort(new Error("memory runtime is closing"));
+    for (const abort of this.#runningSyncs) abort.abort(new Error("memory runtime is closing"));
   }
 
   async #drainSessionSyncs(): Promise<void> {
@@ -673,10 +682,17 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     query: string,
     minScore: number,
     limit: number,
+    signal?: AbortSignal,
   ) {
-    const { manager, error } = await this.getMemorySearchManager(params);
+    signal?.throwIfAborted();
+    const { manager, error } = await this.#getManager(params, false);
     if (!manager) throw new Error(error ?? "memory unavailable");
-    return manager.searchSkills(query, minScore, limit);
+    return manager.searchSkills(query, minScore, limit, signal);
+  }
+
+  async committedCollectionGenerations(params: { cfg: OpenClawConfig; agentId: string }, corpora: readonly string[]) {
+    const { manager } = await this.#getManager(params, false);
+    return manager?.committedCollectionGenerations(corpora);
   }
 
   async listSkills(params: { cfg: OpenClawConfig; agentId: string }): Promise<SkillCatalogEntry[]> {

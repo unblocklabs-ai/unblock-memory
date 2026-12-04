@@ -241,7 +241,7 @@ test("explicit two-query search retrieves, scopes, deduplicates and judges real 
   assert.ok(!JSON.stringify(operations).includes("Exactneedle"), "telemetry contains no query or evidence text");
   const calls = judged.length;
   await assert.rejects(tool.execute("legacy", { query: "Exactneedle" }));
-  await assert.rejects(tool.execute("too-large", { ...input, vectorQuery: "x".repeat(24_001) }), /context budget/);
+  await assert.rejects(tool.execute("too-large", { ...input, vectorQuery: "x".repeat(12_001) }), /vectorQuery exceeds QMD's 12000-character limit/u);
   await assert.rejects(tool.execute("cancelled", input, AbortSignal.abort()), { name: "AbortError" });
   assert.equal(judged.length, calls, "invalid input never reaches decision model");
   const finalSnapshot = await diagnostics.execute("diagnostics", {}) as typeof snapshot;

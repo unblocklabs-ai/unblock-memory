@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { projectLoggieMessage, meetingSpeakerSpans } from "../src/loggie-projection.js";
+import { projectLoggieMessage, indexMeetingPassages } from "../src/loggie-projection.js";
 import { projectSession } from "../src/session-projector.js";
 import { expandSessionSearchHit } from "../src/manager.js";
 
@@ -40,17 +40,19 @@ test("retrieval expands around internal meeting exchanges, never into summaries 
   const content = `${body}\n## Summary (generated)\n\n> Summary.\n\n## Assistant — Bill — 2026-09-17 12:00:00 UTC\n\nFollow-up.`;
   const chunk = '**Speaker: "Sam"**\n> I will own the launch.\n\n';
   const pos = content.indexOf(chunk);
-  const spans = meetingSpeakerSpans(content, pos, pos + chunk.length)!;
-  assert.ok(content.slice(spans.turn.start, spans.turn.end).includes('Speaker: "Lee"'));
-  const expanded = await expandSessionSearchHit({ body: content, bestChunk: chunk, chunkPos: pos, chunkLen: chunk.length }, 500, async text => text.split(/\s/u).length);
+  const meeting = indexMeetingPassages(content);
+  const expanded = await expandSessionSearchHit({ body: content, bestChunk: chunk, chunkPos: pos, chunkLen: chunk.length },
+    500, async text => text.split(/\s/u).length, Infinity, { meeting });
   assert.match(expanded.text, /Speaker: "Bek"/u);
+  assert.match(expanded.text, /Speaker: "Lee"/u);
   assert.doesNotMatch(expanded.text, /Summary|Follow-up/u);
 });
 
 test("long monologue snippets regain their speaker without moving citation offsets", async () => {
   const content = `**Speaker: "Bek"**\n> ${"context ".repeat(200)}needle ${"tail ".repeat(200)}\n`;
   const pos = content.indexOf("needle");
-  const expanded = await expandSessionSearchHit({ body: content, bestChunk: "needle tail", chunkPos: pos, chunkLen: 11 }, 20, async text => text.split(/\s/u).length);
+  const expanded = await expandSessionSearchHit({ body: content, bestChunk: "needle tail", chunkPos: pos, chunkLen: 11 },
+    20, async text => text.split(/\s/u).length, Infinity, { meeting: indexMeetingPassages(content) });
   assert.equal(expanded.text, '**Speaker: "Bek"**\nneedle tail');
   assert.equal(expanded.position, pos);
   assert.equal(expanded.sourceText, "needle tail");
@@ -61,8 +63,9 @@ test("superseded speech carries its warning into retrieval, including tightly bu
   const chunk = '> Ship on Monday.';
   const position = content.indexOf(chunk);
   const hit = { body: content, bestChunk: chunk, chunkPos: position, chunkLen: chunk.length };
-  const selected = await expandSessionSearchHit(hit, 500, async text => text.split(/\s+/u).length);
+  const context = { meeting: indexMeetingPassages(content) };
+  const selected = await expandSessionSearchHit(hit, 500, async text => text.split(/\s+/u).length, Infinity, context);
   assert.match(selected.text, /^Transcript revision 1 \(superseded by revision 2\)/u);
   assert.ok(selected.sourceText);
-  assert.equal((await expandSessionSearchHit(hit, 500, async () => 1, 10)).text, "");
+  assert.equal((await expandSessionSearchHit(hit, 500, async () => 1, 10, context)).text, "");
 });

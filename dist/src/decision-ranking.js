@@ -50,6 +50,7 @@ export async function scoreSkillCatalog(params) {
     if (!Number.isSafeInteger(batchSize) || batchSize < 1)
         throw new RangeError("Invalid skill catalog batch size");
     const batches = Array.from({ length: Math.ceil(candidates.length / batchSize) }, async (_, batchIndex) => {
+        params.signal?.throwIfAborted();
         const offset = batchIndex * batchSize;
         const skills = candidates.slice(offset, offset + batchSize).map(({ name, description }, i) => ({ id: `s_${i}`, name, description }));
         const questions = Object.fromEntries(skills.map(({ id }) => [id, noul(`Would the specific workflow of skill ${id} in skills materially help with currentRequest? ` +

@@ -13,6 +13,7 @@ import { qualityTaskPresence } from "./quality-triage.js";
 import { reviewIndexedClaim } from "./evidence-review.js";
 import { reviewClusterIngestion } from "./cluster-review.js";
 import type { QueryPair } from "./query-contract.js";
+import { type SessionHashHit } from "./memory-search.js";
 export { expandSessionSearchHit } from "./memory-passage.js";
 type MemoryReadParams = {
     relPath: string;
@@ -166,7 +167,11 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
      * removing a chat type invalidates every answer cached under the wider policy (Deep Thought, Whisperer, Overnight).
      */
     getCollectionGenerations(corpora?: readonly string[]): Promise<Record<string, number>>;
-    syncExtracted(): Promise<void>;
+    /** No store creation, watcher, indexing, or model work: only committed counters from an existing DB. */
+    committedCollectionGenerations(corpora: readonly string[]): Promise<Record<string, number> | undefined>;
+    /** Synchronous delivery check on an already-started store; never opens an index. */
+    currentCollectionGenerations(corpora: readonly string[]): Record<string, number> | undefined;
+    syncExtracted(signal?: AbortSignal): Promise<void>;
     /**
      * Pull the Fleet Commons feed into SQLite (authoritative) and its projected QMD collection. The HTTP fetch and
      * validation run outside `#operationChain`; only the SQLite replace and QMD projection queue behind indexing like every
@@ -179,6 +184,8 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
      * fails closed for Fleet hits only.
      */
     activeFleetHits<T extends Pick<CorpusMemorySearchResult, "path">>(hits: readonly T[]): T[];
+    /** Drop withdrawn revisions or changed session bodies/scopes without starting the store or waiting on maintenance. */
+    activeMemoryHits(hits: readonly SessionHashHit[]): SessionHashHit[];
     sync(params?: MemorySyncParams): Promise<void>;
     syncSessions(force?: boolean, onPhase?: (phase: "projecting" | "indexing") => void, options?: {
         persist?: (manifest: SessionManifest) => void;
@@ -346,7 +353,7 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
     searchCandidateTopics(topics: readonly QueryPair[], opts: CorpusSearchOptions): Promise<PromiseSettledResult<CorpusMemorySearchResult[]>[]>;
     listSkills(): Promise<SkillCatalogEntry[]>;
     skillAliases(canonicalPath: string): readonly string[];
-    searchSkills(query: string, minScore: number, limit: number): Promise<SkillSearchCandidate[]>;
+    searchSkills(query: string, minScore: number, limit: number, signal?: AbortSignal): Promise<SkillSearchCandidate[]>;
     readFile(params: MemoryReadParams & {
         cursor?: undefined;
     }): Promise<Exclude<MemoryReadResult, {

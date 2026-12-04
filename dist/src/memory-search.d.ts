@@ -16,6 +16,13 @@ export type MemoryCandidateManager = {
      * policy (retired, superseded or expired since retrieval). Non-Fleet hits always pass through unchanged.
      */
     activeFleetHits?<T extends Pick<CorpusMemorySearchResult, "path">>(hits: readonly T[]): T[];
+    activeMemoryHits?(hits: readonly CorpusMemorySearchResult[]): CorpusMemorySearchResult[];
+    currentCollectionGenerations?(corpora: readonly string[]): Record<string, number> | undefined;
+};
+/** Internal delivery check; copied with a hit but never serialized into tool or prompt output. */
+export declare const SESSION_HIT_HASH: unique symbol;
+export type SessionHashHit = CorpusMemorySearchResult & {
+    [SESSION_HIT_HASH]?: string;
 };
 export declare function memoryPassageId(text: string): string;
 export type MemorySearchObservation = RetrievalTimings & {
@@ -25,6 +32,8 @@ export type MemorySearchObservation = RetrievalTimings & {
     eligible: number;
     requestsSucceeded: number;
     requestsFailed: number;
+    /** Judgments interrupted or never dispatched because the soft stage deadline elapsed. */
+    judgmentsDeadline?: number;
     /** Multi-topic searches only: topic searches that failed while at least one other topic succeeded. */
     topicsFailed?: number;
     /** Decision-model tokens summed across every judged candidate that reported usage. */
@@ -72,6 +81,8 @@ export declare function searchMemory(manager: MemoryCandidateManager, queries: Q
     maxJudgeCandidates?: number;
     /** Judgments in flight at once (default 8; `0` = unlimited). Every judged candidate is still judged. */
     maxConcurrentJudgments?: number;
+    /** Earlier than turn cancellation: stop judging, keep only already validated answers. */
+    judgmentSignal?: AbortSignal;
     minUsefulness?: number;
     excludedPassages?: ReadonlyMap<string, number>;
     /** Adjust finalist order only, after usefulness gating. Returned scores remain unadjusted. */

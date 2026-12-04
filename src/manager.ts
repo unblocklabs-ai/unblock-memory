@@ -4,7 +4,8 @@ import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import type { DatabaseSync } from "node:sqlite";
 import { basename, dirname, relative, resolve, sep } from "node:path";
-import { EXTRACTED_COLLECTION, EXTRACTED_PREFIX, extractedKeys, extractedRecords, extractedPath, extractedHit, extractedUri, syncExtractedIndex } from "./extraction-index.js";
+import { EXTRACTED_COLLECTION, EXTRACTED_PREFIX, clearExtractedPublication, extractedKeys, extractedRecords, extractedPath, extractedHit, extractedUri, publishExtractedIndex } from "./extraction-index.js";
+import { readExtractedRevision } from "./extraction-store.js";
 import type { ExtractionConfig } from "./extraction-config.js";
 import {
   FLEET_COMMONS_COLLECTION, FLEET_COMMONS_PREFIX, FleetCommonsReader, feedOrigin, fleetCommonsDocument, fleetCommonsHit,
@@ -73,11 +74,12 @@ import { reviewClusterIngestion } from "./cluster-review.js";
 import { abortable } from "./abortable.js";
 import { RetrievalTelemetry } from "./retrieval-telemetry.js";
 import { discoverLaneCandidates } from "./memory-candidates.js";
-import { expandSessionSearchHit, renderMemoryPassage } from "./memory-passage.js";
+import { expandSessionSearchHit, indexPassageLines, renderMemoryPassage } from "./memory-passage.js";
+import { indexMeetingPassages } from "./loggie-projection.js";
 import type { QueryPair } from "./query-contract.js";
 import { startTiming, timeStage, vectorTrace, vectorParts, unaccounted } from "./retrieval-timing.js";
 import { parseDailyFilenameDateMs, type RecallHitLocator } from "./recall-ledger.js";
-import { memoryPassageId } from "./memory-search.js";
+import { memoryPassageId, SESSION_HIT_HASH, type SessionHashHit } from "./memory-search.js";
 import type { QmdPurgeMode } from "./qmd-purge-worker.js";
 import { ensureMaintenanceTable, mutateOwingPurge, purgeWithDebt, recordPurgeDebt, updateOwingPurge, type MaintenanceStore } from "./qmd-purge-debt.js";
 export { expandSessionSearchHit } from "./memory-passage.js";
@@ -153,6 +155,14 @@ export type SkillSearchCandidate = SkillCatalogEntry & { score: number };
 
 type AnalysisStore = ManagerStore & Pick<QMDStore, "internal">;
 type PassageHit = Pick<VectorSearchResult, "file" | "body" | "bestChunk" | "chunkPos" | "chunkLen" | "displayPath" | "score" | "ref">;
+type PassageDocument = {
+  body: string;
+  hash?: string;
+  lines: ReturnType<typeof indexPassageLines>;
+  session?: SessionMetadata;
+  messages?: ReturnType<typeof parseSessionMessageSpans>;
+  meeting?: ReturnType<typeof indexMeetingPassages>;
+};
 
 type SkillIndexEntry = SkillSearchCandidate & {
   embedding: number[];
@@ -324,6 +334,7 @@ async function pruneStaleCollections(
   const removed = db.transaction(() => {
     let count = 0;
     for (const collection of staleCollections) count += deleteDocuments.run(collection).changes;
+    if (staleCollections.includes(EXTRACTED_COLLECTION)) clearExtractedPublication(db);
     // Debt commits atomically with the hard delete, so a crash before the purge still retries it.
     if (count > 0) recordPurgeDebt(db, "removed");
     return count;
@@ -401,17 +412,6 @@ export function buildReadResult({ content, path, from: start, lines, cursor }: {
     ...(nextCursor ? { nextCursor } : {}),
     ...(nextFrom !== undefined ? { nextFrom } : {}),
   };
-}
-
-function lineSpan(
-  body: string,
-  position: number,
-  text: string,
-): Pick<MemorySearchResult, "startLine" | "endLine"> {
-  const before = body.slice(0, position);
-  const startLine = before.split("\n").length;
-  const endLine = startLine + Math.max(0, text.split("\n").length - 1);
-  return { startLine, endLine };
 }
 
 /** Validates `filter` eagerly (even when nothing will be matched) and compiles it into a metadata predicate. */
@@ -516,12 +516,17 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   readonly #candidatesPerLane?: number;
   #store?: ManagerStore;
   #storePromise?: Promise<ManagerStore>;
+  #skillStorePromise?: Promise<ManagerStore>;
+  readonly #skillStoreUsers = new Set<Promise<unknown>>();
+  readonly #skillBatches = new Set<Promise<unknown>>();
   #curation?: CurationStore;
   /** Native QMD stores only: verified secure purge with durable debt (see {@link purgeWithDebt}). */
   #cleanupRemovedDocuments?: (changedDocuments: number, mode?: QmdPurgeMode, pending?: boolean) => Promise<void>;
   readonly #watchRetries: number;
   readonly #maxDuplicateGroups: number;
   #operationChain?: Promise<void>;
+  /** Index mutations may not overlap session maintenance, but discovery doesn't wait on that maintenance. */
+  #indexWriteChain?: Promise<void>;
   /** Serializes reclusters with each other only; the worker process itself never holds `#operationChain`. */
   #reclusterInFlight?: Promise<void>;
   /** Bumped whenever analysis input may have changed, so a recluster that overlapped a sync is marked stale. */
@@ -619,7 +624,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   async start(): Promise<void> {
     this.#assertOpen();
     if (this.#sessions) {
-      await this.#reloadSessionMetadata();
+      this.#reloadSessionMetadata();
     }
     this.#assertOpen();
     this.#watchMemory = true;
@@ -641,7 +646,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     return this.#sessionState;
   }
 
-  async #reloadSessionMetadata(): Promise<void> {
+  #reloadSessionMetadata(): void {
     if (!this.#sessions) return;
     const state = this.#getSessionState();
     // Revision first: a concurrent write then only causes one extra reload, never a missed one.
@@ -659,10 +664,10 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     this.#sessionManifestRevision = revision();
   }
 
-  async #refreshSessionMetadata(): Promise<boolean> {
+  #refreshSessionMetadata(): boolean {
     if (!this.#sessions) return false;
     if (this.#getSessionState().revision() === this.#sessionManifestRevision) return false;
-    await this.#reloadSessionMetadata();
+    this.#reloadSessionMetadata();
     return true;
   }
 
@@ -749,6 +754,9 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   async #openStore(): Promise<ManagerStore> {
     this.#assertOpen();
     await mkdir(dirname(this.#dbPath), { recursive: true });
+    // Once the persistent open starts, new skill searches join it. Drain and dispose the
+    // temporary model before native open can warm another one.
+    await this.#retireSkillStore();
     this.#assertOpen();
     if (this.#storeFactory) return this.#publishStore({ kind: "factory", store: await this.#storeFactory() });
     const { createStore } = await import("@unblocklabs/qmd");
@@ -812,6 +820,8 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     const staleCollections = (await store.getStatus()).collections
       .map((collection) => collection.name)
       .filter((collection) => !configuredCollections.has(collection));
+    // An empty collection may still have a receipt. Use the deletion transaction when it is actually pruned.
+    if (!this.#publishedExtraction && !staleCollections.includes(EXTRACTED_COLLECTION)) clearExtractedPublication(store.internal.db);
     if (staleCollections.length === 0) return;
     const latestRunId = latestAnalysisRunId(store.internal.db);
     let prunedAnalysisInput = false;
@@ -862,21 +872,56 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       const store = await this.#getStore();
       const generations: Record<string, number> = {};
       for (const collection of collections) generations[collection] = await store.getCollectionGeneration(collection);
-      const sessions = this.#sessions;
-      if (sessions && collections.includes(sessions.collection)) {
-        generations[`${sessions.collection}#chatTypes=${[...sessions.chatTypes].sort().join(",")}`] = 0;
-      }
-      return generations;
+      return this.#stampGenerationPolicy(collections, generations);
     });
   }
 
-  syncExtracted(): Promise<void> {
-    return this.#enqueue(async () => {
-      if (!this.#publishedExtraction) return;
+  /** No store creation, watcher, indexing, or model work: only committed counters from an existing DB. */
+  async committedCollectionGenerations(corpora: readonly string[]): Promise<Record<string, number> | undefined> {
+    if (this.#closed || !statSync(this.#dbPath, { throwIfNoEntry: false })?.isFile()) return;
+    const { openReadOnlySnapshot } = await import("@unblocklabs/qmd");
+    if (this.#closed) return;
+    const collections = this.#collectionNames(corpora);
+    const snapshot = openReadOnlySnapshot(this.#dbPath);
+    try {
+      return this.#stampGenerationPolicy(collections,
+        Object.fromEntries(collections.map(name => [name, snapshot.getCollectionGeneration(name)])));
+    } finally { snapshot.close(); }
+  }
+
+  /** Synchronous delivery check on an already-started store; never opens an index. */
+  currentCollectionGenerations(corpora: readonly string[]): Record<string, number> | undefined {
+    const db = (this.#store as Partial<AnalysisStore> | undefined)?.internal?.db;
+    if (this.#closed || !db) return;
+    const collections = this.#collectionNames(corpora);
+    const rows = Object.fromEntries(db.prepare(`
+      SELECT names.value AS name, coalesce(g.generation, 0) AS generation
+      FROM json_each(?) names LEFT JOIN collection_generations g ON g.collection = names.value
+    `).all<{ name: string; generation: number }>(JSON.stringify(collections)).map(row => [row.name, row.generation]));
+    return this.#stampGenerationPolicy(collections, rows);
+  }
+
+  #stampGenerationPolicy(collections: readonly string[], generations: Record<string, number>) {
+    const sessions = this.#sessions;
+    if (sessions && collections.includes(sessions.collection)) {
+      generations[`${sessions.collection}#chatTypes=${[...sessions.chatTypes].sort().join(",")}`] = 0;
+    }
+    return generations;
+  }
+
+  syncExtracted(signal?: AbortSignal): Promise<void> {
+    return this.#serializeIndexWrites(() => this.#enqueue(async () => {
+      const extraction = this.#publishedExtraction;
+      if (!extraction) return;
+      signal?.throwIfAborted();
+      const revision = readExtractedRevision(this.#curationPath);
+      if (revision === undefined && !this.#store && !statSync(this.#dbPath, { throwIfNoEntry: false })) return;
       const store = await this.#getAnalysisStore();
-      await syncExtractedIndex(store, this.#currentExtracted());
-      await this.#refreshIndexStatus(store);
-    });
+      const changed = await publishExtractedIndex(store,
+        revision === undefined ? undefined : JSON.stringify([revision, [...extraction.chatTypes].sort()]),
+        () => this.#currentExtracted(), signal);
+      if (changed) await this.#refreshIndexStatus(store);
+    }, signal), signal);
   }
 
   /**
@@ -892,14 +937,14 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       const lifetime = this.#reviewLifetime.signal;
       return syncFleetCommons({
         config, storePath: this.#curationPath, signal: signal ? AbortSignal.any([signal, lifetime]) : lifetime,
-        commit: apply => this.#enqueue(async () => {
+        commit: apply => this.#serializeIndexWrites(() => this.#enqueue(async () => {
           const store = await this.#getStore();
           // Purge-capable: a withdrawn entry is acknowledged only after its verified purge.
           if (!("internal" in store)) throw new Error("Fleet Commons requires a purge-capable QMD store (internal.db)");
           const result = await apply(store as AnalysisStore);
           if (result.status !== "disabled" && result.changed) await this.#refreshIndexStatus(store);
           return result;
-        }),
+        }, signal), signal),
       });
     });
   }
@@ -926,6 +971,42 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   activeFleetHits<T extends Pick<CorpusMemorySearchResult, "path">>(hits: readonly T[]): T[] {
     try { return this.#freshFleetHits(hits); }
     catch { return hits.filter(hit => !hit.path.startsWith(FLEET_COMMONS_PREFIX)); }
+  }
+
+  /** Drop withdrawn revisions or changed session bodies/scopes without starting the store or waiting on maintenance. */
+  activeMemoryHits(hits: readonly SessionHashHit[]): SessionHashHit[] {
+    const current = this.activeFleetHits(hits);
+    const projected = current.filter(hit => hit.path.startsWith(EXTRACTED_PREFIX));
+    let extracted = new Set<string>();
+    if (projected.length && !this.#closed) {
+      try {
+        extracted = new Set(this.#publishedScope(extractedKeys(this.#curationPath,
+          projected.map(hit => hit.path.slice(EXTRACTED_PREFIX.length)))).map(key => EXTRACTED_PREFIX + extractedPath(key)));
+      } catch { /* Fail closed for extracted facts only. */ }
+    }
+    let activeSession: (hit: SessionHashHit) => boolean = () => false;
+    const db = (this.#store as Partial<AnalysisStore> | undefined)?.internal?.db;
+    if (!this.#closed && db && this.#sessions && current.some(hit => hit.corpus === "sessions")) {
+      try {
+        this.#refreshSessionMetadata();
+        const active = db.prepare("SELECT hash FROM documents WHERE collection = ? AND path = ? AND active = 1");
+        activeSession = hit => {
+          const uri = parseQmdUri(hit.path);
+          if (!uri || uri.collection !== this.#sessions!.collection || !hit.session) return false;
+          const now = this.#sessionMetadata.get(uri.relativePath);
+          const before = hit.session;
+          const hash = hit[SESSION_HIT_HASH];
+          if (!now || !hash || !this.#sessionChatTypeAllowed(uri.relativePath) ||
+              now.sessionId !== before.sessionId || now.provider !== before.provider || now.chatType !== before.chatType ||
+              now.accountId !== before.accountId || now.conversationId !== before.conversationId || now.startedAt !== before.startedAt ||
+              this.#sessionManifest?.sessions[now.sessionId]?.projectionHash !== hash) return false;
+          try { return active.get<{ hash: string }>(uri.collection, uri.relativePath)?.hash === hash; }
+          catch { return false; }
+        };
+      } catch { /* Fail closed for session hits only. */ }
+    }
+    return current.filter(hit => hit.path.startsWith(EXTRACTED_PREFIX) ? extracted.has(hit.path)
+      : hit.corpus !== "sessions" || activeSession(hit));
   }
 
   #currentExtracted(paths?: readonly string[], filter?: SessionSearchFilter) {
@@ -1005,22 +1086,23 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     // Sessions and extracted facts are QMD projected collections: `update()` never globs them.
     const analysisStore = store as Partial<AnalysisStore>;
     let changedDocuments = 0;
+    let removedDocuments = 0;
     try {
       const update = await updateOwingPurge(this.#cleanupRemovedDocuments ? analysisStore.internal?.db : undefined,
         () => store.update({ collections: [...(collections ?? this.#indexCollections)] }));
       changedDocuments = update.updated + update.removed;
+      removedDocuments = update.removed;
       if ((update.indexed + changedDocuments > 0 || update.needsEmbedding > 0 || force) && analysisStore.internal) {
         this.#markAnalysisStale(analysisStore.internal.db);
       }
     } catch (error) {
       // QMD may commit earlier collections before a later collection fails.
       if (analysisStore.internal) this.#markAnalysisStale(analysisStore.internal.db);
-      changedDocuments = Math.max(1, changedDocuments);
       throw error;
     } finally {
       // A later collection failing must not leave earlier removed plaintext behind: the debt was owed before the update.
       // The purge itself skips spawning when nothing changed, no debt persists and no tombstone/orphan remains.
-      await this.#cleanupRemovedDocuments?.(changedDocuments);
+      await this.#cleanupRemovedDocuments?.(removedDocuments, "superseded");
     }
     let chunksEmbedded = 0;
     for (const collection of collections?.length ? collections : [undefined]) {
@@ -1047,7 +1129,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   }
 
   #sync({ force, watchOnly }: { force?: boolean; watchOnly?: boolean }): Promise<void> {
-    return this.#enqueue(async () => {
+    return this.#serializeIndexWrites(() => this.#enqueue(async () => {
       const watched = [...this.#watchCollections];
       if (watchOnly && watched.length === 0) return;
       this.#watchCollections.clear();
@@ -1061,7 +1143,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         if (!this.#closed) for (const collection of watched) this.#watchCollections.add(collection);
         throw error;
       }
-    });
+    }));
   }
 
   syncSessions(
@@ -1070,13 +1152,15 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     options: { persist?: (manifest: SessionManifest) => void; signal?: AbortSignal; beforeWrite?: () => void;
       workers?: SessionSyncWorkerTracker } = {},
   ): Promise<SessionSyncResult> {
-    return this.#enqueue(async () => {
+    return this.#runFenced(async () => {
+      options.signal?.throwIfAborted();
       const sessions = this.#sessions;
       if (!sessions) throw new Error('memory session sync requires a configured "sessions" corpus');
       onPhase?.("projecting");
       const state = this.#getSessionState();
       const store = await this.#getStore();
-      const index = this.#sessionIndex(store, sessions.collection);
+      options.signal?.throwIfAborted();
+      const index = this.#sessionIndex(store, sessions.collection, options.signal);
       const synced = await syncSessionProjections({
         databasePath: sessions.databasePath,
         agentId: sessions.agentId,
@@ -1089,77 +1173,93 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         signal: options.signal,
         ...(options.beforeWrite ? { beforeWrite: options.beforeWrite } : {}),
         ...(options.workers ? { workers: options.workers } : {}),
-        state: { read: () => state.readManifest(), write: options.persist ?? (manifest => state.writeManifest(manifest)) },
+        state: { read: () => state.readManifest(), write: manifest => {
+          if (options.persist) options.persist(manifest); else state.writeManifest(manifest);
+          this.#adoptSessionSnapshot(manifest, () => state.revision());
+        } },
         index,
         onIndexing: () => onPhase?.("indexing"),
-      }).finally(async () => {
-        // Already a no-op after a successful embed; on a failed or aborted batch, purge best-effort.
-        await index.purge().catch(() => { /* The original error wins. */ });
       });
-      this.#adoptSessionSnapshot(synced.manifest, () => state.revision());
-      if (synced.result.skipReason) return synced.result;
-      await this.#refreshIndexStatus(store);
       return synced.result;
     });
   }
 
   /** QMD projected-collection adapter: session transcripts go straight into the index, never to disk. */
-  #sessionIndex(store: ManagerStore, collection: string): SessionIndex & { purge(): Promise<void> } {
+  #sessionIndex(store: ManagerStore, collection: string, signal?: AbortSignal): SessionIndex {
     const analysis = store as Partial<AnalysisStore>;
-    let removed = 0;
-    let superseded = false;
+    let purged = false;
+    let attemptedWrite = false;
     const changed = (count: number) => {
       if (count > 0 && analysis.internal) this.#markAnalysisStale(analysis.internal.db);
       return count;
     };
-    // Every write owes its own durable `pending` debt token BEFORE it mutates, flipped to `ready` once it settles and
-    // cleared only by a verified purge after that: a crash in between leaves (harmless, retried) debt, never retracted or
-    // superseded FTS/plaintext residue with none, and a concurrent purge never certifies a write still in flight. An
-    // upsert that turns out unchanged releases only its own token. The record covers what rows cannot show (an
-    // unfinished FTS optimize, VACUUM or WAL truncation).
-    const owing = <T>(mode: QmdPurgeMode, mutate: () => Promise<T>, wrote: (result: T) => boolean) =>
-      mutateOwingPurge(analysis.internal?.db, mode, mutate, wrote);
-    // Securely purge retracted or superseded (rewritten, redacted) transcript plaintext and vectors once per batch.
-    // Idempotent: runs before embedding and again when the sync settles, so an aborted batch never leaves plaintext.
-    // Off-thread for file-backed stores: VACUUM on a 100+ MiB index must not stall the gateway event loop.
     const purge = async () => {
-      const pendingRemoved = removed, pendingSuperseded = superseded;
-      removed = 0;
-      superseded = false;
-      try {
-        if (pendingRemoved > 0 && this.#cleanupRemovedDocuments) await this.#cleanupRemovedDocuments(pendingRemoved);
-        else if (analysis.internal) {
-          // Also retries persisted debt (or leftover orphans) from an earlier crashed/aborted batch; a clean store no-ops.
-          await purgeWithDebt(analysis as MaintenanceStore, "superseded", 0, pendingSuperseded || pendingRemoved > 0);
-        }
-      } catch (error) {
-        // Keep the debt so the settling purge (or the next batch) retries it.
-        removed += pendingRemoved;
-        superseded ||= pendingSuperseded;
-        throw error;
-      }
+      if (analysis.internal) await purgeWithDebt(analysis as MaintenanceStore, "superseded");
+      purged = true;
     };
     return {
       path: this.#dbPath,
-      purge,
+      commit: apply => this.#enqueue(apply, signal),
+      writeBatch: apply => this.#serializeIndexWrites(async () => {
+        purged = false;
+        attemptedWrite = false;
+        const result = await apply().catch(async error => {
+          // A partial or aborted mutation may already have committed; settle it before the next writer.
+          if (attemptedWrite && !purged) await purge().catch(() => { /* The original error wins. */ });
+          throw error;
+        });
+        if (purged && result !== undefined) await this.#refreshIndexStatus(store);
+        return result;
+      }, signal),
+      // A replace can hard-delete pre-existing residue even if its document counts don't change.
+      mutateBatch: async (mode, apply) => {
+        attemptedWrite = true;
+        let changedDocuments: number | undefined;
+        let failed = true;
+        try {
+          changedDocuments = await mutateOwingPurge(analysis.internal?.db, mode, apply,
+            count => count !== undefined && (mode === "removed" || count > 0));
+          failed = false;
+          return changedDocuments;
+        } finally {
+          // A thrown batch can have committed a prefix. Invalidate analysis once for either outcome.
+          if ((failed || (changedDocuments ?? 0) > 0) && analysis.internal) this.#markAnalysisStale(analysis.internal.db);
+        }
+      },
       generation: () => store.getCollectionGeneration(collection),
       upsert: async ({ path, content, createdAt, modifiedAt }) => {
-        const { changed: written } = await owing("superseded",
-          () => store.upsertDocument(collection, path, content, { createdAt, modifiedAt }), result => result.changed);
-        if (written) superseded = true;
-        return changed(Number(written)) > 0;
+        const { changed: written } = await store.upsertDocument(collection, path, content, { createdAt, modifiedAt });
+        return written;
       },
       retract: async (path) => {
-        const { deactivated } = await owing("removed", () => store.retractDocument(collection, path), () => true);
-        if (deactivated) removed += changed(1);
+        const { deactivated } = await store.retractDocument(collection, path);
         return deactivated;
       },
-      replace: async (documents, signal) => {
+      replace: async (documents, signal, expectedGeneration) => {
         // `cleanup: true` may retract (and hard-delete) anything outside `documents`: owe the full purge first.
-        const result = await owing("removed",
-          () => store.syncProjectedCollection(collection, documents, { cleanup: true, ...(signal ? { signal } : {}) }), () => true);
-        removed += result.retracted;
-        return { changed: changed(result.upserted + result.retracted), generation: result.generation };
+        const replace = async () => {
+          const result = await store.syncProjectedCollection(collection, documents, { cleanup: true, embed: false, signal });
+          return { changed: result.upserted + result.retracted, generation: result.generation };
+        };
+        const db = analysis.internal?.db;
+        if (!db) return replace();
+        // QMD 3.3.1's document-only replace executes synchronously on this connection;
+        // its nested transaction is a savepoint under our write lock. No model work here.
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const generation = db.prepare("SELECT generation FROM collection_generations WHERE collection = ?")
+            .get<{ generation: number }>(collection)?.generation ?? 0;
+          if (generation !== expectedGeneration) {
+            db.exec("ROLLBACK");
+            return;
+          }
+          const result = await replace();
+          db.exec("COMMIT");
+          return result;
+        } catch (error) {
+          try { db.exec("ROLLBACK"); } catch { /* SQLite may have rolled back already. */ }
+          throw error;
+        }
       },
       activePaths: async () => {
         if (!analysis.internal) throw new Error("memory session reconcile requires QMD's internal store");
@@ -1172,7 +1272,8 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         options.fence?.();
         options.signal?.throwIfAborted();
         this.#assertOpen();
-        const result = await store.embed({ collection, chunkStrategy: "semantic" });
+        const embedOptions = { collection, chunkStrategy: "semantic" as const, signal: options.signal };
+        const result = await store.embed(embedOptions);
         this.#recordEmbedding(result);
         return changed(completedEmbeddingCount(result));
       },
@@ -1522,14 +1623,28 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     markMemoryAnalysisStale(db);
   }
 
-  #enqueue<T>(run: () => Promise<T>): Promise<T> {
+  #enqueue<T>(run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     if (this.#closed) return Promise.reject(new Error(MANAGER_CLOSED_ERROR));
+    if (signal?.aborted) return Promise.reject(signal.reason);
     const guardedRun = () => {
       this.#assertOpen();
+      signal?.throwIfAborted();
       return run();
     };
     const result = (this.#operationChain ?? Promise.resolve()).then(guardedRun, guardedRun);
     this.#operationChain = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  #serializeIndexWrites<T>(run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    const guarded = () => {
+      this.#assertOpen();
+      signal?.throwIfAborted();
+      return run();
+    };
+    const result = (this.#indexWriteChain ?? Promise.resolve()).then(guarded);
+    this.#indexWriteChain = result.then(() => undefined, () => undefined);
     return result;
   }
 
@@ -1563,7 +1678,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       const sessions = this.#sessions;
       opts?.signal?.throwIfAborted();
       if (sessions && collections.includes(sessions.collection)) {
-        await this.#refreshSessionMetadata();
+        this.#refreshSessionMetadata();
       }
       const store = await this.#getStore();
       opts?.signal?.throwIfAborted();
@@ -1609,29 +1724,31 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         if (!collections.length) return topics.map(() => ({ status: "fulfilled" as const, value: [] }));
         const allowedPaths = await timeStage("metadataMs", timings, signal, async () => {
           if (this.#sessions && collections.includes(this.#sessions.collection)) {
-            const reloaded = await this.#refreshSessionMetadata();
+            const reloaded = this.#refreshSessionMetadata();
             if (timings && !signal?.aborted) timings.metadataReloads = Number(reloaded);
           }
           return this.#allowedPaths(collections, opts.sessionFilter);
         });
         const store = await timeStage("storeSetupMs", timings, signal, () => this.#getAnalysisStore()) as QMDStore;
         const settled: PromiseSettledResult<CorpusMemorySearchResult[]>[] = [];
+        const documents = new Map<string, PassageDocument>();
         for (const queries of topics) {
           opts.signal?.throwIfAborted();
           try {
-            settled.push({ status: "fulfilled", value: await this.#discoverCandidates(store, queries, collections, allowedPaths, opts) });
+            settled.push({ status: "fulfilled", value: await this.#discoverCandidates(store, queries, collections, allowedPaths, opts, documents) });
           } catch (reason) {
             if (rethrow || opts.signal?.aborted) throw reason;
             settled.push({ status: "rejected", reason });
           }
         }
         return settled;
-      });
+      }, signal);
     } finally { endQueueWait(); }
   }
 
   async #discoverCandidates(store: QMDStore, queries: QueryPair, collections: string[],
-    allowedPaths: AllowedDocumentPaths | undefined, opts: CorpusSearchOptions): Promise<CorpusMemorySearchResult[]> {
+    allowedPaths: AllowedDocumentPaths | undefined, opts: CorpusSearchOptions,
+    documents: Map<string, PassageDocument>): Promise<CorpusMemorySearchResult[]> {
     const { timings, signal } = opts;
     const RRF_K = 60;
     const hits = new Map<string, { hit: PassageHit; rrfScore: number; topRank: number }>();
@@ -1679,18 +1796,20 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       score: entry.rrfScore + (entry.topRank === 1 ? 0.05 : entry.topRank <= 3 ? 0.02 : 0),
     })).sort((a, b) => b.score - a.score);
     opts.signal?.throwIfAborted();
-    return timeStage("passageMs", timings, signal, () => this.#renderSearchHits(fused, store, opts, true));
+    return timeStage("passageMs", timings, signal, () => this.#renderSearchHits(fused, store, opts, true, documents));
   }
 
   async #renderSearchHits(
     hits: readonly PassageHit[],
     store: ManagerStore, opts?: Pick<CorpusSearchOptions, "maxSnippetChars" | "signal" | "sessionFilter">, whisperer = false,
+    documents = new Map<string, PassageDocument>(),
   ): Promise<CorpusMemorySearchResult[]> {
     const tokenizer = (store as Partial<AnalysisStore>).internal?.llm;
     const results: CorpusMemorySearchResult[] = [];
     const current = new Map(this.#currentExtracted(hits.map(hit => hit.file), opts?.sessionFilter).map(r => [extractedUri(r), r]));
     const fleet = new Map(hits.some(hit => hit.file.startsWith(FLEET_COMMONS_PREFIX))
       ? this.#currentFleet().map(entry => [fleetCommonsUri(entry), entry]) : []);
+    const matchesSession = opts?.sessionFilter && sessionFilterPredicate(opts.sessionFilter);
     for (const hit of hits) {
       opts?.signal?.throwIfAborted();
       // Proactive hints must retain the entire matched chunk, even when expanded
@@ -1718,7 +1837,24 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       const source = uri ? this.#sources.get(uri.collection) : undefined;
       if (!uri || !source?.corpus) continue;
       if (source.kind === "sessions" && !this.#sessionChatTypeAllowed(uri.relativePath)) continue;
-      const item = await this.#renderIndexedHit(hit, source, uri.relativePath, locator, {
+      const hash = hit.ref?.docHash;
+      let document = documents.get(hit.file);
+      if (!document || (hash && document.hash ? hash !== document.hash : document.body !== hit.body)) {
+        const { session, messages } = this.#selectSessionContext(hit, source.corpus, uri.relativePath);
+        const loggie = source.kind === "sessions" && (session?.provider?.toLowerCase() ?? uri.relativePath.split("/", 1)[0]) === "loggie";
+        document = { body: hit.body, hash, lines: indexPassageLines(hit.body), session, messages,
+          ...(loggie ? { meeting: indexMeetingPassages(hit.body) } : {}) };
+        documents.set(hit.file, document);
+      }
+      if (source.kind === "sessions") {
+        const projection = document.session && this.#sessionManifest?.sessions[document.session.sessionId];
+        // A scoped read must not pair a foreign writer's body with a stale manifest. Unscoped reads retain
+        // their existing snapshot fallback (with message offsets parsed from the body).
+        if ((matchesSession || whisperer) && projection?.projectionHash &&
+            projection.projectionHash !== (hash ?? projectionHash(hit.body))) continue;
+        if (matchesSession && (!document.session || !matchesSession(document.session))) continue;
+      }
+      const item = await this.#renderIndexedHit(hit, source, uri.relativePath, document, locator, {
         tokenizer, maxSnippetChars: opts?.maxSnippetChars, whisperer,
       });
       if (item) results.push(item);
@@ -1747,6 +1883,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     hit: PassageHit,
     source: ResolvedSource,
     relativePath: string,
+    document: PassageDocument,
     locator: RecallLocatorBase | undefined,
     { tokenizer, maxSnippetChars, whisperer }: {
       tokenizer: AnalysisStore["internal"]["llm"] | undefined;
@@ -1755,23 +1892,23 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     },
   ): Promise<CorpusMemorySearchResult | undefined> {
     const { corpus } = source;
-    const { session, messages } = this.#selectSessionContext(hit, corpus, relativePath);
+    const { session, messages } = document;
     const contextSpan = messages ? sessionContextSpans(hit.body, hit.chunkPos, messages) : undefined;
     const messageTimestamp = contextSpan?.message.timestamp;
     const messageTimestampMs = contextSpan?.message.timestampMs;
-    const selected = whisperer ? await renderMemoryPassage(hit, messages)
+    const selected = whisperer ? await renderMemoryPassage(hit, messages ? document : undefined)
       : corpus === "sessions" && this.#sessions && tokenizer
       ? await expandSessionSearchHit(
           hit,
           this.#sessions.maxExpandedTokens,
           (text) => tokenizer.countTokens(text),
           maxSnippetChars,
-          messages,
+          document,
         )
       : { text: hit.bestChunk, position: hit.chunkPos };
     if (!selected?.text) return;
-    const span = lineSpan(hit.body, selected.position, selected.sourceText ?? selected.text);
-    const item: CorpusMemorySearchResult = {
+    const span = document.lines(selected.position, selected.sourceText ?? selected.text);
+    const item: SessionHashHit = {
       path: hit.file,
       ...span,
       score: hit.score,
@@ -1781,6 +1918,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       source: "memory",
       corpus,
       ...(session ? { session } : {}),
+      ...(corpus === "sessions" ? { [SESSION_HIT_HASH]: document.hash ?? projectionHash(document.body) } : {}),
       ...(messageTimestamp ? { messageTimestamp } : {}),
       citation: `${hit.displayPath}#L${span.startLine}-L${span.endLine}`,
     };
@@ -1841,46 +1979,82 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     return this.#skillCatalog.entries;
   }
 
-  async searchSkills(query: string, minScore: number, limit: number): Promise<SkillSearchCandidate[]> {
-    return this.#runFenced(async () => {
-      if (!this.#hasSkills) return [];
-      await this.#operationChain;
-      const store = await this.#getStore() as Partial<AnalysisStore>;
-      if (!store.internal?.llm) throw new Error("Skill Whisperer requires the QMD embedding model");
-      const llm = store.internal.llm;
-      const { formatDocForEmbedding, formatQueryForEmbedding } = await import("@unblocklabs/qmd");
-      this.#assertOpen();
-      let skillIndex = this.#skillIndex;
-      if (!skillIndex) {
-        const pending = (async () => {
-          const skills = this.#getSkillCatalog();
-          const embeddings = await llm.embedBatch(
-            skills.map((candidate) =>
-              formatDocForEmbedding(candidate.description, candidate.name, llm.embedModelName)),
-          );
-          return skills.flatMap((candidate, index) => {
-            const embedding = embeddings[index]?.embedding;
-            return embedding ? [{ ...candidate, score: 0, embedding }] : [];
+  async searchSkills(query: string, minScore: number, limit: number, signal?: AbortSignal): Promise<SkillSearchCandidate[]> {
+    return abortable(this.#runFenced(async () => {
+      signal?.throwIfAborted();
+      if (!this.#hasSkills || !this.#getSkillCatalog().length) return [];
+      await abortable(this.#operationChain ?? Promise.resolve(), signal);
+      signal?.throwIfAborted();
+      return this.#withSkillStore(async (store: Partial<AnalysisStore>) => {
+        if (!store.internal?.llm) throw new Error("Skill Whisperer requires the QMD embedding model");
+        const llm = store.internal.llm;
+        const { formatDocForEmbedding, formatQueryForEmbedding } = await import("@unblocklabs/qmd");
+        this.#assertOpen();
+        signal?.throwIfAborted();
+        let skillIndex = this.#skillIndex;
+        if (!skillIndex) {
+          const pending = (async () => {
+            const skills = this.#getSkillCatalog();
+            const embeddings = await llm.embedBatch(
+              skills.map((candidate) => formatDocForEmbedding(candidate.description, candidate.name, llm.embedModelName)),
+            );
+            return skills.flatMap((candidate, index) => {
+              const embedding = embeddings[index]?.embedding;
+              return embedding ? [{ ...candidate, score: 0, embedding }] : [];
+            });
+          })();
+          skillIndex = pending.catch(error => {
+            if (this.#skillIndex === skillIndex) this.#skillIndex = undefined;
+            throw error;
           });
-        })();
-        skillIndex = pending.catch((error) => {
-          if (this.#skillIndex === skillIndex) this.#skillIndex = undefined;
-          throw error;
-        });
-        this.#skillIndex = skillIndex;
-      }
-      const queryEmbedding = await llm.embed(formatQueryForEmbedding(query, llm.embedModelName), { isQuery: true });
-      if (!queryEmbedding) return [];
-      const candidates = await skillIndex;
-      return candidates
-        .map(({ embedding, ...candidate }) => ({
-          ...candidate,
-          score: cosineSimilarity(queryEmbedding.embedding, embedding),
-        }))
-        .filter((candidate) => candidate.score >= minScore)
-        .sort((left, right) => right.score - left.score)
-        .slice(0, limit);
+          this.#skillIndex = skillIndex;
+          // The query/caller may leave before the shared catalog batch settles.
+          const settled = skillIndex.then(() => undefined, () => undefined);
+          this.#skillBatches.add(settled);
+          void settled.then(() => this.#skillBatches.delete(settled));
+        }
+        const queryEmbedding = await llm.embed(formatQueryForEmbedding(query, llm.embedModelName), { isQuery: true });
+        signal?.throwIfAborted();
+        if (!queryEmbedding) return [];
+        const candidates = await abortable(skillIndex, signal);
+        signal?.throwIfAborted();
+        return candidates
+          .map(({ embedding, ...candidate }) => ({
+            ...candidate,
+            score: cosineSimilarity(queryEmbedding.embedding, embedding),
+          }))
+          .filter((candidate) => candidate.score >= minScore)
+          .sort((left, right) => right.score - left.score)
+          .slice(0, limit || Infinity);
+      });
+    }), signal);
+  }
+
+  #withSkillStore<T>(use: (store: ManagerStore) => Promise<T>): Promise<T> {
+    if (this.#store || this.#storePromise || this.#storeFactory) return this.#getStore().then(use);
+    // A skill-only turn needs an embedding model, not a writable memory index or its migrations.
+    this.#skillStorePromise ??= import("@unblocklabs/qmd").then(({ createStore }) => {
+      this.#assertOpen();
+      return createStore({ dbPath: ":memory:", keepModelsWarm: this.#keepModelsWarm });
+    }).catch(error => {
+      this.#skillStorePromise = undefined;
+      throw error;
     });
+    const user = this.#skillStorePromise.then(use);
+    const settled = user.then(() => undefined, () => undefined);
+    this.#skillStoreUsers.add(settled);
+    void settled.then(() => this.#skillStoreUsers.delete(settled));
+    return user;
+  }
+
+  async #retireSkillStore(): Promise<void> {
+    const pending = this.#skillStorePromise;
+    if (!pending) return;
+    await Promise.all(this.#skillStoreUsers);
+    await Promise.all(this.#skillBatches);
+    const store = await pending.catch(() => undefined);
+    this.#skillStorePromise = undefined;
+    await store?.close();
   }
 
   // OpenClaw's line-only read contract cannot return a stale cursor.
@@ -1971,10 +2145,13 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     this.#watcher = undefined;
     this.#watchReady = undefined;
     await this.#operationChain?.catch(() => undefined);
+    await this.#indexWriteChain;
     while (this.#inFlight.size > 0) {
       await Promise.all([...this.#inFlight]);
     }
     await this.#storePromise?.catch(() => undefined);
+    await Promise.all(this.#skillBatches);
+    await this.#retireSkillStore();
     await this.#store?.close();
     this.#store = undefined;
     this.#storePromise = undefined;

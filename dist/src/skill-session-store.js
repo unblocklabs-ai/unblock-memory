@@ -55,6 +55,13 @@ export class SkillSessionStore {
             return;
         immediateTransaction(this.#db, () => this.#write(scope, entries));
     }
+    touch(scope, paths, now) {
+        if (!paths.length)
+            return;
+        this.#db.prepare(`UPDATE skill_whisper_sessions SET last_used_at_ms = MAX(last_used_at_ms, ?)
+      WHERE session_scope = ? AND canonical_path IN (SELECT value FROM json_each(?))`)
+            .run(now, scope, JSON.stringify(paths));
+    }
     #write(scope, entries) {
         const statement = this.#db.prepare(`INSERT INTO skill_whisper_sessions (
       session_scope, canonical_path, skill_name, skill_description, source, score,
@@ -63,7 +70,7 @@ export class SkillSessionStore {
     ON CONFLICT (session_scope, canonical_path) DO UPDATE SET
       skill_name = excluded.skill_name,
       skill_description = excluded.skill_description,
-      last_used_at_ms = excluded.last_used_at_ms,
+      last_used_at_ms = MAX(skill_whisper_sessions.last_used_at_ms, excluded.last_used_at_ms),
       opened_at_ms = CASE WHEN excluded.opened_at_ms IS NULL THEN skill_whisper_sessions.opened_at_ms
         ELSE MAX(coalesce(skill_whisper_sessions.opened_at_ms, 0), excluded.opened_at_ms) END,
       score = coalesce(excluded.score, skill_whisper_sessions.score)`);

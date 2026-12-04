@@ -972,6 +972,40 @@ test("syncs a skill edit when the changed path also matches regular memory", asy
   }
 });
 
+test("a skill search that expires behind index work never starts embedding", async t => {
+  const workspace = await tempDir(t, "unblock-skill-admission-");
+  await mkdir(join(workspace, "skills", "deploy"), { recursive: true });
+  await writeFile(join(workspace, "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Deploy.\n---\n");
+  const sources = resolveSources(workspace, [{ name: "skills", kind: "skills", paths: ["skills/**/SKILL.md"] }]);
+  const started = deferred<void>(), release = deferred<void>();
+  const backing = await createStore({ dbPath: ":memory:" });
+  const store = createManagerStore({
+    internal: backing.internal,
+    async update() {
+      started.resolve();
+      await release.promise;
+      return { collections: 0, indexed: 0, updated: 0, unchanged: 0, removed: 0, skipped: 0, needsEmbedding: 0 };
+    },
+    async close() { await backing.close(); },
+  });
+  const embed = t.mock.method(backing.internal.llm!, "embed", async () => null);
+  const embedBatch = t.mock.method(backing.internal.llm!, "embedBatch", async () => []);
+  const manager = new QmdMemoryManager({ dbPath: join(workspace, "index.sqlite"), workspaceDir: workspace,
+    sources, storeFactory: async () => store });
+  const sync = manager.sync();
+  try {
+    await started.promise;
+    const controller = new AbortController();
+    const pending = manager.searchSkills("deploy", 0, 10, controller.signal);
+    await Promise.resolve();
+    controller.abort(new Error("skill deadline"));
+    await assert.rejects(pending, /skill deadline/);
+    release.resolve();
+    await sync;
+    assert.deepEqual([embed.mock.callCount(), embedBatch.mock.callCount()], [0, 0]);
+  } finally { release.resolve(); await manager.close(); }
+});
+
 test("a failed stale skill-index build cannot clear the replacement snapshot", async t => {
   const workspace = await tempDir(t, "unblock-memory-skill-index-snapshot-");
   const skillPath = join(workspace, "skills", "deploy", "SKILL.md");
@@ -1032,6 +1066,85 @@ test("a failed stale skill-index build cannot clear the replacement snapshot", a
     releaseFirstBuild?.();
     await manager.close();
   }
+});
+
+test("closing after a cancelled skill search drains its orphaned catalog batch before disposing the model", async t => {
+  const workspace = await tempDir(t, "unblock-skill-batch-drain-");
+  const skillDir = join(workspace, "skills", "deploy");
+  await mkdir(skillDir, { recursive: true });
+  await writeFile(join(skillDir, "SKILL.md"), "---\nname: deploy\ndescription: Deploy.\n---\n");
+  const index = await createStore({ dbPath: ":memory:" });
+  const query = deferred<void>(), catalog = deferred<void>();
+  const releaseQuery = deferred<null>(), releaseCatalog = deferred<void>();
+  t.mock.method(index.internal.llm!, "embed", () => { query.resolve(); return releaseQuery.promise; });
+  t.mock.method(index.internal.llm!, "embedBatch", async () => {
+    catalog.resolve();
+    await releaseCatalog.promise;
+    throw new Error("embedding worker returned a late error");
+  });
+  const close = t.mock.method(index, "close");
+  const manager = new QmdMemoryManager({ dbPath: join(workspace, "index.sqlite"), workspaceDir: workspace,
+    sources: resolveSources(workspace, [{ name: "skills", kind: "skills", paths: ["skills/**/SKILL.md"] }]),
+    storeFactory: async () => index });
+  const cancel = new AbortController();
+  try {
+    const search = manager.searchSkills("deploy", 0, 10, cancel.signal);
+    await Promise.all([query.promise, catalog.promise]);
+    cancel.abort(new Error("turn cancelled"));
+    releaseQuery.resolve(null);
+    await assert.rejects(search, /turn cancelled/);
+    const closing = manager.close();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(close.mock.callCount(), 0, "the store is still in use by the catalog");
+    releaseCatalog.resolve();
+    await closing;
+    assert.equal(close.mock.callCount(), 1);
+  } finally {
+    releaseQuery.resolve(null);
+    releaseCatalog.resolve();
+    await manager.close();
+  }
+});
+
+test("a persistent index open retires the temporary skill model before admitting more skill embeddings", async t => {
+  const workspace = await tempDir(t, "unblock-skill-model-handoff-");
+  const skillDir = join(workspace, "skills", "deploy");
+  await mkdir(skillDir, { recursive: true });
+  await writeFile(join(skillDir, "SKILL.md"), "---\nname: deploy\ndescription: Deploy.\n---\n");
+  const sample = await createStore({ dbPath: ":memory:" });
+  type Llm = NonNullable<QMDStore["internal"]["llm"]>;
+  const prototype: Llm = Object.getPrototypeOf(sample.internal.llm!);
+  await sample.close();
+  const started = deferred<void>(), release = deferred<void>();
+  const events: { phase: "query" | "dispose"; llm: Llm }[] = [];
+  const dispose = prototype.dispose;
+  t.mock.method(prototype, "embedBatch", async function (this: Llm, texts: string[]) {
+    started.resolve();
+    await release.promise;
+    return texts.map(() => ({ embedding: [1], model: "test" }));
+  });
+  t.mock.method(prototype, "embed", async function (this: Llm) {
+    events.push({ phase: "query", llm: this });
+    return { embedding: [1], model: "test" };
+  });
+  t.mock.method(prototype, "dispose", function (this: Llm) {
+    events.push({ phase: "dispose", llm: this });
+    return dispose.call(this);
+  });
+  const manager = new QmdMemoryManager({ dbPath: join(workspace, "index.sqlite"), workspaceDir: workspace,
+    sources: resolveSources(workspace, [{ name: "skills", kind: "skills", paths: ["skills/**/SKILL.md"] }]) });
+  try {
+    const coldSkill = manager.searchSkills("deploy", 0, 0);
+    await started.promise;
+    const opening = manager.probeEmbeddingAvailability();
+    const nextSkill = manager.searchSkills("deploy again", 0, 0);
+    release.resolve();
+    const [first, , next] = await Promise.all([coldSkill, opening, nextSkill]);
+    assert.deepEqual([first[0]?.name, next[0]?.name], ["deploy", "deploy"]);
+    assert.deepEqual(events.map(event => event.phase), ["query", "dispose", "query"]);
+    assert.equal(events[0]!.llm, events[1]!.llm);
+    assert.notEqual(events[0]!.llm, events[2]!.llm);
+  } finally { release.resolve(); await manager.close(); }
 });
 
 test("prunes obsolete QMD skill collections instead of configuring them", async t => {
@@ -1321,6 +1434,12 @@ test("session search retains matched evidence within hint budgets without changi
     assert.deepEqual(olderSnapshot.sessionMessages, [{ type: "user", name: "Bek",
       timestamp: "2026-08-01 10:00:00 UTC", body: fact }]);
     assert.equal(olderSnapshot.messageTimestamp, "2026-08-01 10:00:00 UTC");
+    // Slack users can paste a Loggie-like speaker marker. Never synthesize speaker attribution for that provider.
+    const monologue = `> ${"earlier ".repeat(500)}${fact}\n`;
+    body = `# Transcript\n\n## User — Bek — 2026-08-01 10:00:00 UTC\n\n**Speaker: "Valid-looking label"**\n${monologue}`;
+    const [slackQuoted] = await manager.search("approval", { maxSnippetChars: fact.length + 50 });
+    assert.equal(slackQuoted.snippet, fact);
+    assert.deepEqual([slackQuoted.startLine, slackQuoted.endLine], [6, 6]);
     assert.deepEqual(manager.status().custom?.corpora, [{
       name: "sessions",
       kind: "sessions",

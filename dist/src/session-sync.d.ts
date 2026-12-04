@@ -97,10 +97,10 @@ export type SessionIndex = {
      * Reconcile the complete desired set atomically; returns the number of changed documents and the generation it
      * committed (its transactional receipt: cleanup may bump the generation even when no document changed).
      */
-    replace(documents: readonly SessionDocument[], signal?: AbortSignal): Promise<{
+    replace(documents: readonly SessionDocument[], signal?: AbortSignal, expectedGeneration?: number): Promise<{
         changed: number;
         generation: number;
-    }>;
+    } | undefined>;
     /** Paths of every active document in the collection (for a partial reconcile's explicit stray sweep). */
     activePaths(): Promise<readonly string[]>;
     /**
@@ -112,6 +112,12 @@ export type SessionIndex = {
         fence?: () => void;
     }): Promise<number>;
     ready(): Promise<boolean>;
+    /** Admit only the prepared commit, never the worker snapshot, to the index's write queue. */
+    commit?<T>(apply: () => Promise<T>): Promise<T>;
+    /** Serialize the prepared batch with other index writers while allowing reads during maintenance. */
+    writeBatch?<T>(apply: () => Promise<T>): Promise<T>;
+    /** Fence one durable purge obligation around all document mutations in this batch. */
+    mutateBatch?(mode: "removed" | "superseded", apply: () => Promise<number | undefined>): Promise<number | undefined>;
     /** Index file whose stat fingerprint certifies the no-store quiet check. */
     path?: string;
 };
@@ -188,7 +194,7 @@ export declare function sessionMetadataByPath(manifest: SessionManifest): Map<st
  * The manifest is persisted only after QMD accepted the writes; a crash in between reconciles next time.
  * `beforeWrite` runs before every QMD mutation (a fence probe may abort `signal` there), then `signal` is checked.
  */
-export declare function syncSessionProjections(params: ProjectionOptions & {
+type SessionSyncParams = ProjectionOptions & {
     state: SessionManifestStore;
     index: SessionIndex;
     force?: boolean;
@@ -199,7 +205,8 @@ export declare function syncSessionProjections(params: ProjectionOptions & {
     limits?: TranscriptReadLimits;
     /** The owning runtime's worker tracker (default: {@link defaultSessionSyncWorkers}). */
     workers?: SessionSyncWorkerTracker;
-}): Promise<{
+};
+export declare function syncSessionProjections(params: SessionSyncParams): Promise<{
     result: SessionSyncResult;
     manifest: SessionManifest;
 }>;

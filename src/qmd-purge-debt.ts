@@ -13,7 +13,11 @@ const LEGACY_PURGE_DEBT_KEY = "qmd_purge_debt";
  * This process's debt owner (`pid:boot`). A `pending` row is an in-flight mutation: only a verified purge that ran after
  * its writer settled (`ready`) or died (an owner from a dead process) may certify it.
  */
-const PURGE_DEBT_OWNER = `${process.pid}:${randomUUID()}`;
+const stateKey = Symbol.for("unblock-memory.qmd-purge-debt-state");
+const processGlobal = globalThis as typeof globalThis & { [stateKey]?: { owner: string; liveMutations: Set<string> } };
+const { owner: PURGE_DEBT_OWNER, liveMutations } = processGlobal[stateKey] ??= {
+  owner: `${process.pid}:${randomUUID()}`, liveMutations: new Set(),
+};
 const maintenanceReady = new WeakSet<object>();
 
 export function ensureMaintenanceTable(db: MaintenanceDb): void {
@@ -46,11 +50,11 @@ function purgeDebtRows(db: MaintenanceDb): PurgeDebtRow[] {
   return db.prepare("SELECT token, mode, state, owner FROM unblock_memory_purge_debt ORDER BY token").all() as PurgeDebtRow[];
 }
 
-/** Whether a `pending` row's writer may still be mutating: this process (any boot), or another live process. */
+/** Whether a foreign `pending` row's writer may still be mutating. */
 function pendingOwnerAlive(owner: string | null): boolean {
   const pid = Number(owner?.split(":", 1)[0]);
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  if (pid === process.pid) return true;
+  if (pid === process.pid) return false; // Same PID, but a previous process incarnation.
   try {
     process.kill(pid, 0);
     return true;
@@ -83,8 +87,9 @@ export function recordPurgeDebt(db: MaintenanceDb, mode: QmdPurgeMode): string {
 
 /** Deletes exactly the given tokens: a writer's own no-op debt, or the snapshot a verified purge certified. */
 function releasePurgeDebt(db: MaintenanceDb, tokens: readonly string[]): void {
-  const release = db.prepare("DELETE FROM unblock_memory_purge_debt WHERE token = ?");
-  for (const token of tokens) release.run(token);
+  if (!tokens.length) return;
+  db.prepare("DELETE FROM unblock_memory_purge_debt WHERE token IN (SELECT value FROM json_each(?))")
+    .run(JSON.stringify(tokens));
 }
 
 /**
@@ -94,32 +99,35 @@ function releasePurgeDebt(db: MaintenanceDb, tokens: readonly string[]): void {
  * mutation that changed nothing releases only its own token. A failed mutation may have partially committed: `ready`.
  */
 export async function mutateOwingPurge<T>(db: MaintenanceDb | undefined, mode: QmdPurgeMode, mutate: () => Promise<T>,
-  changed: (result: T) => boolean): Promise<T> {
+  changed: (result: T) => boolean | QmdPurgeMode): Promise<T> {
   if (!db) return mutate();
   ensureMaintenanceTable(db);
   const token = randomUUID();
   db.prepare("INSERT INTO unblock_memory_purge_debt(token, mode, state, owner) VALUES(?, ?, 'pending', ?)")
     .run(token, mode, PURGE_DEBT_OWNER);
-  let settled = false;
+  liveMutations.add(token);
+  let debt: boolean | QmdPurgeMode = true;
   try {
     const result = await mutate();
-    settled = !changed(result);
+    debt = changed(result);
     return result;
   } finally {
-    if (settled) releasePurgeDebt(db, [token]);
-    else db.prepare("UPDATE unblock_memory_purge_debt SET state = 'ready' WHERE token = ?").run(token);
+    // Even if SQLite cannot settle the row, this process can now certify it on retry.
+    liveMutations.delete(token);
+    if (!debt) releasePurgeDebt(db, [token]);
+    else db.prepare("UPDATE unblock_memory_purge_debt SET state = 'ready', mode = ? WHERE token = ?")
+      .run(debt === true ? mode : debt, token);
   }
 }
 
 /**
- * Runs QMD's file-backed `update()` owing the `removed` purge BEFORE it can rewrite or delete indexed plaintext (as the
- * session retract and full-reconcile paths do): a crash right after QMD commits leaves retried debt, never superseded
- * FTS/content residue with none. An update that changed nothing releases only its own token, so a clean store still
- * never spawns the purge worker and a concurrent writer's debt always survives; a failed update keeps it.
+ * File updates owe full erasure until QMD reports whether any paths were removed. A completed in-place edit can
+ * safely downgrade to superseded cleanup; crashes and partial failures keep the stronger obligation.
  */
 export function updateOwingPurge<T extends { updated: number; removed: number }>(db: MaintenanceDb | undefined,
   update: () => Promise<T>): Promise<T> {
-  return mutateOwingPurge(db, "removed", update, result => result.updated + result.removed > 0);
+  return mutateOwingPurge(db, "removed", update,
+    result => result.removed > 0 ? "removed" : result.updated > 0 ? "superseded" : false);
 }
 
 /**
@@ -137,11 +145,13 @@ export async function purgeWithDebt(store: MaintenanceStore, mode: QmdPurgeMode,
   pending = changedDocuments > 0): Promise<number> {
   const { db } = store.internal;
   const rows = purgeDebtRows(db);
+  const settled = rows.filter(row => row.state !== "pending" ||
+    !(row.owner === PURGE_DEBT_OWNER ? liveMutations.has(row.token) : pendingOwnerAlive(row.owner)));
   const snapshot = aggregatePurgeDebt(rows);
   if (!pending && !snapshot && !hasPendingPurgeRows(db)) return 0;
   if (hasInactiveDocuments(db)) mode = "removed";
   // An in-flight writer's `pending` token may commit after this snapshot: only its writer (or recovery) settles it.
-  const tokens = rows.filter(row => row.state !== "pending" || !pendingOwnerAlive(row.owner)).map(row => row.token);
+  const tokens = settled.map(row => row.token);
   if (!snapshot || pending || (mode === "removed" && snapshot.mode !== "removed")) tokens.push(recordPurgeDebt(db, mode));
   const outcome = await purgeQmdStore(store, snapshot?.mode === "removed" ? "removed" : mode, changedDocuments, snapshot !== undefined);
   if (!outcome.completed) {

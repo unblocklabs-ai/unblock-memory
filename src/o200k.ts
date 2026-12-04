@@ -16,6 +16,17 @@ const CHUNK_BYTES = 32;
 
 let tokenizer: Tiktoken | undefined;
 const pieces = new RegExp(o200kBase.pat_str, "gu");
+const encoder = () => tokenizer ??= new Tiktoken(o200kBase);
+
+/** Defer initialization until after the startup hook returns; never hold the process open for it. */
+export function scheduleO200kWarmup(): () => void {
+  if (tokenizer) return () => {};
+  const warmup = setImmediate(() => {
+    try { encoder(); } catch { /* Best effort; callers initialize lazily if warmup fails. */ }
+  });
+  warmup.unref();
+  return () => clearImmediate(warmup);
+}
 
 function utf8Bytes(codePoint: number): number {
   return codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4;
@@ -40,8 +51,8 @@ function* chunks(piece: string): Generator<string> {
 
 /** `o200k_base` IDs with special-token spellings encoded as ordinary text. */
 export function o200kTokenIds(text: string): number[] {
-  const encoder = (tokenizer ??= new Tiktoken(o200kBase));
-  const encode = (segment: string) => encoder.encode(segment, [], []);
+  const tokenizer = encoder();
+  const encode = (segment: string) => tokenizer.encode(segment, [], []);
   let ids: number[] | undefined;
   const append = (segment: string) => { for (const id of encode(segment)) ids!.push(id); };
   let start = 0;

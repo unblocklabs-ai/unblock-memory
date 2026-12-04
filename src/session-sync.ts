@@ -1,4 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
+import { setTimeout as wait } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -184,7 +185,8 @@ export type SessionIndex = {
    * Reconcile the complete desired set atomically; returns the number of changed documents and the generation it
    * committed (its transactional receipt: cleanup may bump the generation even when no document changed).
    */
-  replace(documents: readonly SessionDocument[], signal?: AbortSignal): Promise<{ changed: number; generation: number }>;
+  replace(documents: readonly SessionDocument[], signal?: AbortSignal, expectedGeneration?: number):
+    Promise<{ changed: number; generation: number } | undefined>;
   /** Paths of every active document in the collection (for a partial reconcile's explicit stray sweep). */
   activePaths(): Promise<readonly string[]>;
   /**
@@ -193,6 +195,12 @@ export type SessionIndex = {
    */
   embed(options?: { signal?: AbortSignal; fence?: () => void }): Promise<number>;
   ready(): Promise<boolean>;
+  /** Admit only the prepared commit, never the worker snapshot, to the index's write queue. */
+  commit?<T>(apply: () => Promise<T>): Promise<T>;
+  /** Serialize the prepared batch with other index writers while allowing reads during maintenance. */
+  writeBatch?<T>(apply: () => Promise<T>): Promise<T>;
+  /** Fence one durable purge obligation around all document mutations in this batch. */
+  mutateBatch?(mode: "removed" | "superseded", apply: () => Promise<number | undefined>): Promise<number | undefined>;
   /** Index file whose stat fingerprint certifies the no-store quiet check. */
   path?: string;
 };
@@ -648,7 +656,7 @@ async function certifyIndex(index: SessionIndex): Promise<string | undefined> {
  * The manifest is persisted only after QMD accepted the writes; a crash in between reconciles next time.
  * `beforeWrite` runs before every QMD mutation (a fence probe may abort `signal` there), then `signal` is checked.
  */
-export async function syncSessionProjections(params: ProjectionOptions & {
+type SessionSyncParams = ProjectionOptions & {
   state: SessionManifestStore;
   index: SessionIndex;
   force?: boolean;
@@ -659,7 +667,19 @@ export async function syncSessionProjections(params: ProjectionOptions & {
   limits?: TranscriptReadLimits;
   /** The owning runtime's worker tracker (default: {@link defaultSessionSyncWorkers}). */
   workers?: SessionSyncWorkerTracker;
-}): Promise<{ result: SessionSyncResult; manifest: SessionManifest }> {
+};
+
+export async function syncSessionProjections(params: SessionSyncParams): Promise<{ result: SessionSyncResult; manifest: SessionManifest }> {
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const synced = await syncSessionSnapshot(params);
+    if (synced) return synced;
+    if (attempt < maxAttempts) await wait(10 * attempt, undefined, { signal: params.signal });
+  }
+  throw new Error("Session collection kept changing during projection; retry session sync");
+}
+
+async function syncSessionSnapshot(params: SessionSyncParams) {
   const { index, signal } = params;
   const guardWrite = () => { params.beforeWrite?.(); signal?.throwIfAborted(); };
   signal?.throwIfAborted();
@@ -767,12 +787,7 @@ export async function syncSessionProjections(params: ProjectionOptions & {
       },
     };
   }, consume, signal, params.workers ?? defaultSessionSyncWorkers);
-  // The generation every later check is measured against: QMD bumps it by exactly one per mutating upsert/retract.
-  let expectedGeneration = await index.generation();
-  // Another writer changed the collection while the worker projected, so this incremental plan (which skips
-  // "unchanged" documents) may be stale: discard it. The manifest still records the old generation, so the
-  // re-run reconciles every document against the live collection.
-  if (!reconcile && expectedGeneration !== generationBefore) return syncSessionProjections(params);
+  signal?.throwIfAborted();
 
   // Manifest-less crash recovery: QMD may hold an unrecorded window's document at the path it was issued under, which
   // can differ from today's (e.g. its conversation has since gained a native channel id). The filename depends only on
@@ -811,69 +826,100 @@ export async function syncSessionProjections(params: ProjectionOptions & {
     for (const document of documents) kept.add(document.path);
     for (const path of activePaths) if (!kept.has(path)) retractions.add(path);
   }
-  const writes = replaceAll || upserts.length > 0 || retractions.size > 0;
-  if (writes) params.onIndexing?.();
-  let changedDocuments = 0;
-  if (replaceAll) {
+  const commit = <T>(apply: () => Promise<T>) => index.commit ? index.commit(apply) : apply();
+  const applyDocuments = async () => {
     guardWrite();
-    // Replacing the complete set absorbs any earlier foreign write; its receipt is the generation it committed.
-    ({ changed: changedDocuments, generation: expectedGeneration } = await index.replace(documents, signal));
-  } else {
-    for (const document of upserts) {
+    // The source snapshot predates this slot; do not overwrite a newer committed projection with it.
+    let expectedGeneration = await index.generation();
+    if (expectedGeneration !== generationBefore) return;
+    const writes = replaceAll || upserts.length > 0 || retractions.size > 0;
+    if (writes) params.onIndexing?.();
+    signal?.throwIfAborted();
+    const mutate = async () => {
+      let changed = 0;
+      if (replaceAll) {
+        guardWrite();
+        const replaced = await index.replace(documents, signal, generationBefore);
+        if (!replaced) return;
+        ({ changed, generation: expectedGeneration } = replaced);
+      } else {
+        for (const document of upserts) {
+          guardWrite();
+          if (await index.upsert(document)) { changed += 1; expectedGeneration += 1; }
+        }
+        for (const path of retractions) {
+          guardWrite();
+          if (await index.retract(path)) { changed += 1; expectedGeneration += 1; }
+        }
+      }
+      return changed;
+    };
+    const changedDocuments = !writes ? 0 : index.mutateBatch
+      ? await index.mutateBatch(replaceAll || retractions.size ? "removed" : "superseded", mutate)
+      : await mutate();
+    if (changedDocuments === undefined) return;
+    const needsIndex = reconcile || changedDocuments > 0 || !previousManifest.indexSignature || !index.path ||
+      previousManifest.indexSignature !== sessionIndexSignature(index.path) ||
+      previousManifest.projectionKey !== currentProjectionKey;
+    const manifest: SessionManifest = {
+      version: previousManifest.version,
+      lastSuccessfulSyncAt: previousManifest.lastSuccessfulSyncAt,
+      lastIndexedAt: previousManifest.lastIndexedAt,
+      projectionKey: counts.failed === 0 ? currentProjectionKey : previousManifest.projectionKey,
+      generation: expectedGeneration,
+      ignoredSessions,
+      ...(Object.keys(failedSessions).length ? { failedSessions } : {}),
+      ...(Object.keys(coldSessions).length ? { coldSessions } : {}),
+      ...(Object.keys(preservedSessionPaths).length ? { preservedSessionPaths } : {}),
+      sessions,
+    };
+    // Publish matching read metadata before yielding the FIFO. Without a signature this is readable, but
+    // never a quiet-check receipt: interrupted maintenance must still run on the next sync.
+    if (needsIndex) {
       guardWrite();
-      if (await index.upsert(document)) { changedDocuments += 1; expectedGeneration += 1; }
+      params.state.write(manifest);
     }
-    for (const path of retractions) {
+    return { manifest, needsIndex, writes };
+  };
+  const applyBatch = async () => {
+    const applied = await commit(applyDocuments);
+    if (!applied) return;
+    const { manifest: committed, needsIndex, writes } = applied;
+    if (needsIndex && !writes) params.onIndexing?.();
+    if (needsIndex) guardWrite(); else signal?.throwIfAborted();
+    const embedded = needsIndex ? await index.embed({ ...(signal ? { signal } : {}), fence: guardWrite }) : 0;
+    signal?.throwIfAborted();
+    const checkedAt = Date.now();
+    // Never certify an index mutation that happened during a failed run or a readiness check.
+    let indexSignature = counts.failed > 0 ? undefined : await certifyIndex(index);
+    return commit(async () => {
+      // A generation past our own writes means a foreign mutation landed. Certify neither its generation nor the file.
+      const current = await index.generation() === committed.generation;
+      if (!current) indexSignature = undefined;
+      const lastSuccessfulSyncAt = counts.failed === 0 ? checkedAt : previousManifest.lastSuccessfulSyncAt;
+      const lastIndexedAt = needsIndex ? checkedAt : previousManifest.lastIndexedAt;
+      const manifest: SessionManifest = {
+        ...committed,
+        lastSuccessfulSyncAt,
+        lastIndexedAt,
+        ...(indexSignature !== undefined ? { indexSignature } : {}),
+      };
       guardWrite();
-      if (await index.retract(path)) { changedDocuments += 1; expectedGeneration += 1; }
-    }
-  }
-  // The index changed since the last certification (or never was): embedding is incremental, so re-check it.
-  const needsIndex = reconcile || changedDocuments > 0 || !previousManifest.indexSignature || !index.path ||
-    previousManifest.indexSignature !== sessionIndexSignature(index.path) ||
-    previousManifest.projectionKey !== currentProjectionKey;
-  if (needsIndex && !writes) params.onIndexing?.();
-  if (needsIndex) guardWrite(); else signal?.throwIfAborted();
-  const embedded = needsIndex ? await index.embed({ ...(signal ? { signal } : {}), fence: guardWrite }) : 0;
-  const checkedAt = Date.now();
-  // Never certify an index mutation that happened during a failed run or a readiness check.
-  let indexSignature = counts.failed > 0 ? undefined : await certifyIndex(index);
-  // Checked only after the signature is captured: a generation past our own writes (embedding never bumps it) means
-  // another writer changed the collection mid-batch, mid-embed or before the capture. Certify neither its generation
-  // nor the index file, so the quiet check falls through and the next sync (generation mismatch) reconciles it.
-  if (await index.generation() !== expectedGeneration) indexSignature = undefined;
-  const lastSuccessfulSyncAt = counts.failed === 0 ? checkedAt : previousManifest.lastSuccessfulSyncAt;
-  const lastIndexedAt = needsIndex ? checkedAt : previousManifest.lastIndexedAt;
-  const manifestProjectionKey = counts.failed === 0
-    ? currentProjectionKey
-    : previousManifest.projectionKey;
-  // Even a partial reconcile swept its strays, so its generation is certified and the next run stays incremental.
-  const generation = expectedGeneration;
-  const manifest: SessionManifest = {
-    version: previousManifest.version,
-    lastSuccessfulSyncAt,
-    lastIndexedAt,
-    projectionKey: manifestProjectionKey,
-    ...(indexSignature !== undefined ? { indexSignature } : {}),
-    generation,
-    ignoredSessions,
-    ...(Object.keys(failedSessions).length ? { failedSessions } : {}),
-    ...(Object.keys(coldSessions).length ? { coldSessions } : {}),
-    ...(Object.keys(preservedSessionPaths).length ? { preservedSessionPaths } : {}),
-    sessions,
+      if (current) params.state.write(manifest);
+      return {
+        result: {
+          scanned: liveIds.size,
+          ...counts,
+          embedded,
+          ...(lastSuccessfulSyncAt !== undefined ? { lastSuccessfulSyncAt } : {}),
+          lastCheckedAt: checkedAt,
+          lastIndexedAt,
+          ...(!needsIndex ? { skipReason: "no_indexable_changes" as const } : {}),
+          diagnostics,
+        },
+        manifest,
+      };
+    });
   };
-  params.state.write(manifest);
-  return {
-    result: {
-      scanned: liveIds.size,
-      ...counts,
-      embedded,
-      ...(lastSuccessfulSyncAt !== undefined ? { lastSuccessfulSyncAt } : {}),
-      lastCheckedAt: checkedAt,
-      lastIndexedAt,
-      ...(!needsIndex ? { skipReason: "no_indexable_changes" as const } : {}),
-      diagnostics,
-    },
-    manifest,
-  };
+  return index.writeBatch ? index.writeBatch(applyBatch) : applyBatch();
 }

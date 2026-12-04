@@ -7,8 +7,16 @@ import { registerMemoryWhisperer, type MemoryWhispererOptions } from "../src/mem
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { createStore } from "@unblocklabs/qmd";
 import { deepThoughtAudienceKey, DeepThoughtStore, type SaveDerivedObservationInput } from "../src/deep-thought-store.js";
-import { expandSessionSearchHit } from "../src/manager.js";
+import { expandSessionSearchHit, QmdMemoryManager } from "../src/manager.js";
+import { EXTRACTED_COLLECTION } from "../src/extraction-index.js";
+import { ExtractionStore } from "../src/extraction-store.js";
+import { resolveSessionSource } from "../src/sources.js";
+import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
+import { tempDir } from "./helpers/temp-dir.js";
+import type { MemoryCandidateManager } from "../src/memory-search.js";
 import type { QueryPair } from "../src/query-contract.js";
 import { WhispererDiagnostics } from "../src/diagnostics.js";
 import { DEFAULTS } from "../src/defaults.js";
@@ -187,10 +195,11 @@ test("all failed candidates emit nothing even with zero threshold and log a fail
   assert.equal(h.diagnostics.snapshot("bill").memory.emitted, undefined);
 });
 
-test("partial judgments cannot bypass total deadline or session cancellation", async t => {
+test("judgment deadline delivers completed evidence, but session cancellation drops it", async t => {
   for (const action of ["deadline", "end"] as const) {
     await t.test(action, async t => {
       const firstBatch = deferred<void>(), pendingBatch = deferred<Response>();
+      const { records, sink } = ledgerSink();
       t.mock.method(ApiQueryGenerator.prototype, "generate", async () => ({ lex: "query", vec: "query" }));
       t.mock.method(globalThis, "fetch", async (...[_url, init]: Parameters<typeof fetch>) => {
         const request = JSON.parse(String(init?.body));
@@ -200,23 +209,34 @@ test("partial judgments cannot bypass total deadline or session cancellation", a
         }
         return pendingBatch.promise;
       });
-      const h = harness([], { config: { timeoutMs: action === "deadline" ? 30 : 1000 },
+      const h = harness([], { config: { timeoutMs: action === "deadline" ? 30 : 1000, maxJudgeCandidates: 4 },
+        recallLedger: sink,
         hybrid: async () => Array.from({ length: 6 }, (_, i) => hit(`evidence ${i}`)) });
       t.after(() => h.stop());
       const pending = h.before(event, context);
       await firstBatch.promise;
       await new Promise(resolve => setImmediate(resolve));
       if (action === "end") h.end({ sessionId: "current" }, context);
-      assert.equal(await pending, undefined);
+      else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40); // Both deadlines would be due next tick.
+      const result = await pending;
+      if (action === "deadline") assert.match(result?.appendContext ?? "", /evidence 0/);
+      else assert.equal(result, undefined);
       const summary = JSON.parse(h.logs.at(-1)!.slice(logPrefix.length));
       assert.equal(summary.requestsSucceeded, 1);
-      assert.equal(summary.reason, action === "deadline" ? "deadline" : "cancelled");
+      assert.equal(summary.judgmentsDeadline, action === "deadline" ? 3 : 0, "the two capped candidates were not deadline losses");
+      assert.equal(summary.partial, action === "deadline");
+      if (action === "deadline") {
+        const traces = records[0]!.record.hits as { disposition: string }[];
+        assert.deepEqual(traces.map(hit => hit.disposition),
+          ["emitted", "unjudged_deadline", "unjudged_deadline", "unjudged_deadline", "unjudged_cap", "unjudged_cap"]);
+      }
+      assert.equal(summary.reason, action === "deadline" ? "emitted" : "cancelled");
       const logCount = h.logs.length;
       pendingBatch.resolve(response(0.99));
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(h.logs.length, logCount);
       assert.equal(h.warnings.length, 0);
-      assert.equal(h.diagnostics.snapshot("bill").memory.emitted, undefined);
+      assert.equal(h.diagnostics.snapshot("bill").memory.emitted, action === "deadline" ? 1 : undefined);
     });
   }
 });
@@ -485,14 +505,9 @@ test("redundancy uncertainty or failure preserves baseline hints and stays insid
       decisionModel: value === "request-timeout" ? { ...decisionModel, timeoutMs: 20 } : decisionModel,
     });
     const result = await h.before(event, context);
-    if (value === "wait") {
-      assert.equal(result, undefined);
-      assert.equal(h.diagnostics.snapshot("bill").memory.timed_out, 1);
-    } else {
-      assert.ok(result);
-      assert.match(result.appendContext, /first fact/);
-      assert.match(result.appendContext, /second fact/);
-    }
+    assert.ok(result);
+    assert.match(result.appendContext, /first fact/);
+    assert.match(result.appendContext, /second fact/);
     if (value === "failure" || value === "request-timeout") {
       assert.equal(h.diagnostics.snapshot("bill").memory.redundancy_unavailable, 1);
     }
@@ -554,7 +569,11 @@ function harness(
   const before = registerMemoryWhisperer(api, {
     async getMemorySearchManager() {
       lookups++;
-      return { manager: { searchCandidates: options.hybrid ?? (async (queries, searchOptions) => {
+      return { manager: { currentCollectionGenerations: (corpora: readonly string[]) => {
+        const value = options.whisperer?.derivedObservations?.getCollectionGenerations("bill", corpora);
+        if (value instanceof Promise) { void value.catch(() => undefined); return; }
+        return value;
+      }, searchCandidates: options.hybrid ?? (async (queries, searchOptions) => {
         const query = JSON.stringify(queries);
         searches.push({ query, options: searchOptions });
         return options.search ? options.search() : hits;
@@ -565,7 +584,8 @@ function harness(
   return { hooks, warnings, logs, searches, diagnostics, lookups: () => lookups,
     /** What the whisperer delivers: an admitted build with nothing to say is an empty `skipped` contribution. */
     before: (before && (async (...args: Parameters<Before>) => {
-      const result = await (before as unknown as Before)(...args) as WhispererContribution | undefined;
+      const pending = await (before as unknown as Before)(...args) as WhispererContribution | undefined;
+      const result = pending?.finalize ? pending.finalize() : pending;
       if (result && !result.appendContext) {
         assert.deepEqual(result.telemetry, { whispererState: "skipped", injectedPaths: [] }, "an empty contribution is skipped");
         return undefined;
@@ -1192,14 +1212,19 @@ test("v2: self-contained turns skip QMD, extraction and judging entirely", async
       if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true });
     }),
   });
-  const h = harness(undefined, { config: v2Config, recallLedger: sink });
+  const fx = derivedFixture(t);
+  fx.store.saveDerivedObservation({ ...LAUNCH_OBS, question: "Rewrite that paragraph to be shorter" });
+  const h = harness(undefined, { config: v2Config, recallLedger: sink,
+    whisperer: { derivedObservations: fx.derivedObservations } });
   t.after(h.stop);
   const rewrite = { prompt: "Rewrite that paragraph to be shorter", messages: [{ role: "assistant", content: "Here is a long paragraph." }] };
-  assert.equal(await h.before(rewrite, context), undefined);
-  assert.equal(await h.before(rewrite, context), undefined, "prompt rebuilds replay the skip");
+  const gated = { ...context, senderId: "U-me" };
+  assert.equal(await h.before(rewrite, gated), undefined);
+  assert.equal(await h.before(rewrite, gated), undefined, "prompt rebuilds replay the skip");
   assert.deepEqual(model.kinds.sort(), ["extract", "gate"], "only the planning calls ran");
   assert.ok(extractionAborted, "the gate skip aborts the in-flight extraction");
   assert.equal(h.lookups(), 0, "no memory manager lookup");
+  assert.deepEqual(fx.calls, [], "a matching synthesis cannot run a generation lookup before the gate");
   assert.equal(h.searches.length, 0);
   assert.equal(h.diagnostics.snapshot("bill").memory.gate_skipped, 1);
   assert.equal(records.length, 1);
@@ -1318,7 +1343,7 @@ function derivedFixture(t: { after(fn: () => void): void }) {
   const calls: { agentId: string; corpora: readonly string[] }[] = [];
   const derivedObservations: NonNullable<MemoryWhispererOptions["derivedObservations"]> = {
     dbPathForAgent: agentId => { assert.equal(agentId, "bill"); return path; },
-    getCollectionGenerations: async (agentId, corpora) => {
+    getCollectionGenerations: (agentId, corpora) => {
       calls.push({ agentId, corpora });
       return Object.fromEntries(Object.entries(generations).filter(([name]) => corpora.some(corpus => name.startsWith(`${corpus}-`))));
     },
@@ -1509,6 +1534,9 @@ test("raw hints, derived observations and crystals share ONE maxInjectedChars bu
 function deliveryHarness(options: {
   searchCandidates: () => Promise<CorpusMemorySearchResult[]>;
   activeFleetHits?: <T extends { path: string }>(hits: readonly T[]) => T[];
+  activeMemoryHits?: MemoryCandidateManager["activeMemoryHits"];
+  corpora?: string[];
+  judgeTimeoutMs?: number;
   skill: (runId: string | undefined) => Promise<{ appendContext: string }>;
   ttlMs?: number;
 }) {
@@ -1525,9 +1553,11 @@ function deliveryHarness(options: {
   const whisper = registerMemoryWhisperer(api, { async getMemorySearchManager() {
     return { manager: {
       searchCandidates: options.searchCandidates,
+      activeMemoryHits: options.activeMemoryHits,
       ...(options.activeFleetHits ? { activeFleetHits: options.activeFleetHits } : {}),
     } };
-  } }, config, decisionModel, undefined, undefined, {});
+  } }, { ...config, corpora: options.corpora ?? config.corpora },
+    { ...decisionModel, timeoutMs: options.judgeTimeoutMs ?? decisionModel.timeoutMs }, undefined, undefined, {});
   assert.ok(whisper);
   let memoryDone = deferred<void>();
   registerWhispererPrompt(api, {
@@ -1548,6 +1578,69 @@ function deliveryHarness(options: {
       tracker.recordToolCall({ agentId: "bill", ...ids, tool: "memory_get", eventKey, createdAtMs: Date.now(), resultCount: 1, resultPaths: [path] }),
   };
 }
+
+test("session retractions and extracted withdrawals cannot leak through judging, a held sibling, or replay", async t => {
+  const root = await tempDir(t, "unblock-whisperer-withdrawn-");
+  const databasePath = join(root, "agent.sqlite"), statePath = join(root, "unblock-memory.sqlite");
+  const source = resolveSessionSource(join(root, "sessions"), ["channel"]);
+  const index = await createStore({ dbPath: join(root, "index.sqlite"), config: {
+    collections: { [source.collection]: { projected: true }, [EXTRACTED_COLLECTION]: { projected: true } },
+  } });
+  const session = { sessionId: "s", sessionKey: "agent:main:s", chatType: "channel" as const, startedAt: 2000 };
+  const host = createAgentDatabase(databasePath);
+  insertSession(host, { ...session, message: { type: "message", message: { role: "user", content: "Gullwing deployment is on Friday." } } });
+  host.close();
+  const facts = new ExtractionStore(statePath);
+  const owner = facts.claim(false, 0)!;
+  facts.checkpoint(session, owner);
+  facts.commit({ session, expected: null, cursor: "c1", context: [], version: "test", owner, accepted: [{
+    proposal: { text: "Rin approves the Gullwing production release.", replaces: null, evidence: [{ messageId: "m", quote: "Rin approves" }] },
+    observedAt: 3000, judgment: {},
+  }] });
+  const sync = index.syncProjectedCollection.bind(index);
+  t.mock.method(index, "syncProjectedCollection", (...[collection, docs, options]: Parameters<typeof sync>) =>
+    sync(collection, docs, { ...options, embed: false }));
+  t.mock.method(index, "embed", async () => ({ docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 }));
+  const manager = new QmdMemoryManager({ dbPath: index.dbPath, curationPath: statePath, workspaceDir: root, sources: [source],
+    extraction: { ...resolveConfig({}).extraction, enabled: true, publish: true, chatTypes: ["channel"] },
+    sessions: { agentId: "main", agentName: "Agent", collection: source.collection, databasePath, statePath,
+      chatTypes: ["channel"], timezone: "UTC", maxExpandedTokens: 500 }, storeFactory: async () => index });
+  const sibling = deferred<void>(), judge = deferred<void>(), judging = deferred<void>();
+  let holdJudge = false;
+  t.mock.method(globalThis, "fetch", async () => {
+    if (holdJudge) { judging.resolve(); await judge.promise; }
+    return response(0.95);
+  });
+  const corpora = ["sessions", "extracted"];
+  const h = deliveryHarness({ corpora, judgeTimeoutMs: 3000,
+    searchCandidates: () => manager.searchCandidates({ lex: "gullwing", vec: "gullwing" }, { corpora }),
+    activeMemoryHits: hits => manager.activeMemoryHits(hits),
+    skill: async run => { if (run === "sibling") await sibling.promise; return { appendContext: "<skill/>" }; },
+  });
+  const ids = (runId: string) => ({ runId, sessionId: runId, sessionKey: `agent:bill:${runId}` });
+  try {
+    await manager.syncSessions();
+    await manager.syncExtracted();
+    assert.match((await h.ask(ids("live")))?.appendContext ?? "", /Friday.*Rin approves|Rin approves.*Friday/su);
+    const settled = h.memorySettled(), pending = h.ask(ids("sibling"));
+    await settled;
+    holdJudge = true;
+    const judged = h.ask(ids("judging"));
+    await judging.promise;
+    const change = new DatabaseSync(databasePath);
+    try { change.exec("DELETE FROM session_windows WHERE session_id='s'"); } finally { change.close(); }
+    facts.reset(session.sessionId, null, owner);
+    await manager.syncSessions();
+    await manager.syncExtracted();
+    assert.deepEqual(index.internal.getActiveDocumentPaths(source.collection), []);
+    assert.deepEqual(index.internal.getActiveDocumentPaths(EXTRACTED_COLLECTION), []);
+    sibling.resolve();
+    judge.resolve();
+    for (const result of await Promise.all([pending, judged, h.ask(ids("live"))])) {
+      assert.doesNotMatch(result?.appendContext ?? "", /<memory>|Friday|Rin approves/u);
+    }
+  } finally { sibling.resolve(); judge.resolve(); facts.close(); await manager.close(); }
+});
 
 test("turn telemetry reports the finalized delivery: a whisper whose only Fleet hit retires before the combined prompt is skipped with no paths", async t => {
   t.mock.method(globalThis, "fetch", async () => response(0.95));
@@ -1647,7 +1740,8 @@ test("a superseded run's rebuild delivering only <skill/> records skipped: a sib
   const settledB = h.memorySettled();
   const b = h.ask({ ...session, runId: "run-b" });
   await settledB;
-  await b;
+  assert.match((await b)?.appendContext ?? "", /Alpha launch owner/u,
+    "the suppressed prior prompt did not consume passage cooldown");
   // Rebuild A2 of the superseded run finishes FIRST, delivering only the sibling.
   const a2 = (await h.ask(runA))?.appendContext ?? "";
   assert.doesNotMatch(a2, /alpha/u, "the superseded rebuild delivers no memory");
@@ -1659,11 +1753,11 @@ test("a superseded run's rebuild delivering only <skill/> records skipped: a sib
   assert.deepEqual(h.searches.map(search => [search.whispererState, search.whispererPaths]), [["skipped", []]],
     "a later memory_get in run A joins skipped with no paths");
 
-  // A1 finally delivers its own memory hit, but a prompt rebuild is not a new turn.
+  // A1 finished judging before it was superseded, but final delivery must still drop its memory hit.
   heldSibling.resolve();
-  assert.match((await a1)?.appendContext ?? "", /alpha/u);
+  assert.doesNotMatch((await a1)?.appendContext ?? "", /alpha/u);
   assert.deepEqual(h.deliveries.filter(({ runId }) => runId === "run-a").map(({ memory }) => memory), [
-    { whispererState: "skipped", injectedPaths: [] }, { whispererState: "injected", injectedPaths: [alpha] },
+    { whispererState: "skipped", injectedPaths: [] }, { whispererState: "skipped", injectedPaths: [] },
   ], "each delivery carries exactly its own build's outcome");
   assert.deepEqual(turnA().map(turn => [turn.whispererState, turn.injectedPaths]), [["skipped", []]]);
 });
@@ -1689,7 +1783,7 @@ test("an empty Memory Whisperer build held by a sibling slower than turnContextT
   assert.deepEqual(h.searches.map(search => search.whispererState), ["skipped"]);
 });
 
-test("a late overlapping build of an observed run is ignored after turnContextTtlMs: A1's injected alpha.md never overwrites A2's skipped turn", async t => {
+test("a late overlapping build of an observed run does not reinsert expired turn context", async t => {
   t.mock.method(globalThis, "fetch", async () => response(0.95));
   const alpha = "qmd://memory/alpha.md";
   const ttlMs = 50;
@@ -1717,18 +1811,18 @@ test("a late overlapping build of an observed run is ignored after turnContextTt
   const turnA = () => h.turns.filter(turn => turn.runId === "run-a").map(turn => [turn.whispererState, turn.injectedPaths]);
   assert.deepEqual(turnA(), [["skipped", []]]);
 
-  // A1's sibling stalls past turnContextTtlMs, then A1 delivers alpha.md: the run was already observed, so it is ignored.
+  // A1's sibling stalls past turnContextTtlMs. A1's delivery cannot reinsert the already observed run.
   await new Promise(resolve => setTimeout(resolve, ttlMs * 1.5));
   heldSibling.resolve();
-  assert.match((await a1)?.appendContext ?? "", /alpha/u);
+  assert.doesNotMatch((await a1)?.appendContext ?? "", /alpha/u);
   assert.deepEqual(h.deliveries.filter(({ runId }) => runId === "run-a").map(({ memory }) => memory), [
-    { whispererState: "skipped", injectedPaths: [] }, { whispererState: "injected", injectedPaths: [alpha] },
+    { whispererState: "skipped", injectedPaths: [] }, { whispererState: "skipped", injectedPaths: [] },
   ]);
   assert.deepEqual(turnA(), [["skipped", []]], "recall_turns keeps A2's skipped turn; A1 is not a new turn");
   assert.equal(h.tracker.lookup({ agentId: "bill", ...runA }), undefined, "A1 neither overwrote nor re-inserted run A's context");
   assert.equal(h.tracker.seenRunCount, 0, "A1's release swept run A's expired observed-run marker (and run B's)");
 
-  // The next memory_get in run A finds the context expired: not_run, never A1's injected alpha.md.
+  // The next memory_get in run A finds the context expired.
   h.memoryGet(runA, "get-a", alpha);
   assert.deepEqual(h.searches.map(search => [search.whispererState, search.whispererPaths]), [["not_run", []]]);
 });

@@ -4,7 +4,8 @@ import type { WhispererTurnOutcome } from "./fallback-search.js";
 declare const apiTypes: OpenClawPluginApi;
 type PromptHook = Parameters<typeof apiTypes.on<"before_prompt_build">>[1];
 export type WhispererSurface = "user" | keyof WhispererTriggersConfig;
-export type WhispererPrompt = (...args: [...Parameters<PromptHook>, surface?: WhispererSurface]) => ReturnType<PromptHook>;
+type PromptCredential = () => Promise<string | undefined>;
+export type WhispererPrompt = (...args: [...Parameters<PromptHook>, surface?: WhispererSurface, credential?: PromptCredential]) => ReturnType<PromptHook>;
 /**
  * One whisperer's contribution. `finalize` is an optional, synchronous re-render invoked once every admitted whisperer has
  * settled, right before the combined prompt is emitted: it returns the contribution as it may be delivered NOW (e.g.
@@ -46,5 +47,5 @@ export type WhispererTurnObserver = (event: Parameters<PromptHook>[0], context: 
  */
 export type WhispererTurnPin = (context: Parameters<PromptHook>[1]) => () => void;
 /** One host contribution keeps every whisperer after the user in a stable order; safety stays closest to the reply. */
-export declare function registerWhispererPrompt(api: OpenClawPluginApi, whisperers: Partial<Record<WhispererName, WhispererPrompt>>, triggers: WhispererTriggersConfig, observeTurn?: WhispererTurnObserver, pinTurn?: WhispererTurnPin): void;
+export declare function registerWhispererPrompt(api: OpenClawPluginApi, whisperers: Partial<Record<WhispererName, WhispererPrompt>>, triggers: WhispererTriggersConfig, observeTurn?: WhispererTurnObserver, pinTurn?: WhispererTurnPin, credentialForBuild?: () => PromptCredential): void;
 export {};

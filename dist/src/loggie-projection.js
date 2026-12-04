@@ -88,12 +88,8 @@ export function projectLoggieMessage(text, accountId) {
     const date = /^Meeting Date: (.*)$/mu.exec(text.slice(0, at))?.[1];
     return { text: `# Meeting: ${title}\n\n${date ? `Meeting date: ${date}\n\n` : ""}${sections.join("\n\n")}`, complete: false };
 }
-export function meetingRevisionAnnotation(content, position) {
-    const enclosingMessage = content.lastIndexOf("\n## User — ", position);
-    return /^Transcript revision \d+ \(superseded by revision \d+\)\.$/mu.exec(content.slice(Math.max(0, enclosingMessage), position))?.[0];
-}
-/** Spans stay in source coordinates; headings and assistant replies stop expansion. */
-export function meetingSpeakerSpans(content, position, end = position) {
+/** Index speaker spans and revision annotations once for the Loggie document, in source coordinates. */
+export function indexMeetingPassages(content) {
     const markers = [...content.matchAll(SPEAKER)].flatMap(match => {
         try {
             const speaker = JSON.parse(match[1]);
@@ -104,27 +100,61 @@ export function meetingSpeakerSpans(content, position, end = position) {
         }
     });
     const ranges = markers.map(marker => {
-        const rest = content.slice(marker.start + marker.header.length + 1);
-        const quoted = /^(?:>[^\n]*(?:\n|$))+/u.exec(rest)?.[0];
-        return { ...marker, end: marker.start + marker.header.length + 1 + (quoted?.length ?? 0) };
+        let end = marker.start + marker.header.length + 1;
+        while (content[end] === ">") {
+            const newline = content.indexOf("\n", end);
+            end = newline < 0 ? content.length : newline + 1;
+        }
+        return { ...marker, end };
     });
-    const first = ranges.findIndex(range => range.start <= position && range.end > position);
-    if (first < 0)
-        return undefined;
-    let last = first;
-    while (ranges[last].end < end && ranges[last + 1] && !content.slice(ranges[last].end, ranges[last + 1].start).trim())
-        last++;
-    if (ranges[last].end < end && content.slice(ranges[last].end, end).trim())
-        return undefined;
-    const prev = ranges[first - 1];
-    const next = ranges[last + 1];
+    const revisions = [];
+    let previous;
+    for (const match of content.matchAll(/^(?:## User — |Transcript revision \d+ \(superseded by revision \d+\)\.$)/gmu)) {
+        if (match[0].startsWith("## User")) {
+            if (previous)
+                previous.end = match.index;
+            previous = undefined;
+        }
+        else if (!previous) {
+            previous = { start: match.index + match[0].length, end: content.length + 1, annotation: match[0] };
+            revisions.push(previous);
+        }
+    }
+    const findAt = (spans, position) => {
+        let low = 0, high = spans.length;
+        while (low < high) {
+            const mid = (low + high) >>> 1;
+            if (spans[mid].start <= position)
+                low = mid + 1;
+            else
+                high = mid;
+        }
+        return low - 1;
+    };
     return {
-        header: ranges[first].header,
-        start: ranges[first].start,
-        message: { start: ranges[first].start, end: Math.max(end, ranges[last].end) },
-        turn: {
-            start: prev && !content.slice(prev.end, ranges[first].start).trim() ? prev.start : ranges[first].start,
-            end: next && !content.slice(ranges[last].end, next.start).trim() ? next.end : Math.max(end, ranges[last].end),
+        annotation(position) {
+            const revision = revisions[findAt(revisions, position)];
+            return revision && position < revision.end ? revision.annotation : undefined;
+        },
+        speaker(position, end = position) {
+            const first = findAt(ranges, position);
+            if (first < 0 || ranges[first].end <= position)
+                return undefined;
+            let last = first;
+            while (ranges[last].end < end && ranges[last + 1] && !content.slice(ranges[last].end, ranges[last + 1].start).trim())
+                last++;
+            if (ranges[last].end < end && content.slice(ranges[last].end, end).trim())
+                return undefined;
+            const prev = ranges[first - 1], next = ranges[last + 1];
+            return {
+                header: ranges[first].header,
+                start: ranges[first].start,
+                message: { start: ranges[first].start, end: Math.max(end, ranges[last].end) },
+                turn: {
+                    start: prev && !content.slice(prev.end, ranges[first].start).trim() ? prev.start : ranges[first].start,
+                    end: next && !content.slice(ranges[last].end, next.start).trim() ? next.end : Math.max(end, ranges[last].end),
+                },
+            };
         },
     };
 }

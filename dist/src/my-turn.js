@@ -147,7 +147,7 @@ export function registerMyTurn(api, config, decisionModel, diagnostics) {
     const sessions = new WhispererAdmissionTracker({
         maxSessions: MAX_SESSIONS, maxRunsPerSession: MAX_SEEN_RUNS, sessionKeyScope: true,
     });
-    const beforePrompt = async (event, context, surface) => {
+    const beforePrompt = async (event, context, surface, credential) => {
         const agentId = nonBlank(context.agentId), runId = nonBlank(context.runId), scope = nonBlank(context.sessionKey);
         if (!hasWhispererTrigger(context.trigger, surface) || !agentId || !runId || !scope)
             return;
@@ -187,7 +187,7 @@ export function registerMyTurn(api, config, decisionModel, diagnostics) {
                     record(built.reason);
                     return;
                 }
-                const apiKey = await abortable(resolveDecisionCredential(decisionModel), signal);
+                const apiKey = await abortable(credential ? credential() : resolveDecisionCredential(decisionModel), signal);
                 if (!apiKey) {
                     record("missing_key");
                     return;

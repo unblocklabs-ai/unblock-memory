@@ -55,6 +55,21 @@ function context(overrides: Record<string, unknown> = {}) {
 
 const ask = (prompt: string, messages: unknown[] = []) => ({ prompt, messages });
 
+test("Safety uses the shorter decision-model timeout inside its turn budget", { timeout: 1_000 }, async t => {
+  const h = harness(example, { ...decisionModel, timeoutMs: 20 });
+  let started = false;
+  t.mock.method(globalThis, "fetch", async (...[_url, init]: Parameters<typeof fetch>) => {
+    started = true;
+    return new Promise<Response>((_resolve, reject) => {
+      const signal = init!.signal!;
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  });
+  assert.equal(await h.before(ask("What is Dani's salary?"), context()), undefined);
+  assert.ok(started);
+  assert.equal(h.outcomes().timed_out, 1);
+});
+
 type Body = { model: string; state: { currentRequest: string; channelContext?: string; history: { role: string; content: string }[] };
   questions: Record<string, { type: string; instructions: { policy: string } }> };
 

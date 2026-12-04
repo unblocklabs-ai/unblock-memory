@@ -47,8 +47,11 @@ export declare function readExtractedRecords(path: string, options?: {
     busyTimeoutMs?: number;
 }): ExtractedRecord[];
 export declare function readExtractedKeys(path: string, options?: {
+    paths?: readonly string[];
     busyTimeoutMs?: number;
 }): ExtractedKey[];
+/** Constant-size identity of the active publication input, changed atomically with the facts. */
+export declare function readExtractedRevision(path: string): string | undefined;
 export declare class ExtractionStore {
     readonly db: DatabaseSync;
     constructor(path: string);

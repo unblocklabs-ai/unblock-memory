@@ -6,6 +6,16 @@ import type { QueryLane } from "./query-contract.js";
 const DEFAULT_CANDIDATES_PER_LANE = DEFAULTS.retrieval.candidatesPerLane;
 /** QMD's maximum exact discovery depth; `candidatesPerLane: 0` asks for it. */
 const MAX_CANDIDATES_PER_LANE = 1500;
+// Mirrors @unblocklabs/qmd's discoverCandidates query/intent contract (UTF-16 length).
+const MAX_QMD_LANE_QUERY_CHARS = 12_000;
+
+export class QmdLaneQueryError extends RangeError {}
+
+export function validateLaneQuery(query: string, lane: QueryLane): void {
+  if (query.length > MAX_QMD_LANE_QUERY_CHARS) {
+    throw new QmdLaneQueryError(`memory_search ${lane === "lex" ? "bm25Query" : "vectorQuery"} exceeds QMD's ${MAX_QMD_LANE_QUERY_CHARS}-character limit`);
+  }
+}
 
 export type LaneCandidateOptions = {
   signal?: AbortSignal;
@@ -24,6 +34,7 @@ function laneDepth(candidatesPerLane = DEFAULT_CANDIDATES_PER_LANE): number {
 /** Discover the top passages for one lane before fusing lane rankings; each carries only its own lane's rank. */
 export async function discoverLaneCandidates(qmd: QMDStore, query: string, collection: string | string[], lane: QueryLane,
   options: LaneCandidateOptions = {}) {
+  validateLaneQuery(query, lane);
   const hits = await qmd.discoverCandidates({ query, lane, collection, limit: laneDepth(options.candidatesPerLane),
     signal: options.signal,
     // Preserve keyword chunk tie-breaking against this lane's own query.

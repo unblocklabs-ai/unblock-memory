@@ -9,10 +9,14 @@ import test, { after, before } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
+import { createStore } from "@unblocklabs/qmd";
 import { AgentTranscriptReader } from "../src/agent-transcript.js";
+import { abortable } from "../src/abortable.js";
 import { DEFAULTS } from "../src/defaults.js";
 import { MEMORY_DATABASE } from "../src/memory-database.js";
 import { QmdMemoryRuntime } from "../src/runtime.js";
+import { QmdMemoryManager } from "../src/manager.js";
+import { resolveSessionSource } from "../src/sources.js";
 import { createSessionProjector } from "../src/session-projector.js";
 import type { IndexedSession, SessionManifest } from "../src/session-sync-state.js";
 import { createSessionSyncWorkerTracker, defaultSessionSyncWorkers, PROJECTOR_VERSION, syncSessionProjections,
@@ -191,6 +195,12 @@ async function until(predicate: () => boolean): Promise<void> {
   }
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 /** `count` small, instantly projected channel windows. */
 async function manyWindowsDatabase(t: AfterContext, count: number) {
   const root = await workerRoot(t, "unblock-memory-sync-many-");
@@ -332,6 +342,172 @@ test("a queued full sync reads no manifest until it holds a worker slot, and non
     await Promise.all(occupiers);
     await workers.drain();
   });
+
+test("interactive discovery passes a session sync waiting for worker slots and for embedding", { timeout: 10_000 }, async t => {
+  const blocked = await manyWindowsDatabase(t, 1), queued = await manyWindowsDatabase(t, 2);
+  const workers = createSessionSyncWorkerTracker();
+  const lock = new DatabaseSync(blocked.databasePath);
+  lock.exec("BEGIN EXCLUSIVE");
+  const releaseLock = () => { if (lock.isTransaction) lock.exec("ROLLBACK"); };
+  const occupiers = Promise.all(Array.from({ length: 2 }, () => syncSessionProjections({
+    databasePath: blocked.databasePath, ...AGENT, state: memoryState(), index: fakeSessionIndex().index, workers,
+  })));
+  const source = resolveSessionSource(join(queued.root, "sessions"), AGENT.chatTypes);
+  const index = await createStore({ dbPath: ":memory:", config: { collections: { [source.collection]: { projected: true } } } });
+  const manager = new QmdMemoryManager({ dbPath: join(queued.root, "index.sqlite"), workspaceDir: queued.root,
+    sources: [source], sessions: { ...AGENT, collection: source.collection, databasePath: queued.databasePath,
+      statePath: join(queued.root, MEMORY_DATABASE), maxExpandedTokens: 1000 }, storeFactory: async () => index });
+  t.mock.method(index, "discoverCandidates", async () => []);
+  let releaseEmbed!: () => void;
+  const embedding = new Promise<void>(resolve => { releaseEmbed = resolve; });
+  let entered = false;
+  t.mock.method(index, "embed", async () => {
+    entered = true;
+    await embedding;
+    return { docsProcessed: 2, chunksEmbedded: 2, errors: 0, durationMs: 0 };
+  });
+  const discover = () => {
+    const signal = AbortSignal.timeout(500);
+    return abortable(manager.searchCandidates({ lex: "decision", vec: "decision" }, { signal }), signal);
+  };
+  const signal = new AbortController();
+  let pending: ReturnType<typeof manager.syncSessions> | undefined;
+  try {
+    await until(() => workers.size === 2);
+    let projecting = false;
+    pending = manager.syncSessions(false, phase => { if (phase === "projecting") projecting = true; }, { workers, signal: signal.signal });
+    await until(() => projecting);
+    await discover();
+    assert.equal(workers.size, 2, "foreground ran while both slots remained occupied");
+    releaseLock();
+    await until(() => entered);
+    await discover();
+    releaseEmbed();
+    assert.equal((await pending).updated, 2);
+  } finally {
+    signal.abort();
+    releaseLock();
+    lock.close();
+    releaseEmbed();
+    await Promise.allSettled([occupiers, pending]);
+    await workers.drain();
+    await manager.close();
+  }
+});
+
+test("a rewriting session is searchable only in its new conversation while embedding is held", { timeout: 10_000 }, async t => {
+  const { root, databasePath } = await manyWindowsDatabase(t, 1);
+  const source = resolveSessionSource(join(root, "sessions"), AGENT.chatTypes);
+  const index = await createStore({ dbPath: join(root, "index.sqlite"),
+    config: { collections: { [source.collection]: { projected: true } } } });
+  const manager = new QmdMemoryManager({ dbPath: index.dbPath, workspaceDir: root, sources: [source],
+    sessions: { ...AGENT, collection: source.collection, databasePath, statePath: join(root, MEMORY_DATABASE), maxExpandedTokens: 1000 },
+    storeFactory: async () => index });
+  const gate = deferred<void>(), entered = deferred<void>();
+  let hold = false;
+  const signal = new AbortController();
+  t.mock.method(index, "embed", async (options: { signal?: AbortSignal }) => {
+    if (hold) {
+      assert.equal(options.signal, signal.signal);
+      entered.resolve();
+      await gate.promise;
+    }
+    return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 };
+  });
+  const search = (term: string, conversationId: string) => {
+    const signal = AbortSignal.timeout(1500);
+    return abortable(manager.searchCandidates({ lex: term, vec: term },
+      { corpora: ["sessions"], sessionFilter: { conversationId }, signal }), signal);
+  };
+  const check = async (term: string, allowed: string, denied: string) => {
+    const matches = await search(term, allowed);
+    assert.equal(matches.length, 1);
+    assert.equal(matches[0]!.session?.conversationId, allowed);
+    assert.match(matches[0]!.snippet, new RegExp(term));
+    assert.deepEqual(await search(term, denied), []);
+    return matches[0]!.path;
+  };
+  let writing: ReturnType<typeof manager.syncSessions> | undefined;
+  try {
+    await manager.syncSessions();
+    const before = await check("Decision", "native-s0", "new-conversation");
+    const host = new DatabaseSync(databasePath);
+    try {
+      host.prepare("UPDATE conversations SET native_channel_id='new-conversation' WHERE conversation_id='conversation-s0'").run();
+      host.prepare("UPDATE transcript_events SET event_json=? WHERE session_id='s0'")
+        .run(JSON.stringify({ type: "message", message: { role: "user", content: "Rewritten scope evidence gullwing" } }));
+      host.prepare("UPDATE transcript_rewrite_watermarks SET generation='rewritten' WHERE session_id='s0'").run();
+    } finally { host.close(); }
+    hold = true;
+    writing = manager.syncSessions(false, undefined, { signal: signal.signal });
+    await Promise.race([entered.promise, writing]);
+    assert.equal(await check("gullwing", "new-conversation", "native-s0"), before, "the same citation kept its new body and scope together");
+    assert.deepEqual(await search("Decision", "new-conversation"), []);
+  } finally {
+    gate.resolve();
+    await Promise.allSettled([writing]);
+    await manager.close();
+  }
+});
+
+test("a forced replace replans when a foreign commit lands at admission and bounds repeated conflicts", { timeout: 10_000 }, async t => {
+  const { root, databasePath } = await manyWindowsDatabase(t, 1);
+  const source = resolveSessionSource(join(root, "sessions"), AGENT.chatTypes);
+  const index = await createStore({ dbPath: join(root, "index.sqlite"),
+    config: { collections: { [source.collection]: { projected: true } } } });
+  const foreign = await createStore({ dbPath: index.dbPath });
+  const manager = new QmdMemoryManager({ dbPath: index.dbPath, workspaceDir: root, sources: [source],
+    sessions: { ...AGENT, collection: source.collection, databasePath, statePath: join(root, MEMORY_DATABASE), maxExpandedTokens: 1000 },
+    storeFactory: async () => index });
+  t.mock.method(index, "embed", async () => ({ docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 }));
+  let writes = 0;
+  const admitForeign = () => foreign.upsertDocument(source.collection, "foreign.md", `Foreign generation ${++writes}`);
+  try {
+    await manager.syncSessions(true, phase => { if (phase === "indexing" && !writes) void admitForeign(); });
+    assert.equal(await index.getCollectionGeneration(source.collection), 2, "the replan replaces exactly once");
+    assert.equal(index.internal.getActiveDocumentPaths(source.collection).includes("foreign.md"), false);
+    await assert.rejects(manager.syncSessions(true, phase => { if (phase === "indexing") void admitForeign(); }), /kept changing/);
+    assert.equal(writes, 4, "one initial conflict and three bounded attempts");
+    assert.equal(index.internal.getActiveDocumentPaths(source.collection).includes("foreign.md"), true, "a losing plan never overwrites the concurrent writer");
+  } finally { await manager.close(); await foreign.close(); }
+});
+
+test("runtime shutdown aborts session embedding but keeps the lease until the embed actually drains", { timeout: 10_000 }, async t => {
+  const { root, databasePath } = await manyWindowsDatabase(t, 1);
+  const stateDir = join(root, "agents", "main", "unblock-memory");
+  await mkdir(stateDir, { recursive: true });
+  const source = resolveSessionSource(join(root, "sessions"), AGENT.chatTypes);
+  const index = await createStore({ dbPath: join(stateDir, "index.sqlite"),
+    config: { collections: { [source.collection]: { projected: true } } } });
+  const manager = new QmdMemoryManager({ dbPath: index.dbPath, workspaceDir: root, sources: [source],
+    sessions: { ...AGENT, collection: source.collection, databasePath, statePath: join(stateDir, MEMORY_DATABASE), maxExpandedTokens: 1000 },
+    storeFactory: async () => index });
+  const entered = deferred<AbortSignal>(), drain = deferred<void>();
+  let embeds = 0;
+  t.mock.method(index, "embed", async ({ signal }: { signal: AbortSignal }) => {
+    if (++embeds === 1) { entered.resolve(signal); await drain.promise; } // Simulate a backend ignoring cancellation.
+    return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 };
+  });
+  const corpora = [{ name: "sessions" as const, kind: "sessions" as const, chatTypes: AGENT.chatTypes,
+    maxExpandedTokens: 1000, syncIntervalMinutes: 0 }];
+  const first = new QmdMemoryRuntime(corpora, { stateRoot: root });
+  const second = new QmdMemoryRuntime(corpora, { stateRoot: root });
+  for (const runtime of [first, second]) t.mock.method(runtime, "getMemorySearchManager", async () => ({ manager }));
+  const params = { cfg: { agents: { entries: { main: { workspace: root, agentDir: root } } } }, agentId: "main" };
+  try {
+    assert.equal((await first.startSessionSync(params, true)).status, "started");
+    const signal = await entered.promise;
+    const closing = first.close();
+    assert.equal(signal.aborted, true);
+    assert.equal((await second.startSessionSync(params, true)).status, "already_running");
+    drain.resolve();
+    await closing;
+    assert.equal((await second.startSessionSync(params, true)).status, "started");
+    await until(() => embeds === 2);
+    await second.closeAllMemorySearchManagers();
+    assert.equal(embeds, 2);
+  } finally { drain.resolve(); await Promise.all([first.close(), second.close()]); await manager.close(); }
+});
 
 test("maxConcurrentWorkers 0 is unlimited", async t => {
   const { root, databasePath } = await manyWindowsDatabase(t, 3);

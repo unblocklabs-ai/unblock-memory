@@ -17,6 +17,8 @@ import { registerExtraction } from "../src/extraction-runtime.js";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { EXTRACTED_COLLECTION, extractedPath, syncExtractedIndex } from "../src/extraction-index.js";
 import { QmdMemoryManager } from "../src/manager.js";
+import { QmdMemoryRuntime } from "../src/runtime.js";
+import { readPurgeDebt, recordPurgeDebt } from "../src/qmd-purge-debt.js";
 import { resolveSource } from "../src/sources.js";
 import { extractionSessions } from "../src/extraction-source.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
@@ -425,6 +427,49 @@ test("QMD projection and authoritative reads reject withdrawn versions without a
   } finally { store.close(); await manager.close(); }
 });
 
+test("an acknowledged extraction revision skips replacement, but pending embeddings, purge debt and failed withdrawal retry", async t => {
+  const f = await fixture(t), store = new ExtractionStore(f.storePath), owner = store.claim(false, 0)!;
+  const qmd = await createStore({ dbPath: join(f.dir, "index.sqlite"),
+    config: { collections: { [EXTRACTED_COLLECTION]: { projected: true }, unrelated: { projected: true } } } });
+  const manager = new QmdMemoryManager({ dbPath: qmd.dbPath, curationPath: f.storePath, workspaceDir: f.dir,
+    sources: [], extraction: { ...config().extraction, publish: true }, storeFactory: async () => qmd });
+  const publish = qmd.syncProjectedCollection.bind(qmd);
+  let fail = false;
+  const replace = t.mock.method(qmd, "syncProjectedCollection", (...[collection, documents, options]: Parameters<typeof publish>) => {
+    if (fail) throw new Error("interrupted publication");
+    return publish(collection, documents, { ...options, embed: false });
+  });
+  try {
+    await manager.syncExtracted();
+    await qmd.upsertDocument("unrelated", "unembedded.md", "An unrelated vector is pending.");
+    assert.equal((await qmd.getStatus()).needsEmbedding, 1);
+    await manager.syncExtracted();
+    assert.equal(replace.mock.callCount(), 1, "an unrelated embedding cannot invalidate a ready receipt");
+
+    store.checkpoint(session, owner);
+    store.commit({ session, expected: null, cursor: "c1", context: [], accepted: [{ proposal, observedAt: 1000, judgment: {} }], owner, version: "test" });
+    await manager.syncExtracted();
+    assert.equal(replace.mock.callCount(), 2, "new active fact changes the revision");
+    assert.ok((await qmd.getStatus()).needsEmbedding > 0);
+    await manager.syncExtracted();
+    assert.equal(replace.mock.callCount(), 3, "a receipt cannot suppress embedding repair");
+
+    store.reset(session.sessionId, null, owner);
+    fail = true;
+    await assert.rejects(manager.syncExtracted(), /interrupted publication/);
+    assert.ok(readPurgeDebt(qmd.internal.db));
+    fail = false;
+    await manager.syncExtracted();
+    assert.equal(qmd.internal.getActiveDocumentPaths(EXTRACTED_COLLECTION).length, 0);
+    assert.equal(readPurgeDebt(qmd.internal.db), undefined);
+    recordPurgeDebt(qmd.internal.db, "removed");
+    await manager.syncExtracted();
+    assert.equal(readPurgeDebt(qmd.internal.db), undefined, "same revision still settles unresolved debt");
+    await manager.syncExtracted();
+    assert.equal(replace.mock.callCount(), 6);
+  } finally { store.close(); await manager.close(); }
+});
+
 test("extracted facts survive manager startup and ordinary file sync", async t => {
   const f = await fixture(t), store = new ExtractionStore(f.storePath), owner = store.claim(false, 0)!;
   const dbPath = join(f.dir, "index.sqlite");
@@ -447,6 +492,79 @@ test("extracted facts survive manager startup and ordinary file sync", async t =
     try { assert.equal(indexed.internal.getActiveDocumentPaths(EXTRACTED_COLLECTION).length, 1); }
     finally { await indexed.close(); }
   } finally { await manager.close(); store.close(); }
+});
+
+test("disabling publication prunes the collection and re-enabling restores the same fact revision", async t => {
+  const f = await fixture(t), facts = new ExtractionStore(f.storePath), owner = facts.claim(false, 0)!;
+  t.after(() => facts.close());
+  facts.checkpoint(session, owner);
+  facts.commit({ session, expected: null, cursor: "c1", context: [],
+    accepted: [{ proposal, observedAt: 1000, judgment: {} }], owner, version: "test" });
+  const dbPath = join(f.dir, "index.sqlite");
+  const params = { dbPath, curationPath: f.storePath, workspaceDir: f.dir, sources: [] };
+  const openPublisher = async () => {
+    const index = await createStore({ dbPath, config: { collections: { [EXTRACTED_COLLECTION]: { projected: true } } } });
+    const sync = index.syncProjectedCollection.bind(index);
+    t.mock.method(index, "syncProjectedCollection", (...[collection, docs, options]: Parameters<typeof sync>) =>
+      sync(collection, docs, { ...options, embed: false }));
+    index.internal.db.prepare("INSERT OR REPLACE INTO store_config(key,value) VALUES('embedding_chunk_strategy','semantic')").run();
+    const manager = new QmdMemoryManager({ ...params, extraction: { ...config().extraction, publish: true }, storeFactory: async () => index });
+    return { index, manager };
+  };
+  const first = await openPublisher();
+  try {
+    await first.manager.syncExtracted();
+    assert.equal(first.index.internal.getActiveDocumentPaths(EXTRACTED_COLLECTION).length, 1);
+  } finally { await first.manager.close(); }
+  const disabled = new QmdMemoryManager(params);
+  try { await disabled.probeEmbeddingAvailability(); } finally { await disabled.close(); }
+  const enabled = await openPublisher();
+  try {
+    assert.deepEqual(enabled.index.internal.getActiveDocumentPaths(EXTRACTED_COLLECTION), [], "off pruned the published facts");
+    await enabled.manager.syncExtracted();
+    assert.deepEqual(enabled.index.internal.getActiveDocumentPaths(EXTRACTED_COLLECTION), facts.records().map(extractedPath));
+  } finally { await enabled.manager.close(); }
+});
+
+test("an extraction run without credentials still retries a previously failed withdrawal", async t => {
+  const f = await fixture(t), facts = new ExtractionStore(f.storePath), owner = facts.claim(false, 0)!;
+  const cfg = config({ decisionModel: { apiKeyFile: join(f.dir, "missing.env") },
+    extraction: { enabled: true, chatTypes: ["channel"], publish: true, intervalMinutes: 0 } });
+  const index = await createStore({ dbPath: join(f.dir, "index.sqlite"),
+    config: { collections: { [EXTRACTED_COLLECTION]: { projected: true } } } });
+  const manager = new QmdMemoryManager({ dbPath: index.dbPath, curationPath: f.storePath,
+    workspaceDir: f.dir, sources: [], extraction: cfg.extraction, storeFactory: async () => index });
+  t.after(async () => { facts.close(); await manager.close(); });
+  const sync = index.syncProjectedCollection.bind(index);
+  let fail = false;
+  t.mock.method(index, "syncProjectedCollection", (...[collection, docs, options]: Parameters<typeof sync>) => {
+    if (fail) throw new Error("publication interrupted");
+    return sync(collection, docs, { ...options, embed: false });
+  });
+  facts.checkpoint(session, owner);
+  facts.commit({ session, expected: null, cursor: "c1", context: [], accepted: [{ proposal, observedAt: 1000, judgment: {} }], owner, version: "test" });
+  await manager.syncExtracted();
+  facts.reset(session.sessionId, null, owner);
+  fail = true;
+  await assert.rejects(manager.syncExtracted(), /publication interrupted/);
+  assert.ok(readPurgeDebt(index.internal.db));
+  fail = false;
+  const runtime = new QmdMemoryRuntime(cfg.corpora, { stateRoot: f.dir });
+  t.after(() => runtime.close());
+  t.mock.method(runtime, "syncExtracted", (...[, signal]: Parameters<typeof runtime.syncExtracted>) => manager.syncExtracted(signal));
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected model request"); });
+  type Rpc = (req: { params: unknown; respond: (ok: boolean, data?: unknown) => void }) => Promise<void>;
+  let rpc: Rpc | undefined;
+  registerExtraction({ config: { agents: { entries: { main: { workspace: f.dir } } } },
+    registerCli() {}, on() {}, registerGatewayMethod(_name: string, handler: Rpc) { rpc = handler; },
+  } as unknown as OpenClawPluginApi, cfg, runtime);
+  assert.ok(rpc);
+  let outcome: unknown;
+  await rpc({ params: { agentId: "main" }, respond(ok, data) { assert.ok(ok); outcome = data; } });
+  assert.deepEqual(outcome, { status: "unavailable", reason: "Decision model API key not configured" });
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.deepEqual(index.internal.getActiveDocumentPaths(EXTRACTED_COLLECTION), []);
+  assert.equal(readPurgeDebt(index.internal.db), undefined);
 });
 
 test("an extracted fact cursor resumes its active revision but cannot read withdrawn text", async t => {

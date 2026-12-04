@@ -106,9 +106,20 @@ export function readExtractedRecords(path, options = {}) {
     return withReadOnly(path, options.busyTimeoutMs, [], db => selectRecords(db, undefined, options.paths));
 }
 export function readExtractedKeys(path, options = {}) {
+    const keys = recordKeys(options.paths);
+    if (keys && !keys.length)
+        return [];
     return withReadOnly(path, options.busyTimeoutMs, [], db => db.prepare(`SELECT m.id,m.revision,s.metadata
-    FROM extracted_memories m JOIN extraction_sessions s USING(session_id) WHERE status='active' ORDER BY observed_at,id`).all()
+    FROM extracted_memories m JOIN extraction_sessions s USING(session_id) WHERE status='active'
+    ${keys ? "AND (m.id,m.revision) IN (SELECT value->>0, CAST(value->>1 AS INTEGER) FROM json_each(?))" : ""}
+    ORDER BY observed_at,id`).all(...(keys ? [JSON.stringify(keys)] : []))
         .map(r => ({ id: String(r.id), revision: Number(r.revision), metadata: JSON.parse(String(r.metadata)) })));
+}
+/** Constant-size identity of the active publication input, changed atomically with the facts. */
+export function readExtractedRevision(path) {
+    return withReadOnly(path, undefined, undefined, db => tableExists(db, "extraction_fact_set")
+        ? String(db.prepare("SELECT revision FROM extraction_fact_set WHERE id=1").get().revision)
+        : undefined);
 }
 function withReadOnly(path, busyTimeoutMs, empty, read) {
     if (!existsSync(path))
@@ -153,6 +164,27 @@ export class ExtractionStore {
       ) STRICT;
       CREATE UNIQUE INDEX IF NOT EXISTS extracted_current ON extracted_memories(id) WHERE status='active';
       CREATE UNIQUE INDEX IF NOT EXISTS extracted_duplicate ON extracted_memories(session_id,digest) WHERE status='active';
+      CREATE TABLE IF NOT EXISTS extraction_fact_set (
+        id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL
+      ) STRICT;
+      INSERT OR IGNORE INTO extraction_fact_set VALUES(1, lower(hex(randomblob(16))));
+      CREATE TRIGGER IF NOT EXISTS extraction_fact_insert AFTER INSERT ON extracted_memories
+      WHEN NEW.status='active' BEGIN
+        UPDATE extraction_fact_set SET revision=lower(hex(randomblob(16))) WHERE id=1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS extraction_fact_update AFTER UPDATE ON extracted_memories
+      WHEN OLD.status='active' OR NEW.status='active' BEGIN
+        UPDATE extraction_fact_set SET revision=lower(hex(randomblob(16))) WHERE id=1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS extraction_fact_delete AFTER DELETE ON extracted_memories
+      WHEN OLD.status='active' BEGIN
+        UPDATE extraction_fact_set SET revision=lower(hex(randomblob(16))) WHERE id=1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS extraction_fact_scope AFTER UPDATE OF metadata ON extraction_sessions
+      WHEN json_extract(NEW.metadata,'$.chatType') IS NOT json_extract(OLD.metadata,'$.chatType')
+        AND EXISTS (SELECT 1 FROM extracted_memories WHERE session_id=NEW.session_id AND status='active') BEGIN
+        UPDATE extraction_fact_set SET revision=lower(hex(randomblob(16))) WHERE id=1;
+      END;
       INSERT OR IGNORE INTO memory_schema VALUES('extraction',1);
     `);
             if (!this.db.prepare("SELECT 1 FROM pragma_table_info('extraction_sessions') WHERE name='complete_revision'").get()) {

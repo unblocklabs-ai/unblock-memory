@@ -29,6 +29,13 @@ export declare function isDecisionTimeout(error: unknown, signal: AbortSignal): 
 export declare function resolveDecisionCredential(config: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "apiKey" | "apiKeyFile"> & {
     endpoint?: string;
 }): Promise<string | undefined>;
+/** One build's consumers share credential I/O, but their abort signals and later builds stay independent. */
+export declare function promptDecisionCredential(config: Parameters<typeof resolveDecisionCredential>[0]): () => Promise<string | undefined>;
+/** Stop inference before the delivery deadline so completed answers can be ranked and rendered. */
+export declare function decisionStageDeadline(signal: AbortSignal, budgetMs: number): {
+    signal: AbortSignal;
+    clear: () => void;
+};
 /** Typed extraction call backed directly by @unblocklabs/decisions. */
 export declare function extractWithModel<const F extends FieldMap>(params: DecisionRequestOptions, state: string, fields: F, options?: {
     validateModel?: boolean;

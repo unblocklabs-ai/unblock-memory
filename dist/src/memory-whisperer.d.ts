@@ -12,7 +12,7 @@ type DerivedObservationWhisperOptions = {
     /** The agent's memory database holding `derived_observations` (opened read-only; missing = nothing to whisper). */
     dbPathForAgent: (agentId: string) => string;
     /** Current QMD collection generations covering exactly `corpora` (same contract as `deep_thought`). */
-    getCollectionGenerations: (agentId: string, corpora: readonly string[]) => Promise<Record<string, number>> | Record<string, number>;
+    getCollectionGenerations: (agentId: string, corpora: readonly string[]) => Record<string, number> | undefined | Promise<Record<string, number> | undefined>;
     /**
      * Must produce the exact key `deep_thought` saved under. Default: `deepThoughtAudienceKey` over the hook context
      * (agent + session key + provider + account, plus sender outside group/channel sessions). A blank result disables

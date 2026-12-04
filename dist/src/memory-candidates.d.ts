@@ -1,5 +1,8 @@
 import type { AllowedDocumentPaths, QMDStore, VectorSearchTrace } from "@unblocklabs/qmd";
 import type { QueryLane } from "./query-contract.js";
+export declare class QmdLaneQueryError extends RangeError {
+}
+export declare function validateLaneQuery(query: string, lane: QueryLane): void;
 export type LaneCandidateOptions = {
     signal?: AbortSignal;
     allowedPaths?: AllowedDocumentPaths;
