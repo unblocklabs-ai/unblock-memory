@@ -235,6 +235,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         defaultMaxTurnContexts: number;
     };
     steward: {
+        outcomePublicationChunkSize: number;
         leaseMs: number;
         shutdownGraceMs: number;
         work: {

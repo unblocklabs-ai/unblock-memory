@@ -9,7 +9,6 @@ import type { UnblockMemoryConfig } from "./config.js";
 import type { QmdMemoryRuntime } from "./runtime.js";
 import { MEMORY_DATABASE, hasMemoryTable } from "./memory-database.js";
 import { ExtractionStore } from "./extraction-store.js";
-import { extractionSessions } from "./extraction-source.js";
 import { dateOption } from "./date-option.js";
 import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
 import { afterStartupJitter } from "./startup-jitter.js";
@@ -44,7 +43,7 @@ export function registerExtraction(
     if (!listAgentIds(cfg).includes(agentId)) throw new Error("Unknown extraction agent");
     return { agentId, agentName: resolveAgentIdentity(cfg, agentId)?.name?.trim() || agentId,
       config, storePath: join(agentStateDir(agentId), MEMORY_DATABASE),
-      sessions: () => extractionSessions(agentTranscriptDatabase(cfg, agentId), agentId, config.extraction.chatTypes) };
+      databasePath: agentTranscriptDatabase(cfg, agentId) };
   };
   const run = (cfg: OpenClawConfig, agentId: string, signal: AbortSignal, since?: number, sessionId?: string, scheduled = false) =>
     track((async () => {

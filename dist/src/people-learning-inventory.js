@@ -2,7 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { chmodSync, closeSync, constants, fchmodSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync, } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { AgentTranscriptReader, decodeTranscriptEvent, hostSessionCatalog } from "./agent-transcript.js";
 import { detachString, record, nonBlank } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
@@ -11,6 +11,7 @@ import { messageText } from "./whisperer-context.js";
 import { responseUserText } from "./response-text.js";
 import { reviewWindow } from "./people-learning-time.js";
 import { manifestRevision } from "./people-learning-store.js";
+import { fsyncDirectory, tryPublicationLock, waitForPublicationLock } from "./skill-proposals-store.js";
 /**
  * Trimmed, non-empty sentence spans of a blurb: `[start, end)` is the trimmed sentence and `segmentEnd` the end of its
  * segment (trailing whitespace included). This order IS the blurb-assertion order of `dossierAssertions`.
@@ -53,8 +54,10 @@ function existingArtifactMatches(file, payload) {
     return stat.size === payload.length && readFileSync(file).equals(payload);
 }
 /** Atomically publishes a flushed 0o600 private JSON artifact; never accepts a truncated partial file. */
-export function privateJson(root, name, value) {
-    mkdirSync(root, { recursive: true, mode: 0o700 });
+export function privateJson(root, name, value, onCreate) {
+    const created = mkdirSync(root, { recursive: true, mode: 0o700 });
+    if (created)
+        fsyncDirectory(dirname(created));
     chmodSync(root, 0o700);
     const file = join(root, name);
     const payload = Buffer.from(JSON.stringify(value, null, 2) + "\n", "utf8");
@@ -82,13 +85,17 @@ export function privateJson(root, name, value) {
         if (!existing) {
             try {
                 linkSync(temp, file);
+                onCreate?.(file);
                 unlinkSync(temp);
+                fsyncDirectory(root);
                 return file;
             }
             catch (error) {
                 const code = error?.code;
                 if (code === "EPERM" || code === "ENOTSUP" || code === "EXDEV") {
                     renameSync(temp, file);
+                    onCreate?.(file);
+                    fsyncDirectory(root);
                     return file;
                 }
                 if (code !== "EEXIST")
@@ -98,10 +105,12 @@ export function privateJson(root, name, value) {
                     return file;
                 }
                 renameSync(temp, file);
+                fsyncDirectory(root);
                 return file;
             }
         }
         renameSync(temp, file);
+        fsyncDirectory(root);
         return file;
     }
     catch (error) {
@@ -119,8 +128,38 @@ export function privateJson(root, name, value) {
     }
 }
 /** Publishes a review manifest's private artifact under its content revision. */
-export function publishPeopleManifest(root, manifest) {
-    return privateJson(root, `${manifestRevision(manifest)}.manifest.json`, manifest);
+export function publishPeopleManifest(root, manifest, onCreate) {
+    return privateJson(root, `${manifestRevision(manifest)}.manifest.json`, manifest, onCreate);
+}
+function artifactLockPath(root) {
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    return join(root, ".inventory.lock");
+}
+/** Serialize immutable publication and rollback, not the shared database's writers. */
+export function lockPeopleArtifacts(root, signal) {
+    return waitForPublicationLock(artifactLockPath(root), signal);
+}
+/** Keep the publication lock through rollback, including restored files from older committed inventories. */
+export function withPeopleArtifacts(root, ledger, publish, { alreadyLocked = false } = {}) {
+    const release = alreadyLocked ? undefined : tryPublicationLock(artifactLockPath(root));
+    const created = new Set();
+    const onCreate = (path) => { created.add(path); };
+    let committed = false;
+    try {
+        return publish({ onCreate, manifest: manifest => publishPeopleManifest(root, manifest, onCreate),
+            committed: () => { committed = true; } });
+    }
+    finally {
+        if (!committed)
+            for (const path of created) {
+                try {
+                    if (!ledger.artifactIsReferenced(path))
+                        unlinkSync(path);
+                }
+                catch { /* preserve the original failure */ }
+            }
+        release?.();
+    }
 }
 function loadRosterAndDossiers(people) {
     const roster = [];
@@ -323,7 +362,7 @@ function sessionInventory(session, window, byIdentity, classify) {
         visit,
         /** Whether any active row falls in the review window (the pre-classification activity test). */
         get active() { return active; },
-        finish(exportRoot, report) {
+        finish(exportRoot, report, onCreate) {
             for (const reason of gaps)
                 report(reason, sessionId);
             // Export the complete relevant session, including context and later repair.
@@ -331,7 +370,7 @@ function sessionInventory(session, window, byIdentity, classify) {
                 return undefined;
             const value = { ...session, window, messages, sourceRevision: sourceHash.update("]").digest("hex") };
             const revision = jsonHash(value);
-            const file = privateJson(exportRoot, `${revision}.json`, value);
+            const file = privateJson(exportRoot, `${revision}.json`, value, onCreate);
             return { exported: { sessionId, revision, file }, participants };
         },
     };
@@ -400,7 +439,10 @@ export function inventoryPeople(options) {
             try {
                 const supported = ["direct", "group", "channel"].includes(String(session.chatType));
                 const inventory = sessionInventory(session, window, byIdentity, supported);
-                const snapshot = reader.forEachActiveEvent(sessionId, inventory.visit, limits);
+                const snapshot = reader.forEachActiveEvent(sessionId, row => {
+                    options.checkAbort?.();
+                    inventory.visit(row);
+                }, limits);
                 if (snapshot.kind === "oversized") {
                     gap("Transcript oversized; review export exceeds read budget", sessionId);
                     continue;
@@ -415,7 +457,8 @@ export function inventoryPeople(options) {
                     gap("Missing or unsupported conversation type; relevance unknown", sessionId);
                     continue;
                 }
-                const result = inventory.finish(options.exportRoot, gap);
+                options.checkAbort?.();
+                const result = inventory.finish(options.exportRoot, gap, options.onCreate);
                 if (!result)
                     continue;
                 manifest.sessions.push(result.exported);
@@ -424,11 +467,13 @@ export function inventoryPeople(options) {
                         person.sessionIds.push(sessionId);
             }
             catch {
+                options.checkAbort?.();
                 gap("Native transcript read or review export failed; session inventory incomplete", sessionId);
             }
         }
     }
     catch {
+        options.checkAbort?.();
         gap("Native transcript source unavailable or unsupported; activity inventory incomplete");
     }
     finally {

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
+import { once } from "node:events";
+import { Worker } from "node:worker_threads";
 import { join } from "node:path";
 import type { OpenClawConfig, OpenClawPluginApi, OpenClawPluginService, OpenClawPluginToolFactory } from "openclaw/plugin-sdk/plugin-entry";
 import { Value } from "typebox/value";
@@ -328,6 +331,64 @@ test("pending or stale native projections stay incomplete until the host rebuild
   assert.ok(f.inventory().sourceGaps.some(g => g.sessionId === "pending"));
   f.db.exec("UPDATE session_transcript_index_state SET indexed_seq=4");
   assert.equal(f.inventory().sourceGaps.length, 0);
+});
+
+test("inventory breaks a same-PID leftover lock and tolerates concurrent unrelated WAL commits", async t => {
+  const f = fixture(t);
+  t.after(() => { f.db.close(); f.stores.closeAll(); });
+  for (let i = 0; i < 40; i++) f.add(`session-${i}`, "workspace", "direct");
+  const yesterday = reviewWindow(Date.now(), "UTC", "nightly").localDay;
+  f.db.prepare("UPDATE transcript_events SET created_at=?").run(Date.parse(`${yesterday}T12:00:00Z`));
+  const dbPath = f.stores.pathForAgent("alpha");
+  const publication = join(dbPath, "..", "people-learning");
+  mkdirSync(publication);
+  const lock = join(publication, ".inventory.lock");
+  writeFileSync(lock, JSON.stringify({ host: hostname(), pid: process.pid, token: "abandoned", acquiredAtMs: Date.now() }));
+  using db = new DatabaseSync(dbPath);
+  db.exec("PRAGMA busy_timeout=100; CREATE TABLE unrelated_heartbeats (at INTEGER)");
+  const writer = new Worker(`
+    const { DatabaseSync } = require("node:sqlite");
+    const { parentPort, workerData } = require("node:worker_threads");
+    const db = new DatabaseSync(workerData);
+    db.exec("PRAGMA busy_timeout=100; PRAGMA synchronous=NORMAL");
+    const beat = db.prepare("INSERT INTO unrelated_heartbeats VALUES (?)");
+    beat.run(Date.now());
+    parentPort.postMessage("ready");
+    const timer = setInterval(() => beat.run(Date.now()), 1);
+    parentPort.once("message", () => { clearInterval(timer); db.close(); parentPort.close(); });
+  `, { eval: true, workerData: dbPath, execArgv: [] });
+  const exited = once(writer, "exit");
+  try {
+    await once(writer, "message");
+    const workspace = join(f.root, "workspace"); mkdirSync(workspace);
+    const result = await ensurePeopleLearningManifests({
+      cfg: { agents: { defaults: { userTimezone: "UTC" }, entries: { alpha: { agentDir: f.root, workspace } } } },
+      config: enabled(), agentId: "alpha", stateRoot: f.root, stores: f.stores, kinds: ["nightly"],
+    });
+    assert.equal(result[0]?.status, "created", result[0]?.error);
+    assert.equal(existsSync(lock), false);
+    const ledger = new PeopleLearningStore(dbPath, "alpha");
+    try {
+      const sessions = ledger.get(result[0]!.runId!)!.manifest.sessions;
+      assert.equal(sessions.length, 40);
+      const times = sessions.map(({ file }) => statSync(file).mtimeMs);
+      const during = db.prepare("SELECT count(*) n FROM unrelated_heartbeats WHERE at BETWEEN ? AND ?")
+        .get(Math.floor(Math.min(...times)), Math.ceil(Math.max(...times)));
+      assert.ok(Number(during?.n) > 0, "an unrelated commit landed while inventory exports were being written");
+      const { manifest } = ledger.get(result[0]!.runId!)!;
+      let saves = 0;
+      const receipt = ledger.checkpoint(manifest.id, receiptFor(manifest), Date.parse(manifest.createdAt) + 120_000, () => {
+        saves++;
+        db.prepare("INSERT INTO unrelated_heartbeats VALUES (?)").run(Date.now());
+        return [];
+      });
+      assert.notEqual(receipt.status, "invalid");
+      assert.equal(saves, 1, "an unrelated commit does not retry or abort receipt publication");
+    } finally { ledger.close(); }
+  } finally {
+    writer.postMessage("stop");
+    await exited;
+  }
 });
 
 test("a failed export records its session gap without suppressing later catalog entries", t => {
@@ -1144,11 +1205,20 @@ test("private artifacts publish atomically, replace truncated files, reject syml
   );
   assert.equal(ledger.get(manifest.id)!.manifestRevision, committed.manifestRevision, "failed refresh publication must not mutate existing run");
 
+  const concurrent = new PeopleLearningStore(ledgerPath, "alpha");
+  t.after(() => concurrent.close());
+  const newer = { ...manifest, sourceGaps: [{ id: "other-writer", reason: "Fresh source inventory" }] };
+  assert.throws(() => ledger.begin(changedManifest, () => {
+    concurrent.begin(newer); // A real second writer must be able to commit while artifacts are prepared.
+  }), /manifest or receipt changed/u);
+  assert.ok(ledger.get(manifest.id)!.manifest.sourceGaps.some(gap => gap.id === "other-writer"));
+
   // End-to-end runtime inventory: a blocked manifest path prevents committing the SQLite run row.
   const now = Date.parse("2026-11-16T03:10:00Z");
   t.mock.method(Date, "now", () => now);
   const workspace = join(f.root, "workspace-atomic"); mkdirSync(workspace);
   const hostConfig: OpenClawConfig = { agents: { defaults: { workspace, userTimezone: "UTC" }, entries: { alpha: { workspace, agentDir: f.root } } } };
+  f.add("restorable", "workspace", "direct");
   const expectedManifest = inventoryPeople({
     agentId: "alpha", kind: "nightly", timezone: "UTC", now,
     people: f.people, databasePath: f.path, exportRoot: join(f.root, "agents/alpha/unblock-memory/people-learning/exports"),
@@ -1177,6 +1247,13 @@ test("private artifacts publish atomically, replace truncated files, reject syml
   const runtimeLedger = new PeopleLearningStore(join(f.root, "agents/alpha/unblock-memory/unblock-memory.sqlite"), "alpha");
   t.after(() => runtimeLedger.close());
   assert.equal(runtimeLedger.get(expectedManifest.id), undefined, "runtime inventory must not commit ledger row when manifest publication fails");
+  // A failed refresh restores the export for the already committed inventory, even though its manifest cannot publish.
+  runtimeLedger.begin(expectedManifest);
+  const exportPath = expectedManifest.sessions[0]!.file;
+  const bytes = readFileSync(exportPath);
+  unlinkSync(exportPath);
+  await assert.rejects(tool.execute("repair", { action: "inventory", kind: "nightly" }), /regular file, not a symlink/);
+  assert.deepEqual(readFileSync(exportPath), bytes);
   await service!.stop!({ config: hostConfig, stateDir: f.root, logger: api.logger });
 });
 
@@ -1754,23 +1831,23 @@ test("finalization commits staged-revision check, all dossier verifications, and
   }
 });
 
-test("private review state and configured corpora never overlap in either direction, through symlinks", t => {
+test("private review state and configured corpora never overlap in either direction, through symlinks", async t => {
   const base = tempDirSync(t, "people-overlap-");
   const workspace = join(base, "workspace"); mkdirSync(workspace);
   const real = join(base, "real"); mkdirSync(real);
   const link = join(base, "link"); symlinkSync(real, link);
   const hostCfg: OpenClawConfig = { agents: { defaults: { workspace }, entries: { alpha: { workspace } } } };
   const stores = new PeopleStores({ stateRoot: link, maxOpenTodos: 10, maxBlurbChars: 1200 }); t.after(() => stores.closeAll());
-  const ensure = (paths: string[], stateRoot: string) => ensurePeopleLearningManifests({ cfg: hostCfg, stores, stateRoot, agentId: "alpha",
+  const ensure = async (paths: string[], stateRoot: string) => (await ensurePeopleLearningManifests({ cfg: hostCfg, stores, stateRoot, agentId: "alpha",
     kinds: ["nightly"], config: resolveConfig({ people: { enabled: true, whisperer: { enabled: true } },
-      corpora: [{ name: "memory", kind: "files", paths }] }) })[0]!;
+      corpora: [{ name: "memory", kind: "files", paths }] }) }))[0]!;
   // Corpus inside the (not yet created) private exports directory.
-  const inside = ensure([join(real, "agents/alpha/unblock-memory/people-learning/exports/notes")], real);
+  const inside = await ensure([join(real, "agents/alpha/unblock-memory/people-learning/exports/notes")], real);
   assert.match(String(inside.error), /overlaps a configured corpus root/u);
   // Private state reached through a symlink still sits inside a corpus rooted at the real directory.
-  const viaLink = ensure([real], link);
+  const viaLink = await ensure([real], link);
   assert.match(String(viaLink.error), /overlaps a configured corpus root/u);
   // A disjoint corpus is fine.
   mkdirSync(join(workspace, "notes"));
-  assert.equal(ensure([join(workspace, "notes")], link).error, undefined);
+  assert.equal((await ensure([join(workspace, "notes")], link)).error, undefined);
 });

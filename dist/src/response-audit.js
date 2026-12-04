@@ -75,9 +75,11 @@ export async function auditResponses(options) {
     }
     let store, lease;
     let people;
+    let transcriptReader;
     const now = Date.now();
     const coverage = { sessions: 0, sessionLimitReached: false, sessionsOverBudget: 0, completedResponses: 0,
         reconciledSessions: 0, reconciliationDeferred: 0,
+        unavailableSessions: { stale: 0, cold: 0, unreadable: 0 },
         extractedSessions: 0, unchangedSessions: 0,
         stageAttempts: 0, stageCacheHits: 0,
         eligible: 0, noFeedback: 0, pendingFeedback: 0, oversized: 0, filteredEvents: 0, outsideLookback: 0,
@@ -93,85 +95,112 @@ export async function auditResponses(options) {
         // The first store open may have imported people into the shared database.
         people = new ResponsePeople(options.peoplePath);
         // Discovery and every transcript read run off the gateway thread; abort terminates the in-flight read.
-        const reader = new ResponseTranscriptSource(options.databasePath, agentId, { signal, workers: options.workers });
+        const reader = transcriptReader = new ResponseTranscriptSource(options.databasePath, agentId, { signal, workers: options.workers, reuse: true });
         const since = responseLookbackStart(config.responseAudit.lookbackDays, now);
         const maxEpisodes = config.responseAudit.maxEpisodes || Infinity;
         const maxSessions = config.responseAudit.maxSessionsPerPass || Infinity;
         store?.reviews.refresh(cohort, since);
         const cursor = store?.cursor(cohort) ?? "";
-        const tracked = new Set(store?.activeSessions(cohort, since) ?? []);
-        const { sessions: discovered, oversizedSessionIds } = await reader.sessions(config.responseAudit, now, cursor);
-        coverage.sessionsOverBudget = oversizedSessionIds.size;
-        const sessions = [...new Set([...discovered.map(s => s.sessionId),
-                ...[...tracked].filter(id => id > cursor)])].sort();
-        coverage.sessionLimitReached = sessions.length > maxSessions;
+        const tracked = (store?.activeSessions(cohort, since) ?? []).filter(id => id > cursor);
+        let trackedIndex = 0;
         let stoppedForBudget = false;
-        for (const session of sessions.slice(0, maxSessions)) {
-            await setImmediate();
-            signal.throwIfAborted();
-            coverage.sessions++;
-            const checkpoint = store?.checkpoint(cohort, session);
-            const work = store?.sessionWork(cohort, session, since, now);
-            const snapshot = await reader.read(session, config.responseAudit, work?.due ? undefined : checkpoint?.revision);
-            if (snapshot === undefined) {
-                if (!oversizedSessionIds.has(session))
-                    coverage.sessionsOverBudget++;
-                coverage.reconciliationDeferred++;
-                store?.advance(cohort, session);
-                continue;
+        discovery: for (let after = cursor;;) {
+            const { page, next } = await reader.candidates(config.responseAudit, since, after);
+            const known = new Set();
+            while (trackedIndex < tracked.length && (next === undefined || tracked[trackedIndex] <= next)) {
+                known.add(tracked[trackedIndex++]);
             }
-            if (snapshot === null) {
-                store?.observe(cohort, session, []);
-                store?.checkpointForget(cohort, session);
-                coverage.reconciledSessions++;
-                store?.advance(cohort, session);
-                continue;
-            }
-            if ("unchanged" in snapshot) {
-                coverage.unchangedSessions++;
-                coverage.cachedOrBackoff += work?.total ?? 0;
-                if (checkpoint)
-                    addCoverage(coverage, checkpoint.coverage);
-                store?.advance(cohort, session);
-                continue;
-            }
-            coverage.extractedSessions++;
-            if (tracked.has(session))
-                coverage.reconciledSessions++;
-            addCoverage(coverage, snapshot.coverage);
-            const episodes = snapshot.episodes.filter(e => e.timestamp >= since);
-            coverage.outsideLookback += snapshot.episodes.length - episodes.length;
-            store?.observe(cohort, session, snapshot.episodes);
-            store?.checkpointSave(cohort, session, snapshot.revision, snapshot.coverage);
-            // Oldest first within a session; new data cannot forever starve its existing backlog.
-            for (const e of episodes) {
-                signal.throwIfAborted();
-                if (options.dryRun)
-                    continue;
-                if (!store.needsJudgment(cohort, e, Date.now())) {
-                    coverage.cachedOrBackoff++;
-                    continue;
-                }
+            const candidates = new Map(page.map(session => [session.sessionId, session]));
+            const sessions = [...new Set([...candidates.keys(), ...known])].sort();
+            for (const session of sessions) {
                 if (coverage.attempted >= maxEpisodes) {
+                    stoppedForBudget = true;
                     coverage.deferredByLimit++;
+                    break discovery;
+                }
+                await setImmediate();
+                signal.throwIfAborted();
+                const checkpoint = store?.checkpoint(cohort, session);
+                const work = store?.sessionWork(cohort, session, since, now);
+                const previousRevision = work?.due ? undefined : checkpoint?.revision;
+                const isTracked = known.has(session);
+                const admission = await reader.admit(isTracked ? session : candidates.get(session), config.responseAudit, isTracked ? undefined : since, previousRevision);
+                signal.throwIfAborted();
+                const snapshot = admission.value;
+                if (!isTracked && snapshot === null)
+                    continue;
+                if (coverage.sessions >= maxSessions) {
+                    coverage.sessionLimitReached = true;
+                    break discovery;
+                }
+                coverage.sessions++;
+                if (snapshot === undefined) {
+                    if (admission.unavailable === "oversized")
+                        coverage.sessionsOverBudget++;
+                    else if (admission.unavailable)
+                        coverage.unavailableSessions[admission.unavailable]++;
+                    coverage.reconciliationDeferred++;
+                    store?.advance(cohort, session);
                     continue;
                 }
-                coverage.attempted++;
-                const outcome = await attemptAdmittedEpisode({
-                    store: store, reader, people, cohort, session, revision: snapshot.revision, options, apiKey: key, signal, coverage,
-                }, e);
-                // A snapshot race leaves this session's remaining episodes for its next scan.
-                if (outcome === "stale")
-                    break;
+                if (snapshot === null) {
+                    store?.observe(cohort, session, []);
+                    store?.checkpointForget(cohort, session);
+                    coverage.reconciledSessions++;
+                    store?.advance(cohort, session);
+                    continue;
+                }
+                if ("unchanged" in snapshot) {
+                    coverage.unchangedSessions++;
+                    coverage.cachedOrBackoff += work?.total ?? 0;
+                    if (checkpoint)
+                        addCoverage(coverage, checkpoint.coverage);
+                    store?.advance(cohort, session);
+                    continue;
+                }
+                coverage.extractedSessions++;
+                if (isTracked)
+                    coverage.reconciledSessions++;
+                addCoverage(coverage, snapshot.coverage);
+                const episodes = snapshot.episodes.filter(e => e.timestamp >= since);
+                coverage.outsideLookback += snapshot.episodes.length - episodes.length;
+                store?.observe(cohort, session, snapshot.episodes);
+                store?.checkpointSave(cohort, session, snapshot.revision, snapshot.coverage);
+                // Oldest first within a session; new data cannot forever starve its existing backlog.
+                for (const e of episodes) {
+                    signal.throwIfAborted();
+                    if (options.dryRun)
+                        continue;
+                    if (!store.needsJudgment(cohort, e, Date.now())) {
+                        coverage.cachedOrBackoff++;
+                        continue;
+                    }
+                    if (coverage.attempted >= maxEpisodes) {
+                        coverage.deferredByLimit++;
+                        continue;
+                    }
+                    coverage.attempted++;
+                    const outcome = await attemptAdmittedEpisode({
+                        store: store, reader, people, cohort, session, revision: snapshot.revision, options, apiKey: key, signal, coverage,
+                    }, e);
+                    // A snapshot race leaves this session's remaining episodes for its next scan.
+                    if (outcome === "stale")
+                        break;
+                }
+                // Let stop/cancellation handlers run between bounded synchronous session reads.
+                await setImmediate();
+                store?.advance(cohort, session);
             }
-            // Let stop/cancellation handlers run between bounded synchronous session reads.
-            await setImmediate();
-            store?.advance(cohort, session);
-            if (coverage.attempted >= maxEpisodes && session !== sessions.at(-1)) {
+            if (next === undefined)
+                break;
+            if (coverage.attempted >= maxEpisodes) {
                 stoppedForBudget = true;
-                coverage.deferredByLimit++; // At least one unvisited session; precise episode count is not yet known.
+                coverage.deferredByLimit++;
                 break;
             }
+            // Publish progress even if this metadata page had no approved sessions.
+            store?.advance(cohort, next);
+            after = next;
         }
         if (!coverage.sessionLimitReached && !stoppedForBudget)
             store?.advance(cohort, "");
@@ -184,10 +213,15 @@ export async function auditResponses(options) {
         return { status: "unavailable", reason: "Response audit failed or was cancelled", cohort, coverage };
     }
     finally {
-        if (lease)
-            store?.release(lease);
-        store?.close();
-        people?.close();
+        try {
+            await transcriptReader?.close();
+        }
+        finally {
+            if (lease)
+                store?.release(lease);
+            store?.close();
+            people?.close();
+        }
     }
 }
 /**

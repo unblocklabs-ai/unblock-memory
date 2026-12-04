@@ -54,6 +54,7 @@ export declare function refreshEmotionBaselines(db: DatabaseSync, options: {
     now?: number;
     recompare?: boolean;
     expectedGenerations?: ReadonlyMap<string, number>;
+    checkAbort?: () => void;
 }): {
     snapshots: number;
     comparisons: number;

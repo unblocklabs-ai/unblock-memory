@@ -3,7 +3,7 @@ import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { immediateTransaction, MEMORY_DATABASE, openMemoryDatabase, withBusyTimeout } from "./memory-database.js";
+import { immediateTransaction, MEMORY_DATABASE, openMemoryDatabase, tableExists, withBusyTimeout } from "./memory-database.js";
 import { resolveStateDir } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import { normalizeAgentIdStrict } from "openclaw/plugin-sdk/routing";
 import { Type, type Static } from "typebox";
@@ -857,7 +857,9 @@ export class PeopleStore {
   }
 
   isDossierVerified(personId: string): boolean {
-    this.#ensureDossierVerification();
+    // Absence is unverified. An inventory read must never initialize this optional write-side table.
+    if (!this.#dossierVerificationReady && !tableExists(this.#db, "person_dossier_verification")) return false;
+    this.#dossierVerificationReady = true;
     const row = this.#db
       .prepare(`SELECT 1 ${VERIFIED_DOSSIER_SQL}`)
       .get(personId);
@@ -1486,19 +1488,23 @@ export class PeopleStores {
     this.#options = options;
   }
 
-  /** `busyTimeoutMs` bounds only a cold open of this agent's store (see `PeopleStore`); a cached store is returned as is. */
-  get(agentId: string, options: { busyTimeoutMs?: number } = {}): PeopleStore {
+  pathForAgent(agentId: string) {
     const normalized = normalizeAgentIdStrict(agentId);
     if (!normalized.ok || normalized.value !== agentId)
       throw new Error(`invalid agent id: ${agentId}`);
-    const canonicalAgentId = normalized.value;
-    let store = this.#stores.get(canonicalAgentId);
+    return join(agentStateDir(normalized.value, this.#stateRoot), MEMORY_DATABASE);
+  }
+
+  /** `busyTimeoutMs` bounds only a cold open of this agent's store (see `PeopleStore`); a cached store is returned as is. */
+  get(agentId: string, options: { busyTimeoutMs?: number } = {}): PeopleStore {
+    const path = this.pathForAgent(agentId);
+    let store = this.#stores.get(agentId);
     if (!store) {
       store = new PeopleStore(
-        join(agentStateDir(canonicalAgentId, this.#stateRoot), MEMORY_DATABASE),
+        path,
         options.busyTimeoutMs === undefined ? this.#options : { ...this.#options, busyTimeoutMs: options.busyTimeoutMs },
       );
-      this.#stores.set(canonicalAgentId, store);
+      this.#stores.set(agentId, store);
     }
     return store;
   }

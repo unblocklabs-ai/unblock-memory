@@ -182,17 +182,22 @@ test("a human who mentions the Captain's Log keeps the whole session eligible", 
   ]);
 });
 
-test("the fsynced daily-log append runs outside the watermark transaction", async t => {
+test("Captain's Log append and fsync run outside every memory write transaction", async t => {
   const f = fixture(t);
   f.seed("work", "Approved the Friday release.");
   const db = f.store.db;
   const seen: boolean[] = [];
-  const original = fs.fsyncSync;
+  const original = fs.fsyncSync, append = fs.appendFileSync;
   const spy = t.mock.method(fs, "fsyncSync", (fd: number) => { seen.push(db.isTransaction); original(fd); });
+  const writes = t.mock.method(fs, "appendFileSync", (...args: Parameters<typeof append>) => {
+    assert.equal(db.isTransaction, false);
+    return append(...args);
+  });
   syncBuiltinESMExports();
   try { assert.equal((await f.run()).status, "appended"); }
-  finally { spy.mock.restore(); syncBuiltinESMExports(); }
-  assert.deepEqual(seen, [false]);
+  finally { spy.mock.restore(); writes.mock.restore(); syncBuiltinESMExports(); }
+  assert.ok(seen.length > 0 && seen.every(inside => !inside));
+  assert.match(readFileSync(f.file, "utf8"), /Approved the Friday release/u);
 });
 
 test("human heartbeat discussion remains eligible after a synthetic wake", async t => {

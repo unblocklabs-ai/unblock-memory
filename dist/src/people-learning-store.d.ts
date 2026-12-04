@@ -1,6 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import { Type, type Static } from "typebox";
 import type { ReviewManifest } from "./people-learning-inventory.js";
+export declare function peopleSourceRevision(db: DatabaseSync): string;
+export declare class PeopleSourceConflict extends Error {
+}
+export declare function retryPeopleSource<T>(attempt: () => T): T;
 export declare const LEARNING_RECEIPT_SCHEMA: Type.TObject<{
     manifestRevision: Type.TOptional<Type.TString>;
     peopleReviews: Type.TArray<Type.TObject<{
@@ -66,12 +70,15 @@ export declare class PeopleLearningStore {
     readonly agentId: string;
     constructor(path: string, agentId: string);
     close(): void;
+    sourceRevision(): string;
+    hasInventory(revision: string): boolean;
+    artifactIsReferenced(path: string): boolean;
     recordAnalysis(id: string, status: "complete" | "unresolved", result: unknown, basis: string, options?: RecordAnalysisOptions): {
         recorded: boolean;
         reason?: "manifest_changed" | "superseded";
     };
     analysis(id: string): Record<string, import("node:sqlite").SQLOutputValue> | undefined;
-    begin(manifest: ReviewManifest, beforeCommit?: (manifest: ReviewManifest) => void): {
+    begin(manifest: ReviewManifest, beforeCommit?: (manifest: ReviewManifest) => void, validateSource?: () => void, onCommit?: () => void): {
         manifest: ReviewManifest;
         manifestRevision: string;
         receipt: {
@@ -112,7 +119,7 @@ export declare class PeopleLearningStore {
         status: string;
         coverage: unknown;
     };
-    planMissedWindows(manifest: ReviewManifest): void;
+    planMissedWindows(manifest: ReviewManifest, checkAbort?: () => void): void;
     get(id: string): {
         manifest: ReviewManifest;
         manifestRevision: string;

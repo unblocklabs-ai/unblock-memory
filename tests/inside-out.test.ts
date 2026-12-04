@@ -178,12 +178,12 @@ test("legacy sender metadata links only unambiguous People identities without gu
   const immutable = () => reportInsideOut(storePath).map(({ channel: _channel, sender_id: _sender, human_key: _human, person_id: _person, ...row }) => row);
   const before = immutable(), checkpoints = db.prepare("SELECT * FROM inside_out_checkpoints").all();
   fetch.mock.mockImplementation(async () => { throw new Error("Identity repair must not call the decision model"); });
-  assert.deepEqual(await repairInsideOutIdentities({ ...options, classifyUserTurn: userTurnClassifier() }), { repaired: 1, errors: [] });
+  assert.deepEqual(await repairInsideOutIdentities(options), { repaired: 1, errors: [] });
   assert.deepEqual(linkInsideOutPeople(storePath), { updated: 1, linked: 2, unlinked: 4 });
   assert.deepEqual(reportInsideOut(storePath).find(r => r.message_id === "unique"), rows.find(r => r.message_id === "unique"));
   assert.deepEqual(immutable(), before, "identity repair preserves every non-identity review field");
   assert.deepEqual(db.prepare("SELECT * FROM inside_out_checkpoints").all(), checkpoints);
-  assert.deepEqual(await repairInsideOutIdentities({ ...options, classifyUserTurn: userTurnClassifier() }), { repaired: 0, errors: [] });
+  assert.deepEqual(await repairInsideOutIdentities(options), { repaired: 0, errors: [] });
   assert.deepEqual(linkInsideOutPeople(storePath), { updated: 0, linked: 2, unlinked: 4 });
   await runInsideOut(options);
   assert.equal(fetch.mock.callCount(), 6, "repair and unchanged runs never repeat inference");
@@ -479,7 +479,7 @@ test("Inside Out uses real OpenClaw storage: follow-ups, queued progress replies
       (session_id,generation,archive_name,archive_sha256,event_count,raw_bytes,archive_bytes,last_seq,archived_at,storage)
       VALUES ('live','fixture','missing.jsonl.zst',?,1,0,0,?,?,'file')`).run("0".repeat(64), Number(seq) + 2, time);
     const cold = await runInsideOut({ ...options, config: cfg(), sessionId: "live" });
-    assert.ok("errors" in cold && cold.errors.length);
+    assert.ok("errors" in cold && cold.errors.some(message => message.includes("transcript deferred (cold)")));
     assert.deepEqual(reportInsideOut(options.storePath), compressedRows);
   } finally { evolved.close(); }
 });

@@ -238,7 +238,9 @@ test("the publication-boundary verifier probes a current index in O(1) per sessi
   try {
     for (let run = 0; run < 3; run++) {
       const started = performance.now();
-      assert.deepEqual(verify(), new Set(), "a fully consumed, current index owes nothing");
+      const snapshot = verify();
+      try { assert.deepEqual(snapshot?.changed, new Set(), "a fully consumed, current index owes nothing"); }
+      finally { snapshot?.close(); }
       best = Math.min(best, performance.now() - started);
     }
   } finally { DatabaseSync.prototype.prepare = prepare; }
@@ -387,7 +389,8 @@ test("a months-old session batch-archived today owes nothing: it never holds res
   // The publication-boundary verifier agrees: no archived session blocks a terminal verdict.
   const changed = verifySweepSnapshotUnchanged({ databasePath, from, to: NOW, generations: new Map(), consumed: { live: 1 },
     skip: () => false });
-  assert.deepEqual([...changed ?? []], []);
+  try { assert.deepEqual([...changed?.changed ?? []], []); }
+  finally { changed?.close(); }
 });
 
 test("a genuinely recent session archived today still holds resumeAtMs and blocks terminal verdicts", t => {
@@ -409,7 +412,8 @@ test("a genuinely recent session archived today still holds resumeAtMs and block
     ["channel:slack:workspace:native-recent", "channel:slack:workspace:native-unknown"]);
   const changed = verifySweepSnapshotUnchanged({ databasePath, from, to: NOW, generations: new Map(), consumed: cursor,
     skip: () => false });
-  assert.deepEqual([...changed ?? []].sort(), ["recent", "unknown"]);
+  try { assert.deepEqual([...changed?.changed ?? []].sort(), ["recent", "unknown"]); }
+  finally { changed?.close(); }
 });
 
 test("a configured transcript DB that does not exist is reported as source-unavailable, not as an empty read", t => {

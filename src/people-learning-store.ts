@@ -1,10 +1,38 @@
+import { createHash } from "node:crypto";
+import { basename } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
-import { openMemoryDatabase, immediateTransaction } from "./memory-database.js";
+import { openMemoryDatabase, immediateTransaction, tableExists } from "./memory-database.js";
 import type { ReviewManifest } from "./people-learning-inventory.js";
 import { jsonHash } from "./json-hash.js";
 import { reviewWindow, shiftDate } from "./people-learning-time.js";
+
+type RunToken = ReturnType<ReturnType<DatabaseSync["prepare"]>["get"]>;
+
+// Deleted people remain as roster tombstones; identity removals, dossier edits and verification also change the source.
+export function peopleSourceRevision(db: DatabaseSync) {
+  const snapshot = !db.isTransaction;
+  if (snapshot) db.exec("BEGIN");
+  try {
+    const digest = createHash("sha256");
+    for (const table of ["people", "person_identities", "person_dossiers", "person_dossier_changes", "person_dossier_verification"]) {
+      digest.update(`\n${table}:`);
+      if (!tableExists(db, table)) continue;
+      for (const row of db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).iterate()) digest.update(JSON.stringify(row) + "\n");
+    }
+    return digest.digest("hex");
+  } finally { if (snapshot) db.exec("ROLLBACK"); }
+}
+
+export class PeopleSourceConflict extends Error {}
+
+export function retryPeopleSource<T>(attempt: () => T): T {
+  for (let tries = 1; ; tries++) {
+    try { return attempt(); }
+    catch (error) { if (!(error instanceof PeopleSourceConflict) || tries >= 3) throw error; }
+  }
+}
 
 const text = Type.String({ pattern: "\\S" });
 const verification = { reason: text, sourceRefs: Type.Array(text), reviewedAt: text };
@@ -38,7 +66,7 @@ type CheckpointResult = { receiptId: string; manifestRevision: string; backlog: 
 /** Transaction 1 of a checkpoint: `finished` is final; `staged` still awaits dossier verification (transaction 2). */
 type CheckpointOutcome =
   | { kind: "finished"; result: CheckpointResult }
-  | { kind: "staged"; result: CheckpointResult; pending: StagedCheckpoint; manifest: ReviewManifest };
+  | { kind: "staged"; result: CheckpointResult; pending: StagedCheckpoint; manifest: ReviewManifest; sourceStillCurrent: () => boolean };
 type StoredRunRow = {
   manifest: ReviewManifest;
   manifestRevision: string;
@@ -155,6 +183,27 @@ export class PeopleLearningStore {
     if (owner && owner.agent_id !== agentId) { this.#db.close(); throw new Error("People learning state belongs to another agent"); }
   }
   close() { this.#db.close(); }
+  sourceRevision() { return peopleSourceRevision(this.#db); }
+  hasInventory(revision: string) {
+    return this.#db.prepare("SELECT 1 FROM people_learning_inventories WHERE id=?").get(revision) !== undefined;
+  }
+  artifactIsReferenced(path: string): boolean {
+    const file = basename(path);
+    if (file.endsWith(".legacy.json")) {
+      return Boolean(this.#runToken(`legacy:${file.slice(0, -".legacy.json".length)}`));
+    }
+    if (file.endsWith(".manifest.json")) {
+      const revision = file.slice(0, -".manifest.json".length);
+      return this.hasInventory(revision) || this.#db.prepare("SELECT manifest FROM people_learning_runs").all()
+        .some(row => manifestRevision(JSON.parse(String(row.manifest)) as ReviewManifest) === revision);
+    }
+    // An already committed inventory may have just had its missing export restored by this attempt.
+    return Boolean(this.#db.prepare(`SELECT 1 FROM (
+      SELECT manifest FROM people_learning_inventories UNION ALL SELECT manifest FROM people_learning_runs
+    ) i, json_each(i.manifest,'$.sessions') s
+      WHERE json_extract(s.value,'$.file')=? OR json_extract(s.value,'$.revision')=? LIMIT 1`)
+      .get(path, file.slice(0, -".json".length)));
+  }
 
   recordAnalysis(
     id: string,
@@ -224,47 +273,62 @@ export class PeopleLearningStore {
     return this.#db.prepare("SELECT status,checked_at,json_extract(result,'$.basis') basis FROM people_learning_analysis WHERE run_id=?").get(id);
   }
 
-  #rememberInventory(snapshot: ReviewManifest) {
-    this.#db.prepare("INSERT OR IGNORE INTO people_learning_inventories VALUES (?,?,?,?)")
-      .run(jsonHash(snapshot), snapshot.id, JSON.stringify(snapshot), snapshot.refreshedAt ?? snapshot.createdAt);
+  #inventoryWrite(snapshot: ReviewManifest) {
+    const revision = manifestRevision(snapshot), json = JSON.stringify(snapshot);
+    return () => this.#db.prepare("INSERT OR IGNORE INTO people_learning_inventories VALUES (?,?,?,?)")
+      .run(revision, snapshot.id, json, snapshot.refreshedAt ?? snapshot.createdAt);
   }
 
-  begin(manifest: ReviewManifest, beforeCommit?: (manifest: ReviewManifest) => void) {
+  #runToken(id: string) {
+    return this.#db.prepare("SELECT manifest,receipt,status,coverage,reopened_revision FROM people_learning_runs WHERE id=?").get(id);
+  }
+
+  #checkRunToken(id: string, expected: RunToken) {
+    const unchanged = expected ? this.#db.prepare(`SELECT 1 FROM people_learning_runs WHERE id=?
+      AND manifest IS ? AND receipt IS ? AND status IS ? AND coverage IS ? AND reopened_revision IS ?`)
+      .get(id, expected.manifest, expected.receipt, expected.status, expected.coverage, expected.reopened_revision)
+      : !this.#db.prepare("SELECT 1 FROM people_learning_runs WHERE id=?").get(id);
+    if (!unchanged) {
+      throw new PeopleSourceConflict("Review manifest or receipt changed; retry against the current inventory");
+    }
+  }
+
+  begin(manifest: ReviewManifest, beforeCommit?: (manifest: ReviewManifest) => void, validateSource?: () => void, onCommit?: () => void) {
     if (manifest.agentId !== this.agentId) throw new Error("Cross-agent review manifest");
-    return immediateTransaction(this.#db, () => {
-      const previous = this.#getRunRow(manifest.id);
-      if (previous && !manifest.inventoryPending) {
-        const prior = previous.manifest;
-        if (prior.kind !== manifest.kind || JSON.stringify(prior.window) !== JSON.stringify(manifest.window)) throw new Error("Review window changed");
-        const incomingSessionIds = new Set(manifest.sessions.map(s => s.sessionId));
-        const missingSessions = prior.sessions.filter(s => !incomingSessionIds.has(s.sessionId));
-        const sessions = [...manifest.sessions, ...missingSessions];
-        const sourceGaps = [...manifest.sourceGaps, ...missingSessions.map(s => ({
-          id: jsonHash(["missing-session", s.sessionId]), sessionId: s.sessionId,
-          reason: "Previously inventoried session is no longer readable; preserve original export and verify source",
-        }))];
-        const priorRosterById = new Map(prior.roster.map(p => [p.personId, p]));
-        const roster = [...new Map([...prior.roster, ...manifest.roster].map(person => {
-          const old = priorRosterById.get(person.personId);
-          return [person.personId, { ...person, sessionIds: [...new Set([...(old?.sessionIds ?? []), ...person.sessionIds])] }];
-        })).values()];
-        const assertions = [...new Map([...prior.assertions, ...manifest.assertions].map(a => [a.id, a])).values()];
-        const { refreshedAt: _incomingRefresh, ...incoming } = manifest;
-        const next = {
-          ...incoming,
-          createdAt: prior.createdAt,
-          fullValidation: prior.fullValidation || manifest.fullValidation,
-          roster,
-          sessions,
-          sourceGaps,
-          assertions,
-        };
-        const { refreshedAt: _oldRefresh, ...oldComparable } = prior;
-        if (jsonHash(next) === jsonHash(oldComparable)) {
-          beforeCommit?.(previous.manifest);
-          this.#rememberInventory(previous.manifest);
-          return this.#toPublicRun(previous);
-        }
+    const token = this.#runToken(manifest.id);
+    const previous = this.#decodeRun(token);
+    let write: () => void;
+    if (previous && !manifest.inventoryPending) {
+      const prior = previous.manifest;
+      if (prior.kind !== manifest.kind || JSON.stringify(prior.window) !== JSON.stringify(manifest.window)) throw new Error("Review window changed");
+      const incomingSessionIds = new Set(manifest.sessions.map(s => s.sessionId));
+      const missingSessions = prior.sessions.filter(s => !incomingSessionIds.has(s.sessionId));
+      const sessions = [...manifest.sessions, ...missingSessions];
+      const sourceGaps = [...manifest.sourceGaps, ...missingSessions.map(s => ({
+        id: jsonHash(["missing-session", s.sessionId]), sessionId: s.sessionId,
+        reason: "Previously inventoried session is no longer readable; preserve original export and verify source",
+      }))];
+      const priorRosterById = new Map(prior.roster.map(p => [p.personId, p]));
+      const roster = [...new Map([...prior.roster, ...manifest.roster].map(person => {
+        const old = priorRosterById.get(person.personId);
+        return [person.personId, { ...person, sessionIds: [...new Set([...(old?.sessionIds ?? []), ...person.sessionIds])] }];
+      })).values()];
+      const assertions = [...new Map([...prior.assertions, ...manifest.assertions].map(a => [a.id, a])).values()];
+      const { refreshedAt: _incomingRefresh, ...incoming } = manifest;
+      const next = {
+        ...incoming,
+        createdAt: prior.createdAt,
+        fullValidation: prior.fullValidation || manifest.fullValidation,
+        roster,
+        sessions,
+        sourceGaps,
+        assertions,
+      };
+      const { refreshedAt: _oldRefresh, ...oldComparable } = prior;
+      if (jsonHash(next) === jsonHash(oldComparable)) {
+        beforeCommit?.(previous.manifest);
+        write = this.#inventoryWrite(previous.manifest);
+      } else {
         const sourcesChanged = jsonHash([prior.sessions, prior.sourceGaps, prior.roster]) !== jsonHash([sessions, sourceGaps, roster]);
         const nextManifest: ReviewManifest = { ...next, refreshedAt: new Date(Date.now()).toISOString() };
         const nextRevision = manifestRevision(nextManifest);
@@ -279,21 +343,36 @@ export class PeopleLearningStore {
           sourceGapReviews: sourcesChanged ? [] : previous.receipt.sourceGapReviews.filter(r => gapIds.has(r.sourceGapId)),
           analysis: sourcesChanged ? { status: "unresolved" as const, reason: "Source inventory changed; recheck analysis" } : previous.receipt.analysis,
         } : undefined;
-        this.#reopenRun(nextManifest.id, previous.manifest, nextManifest, nextRevision, receipt, beforeCommit, () => {
+        const reopen = this.#prepareReopen(nextManifest.id, previous.manifest, nextManifest, nextRevision, receipt);
+        beforeCommit?.(nextManifest);
+        write = () => {
           if (sourcesChanged) this.#db.prepare("DELETE FROM people_learning_analysis WHERE run_id=?").run(nextManifest.id);
-        });
-      } else if (!previous) {
-        // Publish the manifest artifact BEFORE committing the ledger/run row pointing to it.
-        beforeCommit?.(manifest);
-        this.#db.prepare("INSERT INTO people_learning_runs (id,manifest,receipt,status,coverage,reopened_revision) VALUES (?,?,NULL,'partial',?,NULL)")
-          .run(manifest.id, JSON.stringify(manifest), JSON.stringify({ missing: ["receipt"], unresolved: manifest.sourceGaps.map(g => g.id) }));
-        this.#rememberInventory(manifest);
-      } else {
-        this.#rememberInventory(previous.manifest);
-        this.#rememberInventory(manifest);
+          reopen();
+        };
       }
-      return this.get(manifest.id)!;
+    } else if (!previous) {
+      // Publish the manifest artifact BEFORE committing the ledger/run row pointing to it.
+      beforeCommit?.(manifest);
+      const json = JSON.stringify(manifest);
+      const coverage = JSON.stringify({ missing: ["receipt"], unresolved: manifest.sourceGaps.map(g => g.id) });
+      const inventory = this.#inventoryWrite(manifest);
+      write = () => {
+        this.#db.prepare("INSERT INTO people_learning_runs (id,manifest,receipt,status,coverage,reopened_revision) VALUES (?,?,NULL,'partial',?,NULL)")
+          .run(manifest.id, json, coverage);
+        inventory();
+      };
+    } else {
+      const prior = this.#inventoryWrite(previous.manifest), incoming = this.#inventoryWrite(manifest);
+      write = () => { prior(); incoming(); };
+    }
+    const committed = immediateTransaction(this.#db, () => {
+      validateSource?.();
+      this.#checkRunToken(manifest.id, token);
+      write();
+      return this.#runToken(manifest.id);
     });
+    onCommit?.();
+    return this.#toPublicRun(this.#decodeRun(committed)!);
   }
 
   /**
@@ -301,49 +380,55 @@ export class PeopleLearningStore {
    * both inventories, and reopen the run. reopened_revision is recorded whenever a manifest refreshes (even before any
    * receipt was saved) so an unversioned receipt for an earlier export can never mark the refreshed manifest complete.
    */
-  #reopenRun(
+  #prepareReopen(
     id: string,
     prior: ReviewManifest,
     next: ReviewManifest,
     nextRevision: string,
     receipt: LearningReceipt | undefined,
-    publish: ((manifest: ReviewManifest) => void) | undefined,
-    beforeUpdate?: () => void,
     now?: number,
-  ): void {
-    publish?.(next);
-    this.#rememberInventory(prior);
-    beforeUpdate?.();
-    this.#db.prepare("UPDATE people_learning_runs SET manifest=?,receipt=?,status='partial',coverage=?,reopened_revision=? WHERE id=?")
-      .run(
-        JSON.stringify(next),
-        receipt ? JSON.stringify(receipt) : null,
-        JSON.stringify(receipt ? verifyLearningCoverage(next, receipt, now) : { missing: ["receipt"] }),
-        nextRevision,
-        id,
-      );
-    this.#rememberInventory(next);
+  ) {
+    const priorInventory = this.#inventoryWrite(prior), nextInventory = this.#inventoryWrite(next);
+    const manifest = JSON.stringify(next), receiptJson = receipt ? JSON.stringify(receipt) : null;
+    const coverage = JSON.stringify(receipt ? verifyLearningCoverage(next, receipt, now) : { missing: ["receipt"] });
+    return () => {
+      priorInventory();
+      this.#db.prepare("UPDATE people_learning_runs SET manifest=?,receipt=?,status='partial',coverage=?,reopened_revision=? WHERE id=?")
+        .run(manifest, receiptJson, coverage, nextRevision, id);
+      nextInventory();
+    };
   }
 
-  planMissedWindows(manifest: ReviewManifest) {
-    const last = this.#db.prepare("SELECT id FROM people_learning_runs WHERE id LIKE ? ORDER BY id DESC LIMIT 1").get(`${manifest.kind}:%`);
-    if (!last) return;
+  planMissedWindows(manifest: ReviewManifest, checkAbort?: () => void) {
+    const latest = this.#db.prepare("SELECT id FROM people_learning_runs WHERE id LIKE ? ORDER BY id DESC LIMIT 1");
+    const prefix = `${manifest.kind}:%`;
+    let last = latest.get(prefix)?.id;
+    if (typeof last !== "string") return;
     const step = manifest.kind === "nightly" ? 1 : 7;
     const createdAt = Date.parse(manifest.createdAt);
-    let day = shiftDate(String(last.id).slice(manifest.kind.length + 1), step);
+    let day = shiftDate(last.slice(manifest.kind.length + 1), step);
     while (day < manifest.window.localDay) {
+      checkAbort?.();
+      const id = `${manifest.kind}:${day}`;
       this.begin({
-        ...manifest, id: `${manifest.kind}:${day}`, inventoryPending: true,
+        ...manifest, id, inventoryPending: true,
         window: reviewWindow(createdAt, manifest.window.timezone, manifest.kind, day),
         roster: [], assertions: [], sessions: [],
         sourceGaps: [{ id: `inventory:${day}`, reason: "Missed scheduled window; inventory and review still required" }],
+      }, undefined, () => {
+        checkAbort?.();
+        if (latest.get(prefix)?.id !== last) throw new PeopleSourceConflict("People review windows changed; retry");
       });
+      last = id;
       day = shiftDate(day, step);
     }
   }
 
   #getRunRow(id: string): StoredRunRow | undefined {
-    const row = this.#db.prepare("SELECT id,manifest,receipt,status,coverage,reopened_revision FROM people_learning_runs WHERE id=?").get(id);
+    return this.#decodeRun(this.#runToken(id));
+  }
+
+  #decodeRun(row: RunToken): StoredRunRow | undefined {
     if (!row) return undefined;
     const manifest = JSON.parse(String(row.manifest)) as ReviewManifest;
     return {
@@ -399,6 +484,7 @@ export class PeopleLearningStore {
     manifest: ReviewManifest,
     result: CheckpointResult,
     finalize: (receiptId: string, db: DatabaseSync, manifest: ReviewManifest) => void,
+    sourceStillCurrent: () => boolean,
   ) {
     // Run staged-revision freshness check, ALL dossier verification writes (on this.#db),
     // and final completion UPDATE inside ONE atomic SQLite transaction. If the staged
@@ -413,7 +499,7 @@ export class PeopleLearningStore {
         const current = this.#db.prepare(
           "SELECT 1 FROM people_learning_runs WHERE id=? AND manifest=? AND receipt=? AND coverage=? AND status='partial'",
         ).get(id, pending.manifest, pending.receipt, pending.coverage);
-        if (!current) return false;
+        if (!current || !sourceStillCurrent()) return false;
         finalize(result.receiptId, this.#db, manifest);
         const updated = this.#db.prepare(
           "UPDATE people_learning_runs SET status='complete',coverage=? WHERE id=? AND manifest=? AND receipt=? AND coverage=? AND status='partial'",
@@ -443,8 +529,19 @@ export class PeopleLearningStore {
     },
   ) {
     const patch = Value.Parse(LEARNING_RECEIPT_SCHEMA, input);
-    const outcome = immediateTransaction(this.#db, (): CheckpointOutcome => {
-      let run = this.#getRunRow(id);
+    const prepare = (): CheckpointOutcome => {
+      const revision = this.sourceRevision();
+      const analysis = jsonHash(this.analysis(id) ?? null);
+      const sourceStillCurrent = () => this.sourceRevision() === revision && jsonHash(this.analysis(id) ?? null) === analysis;
+      const token = this.#runToken(id);
+      const commit = (write: () => void) => immediateTransaction(this.#db, () => {
+        this.#checkRunToken(id, token);
+        if (!sourceStillCurrent()) {
+          throw new PeopleSourceConflict("People review sources changed; retry checkpoint");
+        }
+        write();
+      });
+      let run = this.#decodeRun(token);
       if (!run) throw new Error("Unknown review run");
       if (run.manifest.inventoryPending) throw new Error("Inventory the missed window before checkpointing it");
       const revisionErrors: string[] = [];
@@ -469,14 +566,14 @@ export class PeopleLearningStore {
           unresolved: [],
         };
         const receiptId = jsonHash([id, patch, now]);
-        this.#db.prepare("INSERT INTO people_learning_receipts VALUES (?,?,?,?,?)")
-          .run(receiptId, id, JSON.stringify(patch), JSON.stringify(coverage), new Date(now).toISOString());
+        const patchJson = JSON.stringify(patch), coverageJson = JSON.stringify(coverage);
+        commit(() => this.#db.prepare("INSERT INTO people_learning_receipts VALUES (?,?,?,?,?)")
+          .run(receiptId, id, patchJson, coverageJson, new Date(now).toISOString()));
         return { kind: "finished", result: { receiptId, manifestRevision: run.manifestRevision, ...coverage, backlog: this.backlog() } };
       }
 
-      // Revision is CAS-verified inside BEGIN IMMEDIATE. Only now expand newly
-      // acquired dossier assertions — never touching sessions, roster, or sourceGaps.
       let assertionsExpanded = false;
+      let reopen: (() => void) | undefined;
       if (options?.collectAssertions) {
         const discovered = options.collectAssertions(run.manifest);
         const mergedAssertions = [...new Map([...run.manifest.assertions, ...discovered].map(a => [a.id, a])).values()];
@@ -492,7 +589,8 @@ export class PeopleLearningStore {
             ...run.receipt,
             manifestRevision: run.receipt.manifestRevision !== undefined ? nextRevision : undefined,
           } : undefined;
-          this.#reopenRun(id, run.manifest, nextManifest, nextRevision, updatedPriorReceipt, options.beforeManifestCommit, undefined, now);
+          reopen = this.#prepareReopen(id, run.manifest, nextManifest, nextRevision, updatedPriorReceipt, now);
+          options.beforeManifestCommit?.(nextManifest);
           run = {
             ...run,
             manifest: nextManifest,
@@ -520,19 +618,23 @@ export class PeopleLearningStore {
         coverage.unresolved.push("dossier-verification");
       }
       const receiptId = jsonHash([id, receipt, now]);
-      this.#db.prepare("INSERT INTO people_learning_receipts VALUES (?,?,?,?,?)")
-        .run(receiptId, id, JSON.stringify(receipt), JSON.stringify(coverage), new Date(now).toISOString());
-      if (coverage.status !== "invalid") {
-        this.#db.prepare("UPDATE people_learning_runs SET receipt=?,status=?,coverage=? WHERE id=?")
-          .run(JSON.stringify(receipt), coverage.status, JSON.stringify(coverage), id);
-      }
+      const pending = { manifest: JSON.stringify(run.manifest), receipt: JSON.stringify(receipt), coverage: JSON.stringify(coverage) };
+      commit(() => {
+        reopen?.();
+        this.#db.prepare("INSERT INTO people_learning_receipts VALUES (?,?,?,?,?)")
+          .run(receiptId, id, pending.receipt, pending.coverage, new Date(now).toISOString());
+        if (coverage.status !== "invalid") {
+          this.#db.prepare("UPDATE people_learning_runs SET receipt=?,status=?,coverage=? WHERE id=?")
+            .run(pending.receipt, coverage.status, pending.coverage, id);
+        }
+      });
       const result = { receiptId, manifestRevision: run.manifestRevision, ...coverage, backlog: this.backlog() };
       if (!coverage.unresolved.includes("dossier-verification")) return { kind: "finished", result };
-      const pending = { manifest: JSON.stringify(run.manifest), receipt: JSON.stringify(receipt), coverage: JSON.stringify(coverage) };
-      return { kind: "staged", result, pending, manifest: run.manifest };
-    });
+      return { kind: "staged", result, pending, manifest: run.manifest, sourceStillCurrent };
+    };
+    const outcome = retryPeopleSource(prepare);
     // Transaction 2 (dossier verification + completion) runs only for a checkpoint staged for finalization.
     if (!finalize || outcome.kind === "finished") return outcome.result;
-    return this.#publishFinalized(id, outcome.pending, outcome.manifest, outcome.result, finalize);
+    return this.#publishFinalized(id, outcome.pending, outcome.manifest, outcome.result, finalize, outcome.sourceStillCurrent);
   }
 }

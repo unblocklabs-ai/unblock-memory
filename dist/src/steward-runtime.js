@@ -9,7 +9,7 @@ import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
 import { decideWithModel, resolveDecisionCredential } from "./decision-client.js";
 import { runDeepThoughtInvestigation } from "./deep-thought.js";
 import { DEFAULTS } from "./defaults.js";
-import { EXPECTATION_STATUSES, ExpectationsStore, syncDeterministicExpectations } from "./expectations-store.js";
+import { EXPECTATION_STATUSES, ExpectationsStore, mirrorCaptainsLogAppend } from "./expectations-store.js";
 import { readFleetCommonsEntries, summarizeFleetCommons } from "./fleet-commons.js";
 import { buildNodeBriefSnapshot, buildNodeTelemetrySnapshot, formatPrometheusMetrics, pushNodeSnapshot, renderFleetMorningBrief, } from "./fleet-organism.js";
 import { CRYSTAL_TIERS, listCrystals, MemoryCrystalsStore, summarizeCrystals } from "./memory-crystals.js";
@@ -60,11 +60,11 @@ export function activeBackgroundStewards() {
 async function afterCaptainsLogAppend(options, params) {
     const { store, agentId, result, signal, warn } = params;
     const expectations = options.config.expectations;
-    if (result.status !== "appended" || !expectations.enabled)
+    if (!expectations.enabled || (result.status !== "appended" && !result.recoveredEntryIds?.length))
         return undefined;
     const followUp = {};
     const decisionModel = options.pluginConfig?.decisionModel;
-    if (expectations.captainsLogDecisionResolve && decisionModel?.enabled && !signal?.aborted) {
+    if (result.status === "appended" && expectations.captainsLogDecisionResolve && decisionModel?.enabled && !signal?.aborted) {
         try {
             followUp.resolution = await resolveExpectationsFromCaptainsLog({
                 db: store.db, agentId, decisionModel,
@@ -81,10 +81,9 @@ async function afterCaptainsLogAppend(options, params) {
                 warn(`unblock-memory steward captains-log expectations check (${agentId}): ${String(error)}`);
         }
     }
-    if (signal?.aborted)
-        return followUp;
     try {
-        syncDeterministicExpectations(store.db, agentId, Date.now(), { blockerAutoExpireMinutes: expectations.blockerAutoExpireMinutes });
+        mirrorCaptainsLogAppend(store.db, agentId, [...result.recoveredEntryIds ?? [],
+            ...(result.status === "appended" ? result.entries.map(entry => entry.id) : [])]);
     }
     catch (error) {
         warn(`unblock-memory steward captains-log expectations sync (${agentId}): ${String(error)}`);
@@ -377,6 +376,7 @@ export function registerStewardRuntime(api, options) {
                                 intervalMinutes: outcomeLedger.intervalMinutes,
                                 lookbackMs: outcomeLedger.lookbackMs,
                                 maxRowsPerPass: outcomeLedger.maxRowsPerPass,
+                                publicationChunkSize: outcomeLedger.publicationChunkSize,
                                 matchWindowMs: outcomeLedger.matchWindowMs,
                                 retentionDays: outcomeLedger.retentionDays,
                                 ...(outcomeLedger.lateEvidenceRescanMs === undefined ? {} : { lateEvidenceRescanMs: outcomeLedger.lateEvidenceRescanMs }),

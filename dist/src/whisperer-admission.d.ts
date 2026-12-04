@@ -82,6 +82,6 @@ export declare class WhispererAdmissionTracker<TState, TResult> {
     /** Abort and forget every session. */
     stop(): void;
     /** Register `session_end` and `gateway_stop` cleanup on a plugin API. */
-    attach(api: LifecycleApi): void;
+    attach(api: LifecycleApi, cleanup?: () => void): void;
 }
 export {};

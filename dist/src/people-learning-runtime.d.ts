@@ -1,7 +1,7 @@
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { type UnblockMemoryConfig } from "./config.js";
 import { PeopleStores } from "./people-store.js";
-import { inventoryPeople, type ReviewKind } from "./people-learning-inventory.js";
+import { type inventoryPeople, type ReviewKind } from "./people-learning-inventory.js";
 type PeopleLearningLimits = Pick<Parameters<typeof inventoryPeople>[0], "maxSessionEvents" | "maxSessionBytes"> & {
     legacyBacklogMaxBytes?: number;
     cachedResponseLookbackDays?: number;
@@ -28,7 +28,8 @@ export declare function ensurePeopleLearningManifests(options: {
     stores?: PeopleStores;
     kinds?: readonly ReviewKind[];
     limits?: PeopleLearningLimits;
-}): PeopleManifestEnsureResult[];
+    signal?: AbortSignal;
+}): Promise<PeopleManifestEnsureResult[]>;
 export type RegisterPeopleLearningOptions = {
     /**
      * When Steward publishes People Learning directly (`steward.peopleShadow.mode: "publish"`), the legacy

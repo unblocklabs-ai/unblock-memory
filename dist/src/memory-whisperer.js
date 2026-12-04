@@ -17,7 +17,7 @@ import { planRecall } from "./memory-query-v2.js";
 import { canonicalCorpora, DEFAULT_DERIVED_MATCH_MIN_SHARED_TOKENS, DEFAULT_DERIVED_MATCH_MIN_TOKEN_OVERLAP, deepThoughtAudienceKey, derivedObservationGenerationsFresh, readDerivedObservationCandidates, } from "./deep-thought-store.js";
 import { WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { computeBrightnessMap } from "./memory-brightness.js";
-import { findMatchingCrystalsReadOnly, recordCrystalHitsAtPath } from "./memory-crystals.js";
+import { createCrystalLookup, recordCrystalHitsAtPath } from "./memory-crystals.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { filterActiveFleetCitations } from "./fleet-commons.js";
 const MAX_GENERATION_TIMEOUT_MS = DEFAULTS.memoryWhisperer.maxQueryGenMs;
@@ -287,6 +287,10 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
     if (!config.enabled || !decisionModel.enabled)
         return;
     const { derivedObservations, crystals, recipeHash } = options;
+    const crystalReader = crystals && createCrystalLookup();
+    if (crystalReader) {
+        api.on("gateway_start", () => crystalReader.start());
+    }
     const brightness = options.brightness && options.brightness.recipe !== "off" && options.brightness.weight > 0
         ? options.brightness : undefined;
     const recordCrystalHits = crystals?.recordHits ?? ((agentId, ids) => {
@@ -436,10 +440,10 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
         let derivedLookup;
         let readyManager;
         // Memory Crystals: one local read-only lookup (zero model calls), also off the retrieval critical path.
-        const crystalLookup = startOptionalLookup(signal, log, "crystals_unavailable", crystals ? () => {
+        const crystalLookup = startOptionalLookup(signal, log, "crystals_unavailable", crystals && crystalReader ? () => {
             const audience = derivedAudienceContext(hostContext, agentId, sessionKey);
             const audienceKey = nonBlank((crystals.audienceKey ?? deepThoughtAudienceKey)(audience));
-            const matches = findMatchingCrystalsReadOnly(crystals.dbPathForAgent(agentId), {
+            const matches = crystalReader.find(crystals.dbPathForAgent(agentId), {
                 agentId, queryText: currentRequest, audienceKeys: [WORKSPACE_AUDIENCE, ...(audienceKey ? [audienceKey] : [])], allowedCorpora: corpora,
                 ...(crystals.minTokenOverlap !== undefined ? { minTokenOverlap: crystals.minTokenOverlap } : {}),
                 ...(crystals.minSharedTokens !== undefined ? { minSharedTokens: crystals.minSharedTokens } : {}),
@@ -801,6 +805,6 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
             return result;
         });
     };
-    sessions.attach(api);
+    sessions.attach(api, crystalReader?.stop);
     return beforePrompt;
 }

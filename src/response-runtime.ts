@@ -1,6 +1,6 @@
 import { DEFAULTS } from "./defaults.js";
 import { hasMemoryTable, MEMORY_DATABASE } from "./memory-database.js";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { resolveAgentWorkspaceDir } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import { listAgentIds } from "openclaw/plugin-sdk/agent-runtime";
@@ -18,6 +18,7 @@ import type { WorkerTracker } from "./worker-threads.js";
 
 /** Default `memory-responses tasks` page (`--limit 0` = every task). */
 const DEFAULT_TASK_PAGE = 1000;
+const hasResponseAudit = (path: string) => hasMemoryTable(path, "response_results", join(dirname(path), "response-audit.sqlite"));
 const nonNegativeOption = (value: string, flag: string) => {
   const n = Number(value);
   if (!Number.isSafeInteger(n) || n < 0) throw new Error(`${flag} must be a non-negative integer`);
@@ -57,7 +58,7 @@ export function registerResponseAudit(api: OpenClawPluginApi, config: UnblockMem
         const maxRows = nonNegativeOption(opts.maxRows, "--max-rows");
         if (!config.responseAudit.enabled) { console.log(JSON.stringify({ status: "disabled" })); return; }
         const { storePath } = options(cfg, opts.agent);
-        if (!hasMemoryTable(storePath, "response_results")) { console.log(JSON.stringify({ status: "not_run" })); return; }
+        if (!hasResponseAudit(storePath)) { console.log(JSON.stringify({ status: "not_run" })); return; }
         const store = new ResponseAuditStore(storePath);
         try { console.log(JSON.stringify(store.report(cohort(), dateOption(opts.since,
           responseLookbackStart(config.responseAudit.lookbackDays, Date.now())), opts.episode,
@@ -68,7 +69,7 @@ export function registerResponseAudit(api: OpenClawPluginApi, config: UnblockMem
     const withStore = (agent: string, fn: (store: ResponseAuditStore, cohort: string) => unknown) => {
       if (!config.responseAudit.enabled) throw new Error("Response audit is disabled");
       const { storePath } = options(cfg, agent);
-      if (!hasMemoryTable(storePath, "response_results")) throw new Error("Response audit has not run");
+      if (!hasResponseAudit(storePath)) throw new Error("Response audit has not run");
       const store = new ResponseAuditStore(storePath);
       try { console.log(JSON.stringify(fn(store, cohort()), null, 2)); }
       finally { store.close(); }

@@ -44,6 +44,14 @@ export class ExtractionHostCapacityError extends Error {
         super(`Transcript entry requires ${requiredBytes} bytes, exceeding the OpenClaw SDK's 64 MiB read capacity`, { cause });
     }
 }
+export async function readHostVisibleDelta(params) {
+    // Keep host owner/admission state on its own thread. The SDK already offloads storage reads.
+    const sdkPath = "openclaw/plugin-sdk/session-transcript-runtime";
+    const sdk = await import(sdkPath);
+    if (!sdk.readSessionTranscriptVisibleMessageDelta)
+        throw new Error("Host visible transcript API unavailable");
+    return sdk.readSessionTranscriptVisibleMessageDelta(params);
+}
 export function bindExtractionPageReader({ agentId, agentName, session, signal, readPage }) {
     const read = readPage ?? readExtractionPage;
     return async (cursor) => {
@@ -53,14 +61,9 @@ export function bindExtractionPageReader({ agentId, agentName, session, signal, 
         return page;
     };
 }
-export async function readExtractionPage(agentId, agentName, session, cursor, read, signal, syntheticInput, { maxEntryBytes = 0 } = {}) {
+export async function readExtractionPage(agentId, agentName, session, cursor, read, signal, syntheticInput, { maxEntryBytes = 0, decoded = !read } = {}) {
     signal?.throwIfAborted();
-    // Runtime-only import: the supported host export ships JS without a declaration file.
-    const sdkPath = "openclaw/plugin-sdk/session-transcript-runtime";
-    const sdk = read ? undefined : await import(sdkPath);
-    const readDelta = read ?? sdk?.readSessionTranscriptVisibleMessageDelta;
-    if (!readDelta)
-        throw new Error("Host visible transcript API unavailable");
+    const readDelta = read ?? readHostVisibleDelta;
     const entryLimit = maxEntryBytes || Infinity;
     let maxBytes = Math.min(1_000_000, entryLimit);
     let result;
@@ -97,7 +100,7 @@ export async function readExtractionPage(agentId, agentName, session, cursor, re
                 return [];
             const parsed = Date.parse(entry.createdAt ?? ""), dated = Number.isFinite(parsed), createdAt = dated ? parsed : 0;
             // Injected readers retain the JSON boundary; SDK entries are already decoded from the transcript.
-            const projected = read
+            const projected = !decoded
                 ? projectMessage({ eventJson: JSON.stringify({ type: "message", timestamp: entry.createdAt, message: entry.message }), createdAt }, { ...session, agentName, timezone: "UTC", events: [], syntheticInput })
                 : projectDecodedMessage(entry.message, { createdAt }, { ...session, agentName, syntheticInput });
             if (!projected?.text)

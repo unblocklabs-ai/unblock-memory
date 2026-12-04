@@ -78,6 +78,8 @@ export type OutcomeLedgerPassOptions = {
   /** History to re-score behind the watermark. 0 uses the full lookback; omitted uses up to two days unless lookback is unlimited. */
   lateEvidenceRescanMs?: number;
   maxRowsPerPass?: number;
+  /** Transaction size, independent of maxRowsPerPass (which may be unlimited). */
+  publicationChunkSize?: number;
   matchWindowMs?: number;
   retentionDays?: number;
   leaseMs?: number;
@@ -238,6 +240,9 @@ function evidenceReader(db: DatabaseSync, options: OutcomeLedgerPassOptions, win
     AND (:provider IS NULL OR channel=:provider)
     AND (:account IS NULL OR CASE WHEN json_valid(human_key) THEN json_extract(human_key,'$[1]') END=:account)
     ORDER BY target_at,reviewed_at DESC,interaction_id,rubric LIMIT 1`) : undefined;
+  const liveGrade = insideOut ? db.prepare(`SELECT 1 FROM inside_out WHERE interaction_id=:interaction AND rubric=:rubric
+    AND error IS NULL AND human_key IS :human AND (${hasPerson ? "person_id" : "NULL"}) IS :person
+    AND (${valence}) IS :valence AND (${intensity}) IS :intensity`) : undefined;
   const baseline = insideOut ? db.prepare(`SELECT count(*) n, avg(v) mean, avg(v*v) squareMean FROM (
     SELECT ${valence} v FROM inside_out
     WHERE ${hasPerson ? "person_id=:person" : "0 AND :person IS NOT NULL"}
@@ -293,11 +298,16 @@ function evidenceReader(db: DatabaseSync, options: OutcomeLedgerPassOptions, win
     const { verdict, reason, confidence, negative } = scoreOutcome(kind, { delivered: exposure.delivered, read, opened, response });
     const episodeId = stringOrNull(episode?.id);
     const turnId = episodeId ? `episode:${episodeId}` : run ? `run:${run}` : exposure.evidence;
+    const emotion = { insideOutDelta, insideOutValence, insideOutIntensity, baselineCount, sharpDrop };
     return {
       session, verdict, confidence,
       signals: { delivered: exposure.delivered, opened, read, responseOutcome: response?.status ?? null,
-        responseEpisodeId: episodeId, responseBasis: response?.basis ?? [],
-        insideOutDelta, insideOutValence, insideOutIntensity, baselineCount, sharpDrop, negative, turnId, reason },
+        responseEpisodeId: episodeId, responseBasis: response?.basis ?? [], negative, turnId, reason },
+      emotion,
+      gradeCurrent: current && (() => Boolean(liveGrade!.get({
+        interaction: current.interaction_id, rubric: current.rubric, human: current.human_key,
+        person: current.person_id, valence: current.valence, intensity: current.intensity,
+      }))),
     };
   };
 }
@@ -326,10 +336,11 @@ function scoreOutcome(kind: OutcomeSubjectKind,
  * window are never re-scored, so restate them from their own stored signals with the same verdict rules
  * (`used` was necessarily true for that reason). Idempotent; touches only rows still carrying the old reason.
  */
-function repairValenceAttribution(db: DatabaseSync, agentId: string): number {
+const LEGACY_VALENCE = "json_extract(signals_json,'$.reason')='personal_valence_drop'";
+function repairValenceAttribution(db: DatabaseSync, agentId: string, ids: string): void {
   const explicit = "(json_extract(signals_json,'$.read')=1 OR json_extract(signals_json,'$.opened')=1)";
   const positive = "json_extract(signals_json,'$.responseOutcome') IS 'acknowledged_success'";
-  return Number(db.prepare(`UPDATE memory_outcomes SET
+  db.prepare(`UPDATE memory_outcomes SET
       verdict=CASE WHEN ${explicit} OR ${positive} THEN 'helped' ELSE 'ignored' END,
       confidence=CASE WHEN ${explicit} AND ${positive} THEN 0.95 WHEN ${explicit} OR ${positive} THEN 0.8 ELSE 0.5 END,
       signals_json=json_set(signals_json,'$.negative',json('false'),'$.sharpDrop',json('true'),
@@ -337,7 +348,7 @@ function repairValenceAttribution(db: DatabaseSync, agentId: string): number {
           WHEN json_extract(signals_json,'$.opened')=1 THEN 'opened'
           WHEN ${positive} THEN 'acknowledged_success' ELSE 'no_use_or_outcome_signal' END,
         '$.attributionRepair','valence_drop_not_agent_fault')
-    WHERE agent_id=? AND json_extract(signals_json,'$.reason')='personal_valence_drop'`).run(agentId).changes);
+    WHERE agent_id=? AND id IN (SELECT value FROM json_each(?)) AND ${LEGACY_VALENCE}`).run(agentId, ids);
 }
 
 function parseResponse(json: SQLOutputValue | undefined): ResponseOutcome | null {
@@ -355,20 +366,21 @@ export type OutcomeLedgerPassResult =
   | { status: "already_running" | "not_due" | "aborted" }
   | { status: "failed"; reason: string };
 
-/** No model call. Read first, then atomically publish outcomes, retention and the sweep cursor under the lease fence. */
+/** No model call. Publish idempotent chunks under the lease fence; only a finished pass advances the sweep cursor. */
 export async function runOutcomeLedgerPass(options: OutcomeLedgerPassOptions): Promise<OutcomeLedgerPassResult> {
   const { agentId, owner, workStore, signal, now = Date.now } = options;
   const intervalMs = (options.intervalMinutes ?? 60) * 60_000;
   const lookbackMs = options.lookbackMs ?? 7 * DAY_MS;
   const rescanMs = options.lateEvidenceRescanMs ?? Math.min(lookbackMs, 2 * DAY_MS);
   const maxRows = options.maxRowsPerPass ?? 0;
+  const chunkSize = options.publicationChunkSize ?? DEFAULTS.steward.outcomePublicationChunkSize;
   const windowMs = options.matchWindowMs ?? 30 * 60_000;
   const retentionMs = (options.retentionDays ?? 0) * DAY_MS;
   const leaseMs = options.leaseMs ?? DEFAULTS.steward.leaseMs;
   const heartbeatMs = options.heartbeatMs ?? Math.max(1, Math.floor(leaseMs / 3));
   for (const [field, value, minimum] of [
     ["intervalMinutes", intervalMs, 1], ["lookbackMs", lookbackMs, 0], ["lateEvidenceRescanMs", rescanMs, 0],
-    ["maxRowsPerPass", maxRows, 0],
+    ["maxRowsPerPass", maxRows, 0], ["publicationChunkSize", chunkSize, 1],
     ["matchWindowMs", windowMs, 1], ["retentionDays", retentionMs, 0], ["leaseMs", leaseMs, 1],
     ["heartbeatMs", heartbeatMs, 1], ["baselineMinInteractions", options.baselineMinInteractions ?? 1, 1],
   ] as const) {
@@ -400,8 +412,34 @@ export async function runOutcomeLedgerPass(options: OutcomeLedgerPassOptions): P
     const hasMore = maxRows > 0 && page.length > maxRows;
     if (hasMore) page.pop();
     const evaluate = evidenceReader(db, options, windowMs, lookbackMs);
-    const outcomes: (NonNullable<ReturnType<typeof evaluate>> & { id: string; recipe: string; exposure: Exposure })[] = [];
-    const unexposed: string[] = [];
+    const put = db.prepare(`INSERT INTO memory_outcomes
+      (id,agent_id,subject_kind,subject_id,recipe_hash,verdict,confidence,evidence_turn_id,session_id,signals_json,measured_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET verdict=excluded.verdict,confidence=excluded.confidence,
+      session_id=excluded.session_id,signals_json=excluded.signals_json
+      WHERE (verdict,confidence,session_id,signals_json) IS NOT
+        (excluded.verdict,excluded.confidence,excluded.session_id,excluded.signals_json)`);
+    const drop = db.prepare("DELETE FROM memory_outcomes WHERE id=? AND subject_kind='memory_hit'");
+    const writes: ((erasuresUnchanged: boolean) => void)[] = [];
+    let generation: ReturnType<typeof db.prepare> | undefined;
+    const erasureRevision = () => {
+      if (!generation && tableExists(db, "inside_out_person_generations")) {
+        generation = db.prepare("SELECT coalesce(sum(generation),0) revision FROM inside_out_person_generations");
+        generation.setReadBigInts(true);
+      }
+      return generation?.get()?.revision ?? 0n;
+    };
+    let preparedErasureRevision: ReturnType<typeof erasureRevision> = 0n;
+    let measured = 0;
+    const publish = () => {
+      signal?.throwIfAborted();
+      workStore.withFence(claim, () => {
+        // A baseline can include grades linked to someone other than the current (unlinked) reply.
+        // Any intervening purge invalidates the prepared emotion only; non-emotion evidence still commits.
+        const erasuresUnchanged = erasureRevision() === preparedErasureRevision;
+        for (const write of writes) write(erasuresUnchanged);
+      });
+      writes.length = 0;
+    };
     let last: Exposure | undefined;
     for (const row of page) {
       if (performance.now() - yieldAt >= YIELD_SLICE_MS) {
@@ -414,11 +452,52 @@ export async function runOutcomeLedgerPass(options: OutcomeLedgerPassOptions): P
         heartbeatAt = performance.now();
       }
       const exposure = last = decodeExposure(row);
+      if (!writes.length) preparedErasureRevision = erasureRevision();
       const evidence = evaluate(exposure, startedAt);
       const recipe = exposure.kind === "person_whisper" ? exposure.recipe || recipeHash : exposure.recipe ?? "default";
       const id = jsonHash([agentId, exposure.kind, exposure.subject, exposure.evidence, recipe]);
       // Drop rows earlier versions scored for candidates that were never shown to the model.
-      if (evidence) outcomes.push({ ...evidence, id, recipe, exposure }); else unexposed.push(id);
+      if (evidence) {
+        const { verdict, confidence, session, signals, emotion, gradeCurrent } = evidence;
+        const json = JSON.stringify({ ...signals, ...emotion });
+        writes.push(erasuresUnchanged => put.run(id, agentId, exposure.kind, exposure.subject, recipe, verdict, confidence,
+          exposure.evidence, session, gradeCurrent && (!erasuresUnchanged || !gradeCurrent()) ? JSON.stringify(signals) : json, exposure.at));
+        measured++;
+      } else writes.push(() => drop.run(id));
+      if (writes.length === chunkSize) {
+        publish();
+        await setImmediate();
+      }
+    }
+    if (writes.length) publish();
+    async function maintain(select: (after: string) => string[], write: (ids: string) => void) {
+      for (let after = "";;) {
+        signal?.throwIfAborted();
+        const ids = select(after);
+        if (!ids.length) return;
+        const batch = JSON.stringify(ids);
+        workStore.withFence(claim!, () => write(batch));
+        after = ids.at(-1)!;
+        if (ids.length < chunkSize) return;
+        await setImmediate();
+        if (performance.now() - heartbeatAt >= heartbeatMs) {
+          workStore.renew(claim!, leaseMs, now());
+          heartbeatAt = performance.now();
+        }
+      }
+    }
+    if (!watermark.valenceAttributionRepaired) {
+      // Scan the one-time legacy predicate outside the writer lock.
+      const legacy = db.prepare(`SELECT id FROM memory_outcomes WHERE id>? AND agent_id=? AND ${LEGACY_VALENCE} ORDER BY id LIMIT ?`);
+      await maintain(after => legacy.all(after, agentId, chunkSize).map(row => String(row.id)),
+        batch => repairValenceAttribution(db, agentId, batch));
+    }
+    let pruned = 0;
+    if (retentionMs) {
+      const old = db.prepare("SELECT id FROM memory_outcomes WHERE agent_id=? AND measured_at<? LIMIT ?");
+      const remove = db.prepare("DELETE FROM memory_outcomes WHERE agent_id=? AND measured_at<? AND id IN (SELECT value FROM json_each(?))");
+      await maintain(() => old.all(agentId, retentionFloor, chunkSize).map(row => String(row.id)),
+        batch => { pruned += Number(remove.run(agentId, retentionFloor, batch).changes); });
     }
     const cursor = last && { at: last.at, kind: last.kind, evidence: last.evidence, subject: last.subject };
     const lastMeasuredAtMs = Math.max(watermark.lastMeasuredAtMs, hasMore && cursor ? cursor.at : sweep.through);
@@ -426,27 +505,10 @@ export async function runOutcomeLedgerPass(options: OutcomeLedgerPassOptions): P
       ...(hasMore && cursor ? { sweep: { from: sweep.from, through: sweep.through, after: cursor } } : {}),
       valenceAttributionRepaired: true };
     signal?.throwIfAborted();
-    const pruned = workStore.commitWithDomain(claim, { nextDueAt, keepArtifact: true, now: now() }, () => {
-      const put = db.prepare(`INSERT INTO memory_outcomes
-        (id,agent_id,subject_kind,subject_id,recipe_hash,verdict,confidence,evidence_turn_id,session_id,signals_json,measured_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET verdict=excluded.verdict,confidence=excluded.confidence,
-        session_id=excluded.session_id,signals_json=excluded.signals_json
-        WHERE (verdict,confidence,session_id,signals_json) IS NOT
-          (excluded.verdict,excluded.confidence,excluded.session_id,excluded.signals_json)`);
-      for (const { id, recipe, exposure, verdict, confidence, session, signals } of outcomes) {
-        put.run(id, agentId, exposure.kind, exposure.subject, recipe, verdict, confidence, exposure.evidence,
-          session, JSON.stringify(signals), exposure.at);
-      }
-      const drop = db.prepare("DELETE FROM memory_outcomes WHERE id=? AND subject_kind='memory_hit'");
-      for (const id of unexposed) drop.run(id);
-      // One-time: current scoring never writes the legacy reason, so a stamped watermark skips the json_extract scan.
-      if (!watermark.valenceAttributionRepaired) repairValenceAttribution(db, agentId);
-      const removed = retentionMs ? db.prepare("DELETE FROM memory_outcomes WHERE agent_id=? AND measured_at<?")
-        .run(agentId, retentionFloor).changes : 0;
+    workStore.commitWithDomain(claim, { nextDueAt, keepArtifact: true, now: now() }, () => {
       workStore.stageArtifact(claim, { stage: "watermark", artifactJson: JSON.stringify(artifact), now: now() });
-      return Number(removed);
     });
-    return { status: "ok", measured: outcomes.length, pruned, lastMeasuredAtMs, nextDueAt };
+    return { status: "ok", measured, pruned, lastMeasuredAtMs, nextDueAt };
   } catch (error) {
     const reason = signal?.aborted ? "aborted" : error instanceof WorkFenceLostError ? "fence_lost"
       : error instanceof Error ? error.message : String(error);

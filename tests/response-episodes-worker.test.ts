@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { getEventListeners } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -143,11 +143,28 @@ test("response discovery and episode reads run off-thread with exact inline and 
       storePath: join(h.root, "audit.sqlite"), indexPath: join(h.root, "absent.sqlite"), sources: [], dryRun: true, workers });
     assert.equal(dryRun.status, "dry_run");
     assert.deepEqual({ sessions: dryRun.coverage?.sessions, sessionsOverBudget: dryRun.coverage?.sessionsOverBudget,
-      extracted: dryRun.coverage?.extractedSessions }, { sessions: 2, sessionsOverBudget: 1, extracted: 2 });
+      extracted: dryRun.coverage?.extractedSessions }, { sessions: 3, sessionsOverBudget: 1, extracted: 2 });
   } finally { spinning = false; restore(); }
   assert.ok(ticks > 5, `the event loop kept turning (${ticks} ticks)`);
   await workers.drain();
   assert.equal(workers.size, 0, "every request's thread exited");
+});
+
+test("a reused Response Audit worker rejects changed agent ownership and leaf symlinks", async t => {
+  const h = await audienceDatabase(t);
+  const source = new ResponseTranscriptSource(h.databasePath, "main", { reuse: true });
+  t.after(() => source.close());
+  const before = await source.read("alpha", audit);
+  assert.ok(before?.revision);
+  using writer = new DatabaseSync(h.databasePath);
+  writer.exec("UPDATE schema_meta SET agent_id='other' WHERE meta_key='primary'");
+  await assert.rejects(source.read("alpha", audit, before.revision), /schema or agent/);
+  writer.exec("UPDATE schema_meta SET agent_id='main' WHERE meta_key='primary'");
+  const link = join(h.root, "linked-agent.sqlite");
+  await symlink(h.databasePath, link);
+  const linked = new ResponseTranscriptSource(link, "main", { reuse: true });
+  t.after(() => linked.close());
+  await assert.rejects(linked.read("alpha", audit), /regular file, not a symlink/);
 });
 
 /** Sets (or, with `undefined`, clears) the prebuilt-worker opt-in for the rest of this test. */

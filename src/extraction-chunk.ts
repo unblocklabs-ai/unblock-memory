@@ -1,7 +1,7 @@
 import { DEFAULTS } from "./defaults.js";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
-import { EXTRACTION_INPUT_LIMIT, EXTRACTION_INPUT_TARGET, extractionMessageBytes, extractionMessageTokens, extractionOverhead,
+import { EXTRACTION_INPUT_LIMIT, EXTRACTION_INPUT_TARGET, extractionInputTokens, extractionMessageBytes, extractionMessageTokens, extractionOverhead,
   extractionValidationTranscriptBudget, type ExtractionMessage } from "./extraction-model.js";
 import { bindExtractionPageReader } from "./extraction-source.js";
 import { jsonHash } from "./json-hash.js";
@@ -20,9 +20,14 @@ function boundary(text: string, end: number) {
   return end > 0 && end < text.length && /[\uD800-\uDBFF]/u.test(text[end - 1]!) && /[\uDC00-\uDFFF]/u.test(text[end]!) ? end - 1 : end;
 }
 function prefixThatFits(message: ExtractionMessage, offset: number, tokens: number, bytes: number) {
+  // Each UTF-16 code unit costs at least one JSON byte. Allow one extra
+  // for boundary() to round down over a surrogate pair.
+  const probeEnd = offset + bytes + 1;
   let low = offset, high = message.text.length;
   while (low < high) {
     const mid = Math.ceil((low + high) / 2);
+    // Keep the original search path: BPE counts can dip at a merge boundary.
+    if (mid > probeEnd) { high = mid - 1; continue; }
     const part = fragment(message, offset, boundary(message.text, mid));
     if (extractionMessageBytes(part) <= bytes && extractionMessageTokens(part) <= tokens) low = mid;
     else high = mid - 1;
@@ -39,16 +44,18 @@ export function extractionHistory(messages: ExtractionMessage[], count: number):
   // Give history the same share of the validation byte budget as of the input token budget.
   let remainingBytes = Math.floor(extractionValidationTranscriptBudget() * remaining / EXTRACTION_INPUT_LIMIT);
   for (const message of messages.slice(-count).reverse()) {
-    const tokens = extractionMessageTokens(message);
     const bytes = extractionMessageBytes(message);
-    if (tokens <= remaining && bytes <= remainingBytes) {
+    const tokens = bytes <= remainingBytes ? extractionMessageTokens(message) : Infinity;
+    if (tokens <= remaining) {
       kept.unshift(message); remaining -= tokens; remainingBytes -= bytes; continue;
     }
     if (!kept.length) {
       // Keep the tail of a very large message as overlap, rather than dropping it.
+      const probeStart = message.text.length - remainingBytes;
       let low = 0, high = message.text.length;
       while (low < high) {
         const mid = Math.floor((low + high) / 2);
+        if (mid < probeStart) { low = mid + 1; continue; }
         const part = fragment(message, boundary(message.text, mid), message.text.length);
         if (extractionMessageBytes(part) <= remainingBytes && extractionMessageTokens(part) <= remaining) high = mid;
         else low = mid + 1;
@@ -127,9 +134,9 @@ export async function readExtractionChunk(params: { cursor: string | null; conte
       const offset = i === resume?.index ? resume.offset : 0;
       if (offset >= message.text.length) throw new Error("Invalid extraction text offset");
       const candidate = offset ? fragment(message, offset, message.text.length) : message;
-      const cost = extractionMessageTokens(candidate);
       const byteCost = extractionMessageBytes(candidate);
-      if (tokens + cost > EXTRACTION_INPUT_LIMIT || bytes + byteCost > byteLimit) {
+      const cost = bytes + byteCost <= byteLimit ? extractionMessageTokens(candidate) : Infinity;
+      if (tokens + cost > EXTRACTION_INPUT_LIMIT) {
         if (newIds.length) return finish(i, offset);
         const end = prefixThatFits(message, offset, EXTRACTION_INPUT_TARGET - tokens, byteLimit - bytes);
         const part = fragment(message, offset, end);
@@ -143,4 +150,14 @@ export async function readExtractionChunk(params: { cursor: string | null; conte
     cursor = page.cursor;
     if (!page.hasMore) return finish(page.messages.length);
   }
+}
+
+export type ExtractionChunkInput = { cursor: string | null; context: ExtractionMessage[]; historyMessages: number; since: number };
+export async function prepareExtractionChunk(input: ExtractionChunkInput, fetchPage: ReturnType<typeof bindExtractionPageReader>) {
+  const page = await readExtractionChunk({ cursor: input.cursor, context: extractionHistory(input.context, input.historyMessages), fetchPage });
+  if (page.kind !== "page") return page;
+  const fresh = new Set(page.newIds);
+  const newIds = page.messages.filter(m => fresh.has(m.id) && m.timestamp >= input.since).map(m => m.id);
+  return { ...page, eligibleIds: newIds, context: extractionHistory(page.messages, input.historyMessages),
+    inputTokens: newIds.length ? extractionInputTokens(page.messages, newIds) : 0 };
 }

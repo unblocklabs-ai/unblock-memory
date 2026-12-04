@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { basename, dirname, join, relative, isAbsolute, resolve, sep } from "node:path";
-import { existsSync, readFileSync, statSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 import type { OpenClawConfig, OpenClawPluginApi, OpenClawPluginServiceContext } from "openclaw/plugin-sdk/plugin-entry";
@@ -9,7 +9,9 @@ import { resolveAgentWorkspaceDir, resolveStateDir } from "openclaw/plugin-sdk/m
 import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
 import { resolveConfig, type UnblockMemoryConfig } from "./config.js";
 import { PeopleStores, peopleStoreOptions, recordDossierVerificationInTransaction } from "./people-store.js";
-import { inventoryPeople, dossierAssertions, privateJson, publishPeopleManifest, type ReviewKind, type ReviewManifest } from "./people-learning-inventory.js";
+import { dossierAssertions, lockPeopleArtifacts, withPeopleArtifacts, type inventoryPeople, type ReviewKind, type ReviewManifest } from "./people-learning-inventory.js";
+import type { PeopleInventoryRequest, PeopleInventoryResult } from "./people-inventory-worker.js";
+import { openWorkerReader, resolveWorkerSpec } from "./worker-threads.js";
 import { PeopleLearningStore, LEARNING_RECEIPT_SCHEMA, type LearningReceipt } from "./people-learning-store.js";
 import { learningForAgent } from "./people-learning-config.js";
 import { resolveTimezone } from "./session-projector.js";
@@ -114,89 +116,46 @@ function reviewPaths(cfg: OpenClawConfig, config: UnblockMemoryConfig, agentId: 
   };
 }
 
-function importLegacyBacklog(
-  cfg: OpenClawConfig,
-  stores: PeopleStores,
-  ledger: PeopleLearningStore,
-  agentId: string,
-  paths: ReviewPaths,
-  manifest: ReviewManifest,
-  maxBytes = 1024 * 1024,
-) {
-  // Carry the original extension's queue forward without modifying its receipts
-  // or pretending its free-form entries have already been resolved.
-  const legacyPath = join(paths.workspace, "logs", "people-reflection", "backlog.json");
-  if (!existsSync(legacyPath)) return;
-  let legacy: unknown;
-  try {
-    if (maxBytes > 0 && statSync(legacyPath).size > maxBytes) throw new Error("Legacy backlog over read budget");
-    legacy = JSON.parse(readFileSync(legacyPath, "utf8")) as unknown;
-  } catch {
-    legacy = { source: legacyPath, unresolved: "Legacy backlog unreadable; inspect original locally" };
-  }
-  const canonical = (path: string) => existsSync(path) ? realpathSync(path) : path;
-  const canonicalWorkspace = canonical(paths.workspace);
-  const workspaceOwners = listAgentIds(cfg).filter(id => canonical(resolveAgentWorkspaceDir(cfg, id)) === canonicalWorkspace);
-  const declaredOwner = record(legacy)?.agentId;
-  const owner = declaredOwner === undefined ? (workspaceOwners.length === 1 ? workspaceOwners[0] : undefined)
-    : typeof declaredOwner === "string" && workspaceOwners.includes(declaredOwner) ? declaredOwner : undefined;
-  if (!owner) {
-    manifest.sourceGaps.push({
-      id: jsonHash(["legacy-owner", legacyPath]),
-      reason: "Legacy backlog in a shared workspace has no exact agentId; establish ownership before import",
-    });
-    return;
-  }
-  if (owner !== agentId) return;
-  const hash = jsonHash(legacy), legacyId = `legacy:${hash}`;
-  const legacyFile = privateJson(paths.root, `${hash}.legacy.json`, legacy);
-  const previous = ledger.get(legacyId);
-  // An import has its own first-seen metadata. An unchanged source must not
-  // inherit a different day's window or switch kind on the next review.
-  if (!previous) {
-    ledger.begin({
-      ...manifest, id: legacyId, roster: [], assertions: [], sessions: [], fullValidation: true,
-      sourceGaps: [{ id: hash, reason: `Imported legacy review backlog; resume every unfinished entry before resolving: ${legacyFile}` }],
-    });
-  }
-  if (previous?.status !== "complete" && record(legacy)?.bootstrapRequired === true) {
-    const people = stores.get(agentId);
-    manifest.fullValidation = true;
-    manifest.assertions = manifest.roster.flatMap(person => {
-      const dossier = people.getDossier(person.personId)?.dossier;
-      return dossier ? dossierAssertions(person.personId, dossier) : [];
-    });
-  }
-}
-
-function beginReview(
+async function beginReview(
   cfg: OpenClawConfig,
   config: UnblockMemoryConfig,
   stores: PeopleStores,
   agentId: string,
   kind: ReviewKind,
   stateRoot: string,
-  { day, resumeTimezone, limits }: { day?: string; resumeTimezone?: string; limits?: PeopleLearningLimits } = {},
+  { day, resumeTimezone, limits, signal }: { day?: string; resumeTimezone?: string; limits?: PeopleLearningLimits; signal?: AbortSignal } = {},
 ) {
+  signal?.throwIfAborted();
   const paths = reviewPaths(cfg, config, agentId, stateRoot);
   const settings = learningForAgent(config.people.learning, agentId);
-  return withLearningStore(paths.storePath, agentId, ledger => {
-    const requestedTimezone = resumeTimezone ?? settings.timezone ?? resolveTimezone(cfg.agents?.defaults?.userTimezone);
-    const priorWindow = ledger.get(`${kind}:${reviewWindow(Date.now(), requestedTimezone, kind, day).localDay}`)?.manifest.window;
-    const manifest = inventoryPeople({
-      agentId, kind, people: stores.get(agentId), databasePath: paths.databasePath,
-      timezone: priorWindow?.timezone ?? requestedTimezone, day: priorWindow?.localDay ?? day,
-      exportRoot: join(paths.root, "exports"),
-      maxSessionEvents: limits?.maxSessionEvents, maxSessionBytes: limits?.maxSessionBytes,
-    });
-    importLegacyBacklog(cfg, stores, ledger, agentId, paths, manifest, limits?.legacyBacklogMaxBytes);
-    ledger.planMissedWindows(manifest);
-    let manifestFile = "";
-    const run = ledger.begin(manifest, published => {
-      manifestFile = publishPeopleManifest(paths.root, published);
-    });
-    return { ...run, manifestFile, backlog: ledger.backlog() };
-  });
+  const control = new SharedArrayBuffer(4);
+  const abort = () => { Atomics.store(new Int32Array(control), 0, 1); };
+  const legacyPath = join(paths.workspace, "logs", "people-reflection", "backlog.json");
+  const workspaceOwners = existsSync(legacyPath) ? listAgentIds(cfg).filter(id =>
+    canonicalPath(resolveAgentWorkspaceDir(cfg, id)) === canonicalPath(paths.workspace)) : [];
+  const peoplePath = stores.pathForAgent(agentId);
+  // All publication locks are owned by the coordinator, not isolated worker globals.
+  const release = await lockPeopleArtifacts(paths.root, signal);
+  let reader: ReturnType<typeof openWorkerReader<PeopleInventoryRequest, PeopleInventoryResult>> | undefined;
+  // Cooperative abort lets the worker remove any unpublished artifacts before shutdown settles.
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    signal?.throwIfAborted();
+    reader = openWorkerReader<PeopleInventoryRequest, PeopleInventoryResult>(
+      resolveWorkerSpec(new URL("./people-inventory-worker.ts", import.meta.url)),
+      { sdkImports: ["openclaw/plugin-sdk/memory-core-host-engine-foundation", "openclaw/plugin-sdk/routing"] });
+    return await reader.request({ agentId, kind, peoplePath, peopleOptions: peopleStoreOptions(config.people),
+      databasePath: paths.databasePath, storePath: paths.storePath, root: paths.root,
+      timezone: resumeTimezone ?? settings.timezone ?? resolveTimezone(cfg.agents?.defaults?.userTimezone),
+      day, now: Date.now(), legacyPath, workspaceOwners, legacyBacklogMaxBytes: limits?.legacyBacklogMaxBytes,
+      maxSessionEvents: limits?.maxSessionEvents, maxSessionBytes: limits?.maxSessionBytes, control });
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", abort);
+    try { await reader?.close(); } finally { release(); }
+  }
 }
 
 function saveErrors(receipt: LearningReceipt, manifest: ReviewManifest, stores: PeopleStores, agentId: string) {
@@ -350,7 +309,7 @@ async function handleSignalsAction(options: {
   });
 }
 
-function handleInspectAction(options: {
+async function handleInspectAction(options: {
   params: InspectParams;
   cfg: OpenClawConfig;
   config: UnblockMemoryConfig;
@@ -359,15 +318,16 @@ function handleInspectAction(options: {
   stateRoot: string;
   paths: ReviewPaths;
   limits?: PeopleLearningLimits;
+  signal?: AbortSignal;
 }) {
   const { params, cfg, config, stores, agentId, stateRoot, paths } = options;
+  const prior = withLearningStore(paths.storePath, agentId, ledger => ledger.get(params.runId));
+  if (prior && prior.status !== "complete" && !params.runId.startsWith("legacy:")) {
+    await beginReview(cfg, config, stores, agentId, prior.manifest.kind, stateRoot, {
+      day: prior.manifest.window.localDay, resumeTimezone: prior.manifest.window.timezone, limits: options.limits, signal: options.signal,
+    });
+  }
   return withLearningStore(paths.storePath, agentId, ledger => {
-    const prior = ledger.get(params.runId);
-    if (prior && prior.status !== "complete" && !params.runId.startsWith("legacy:")) {
-      beginReview(cfg, config, stores, agentId, prior.manifest.kind, stateRoot, {
-        day: prior.manifest.window.localDay, resumeTimezone: prior.manifest.window.timezone, limits: options.limits,
-      });
-    }
     const run = ledger.get(params.runId);
     return jsonResult({ run, manifestRevision: run?.manifestRevision, backlog: ledger.backlog() });
   });
@@ -382,12 +342,10 @@ function handleCheckpointAction(options: {
 }) {
   const { params, config, stores, agentId, paths } = options;
   const people = stores.get(agentId);
-  return withLearningStore(paths.storePath, agentId, ledger => {
+  return withLearningStore(paths.storePath, agentId, ledger => withPeopleArtifacts(paths.root, ledger, artifacts => {
     let verificationTargets: { personId: string; revision: string | null }[] = [];
-    // Validate revision, expand newly acquired dossier assertions (without ever calling
-    // ledger.begin() or mutating sessions/roster/sourceGaps), and merge the receipt inside
-    // one immediateTransaction; then commit dossier verifications + completion atomically.
-    const coverage = ledger.checkpoint(
+    // Prepare the dossier expansion and artifact before CAS; finalize verifications and completion atomically.
+    return jsonResult(ledger.checkpoint(
       params.runId,
       params.receipt,
       Date.now(),
@@ -421,12 +379,11 @@ function handleCheckpointAction(options: {
           const dossier = people.getDossier(personId)?.dossier;
           return dossier ? dossierAssertions(personId, dossier) : [];
         }),
-        beforeManifestCommit: published => { publishPeopleManifest(paths.root, published); },
+        beforeManifestCommit: artifacts.manifest,
         shouldFinalize: manifest => manifest.fullValidation,
       },
-    );
-    return jsonResult(coverage);
-  });
+    ));
+  }));
 }
 
 export type PeopleManifestEnsureResult = {
@@ -453,7 +410,7 @@ function freshRun(ledger: PeopleLearningStore, kind: ReviewKind, timezone: strin
  * review window through the same `inventoryPeople` pipeline the cron's `inventory` action uses, but only when no fresh
  * manifest exists. Honors `people.learning` opt-outs exactly like the cron. Never touches cron jobs.
  */
-export function ensurePeopleLearningManifests(options: {
+export async function ensurePeopleLearningManifests(options: {
   cfg: OpenClawConfig;
   config: UnblockMemoryConfig;
   agentId: string;
@@ -461,7 +418,8 @@ export function ensurePeopleLearningManifests(options: {
   stores?: PeopleStores;
   kinds?: readonly ReviewKind[];
   limits?: PeopleLearningLimits;
-}): PeopleManifestEnsureResult[] {
+  signal?: AbortSignal;
+}): Promise<PeopleManifestEnsureResult[]> {
   const { cfg, config, agentId } = options;
   const stateRoot = options.stateRoot ?? resolveStateDir();
   const kinds = options.kinds ?? ["nightly", "weekly"];
@@ -482,7 +440,7 @@ export function ensurePeopleLearningManifests(options: {
           results.push({ kind, runId: fresh.manifest.id, manifestRevision: fresh.manifestRevision, status: "fresh" });
           continue;
         }
-        const created = beginReview(cfg, config, stores, agentId, kind, stateRoot, { limits: options.limits });
+        const created = await beginReview(cfg, config, stores, agentId, kind, stateRoot, { limits: options.limits, signal: options.signal });
         results.push({ kind, runId: created.manifest.id, manifestRevision: created.manifestRevision, status: "created" });
       } catch (error) {
         results.push({ kind, status: "error", error: String(error) });
@@ -521,6 +479,16 @@ export function registerPeopleLearning(api: OpenClawPluginApi, initial: UnblockM
   let rerun = false, startupRetries = 0;
   let getCron: OpenClawPluginServiceContext["getCron"];
   let generation = 0;
+  let inventoryLifetime = new AbortController();
+  const activeInventories = new Set<Promise<unknown>>();
+  const trackInventory = async <T>(task: Promise<T>) => {
+    activeInventories.add(task);
+    try { return await task; } finally { activeInventories.delete(task); }
+  };
+  const stopInventories = async () => {
+    inventoryLifetime.abort();
+    await Promise.allSettled(activeInventories);
+  };
   let analysisSeq = 0;
   const instanceId = randomUUID();
   let scheduler: OpenClawPluginServiceContext["scheduler"];
@@ -618,6 +586,7 @@ export function registerPeopleLearning(api: OpenClawPluginApi, initial: UnblockM
       cfg = context.config; stateRoot = context.stateDir;
       config = resolvePluginConfig(cfg, api.pluginConfig);
       clearRetry();
+      if (inventoryLifetime.signal.aborted) inventoryLifetime = new AbortController();
       live = true; generation++; startupRetries = 0; rerun = false;
       getCron = context.getCron?.bind(context);
       scheduler = context.scheduler;
@@ -629,6 +598,7 @@ export function registerPeopleLearning(api: OpenClawPluginApi, initial: UnblockM
       rerun = false;
       startupRetries = 0;
       clearRetry();
+      await stopInventories();
       await reconciliation?.catch(() => {});
       await followUp?.catch(() => {});
       // Do NOT clear recognizedJobs here: on service reload (stop -> start),
@@ -638,10 +608,13 @@ export function registerPeopleLearning(api: OpenClawPluginApi, initial: UnblockM
     },
   });
   api.on("gateway_start", () => reconcile());
+  api.on("gateway_stop", stopInventories);
   api.on("cron_reconciled", (_event, context) => {
     if (context.config) {
       const nextConfig = resolvePluginConfig(context.config, api.pluginConfig);
       generation++;
+      inventoryLifetime.abort();
+      inventoryLifetime = new AbortController();
       cfg = context.config;
       config = nextConfig;
     }
@@ -686,7 +659,9 @@ export function registerPeopleLearning(api: OpenClawPluginApi, initial: UnblockM
         // a disabled weekly review by requesting it, or by naming a stored weekly run id).
         if (params.action === "inventory") {
           if (!isLearningEnabled(config, active.agentId, params.kind)) return jsonResult({ status: "disabled" });
-          return jsonResult(beginReview(cfg, config, stores, active.agentId, params.kind, stateRoot, { limits: options.limits }));
+          const inventorySignal = signal ? AbortSignal.any([signal, inventoryLifetime.signal]) : inventoryLifetime.signal;
+          return jsonResult(await trackInventory(beginReview(cfg, config, stores, active.agentId, params.kind, stateRoot,
+            { limits: options.limits, signal: inventorySignal })));
         }
         const paths = reviewPaths(cfg, config, active.agentId, stateRoot);
         const runKind = withLearningStore(paths.storePath, active.agentId, ledger => ledger.get(params.runId)?.manifest.kind);
@@ -707,7 +682,9 @@ export function registerPeopleLearning(api: OpenClawPluginApi, initial: UnblockM
           });
         }
         if (params.action === "inspect") {
-          return handleInspectAction({ params, cfg, config, stores, agentId: active.agentId, stateRoot, paths, limits: options.limits });
+          const inventorySignal = signal ? AbortSignal.any([signal, inventoryLifetime.signal]) : inventoryLifetime.signal;
+          return trackInventory(handleInspectAction({ params, cfg, config, stores, agentId: active.agentId, stateRoot, paths,
+            limits: options.limits, signal: inventorySignal }));
         }
         return handleCheckpointAction({ params, config, stores, agentId: active.agentId, paths });
       },
@@ -721,10 +698,10 @@ export function registerPeopleLearningCli(api: OpenClawPluginApi, config: Unbloc
     const root = program.command("memory-people-learning").description("Private People Whisperer inventories and durable coverage/backlog");
     root.command("inventory").requiredOption("--agent <id>", "Exact configured agent id")
       .option("--kind <kind>", "nightly or weekly", "nightly").option("--date <date>", "Completed local day YYYY-MM-DD")
-      .action((opts: { agent: string; kind: string; date?: string }) => {
+      .action(async (opts: { agent: string; kind: string; date?: string }) => {
         if (opts.kind !== "nightly" && opts.kind !== "weekly") throw new Error("Invalid review kind");
         const stores = new PeopleStores(peopleStoreOptions(config.people));
-        try { console.log(JSON.stringify(beginReview(cfg, config, stores, opts.agent, opts.kind, resolveStateDir(), { day: opts.date, limits }), null, 2)); }
+        try { console.log(JSON.stringify(await beginReview(cfg, config, stores, opts.agent, opts.kind, resolveStateDir(), { day: opts.date, limits }), null, 2)); }
         finally { stores.closeAll(); }
       });
     root.command("status").requiredOption("--agent <id>", "Exact configured agent id")

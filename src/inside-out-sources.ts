@@ -10,6 +10,9 @@ import { AgentTranscriptReader, inspectTranscriptColumns, type TranscriptReadLim
 import { detachString, record } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
 import { messageText } from "./whisperer-context.js";
+import type { InsideOutTranscriptRequest, InsideOutTranscriptReply } from "./inside-out-transcript-worker.js";
+import type { SyntheticInputFilterConfig } from "./synthetic-input.js";
+import { openWorkerReader, resolveWorkerSpec } from "./worker-threads.js";
 
 /**
  * Marks a streamed live user turn whose `message.content` is already grading's visible text (a {@link UserTurnDecision}
@@ -136,7 +139,8 @@ function compactLiveEvent(event: InsideOutEvent, classify: UserTurnClassifier): 
 /** `lastSeq`: the highest source sequence read (live sources retain only gradeable events, so it can exceed theirs). */
 export type InsideOutSource = { sessionId: string; channel: string; account: string; source: string; events: InsideOutEvent[];
   lastSeq?: number };
-type SourceReader = { source: string; sessionId?: string; signature: string; revision: string; read: () => InsideOutSource };
+type SourceReader = InsideOutSourceRef & { read: () => InsideOutSource };
+export type InsideOutSourceRef = { source: string; sessionId?: string; signature: string; revision: string };
 type Paths = {
   agentId: string; databasePath: string; sessionsDir?: string; sessionId?: string;
   /** Live-transcript read limits; `0`/omitted = unlimited, so long sessions are graded rather than skipped. */
@@ -144,6 +148,30 @@ type Paths = {
   /** Grading's exact user-turn classifier: every live user turn is decided by it while streaming. */
   classifyUserTurn: UserTurnClassifier;
 };
+export type InsideOutSourcePaths = Omit<Paths, "classifyUserTurn"> & { syntheticInput?: SyntheticInputFilterConfig };
+
+export class InsideOutTranscriptUnavailable extends Error {
+  constructor(readonly reason: "cold" | "oversized" | "unreadable" | "stale") { super(`Transcript unavailable: ${reason}`); }
+}
+
+export function openInsideOutTranscriptReader(paths: InsideOutSourcePaths, storePath: string, signal?: AbortSignal) {
+  const reader = openWorkerReader<InsideOutTranscriptRequest, InsideOutTranscriptReply>(
+    resolveWorkerSpec(new URL("./inside-out-transcript-worker.ts", import.meta.url)), {
+      signal, workerData: { paths, storePath }, sdkImports: ["openclaw/plugin-sdk/text-chunking"],
+    });
+  return {
+    ...reader,
+    async *sources(errors: string[]) {
+      for (;;) {
+        const result = await reader.request({ op: "next_source" });
+        if (result.kind !== "source") throw new Error("Invalid Inside Out source response");
+        errors.push(...result.errors);
+        if (!result.source) return;
+        yield result.source;
+      }
+    },
+  };
+}
 
 /** Files contain branch trees; keep the selected leaf, not abandoned sibling conversations. */
 function selectedBranch(events: InsideOutEvent[]): InsideOutEvent[] {
@@ -224,7 +252,7 @@ export async function* readInsideOutSources(paths: Paths, errors: string[]): Asy
               const event = compactLiveEvent(liveTranscriptEvent(row), paths.classifyUserTurn);
               if (event) events.push(event);
             }, { ...paths.limits, maxSeq: Number(s.tail) });
-            if (snapshot.kind !== "ready") throw new Error(`Transcript unavailable: ${snapshot.kind}`);
+            if (snapshot.kind !== "ready") throw new InsideOutTranscriptUnavailable(snapshot.kind);
             return { sessionId, source, events, lastSeq, ...metadata.get(sessionId)! };
           } finally { db.exec("COMMIT"); }
         } };

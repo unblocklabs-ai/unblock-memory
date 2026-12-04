@@ -200,10 +200,6 @@ export declare const CAPTAINS_LOG_DECISION_SOURCE = "captains_log_decision";
 export declare function isAdministrativePeopleTodo(kind: string): boolean;
 /** Recurring captures of one blocker collapse onto this key (case, punctuation and `[BLOCKED]` prefixes ignored). */
 export declare function normalizeBlockerTopic(topic: string): string;
-/**
- * Mirror open `[BLOCKED]` Captain's Log entries (one row per normalized topic) and open, user-facing people todos into
- * `expectations`; auto-resolve mirrored rows once their source resolves, auto-expire stale blockers, and retire pre-0.20
- * Steward rows whose audience cannot be proven. Missing source tables are skipped. Runs in one transaction (or the
- * caller's, e.g. a `WorkStore` fence).
- */
+/** Mirror just the appended entries. Existing topic receipts supply the previous references without a source rescan. */
+export declare function mirrorCaptainsLogAppend(db: DatabaseSync, agentId: string, ids: readonly string[], nowMs?: number): void;
 export declare function syncDeterministicExpectations(db: DatabaseSync, agentId: string, nowMs?: number, options?: DeterministicSyncOptions): DeterministicSyncResult;

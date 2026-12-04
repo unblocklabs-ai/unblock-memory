@@ -5,7 +5,7 @@ import { resolveAgentDir } from "openclaw/plugin-sdk/memory-core-host-engine-fou
 import { listAgentIds } from "openclaw/plugin-sdk/agent-runtime";
 import { MEMORY_DATABASE } from "./memory-database.js";
 import { dateOption } from "./date-option.js";
-import { interruptInsideOut, linkInsideOutPeople, purgeInsideOutPerson, repairInsideOutIdentities, reportInsideOut, runInsideOut, refreshInsideOutBaselinesAsync, reportInsideOutBaselineOverview, reportInsideOutBaselines, reportInsideOutDrift, userTurnClassifier } from "./inside-out.js";
+import { interruptInsideOut, linkInsideOutPeople, purgeInsideOutPerson, repairInsideOutIdentities, reportInsideOut, runInsideOut, refreshInsideOutBaselinesAsync, reportInsideOutBaselineOverview, reportInsideOutBaselines, reportInsideOutDrift } from "./inside-out.js";
 import { SENTIMENT_DRIFT_METRICS } from "./emotion-baselines.js";
 const collect = (value, previous) => [...previous, value];
 /** `metric=value`; `metric=off` disables that flag. */
@@ -60,7 +60,7 @@ export function registerInsideOut(api, config) {
             .option("--repair-identities", "Recover legacy sender/channel metadata for unlinked reviews")
             .action(async (opts) => {
             const p = paths(cfg, opts.agent);
-            const repair = opts.repairIdentities ? await repairInsideOutIdentities({ ...p, classifyUserTurn: userTurnClassifier(config.syntheticInput) }) : undefined;
+            const repair = opts.repairIdentities ? await repairInsideOutIdentities({ ...p, syntheticInput: config.syntheticInput }) : undefined;
             console.log(JSON.stringify({ ...repair, ...linkInsideOutPeople(p.storePath) }, null, 2));
             await refreshInsideOutBaselinesAsync(p.storePath, { minInteractions: config.insideOut.baselineMinInteractions, link: false });
             if (repair?.errors.length)

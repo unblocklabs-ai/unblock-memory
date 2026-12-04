@@ -1,4 +1,4 @@
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { WhispererPrompt } from "./whisperer-prompt.js";
 export type ExpectationsWhispererConfig = {

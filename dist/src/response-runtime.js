@@ -1,6 +1,6 @@
 import { DEFAULTS } from "./defaults.js";
 import { hasMemoryTable, MEMORY_DATABASE } from "./memory-database.js";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { resolveAgentWorkspaceDir } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import { listAgentIds } from "openclaw/plugin-sdk/agent-runtime";
 import { normalizeAgentIdStrict } from "openclaw/plugin-sdk/routing";
@@ -13,6 +13,7 @@ import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
 import { afterStartupJitter } from "./startup-jitter.js";
 /** Default `memory-responses tasks` page (`--limit 0` = every task). */
 const DEFAULT_TASK_PAGE = 1000;
+const hasResponseAudit = (path) => hasMemoryTable(path, "response_results", join(dirname(path), "response-audit.sqlite"));
 const nonNegativeOption = (value, flag) => {
     const n = Number(value);
     if (!Number.isSafeInteger(n) || n < 0)
@@ -58,7 +59,7 @@ export function registerResponseAudit(api, config, workers) {
                 return;
             }
             const { storePath } = options(cfg, opts.agent);
-            if (!hasMemoryTable(storePath, "response_results")) {
+            if (!hasResponseAudit(storePath)) {
                 console.log(JSON.stringify({ status: "not_run" }));
                 return;
             }
@@ -75,7 +76,7 @@ export function registerResponseAudit(api, config, workers) {
             if (!config.responseAudit.enabled)
                 throw new Error("Response audit is disabled");
             const { storePath } = options(cfg, agent);
-            if (!hasMemoryTable(storePath, "response_results"))
+            if (!hasResponseAudit(storePath))
                 throw new Error("Response audit has not run");
             const store = new ResponseAuditStore(storePath);
             try {

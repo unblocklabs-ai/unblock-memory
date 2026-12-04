@@ -1,7 +1,60 @@
+var __addDisposableResource = (this && this.__addDisposableResource) || function (env, value, async) {
+    if (value !== null && value !== void 0) {
+        if (typeof value !== "object" && typeof value !== "function") throw new TypeError("Object expected.");
+        var dispose, inner;
+        if (async) {
+            if (!Symbol.asyncDispose) throw new TypeError("Symbol.asyncDispose is not defined.");
+            dispose = value[Symbol.asyncDispose];
+        }
+        if (dispose === void 0) {
+            if (!Symbol.dispose) throw new TypeError("Symbol.dispose is not defined.");
+            dispose = value[Symbol.dispose];
+            if (async) inner = dispose;
+        }
+        if (typeof dispose !== "function") throw new TypeError("Object not disposable.");
+        if (inner) dispose = function() { try { inner.call(this); } catch (e) { return Promise.reject(e); } };
+        env.stack.push({ value: value, dispose: dispose, async: async });
+    }
+    else if (async) {
+        env.stack.push({ async: true });
+    }
+    return value;
+};
+var __disposeResources = (this && this.__disposeResources) || (function (SuppressedError) {
+    return function (env) {
+        function fail(e) {
+            env.error = env.hasError ? new SuppressedError(e, env.error, "An error was suppressed during disposal.") : e;
+            env.hasError = true;
+        }
+        var r, s = 0;
+        function next() {
+            while (r = env.stack.pop()) {
+                try {
+                    if (!r.async && s === 1) return s = 0, env.stack.push(r), Promise.resolve().then(next);
+                    if (r.dispose) {
+                        var result = r.dispose.call(r.value);
+                        if (r.async) return s |= 2, Promise.resolve(result).then(next, function(e) { fail(e); return next(); });
+                    }
+                    else s |= 1;
+                }
+                catch (e) {
+                    fail(e);
+                }
+            }
+            if (s === 1) return env.hasError ? Promise.reject(env.error) : Promise.resolve();
+            if (env.hasError) throw env.error;
+        }
+        return next();
+    };
+})(typeof SuppressedError === "function" ? SuppressedError : function (error, suppressed, message) {
+    var e = new Error(message);
+    return e.name = "SuppressedError", e.error = error, e.suppressed = suppressed, e;
+});
 import { DEFAULTS } from "./defaults.js";
-import { closeSync, constants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync } from "node:fs";
+import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 // Loaded by the Inside Out baseline worker (see inside-out-store.ts): keep this module free of `openclaw`.
 export const MEMORY_DATABASE = "unblock-memory.sqlite";
 /**
@@ -85,7 +138,8 @@ export function immediateTransaction(db, fn) {
         return result;
     }
     catch (error) {
-        db.exec("ROLLBACK");
+        if (db.isTransaction)
+            db.exec("ROLLBACK");
         throw error;
     }
 }
@@ -222,15 +276,116 @@ export function readTableColumns(db, name) {
         : []);
 }
 /** File existence no longer tells us which feature has initialized its tables. */
-export function hasMemoryTable(path, table) {
-    if (!existsSync(path) && !(basename(path) === MEMORY_DATABASE &&
-        legacyStores.some(source => existsSync(join(dirname(path), source.file)))))
-        return false;
-    const db = openMemoryDatabase(path);
+export function hasMemoryTable(path, table, legacyPath) {
+    const stat = (file) => lstatSync(file, { throwIfNoEntry: false, bigint: true });
+    const file = stat(path);
+    const missing = () => legacyPath ? hasMemoryTable(legacyPath, table) : false;
+    if (!file) {
+        // Probe the old store without opening the shared store's migration/write path.
+        return missing();
+    }
+    if (!file.isFile())
+        throw new Error("Memory database must be a regular file, not a symlink");
+    const hasJournal = () => stat(`${path}-wal`) || stat(`${path}-journal`);
+    const unchanged = () => {
+        const current = stat(path);
+        return current?.ino === file.ino && current.dev === file.dev && current.ctimeNs === file.ctimeNs && !hasJournal();
+    };
+    if (!hasJournal()) {
+        // A normal read-only open of a quiescent WAL-mode file creates -wal and -shm. Probe the main file
+        // without them only while its identity and contents stayed stable and no journal appeared.
+        try {
+            const env_1 = { stack: [], error: void 0, hasError: false };
+            try {
+                const db = __addDisposableResource(env_1, new DatabaseSync(`${pathToFileURL(path).href}?immutable=1`, { readOnly: true }), false);
+                const present = tableExists(db, table);
+                if (unchanged())
+                    return present;
+            }
+            catch (e_1) {
+                env_1.error = e_1;
+                env_1.hasError = true;
+            }
+            finally {
+                __disposeResources(env_1);
+            }
+        }
+        catch (error) {
+            if (unchanged())
+                throw error;
+        }
+        if (!stat(path))
+            return missing();
+        requireRegularFile(path);
+    }
+    let db;
+    try {
+        db = new DatabaseSync(path, { readOnly: true });
+    }
+    catch (error) {
+        if (!stat(path))
+            return missing();
+        throw error;
+    }
     try {
         return tableExists(db, table);
     }
     finally {
         db.close();
     }
+}
+/** Per-owner hot-path readers. Cache only one query scope per agent, invalidated by identity or an external commit. */
+export function createMemoryReaders(busyTimeoutMs = HOT_PATH_BUSY_TIMEOUT_MS) {
+    const open = new Map();
+    let stopped = false;
+    const close = (agentId) => {
+        const reader = open.get(agentId);
+        open.delete(agentId);
+        reader?.db.close();
+    };
+    return {
+        start() { stopped = false; },
+        stop() {
+            stopped = true;
+            for (const agent of open.keys())
+                close(agent);
+        },
+        read(agentId, path, key, load, use, fallback) {
+            if (stopped)
+                return fallback;
+            try {
+                const stat = lstatSync(path, { throwIfNoEntry: false, bigint: true });
+                if (!stat?.isFile()) {
+                    close(agentId);
+                    return fallback;
+                }
+                const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+                let reader = open.get(agentId);
+                if (!reader || reader.path !== path || reader.identity !== identity) {
+                    close(agentId);
+                    const db = new DatabaseSync(path, { readOnly: true });
+                    try {
+                        db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${Math.max(0, Math.trunc(busyTimeoutMs))}`);
+                        reader = { path, identity, db, revision: db.prepare("PRAGMA data_version") };
+                        open.set(agentId, reader);
+                    }
+                    catch (error) {
+                        db.close();
+                        throw error;
+                    }
+                }
+                const version = reader.revision.get();
+                if (reader.version?.data_version !== version?.data_version)
+                    reader.cache = undefined;
+                reader.version = version;
+                if (reader.cache?.key !== key)
+                    reader.cache = { key, data: load(reader.db) };
+                return use(reader.cache.data, reader.db);
+            }
+            catch {
+                close(agentId);
+                return fallback;
+            }
+        },
+    };
 }

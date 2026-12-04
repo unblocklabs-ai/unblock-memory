@@ -1,10 +1,12 @@
 import { DEFAULTS } from "./defaults.js";
+import { MessageChannel } from "node:worker_threads";
 import { abortable } from "./abortable.js";
 import { extractionProposalLimits, LEGACY_EXTRACTION_PROPOSAL_LIMITS } from "./extraction-config.js";
 import { extractWithDecisionModel, validateExtractedMemories, EXTRACTION_VERSION, } from "./extraction-model.js";
 import { buildCompleteRevision, ExtractionLeaseLostError, extractionPolicyFingerprint, ExtractionStore, } from "./extraction-store.js";
-import { bindExtractionPageReader, ExtractionHostCapacityError, readExtractionPage } from "./extraction-source.js";
-import { checkpointFence, extractionHistory, readExtractionChunk } from "./extraction-chunk.js";
+import { bindExtractionPageReader, readHostVisibleDelta } from "./extraction-source.js";
+import { checkpointFence, prepareExtractionChunk } from "./extraction-chunk.js";
+import { openWorkerReader, ReaderWorkerFailure, resolveWorkerSpec, serveWorkerReader } from "./worker-threads.js";
 import { resolveDecisionCredential } from "./decision-client.js";
 import { jsonHash } from "./json-hash.js";
 function handleResetOrMissing(store, sessionId, page, owner, policyFingerprint) {
@@ -52,9 +54,8 @@ async function validateProposals(params) {
     return { accepted, rejected };
 }
 async function processSession(params) {
-    const { session, store, owner, config, agentId, agentName, since, version, policyFingerprint, apiKey, signal, leaseAbort, readPage, extract, validate, } = params;
+    const { session, store, owner, config, since, version, policyFingerprint, apiKey, signal, leaseAbort, source, extract, validate, } = params;
     const extractionConfig = config.extraction;
-    const fetchPage = bindExtractionPageReader({ agentId, agentName, session, signal, readPage });
     // Verify a cursor against the source before an intentional rewind discards it, so a rewritten or deleted
     // session still withdraws its stale observations instead of replaying as a fresh source.
     const rewindFrom = store.rewindCursor(session, since, policyFingerprint);
@@ -64,14 +65,15 @@ async function processSession(params) {
         let readError = "source_unavailable";
         if (fence !== undefined) {
             try {
-                const page = await fetchPage(fence);
+                const page = await source.verify(fence);
                 signal.throwIfAborted();
                 kind = page.kind;
             }
             catch (error) {
                 signal.throwIfAborted();
-                if (error instanceof ExtractionHostCapacityError)
-                    readError = error.message;
+                if (error instanceof ReaderWorkerFailure)
+                    throw error;
+                readError = capacityFailure(error) ?? readError;
                 kind = "unavailable";
             }
             signal.throwIfAborted();
@@ -94,10 +96,9 @@ async function processSession(params) {
     }
     let stage = "read";
     try {
-        const page = await readExtractionChunk({
+        const page = await source.chunk({
             cursor: checkpoint.cursor,
-            context: extractionHistory(checkpoint.context, extractionConfig.historyMessages),
-            fetchPage,
+            context: checkpoint.context, historyMessages: extractionConfig.historyMessages, since: checkpoint.since,
         });
         signal.throwIfAborted();
         if (page.kind === "unavailable") {
@@ -119,13 +120,12 @@ async function processSession(params) {
             });
             return { processed: 0, accepted: 0, rejected: 0, unchanged: 1, failed: 0 };
         }
-        const freshIds = new Set(page.newIds);
         const messages = page.messages;
-        const newIds = messages.filter(m => freshIds.has(m.id) && m.timestamp >= checkpoint.since).map(m => m.id);
+        const newIds = page.eligibleIds;
         stage = "propose";
         const proposals = newIds.length ? await extract({ messages, newIds, apiKey, signal,
             ...extractionProposalLimits(extractionConfig),
-            endpoint: config.decisionModel.endpoint, model: config.decisionModel.model }) : [];
+            endpoint: config.decisionModel.endpoint, model: config.decisionModel.model }, page.inputTokens) : [];
         stage = "validate";
         const { accepted, rejected } = await validateProposals({
             proposals,
@@ -137,20 +137,19 @@ async function processSession(params) {
             validate,
         });
         // A branch rewrite during inference invalidates its proposals. Appends are safe and processed next time.
-        const check = await fetchPage(page.fence);
+        const check = await source.verify(page.fence);
         signal.throwIfAborted();
         if (handleResetOrMissing(store, session.sessionId, check, owner, policyFingerprint)) {
             return { processed: 1, accepted: 0, rejected, unchanged: 0, failed: 0 };
         }
         if (check.kind === "unavailable")
             throw new Error("Source changed during extraction");
-        const context = extractionHistory(messages, extractionConfig.historyMessages);
         stage = "commit";
         const written = store.commit({
             session,
             expected: checkpoint.cursor,
             cursor: page.cursor,
-            context,
+            context: page.context,
             accepted,
             owner,
             version,
@@ -165,9 +164,16 @@ async function processSession(params) {
             throw error;
         }
         signal.throwIfAborted();
-        store.error(session.sessionId, error instanceof ExtractionHostCapacityError ? error.message : `${stage}_failed`, owner);
+        if (error instanceof ReaderWorkerFailure)
+            throw error;
+        store.error(session.sessionId, capacityFailure(error) ?? `${stage}_failed`, owner);
         return { processed: 1, accepted: 0, rejected: 0, unchanged: 0, failed: 1 };
     }
+}
+function capacityFailure(error) {
+    // Error subclasses are not preserved by structured clone.
+    return error instanceof Error && /^Transcript entry requires \d+ bytes, exceeding the OpenClaw SDK's 64 MiB read capacity$/u.test(error.message)
+        ? error.message : undefined;
 }
 /** Legacy validator state budget; only a raised/lowered budget changes the fingerprint (legacy parity). */
 const LEGACY_VALIDATOR_BATCH_MAX_STATE_BYTES = 240_000;
@@ -209,7 +215,8 @@ export async function runExtraction(params) {
     } }, DEFAULTS.extraction.heartbeatMs);
     heartbeat.unref();
     let processed = 0, acceptedCount = 0, rejectedCount = 0, unchanged = 0, failed = 0;
-    const readPage = params.readPage ?? ((agentId, agentName, session, cursor, read, signal) => readExtractionPage(agentId, agentName, session, cursor, read, signal, params.config.syntheticInput, { maxEntryBytes: config.maxEntryBytes }));
+    const channel = new MessageChannel();
+    let background;
     const extract = params.extract ?? extractWithDecisionModel;
     const validate = params.validate ?? validateExtractedMemories;
     const version = params.version ?? EXTRACTION_VERSION;
@@ -224,7 +231,16 @@ export async function runExtraction(params) {
     });
     const policyFingerprint = extractionRunFingerprint(legacyFingerprint, config);
     try {
-        const sessions = params.sessions();
+        if (!params.readPage || params.databasePath !== undefined) {
+            serveWorkerReader(channel.port1, (request) => {
+                signal.throwIfAborted();
+                return abortable(readHostVisibleDelta(request), signal);
+            });
+            background = openWorkerReader(resolveWorkerSpec(new URL("./extraction-transcript-worker.ts", import.meta.url)), { signal, workerData: { host: channel.port2 }, transferList: [channel.port2] });
+        }
+        const args = params.databasePath === undefined
+            ? undefined : [params.databasePath, params.agentId, config.chatTypes];
+        const sessions = args ? await background.request({ op: "catalog", args }) : params.sessions?.() ?? [];
         const visible = new Set(sessions.map(s => s.sessionId));
         if (params.sessionId && !visible.has(params.sessionId))
             throw new Error("Unknown or unapproved extraction session");
@@ -247,6 +263,9 @@ export async function runExtraction(params) {
                     continue;
                 if (config.maxBatches > 0 && processed >= config.maxBatches)
                     break;
+                const scope = { agentId: params.agentId, agentName: params.agentName, session, syntheticInput: params.config.syntheticInput,
+                    maxEntryBytes: config.maxEntryBytes };
+                const fetchPage = params.readPage && bindExtractionPageReader({ ...scope, signal, readPage: params.readPage });
                 const outcome = await processSession({
                     session,
                     store,
@@ -260,7 +279,10 @@ export async function runExtraction(params) {
                     apiKey,
                     signal,
                     leaseAbort,
-                    readPage,
+                    source: fetchPage ? { verify: fetchPage, chunk: input => prepareExtractionChunk(input, fetchPage) } : {
+                        verify: cursor => background.request({ ...scope, op: "verify", cursor }),
+                        chunk: input => background.request({ ...scope, op: "chunk", input }),
+                    },
                     extract,
                     validate,
                 });
@@ -277,8 +299,17 @@ export async function runExtraction(params) {
         return { status: "completed", processed, accepted: acceptedCount, rejected: rejectedCount, unchanged, failed };
     }
     finally {
+        channel.port1.close();
+        if (background)
+            await background.close();
+        else
+            channel.port2.close();
         clearInterval(heartbeat);
-        store.release(owner);
-        store.close();
+        try {
+            store.release(owner);
+        }
+        finally {
+            store.close();
+        }
     }
 }

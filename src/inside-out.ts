@@ -12,7 +12,8 @@ import {
   requestDecision,
   resolveDecisionCredential,
 } from "./decision-client.js";
-import { INSIDE_OUT_PRECLASSIFIED, readInsideOutSources, ungraded, type InsideOutSource, type UserTurnClassifier, type UserTurnDecision } from "./inside-out-sources.js";
+import { INSIDE_OUT_PRECLASSIFIED, openInsideOutTranscriptReader, ungraded, type InsideOutSource, type InsideOutSourcePaths,
+  type InsideOutSourceRef, type UserTurnClassifier, type UserTurnDecision } from "./inside-out-sources.js";
 import {
   INSIDE_OUT_EMOTIONS, PURGED_GRADE, deviationReader, purgedMessageReader, detectSentimentDrift, emotionBaselineHistory, insideOutValenceSql,
   intensityProfiles, intensityReader, summarizeSentimentDrift, type SentimentDriftOptions,
@@ -139,7 +140,7 @@ const exhausted = (config: UnblockMemoryConfig, result: { reviewed: number; fail
   config.insideOut.maxInteractions > 0 && result.reviewed + result.failed >= config.insideOut.maxInteractions;
 
 type Message = { id: string; role: "user" | "assistant"; text: string; human?: string };
-function humanIdentity(source: InsideOutSource, message: NonNullable<InsideOutSource["events"][number]["message"]>) {
+export function humanIdentity(source: InsideOutSource, message: NonNullable<InsideOutSource["events"][number]["message"]>) {
   const meta = message.__openclaw, identity = meta?.senderIdentity;
   const channel = meta?.transport?.channel ?? identity?.pluginId ?? message.sourceChannel ?? source.channel;
   const sender = identity?.id ?? meta?.senderId ?? message.senderId ?? (meta?.senderIsOwner ? "owner" : `session:${source.sessionId}`);
@@ -181,7 +182,7 @@ export function userTurnClassifier(syntheticInput?: SyntheticInputFilterConfig):
   };
 }
 
-function* interactions(source: InsideOutSource, budget: number, cached: (id: string) => boolean, after: number,
+export function* interactions(source: InsideOutSource, budget: number, cached: (id: string) => boolean, after: number,
   syntheticInput?: SyntheticInputFilterConfig, purged: (sessionId: string, messageId: string) => boolean = () => false) {
   let history: Message[] = [], thread: string | undefined;
   const classify = userTurnClassifier(syntheticInput);
@@ -260,32 +261,35 @@ export function interruptInsideOut(owner: string, now?: number): number {
 }
 
 /** Explicit legacy repair: only read sources owning unlinked reviews; never rejudge their text. */
-export async function repairInsideOutIdentities(options: Parameters<typeof readInsideOutSources>[0] & { storePath: string }) {
+export async function repairInsideOutIdentities(options: InsideOutSourcePaths & { storePath: string; signal?: AbortSignal }) {
   const db = openInsideOutStore(options.storePath), errors: string[] = [];
+  let transcriptReader: ReturnType<typeof openInsideOutTranscriptReader> | undefined;
   let repaired = 0;
   try {
     const sources = new Set(db.prepare("SELECT DISTINCT source FROM inside_out WHERE person_id IS NULL").all().map(row => row.source));
     const rows = db.prepare("SELECT message_id FROM inside_out WHERE source=? AND person_id IS NULL");
     const update = db.prepare(`UPDATE inside_out SET channel=?,sender_id=?,human_key=?
       WHERE source=? AND message_id=? AND person_id IS NULL AND (channel<>? OR sender_id<>? OR human_key<>?)`);
-    for await (const reader of readInsideOutSources(options, errors)) {
+    const { agentId, databasePath, sessionsDir, sessionId, limits, syntheticInput } = options;
+    transcriptReader = openInsideOutTranscriptReader({ agentId, databasePath, sessionsDir, sessionId, limits, syntheticInput },
+      options.storePath, options.signal);
+    for await (const reader of transcriptReader.sources(errors)) {
       if (!sources.has(reader.source)) continue;
-      let source: InsideOutSource;
-      try { source = reader.read(); }
-      catch { errors.push(`${reader.source}: unreadable transcript`); continue; }
-      const messages = new Map(source.events.map(event => [event.id, event.message]));
-      for (const row of rows.all(reader.source)) {
-        const message = messages.get(String(row.message_id));
-        if (!message) continue;
-        const { channel, sender, human } = humanIdentity(source, message);
-        repaired += Number(update.run(channel, sender, human, reader.source, row.message_id, channel, sender, human).changes);
+      const ids = new Set(rows.all(reader.source).map(row => String(row.message_id)));
+      const response = await transcriptReader.request({ op: "identities", ids });
+      if (response.kind === "unavailable") { errors.push(sourceDiagnostic(reader.source, response.reason)); continue; }
+      if (response.kind !== "identities") throw new Error("Invalid Inside Out identity response");
+      options.signal?.throwIfAborted();
+      for (const { channel, sender, human, messageId } of response.values) {
+        repaired += Number(update.run(channel, sender, human, reader.source, messageId, channel, sender, human).changes);
       }
     }
     return { repaired, errors };
-  } finally { db.close(); }
+  } finally { await transcriptReader?.close(); db.close(); }
 }
 
-type InsideOutSourceReader = ReturnType<typeof readInsideOutSources> extends AsyncGenerator<infer T> ? T : never;
+const sourceDiagnostic = (source: string, reason: string) => reason === "unreadable" ? `${source}: unreadable transcript`
+  : `${source}: transcript deferred (${reason})`;
 type InsideOutInteraction = ReturnType<typeof interactions> extends Generator<infer T> ? T : never;
 type PreparedStatement = ReturnType<DatabaseSync["prepare"]>;
 type InsideOutRunResult = {
@@ -306,7 +310,6 @@ type ReviewContext = {
   statements: {
     person?: PreparedStatement;
     purged: (sessionId: string, messageId: string) => boolean;
-    existing: PreparedStatement;
     retryable: PreparedStatement;
     save: PreparedStatement;
     checkpoint: PreparedStatement;
@@ -415,7 +418,8 @@ function loadRetryTargets(
 }
 
 async function reviewSource(
-  reader: InsideOutSourceReader,
+  reader: InsideOutSourceRef,
+  transcriptReader: ReturnType<typeof openInsideOutTranscriptReader>,
   context: ReviewContext,
   retryPass?: { retryIds: Set<string>; retryCutoff: number },
 ): Promise<void> {
@@ -423,40 +427,41 @@ async function reviewSource(
   const budgetExhausted = () => exhausted(config, result);
   signal?.throwIfAborted();
   const prior = statements.checkpoint.get(reader.source, rubric);
-  const sessionId = reader.sessionId ?? prior?.session_id;
-  if (scopedSessionId && sessionId && scopedSessionId !== sessionId) return;
+  const knownSessionId = reader.sessionId ?? prior?.session_id;
+  if (scopedSessionId && knownSessionId && scopedSessionId !== knownSessionId) return;
   if (!retryPass && prior?.signature === reader.signature) {
     result.skippedSources++;
     return;
   }
-  let source: InsideOutSource;
-  try { source = reader.read(); }
-  catch { result.errors.push(`${reader.source}: unreadable transcript`); return; }
-  if (scopedSessionId && scopedSessionId !== source.sessionId) return;
   const after = !retryPass && prior?.revision === reader.revision ? Number(prior.last_seq) : 0;
+  const loaded = await transcriptReader.request({ op: "load", budget: config.insideOut.maxContextTokens,
+    after, rubric, retryIds: retryPass?.retryIds });
+  if (loaded.kind === "unavailable") { result.errors.push(sourceDiagnostic(reader.source, loaded.reason)); return; }
+  if (loaded.kind !== "loaded") throw new Error("Invalid Inside Out transcript response");
+  const { sessionId, lastSeq } = loaded;
+  if (scopedSessionId && scopedSessionId !== sessionId) return;
   result.sources++;
-  const cached = (id: string) => {
-    if (retryPass) return !retryPass.retryIds.has(id);
-    const skip = !!statements.existing.get(id, rubric);
-    if (skip) result.cached++;
-    return skip;
-  };
-  for (const interaction of interactions(source, config.insideOut.maxContextTokens, cached, after, config.syntheticInput,
-    statements.purged)) {
+  for (;;) {
     signal?.throwIfAborted();
+    const next = await transcriptReader.request({ op: "next_interaction" });
+    if (next.kind !== "interaction") throw new Error("Invalid Inside Out interaction response");
+    result.cached += next.cached;
+    const interaction = next.value;
+    if (!interaction) break;
     if (budgetExhausted()) return;
     // Recheck retry eligibility immediately before inference so purged grades are never re-sent to the decision model.
     if (retryPass && !statements.retryable.get(interaction.id, rubric, ...retryableGradeArgs(retry, retryPass.retryCutoff, config.insideOut.maxContextTokens))) {
       continue;
     }
-    if (statements.purged(source.sessionId, interaction.messageId)) continue;
+    signal?.throwIfAborted();
+    if (statements.purged(sessionId, interaction.messageId)) continue;
     // This history was retained across earlier awaits; its previous purge checks may no longer be current.
-    interaction.state.history = interaction.state.history.filter(message => !statements.purged(source.sessionId, message.id));
+    interaction.state.history = interaction.state.history.filter(message => !statements.purged(sessionId, message.id));
     const { probabilities, intensity, error, model } = await gradeInteraction(interaction, { apiKey, config, signal });
     // Fenced on the lease attempt: a pass that lost its lease (hot replacement, expiry) can never publish late.
-    const saved = work.withFence(claim, () => statements.purged(source.sessionId, interaction.messageId) ? undefined : statements.save.run(
-      interaction.id, rubric, source.sessionId, interaction.messageId, interaction.assistantId,
-      interaction.human, interaction.sender, interaction.channel, source.source, interaction.targetAt, Date.now(), model,
+    const saved = work.withFence(claim, () => statements.purged(sessionId, interaction.messageId) ? undefined : statements.save.run(
+      interaction.id, rubric, sessionId, interaction.messageId, interaction.assistantId,
+      interaction.human, interaction.sender, interaction.channel, reader.source, interaction.targetAt, Date.now(), model,
       Number(interaction.trimmed), ...probabilities, error,
       statements.person?.get(interaction.channel, interaction.human, interaction.sender)?.person_id ?? null,
       intensity?.score ?? null, intensity ? JSON.stringify(intensity.probabilities) : null,
@@ -469,9 +474,9 @@ async function reviewSource(
   }
   // Only exhausted snapshots advance: partial passes resume using the existing per-interaction cache.
   if (!retryPass) {
+    signal?.throwIfAborted();
     work.withFence(claim, () => statements.finish.run(
-      source.source, rubric, source.sessionId, reader.signature, reader.revision,
-      source.lastSeq ?? source.events.reduce((last, event) => Math.max(last, event.seq), 0),
+      reader.source, rubric, sessionId, reader.signature, reader.revision, lastSeq,
     ));
   }
 }
@@ -501,6 +506,7 @@ export async function runInsideOut(options: InsideOutRunOptions) {
   const leaseMs = options.leaseMs ?? config.insideOut.leaseMs ?? LEASE_MS, intervalMs = config.insideOut.intervalMinutes * 60_000;
   const store = openInsideOutStore(storePath);
   let work: WorkStore | undefined, claim: WorkClaim | undefined, heartbeat: { stop(): void } | undefined;
+  let transcriptReader: ReturnType<typeof openInsideOutTranscriptReader> | undefined;
   // Cadence is measured from pass start, so a pass of non-zero duration still runs once per interval.
   const startedAt = Date.now();
   const owned = activeWork.get(owner) ?? new Set<WorkStore>();
@@ -537,7 +543,6 @@ export async function runInsideOut(options: InsideOutRunOptions) {
           ? store.prepare(`SELECT (${PERSON_MATCH}) person_id FROM (SELECT ? channel,? human_key,? sender_id) e`)
           : undefined,
         purged: purgedMessageReader(store),
-        existing: store.prepare("SELECT 1 FROM inside_out WHERE interaction_id=? AND rubric=?"),
         retryable: store.prepare(`SELECT 1 FROM inside_out WHERE interaction_id=? AND rubric=? AND ${RETRYABLE_GRADE}`),
         // Never let a late errored write replace a successful grade, and never revive a purge tombstone.
         save: store.prepare(`INSERT INTO inside_out (
@@ -577,9 +582,11 @@ export async function runInsideOut(options: InsideOutRunOptions) {
     };
     const budgetExhausted = () => exhausted(config, result);
     // Discover unseen work across all sources first. Failures never rewind the forward cursor.
-    const sourcePaths = { ...options, classifyUserTurn: userTurnClassifier(config.syntheticInput) };
-    for await (const reader of readInsideOutSources(sourcePaths, result.errors)) {
-      await reviewSource(reader, context);
+    const { agentId, databasePath, sessionsDir, sessionId, limits } = options;
+    transcriptReader = openInsideOutTranscriptReader({ agentId, databasePath, sessionsDir, sessionId, limits,
+      syntheticInput: config.syntheticInput }, storePath, signal);
+    for await (const reader of transcriptReader.sources(result.errors)) {
+      await reviewSource(reader, transcriptReader, context);
       if (budgetExhausted()) break;
     }
     if (!budgetExhausted()) {
@@ -587,11 +594,11 @@ export async function runInsideOut(options: InsideOutRunOptions) {
       const pending = loadRetryTargets(store, rubric, { retry: options.retry, sessionId: options.sessionId, retryCutoff,
         maxContextTokens: config.insideOut.maxContextTokens });
       if (pending.size) {
-        for await (const reader of readInsideOutSources(sourcePaths, result.errors)) {
+        for await (const reader of transcriptReader.sources(result.errors)) {
           signal.throwIfAborted();
           const retryIds = pending.get(reader.source);
           if (!retryIds) continue;
-          await reviewSource(reader, context, { retryIds, retryCutoff });
+          await reviewSource(reader, transcriptReader, context, { retryIds, retryCutoff });
           if (budgetExhausted()) break;
         }
       }
@@ -614,6 +621,7 @@ export async function runInsideOut(options: InsideOutRunOptions) {
     throw fence.signal.aborted && !options.signal?.aborted ? fence.signal.reason : error;
   } finally {
     heartbeat?.stop();
+    await transcriptReader?.close();
     if (work) { owned.delete(work); if (!owned.size) activeWork.delete(owner); }
     store.close();
   }

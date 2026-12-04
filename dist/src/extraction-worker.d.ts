@@ -13,7 +13,6 @@ export declare function runExtraction(params: {
     storePath: string;
     agentId: string;
     agentName: string;
-    sessions: () => ExtractionSession[];
     signal: AbortSignal;
     since?: number;
     sessionId?: string;
@@ -22,7 +21,13 @@ export declare function runExtraction(params: {
     readPage?: typeof readExtractionPage;
     extract?: typeof extractWithDecisionModel;
     validate?: typeof validateExtractedMemories;
-}): Promise<{
+} & ({
+    sessions: () => ExtractionSession[];
+    databasePath?: never;
+} | {
+    databasePath: string;
+    sessions?: never;
+})): Promise<{
     status: "disabled";
     reason?: undefined;
     processed?: undefined;

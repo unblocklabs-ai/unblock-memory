@@ -49,6 +49,9 @@ function transcript(messages, fresh) {
     });
     return { state, bodies };
 }
+export function extractionInputTokens(messages, newIds) {
+    return extractionTokens(transcript(messages, new Set(newIds)).state) + extractionOverhead();
+}
 export function extractionOverhead(_existing = []) {
     return (overheadTokens ??= extractionTokens(JSON.stringify(EXTRACTION_FIELDS))) + limits.promptReserveTokens;
 }
@@ -106,13 +109,13 @@ function resolveUtf16Span(state, span, value) {
         return converted;
     return end <= state.length ? span : undefined;
 }
-export async function extractWithDecisionModel(params) {
+export async function extractWithDecisionModel(params, budgetedTokens) {
     const { maxProposals, maxFactChars, maxQuoteChars, maxEvidencePerProposal } = extractionProposalLimits(params);
     const fresh = new Set(params.newIds);
     if (!params.messages.length || !fresh.size)
         return [];
     const { state, bodies } = transcript(params.messages, fresh);
-    if (extractionTokens(state) + extractionOverhead() > EXTRACTION_INPUT_LIMIT) {
+    if ((budgetedTokens ?? extractionTokens(state) + extractionOverhead()) > EXTRACTION_INPUT_LIMIT) {
         throw new Error("Extraction input exceeds token budget");
     }
     const { answers } = await extractWithModel({ ...params, timeoutMs: params.timeoutMs ?? limits.proposalTimeoutMs }, state, EXTRACTION_FIELDS);

@@ -2,6 +2,7 @@
 // missing transcript DBs) and its watermarks, chronological verdict merging, and rewrite / publication-boundary races.
 // Part 1 (extraction, due sweep, sweep scoping, Captain's Log resolver) is tests/steward-expectations.test.ts.
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { EXPECTATIONS_KIND, type ExpectationSweep } from "../src/steward-expectations.js";
 import { insertSession } from "./helpers/session-database.js";
@@ -277,29 +278,40 @@ test("an undated same-status corroboration on a later page never overwrites the 
     "the dated winner is one atomic record: the undated corroboration adds no note or score");
 });
 
-/** A one-page sweep whose rewrite lands after the final worker read and right before `commitWithDomain`. */
+/** A one-page sweep whose host snapshot changes between its boundary scan and freshness check. */
 async function rewriteBeforeCommit(t: TestContext, text: string) {
   const f = fixture(t, { sweep: ruleJudge(RULES) });
   const item = f.expect({ dueAtMs: START - 10 * MINUTE });
   f.seed("ops", text, "channel", START - 30 * MINUTE);
-  const commit = f.workStore.commitWithDomain.bind(f.workStore);
+  const prepare = DatabaseSync.prototype.prepare;
   let rewrites = 0;
-  t.mock.method(f.workStore, "commitWithDomain", (...args: Parameters<typeof commit>) => {
-    const db = f.database();
-    db.prepare("UPDATE transcript_events SET event_json = ? WHERE session_id = 'ops' AND seq = 1").run(JSON.stringify(
-      { type: "message", message: { role: "user", content: [{ type: "text", text: "Rolled back." }] } }));
-    db.prepare("INSERT OR REPLACE INTO transcript_rewrite_watermarks VALUES ('ops', 'generation-2')").run();
-    rewrites++;
-    t.mock.restoreAll();
-    return commit(...args);
+  const mocked = t.mock.method(DatabaseSync.prototype, "prepare", function(this: DatabaseSync, sql: string) {
+    const statement = prepare.call(this, sql);
+    if (sql === "PRAGMA data_version" && this !== f.workStore.db) {
+      const get = statement.get.bind(statement);
+      let reads = 0;
+      t.mock.method(statement, "get", () => {
+        assert.equal(f.workStore.db.isTransaction, false, "no host DB read under the memory write lock");
+        if (++reads === 2 && rewrites === 0) {
+          const db = f.database();
+          db.prepare("UPDATE transcript_events SET event_json = ? WHERE session_id = 'ops' AND seq = 1").run(JSON.stringify(
+            { type: "message", message: { role: "user", content: [{ type: "text", text: "Rolled back." }] } }));
+          db.prepare("INSERT OR REPLACE INTO transcript_rewrite_watermarks VALUES ('ops', 'generation-2')").run();
+          rewrites++;
+        }
+        return get();
+      });
+    }
+    return statement;
   });
   await f.run({ extract: false });
-  assert.equal(rewrites, 1, "the rewrite landed after every worker read, right before the commit");
+  mocked.mock.restore();
+  assert.equal(rewrites, 1, "the rewrite landed after the boundary snapshot was read");
   assert.equal(f.prompts.filter(prompt => prompt.kind === "sweep").length, 1);
   return { f, item };
 }
 
-test("a rewrite after the final worker read and right before commitWithDomain never commits 'kept' or advances sweptAtMs", async t => {
+test("a rewrite during boundary validation never commits 'kept' or advances sweptAtMs", async t => {
   const { f, item } = await rewriteBeforeCommit(t, "Shipped.");
   assert.equal(f.rows().find(row => row.id === item.id)!.status, "open", "'kept' on replaced evidence is not committed");
   assert.equal(Object.hasOwn(JSON.parse(f.item()!.artifactJson!).sweptAtMs, item.id), false, "sweptAtMs does not advance");
@@ -308,7 +320,7 @@ test("a rewrite after the final worker read and right before commitWithDomain ne
   assert.equal(f.rows().find(row => row.id === item.id)!.status, "broken", "the next pass judges the rewritten evidence");
 });
 
-test("a rewrite after the final worker read and right before commitWithDomain holds a still_open item's sweptAtMs", async t => {
+test("a rewrite during boundary validation holds a still_open item's sweptAtMs", async t => {
   const { f, item } = await rewriteBeforeCommit(t, "Pending.");
   assert.equal(f.rows().find(row => row.id === item.id)!.status, "open");
   assert.equal(Object.hasOwn(JSON.parse(f.item()!.artifactJson!).sweptAtMs, item.id), false, "sweptAtMs does not advance");

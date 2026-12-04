@@ -4,7 +4,7 @@ import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { resolveConfig } from "../src/config.js";
 import type { CorpusMemorySearchResult, CorpusSearchOptions } from "../src/contracts.js";
 import { registerMemoryWhisperer, type MemoryWhispererOptions } from "../src/memory-whisperer.js";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -13,9 +13,11 @@ import { deepThoughtAudienceKey, DeepThoughtStore, type SaveDerivedObservationIn
 import { expandSessionSearchHit, QmdMemoryManager } from "../src/manager.js";
 import { EXTRACTED_COLLECTION } from "../src/extraction-index.js";
 import { ExtractionStore } from "../src/extraction-store.js";
+import { MemoryCrystalsStore } from "../src/memory-crystals.js";
 import { resolveSessionSource } from "../src/sources.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
 import { tempDir } from "./helpers/temp-dir.js";
+import { compiledModule, runPlainNode } from "./helpers/plain-node.js";
 import type { MemoryCandidateManager } from "../src/memory-search.js";
 import type { QueryPair } from "../src/query-contract.js";
 import { WhispererDiagnostics } from "../src/diagnostics.js";
@@ -1361,6 +1363,54 @@ function derivedEntries(result: { appendContext: string } | void) {
 // A non-group/channel session needs a verified sender for any deep_thought audience (fail closed otherwise).
 const turnCtx = (n: number, extra: Context & { senderId?: string } = {}) =>
   ({ ...context, senderId: "U-me", runId: `derived-run-${n}`, ...extra });
+
+test("crystal whispers see cross-process WAL retirement, deletion, and gateway stop/start", async t => {
+  t.mock.method(globalThis, "fetch", async () => response(0.95));
+  const path = join(await tempDir(t, "crystal-whisperer-restart-"), "unblock-memory.sqlite");
+  const writer = new MemoryCrystalsStore(path);
+  t.after(() => writer.close());
+  const input = {
+    id: "acme-plan", agentId: "bill", title: "Acme launch plan", summary: "Acme launch moved to Friday.",
+    audienceKey: "workspace", corpora: ["memory"], inputDigest: "revision-one",
+    members: ["launch", "followup"].map(id => ({ corpus: "memory", sourcePath: `memory/${id}.md`, docHash: id,
+      chunkPos: 0, chunkLen: 30, quoteSha256: "0".repeat(64), observedMs: Date.now() })),
+  };
+  writer.upsertCrystal(input);
+  const readers = new Set<DatabaseSync>(), prepare = DatabaseSync.prototype.prepare;
+  t.mock.method(DatabaseSync.prototype, "prepare", function(this: DatabaseSync, sql: string) {
+    if (sql === "PRAGMA data_version") readers.add(this);
+    return prepare.call(this, sql);
+  });
+  const h = harness([], { whisperer: { crystals: { dbPathForAgent: () => path, recordHits() {} } } });
+  t.after(() => h.stop());
+  const prompt = { prompt: "When did the Acme launch move?", messages: [] };
+  const turn = (n: number) => h.before(prompt, turnCtx(n, { sessionId: `crystal-session-${n}` }));
+  assert.match((await turn(1))?.appendContext ?? "", /Acme launch moved to Friday/u);
+  assert.match((await turn(2))?.appendContext ?? "", /Acme launch moved to Friday/u);
+  assert.equal(readers.size, 1);
+  runPlainNode(`
+    const { MemoryCrystalsStore } = await import(${JSON.stringify(compiledModule(new URL("../src/memory-crystals.ts", import.meta.url)))});
+    const store = new MemoryCrystalsStore(${JSON.stringify(path)});
+    store.db.exec("PRAGMA wal_autocheckpoint=0");
+    store.retireCrystal("acme-plan", "bill");
+    store.close();
+  `);
+  assert.equal(await turn(3), undefined);
+  assert.equal(readers.size, 1);
+  writer.close();
+  unlinkSync(path);
+  assert.equal(await turn(4), undefined);
+  assert.ok([...readers].every(reader => !reader.isOpen));
+  h.stop();
+  const replacement = new MemoryCrystalsStore(path);
+  replacement.upsertCrystal({ ...input, summary: "Acme launch moved to Monday." });
+  replacement.close();
+  assert.equal(await turn(5), undefined);
+  h.hooks.get("gateway_start")!();
+  assert.match((await turn(6))?.appendContext ?? "", /Acme launch moved to Monday/u);
+  h.stop();
+  assert.ok([...readers].every(reader => !reader.isOpen));
+});
 
 test("derived: a matching verified synthesis is whispered with zero QMD hits, cools down per session, and stops on a generation bump", async t => {
   const fetch = t.mock.method(globalThis, "fetch", async () => response(0.95));

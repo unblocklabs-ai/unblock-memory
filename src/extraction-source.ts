@@ -48,6 +48,17 @@ export class ExtractionHostCapacityError extends Error {
   }
 }
 
+type VisibleDeltaRequest = { agentId: string; sessionId: string; sessionKey: string;
+  cursor?: string; maxMessages: number; maxBytes: number };
+
+export async function readHostVisibleDelta(params: VisibleDeltaRequest): Promise<unknown> {
+  // Keep host owner/admission state on its own thread. The SDK already offloads storage reads.
+  const sdkPath = "openclaw/plugin-sdk/session-transcript-runtime";
+  const sdk = await import(sdkPath) as { readSessionTranscriptVisibleMessageDelta?: (params: VisibleDeltaRequest) => Promise<unknown> };
+  if (!sdk.readSessionTranscriptVisibleMessageDelta) throw new Error("Host visible transcript API unavailable");
+  return sdk.readSessionTranscriptVisibleMessageDelta(params);
+}
+
 export type ExtractionPage = { kind: "page"; cursor: string; hasMore: boolean; messages: ExtractionMessage[]; entryCount: number } |
   { kind: "reset"; cursor: string } | { kind: "missing" } | { kind: "unavailable" };
 
@@ -67,13 +78,9 @@ export async function readExtractionPage(agentId: string, agentName: string, ses
   cursor: string | null, read?: (params: { agentId: string; sessionId: string; sessionKey: string;
     cursor?: string; maxMessages: number; maxBytes: number }) => Promise<unknown>,
   signal?: AbortSignal, syntheticInput?: SessionProjectionInput["syntheticInput"],
-  { maxEntryBytes = 0 }: { maxEntryBytes?: number } = {}): Promise<ExtractionPage> {
+  { maxEntryBytes = 0, decoded = !read }: { maxEntryBytes?: number; decoded?: boolean } = {}): Promise<ExtractionPage> {
   signal?.throwIfAborted();
-  // Runtime-only import: the supported host export ships JS without a declaration file.
-  const sdkPath = "openclaw/plugin-sdk/session-transcript-runtime";
-  const sdk = read ? undefined : await import(sdkPath) as { readSessionTranscriptVisibleMessageDelta?: (params: unknown) => Promise<unknown> };
-  const readDelta = read ?? sdk?.readSessionTranscriptVisibleMessageDelta;
-  if (!readDelta) throw new Error("Host visible transcript API unavailable");
+  const readDelta = read ?? readHostVisibleDelta;
   const entryLimit = maxEntryBytes || Infinity;
   let maxBytes = Math.min(1_000_000, entryLimit);
   let result: unknown;
@@ -106,7 +113,7 @@ export async function readExtractionPage(agentId: string, agentName: string, ses
       if (role !== "user" && role !== "assistant") return [];
       const parsed = Date.parse(entry.createdAt ?? ""), dated = Number.isFinite(parsed), createdAt = dated ? parsed : 0;
       // Injected readers retain the JSON boundary; SDK entries are already decoded from the transcript.
-      const projected = read
+      const projected = !decoded
         ? projectMessage({ eventJson: JSON.stringify({ type: "message", timestamp: entry.createdAt, message: entry.message }), createdAt },
           { ...session, agentName, timezone: "UTC", events: [], syntheticInput })
         : projectDecodedMessage(entry.message, { createdAt }, { ...session, agentName, syntheticInput });

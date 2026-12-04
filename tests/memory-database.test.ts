@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { readFile, stat, symlink, writeFile } from "node:fs/promises";
+import { readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -122,6 +122,31 @@ test("fresh/partial installations share one database without implying response h
   const db = new DatabaseSync(join(partial, "curation.sqlite")); db.exec("DROP TABLE memory_schema"); db.close();
   const migrated = new CurationStore(join(partial, MEMORY_DATABASE));
   assert.equal(migrated.qualityJudgment("key")?.evidence, 1); migrated.close();
+});
+
+test("hasMemoryTable never creates, consolidates or initializes a database", async t => {
+  const root = await temp(t), path = join(root, MEMORY_DATABASE);
+  const legacy = new CurationStore(join(root, "curation.sqlite"));
+  legacy.close();
+  const legacyResponse = join(root, "response-audit.sqlite");
+  new ResponseAuditStore(legacyResponse).close();
+  const before = await readdir(root);
+  assert.equal(hasMemoryTable(path, "quality_judgments"), false);
+  assert.equal(hasMemoryTable(path, "response_results", legacyResponse), true);
+  assert.deepEqual(await readdir(root), before);
+  {
+    using writer = new DatabaseSync(legacyResponse);
+    writer.exec("PRAGMA wal_autocheckpoint=0; CREATE TABLE wal_only (id INTEGER PRIMARY KEY)");
+    assert.equal(hasMemoryTable(path, "wal_only", legacyResponse), true, "a live WAL may contain the schema");
+  }
+  assert.deepEqual(await readdir(root), before);
+  const db = new DatabaseSync(path);
+  t.after(() => db.close());
+  db.exec("CREATE TABLE standalone (id INTEGER PRIMARY KEY)");
+  db.exec("BEGIN IMMEDIATE");
+  assert.equal(hasMemoryTable(path, "standalone"), true, "reader does not contend for the held writer lock");
+  db.exec("ROLLBACK");
+  assert.deepEqual(tableNames(db), ["standalone"]);
 });
 
 test("failed import rolls back every copied table and retries without duplication", async t => {

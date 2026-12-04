@@ -1,6 +1,6 @@
 import { DEFAULTS } from "./defaults.js";
 import { createHash } from "node:crypto";
-import { immediateTransaction, readTableColumns, tableExists } from "./memory-database.js";
+import { ensureSchemaUnderWriteLock, immediateTransaction, readTableColumns, tableExists } from "./memory-database.js";
 import { jsonHash } from "./json-hash.js";
 export const INSIDE_OUT_EMOTIONS = ["joy", "sadness", "fear", "anger", "disgust", "surprise"];
 /** Derived signed valence: joy against the strongest negative emotion, in -1..1. */
@@ -24,6 +24,7 @@ const PAGE = DEFAULTS.insideOut.readPageSize;
 const weekStart = (time) => MONDAY + Math.floor((time - MONDAY) / WEEK) * WEEK;
 const bin = (value) => Math.round(value * STEPS);
 const GRADE = `interaction_id,rubric,model,person_id,target_at,reviewed_at,error,${INSIDE_OUT_EMOTIONS.join(",")}`;
+const gradeFields = GRADE.split(",");
 const VALID = INSIDE_OUT_EMOTIONS.map(e => `e.${e} BETWEEN 0 AND 1`).join(" AND ");
 // Comparable grades: successful, timed, not after `now`. Callers add the People join.
 const COMPARABLE = `e.reviewed_at<=? AND e.error IS NULL AND e.target_at IS NOT NULL AND e.target_at<=? AND ${VALID}`;
@@ -35,16 +36,15 @@ function schemaVersion(db) {
 }
 /** Separate analytics tables: never dossier fields or prompt-injection state. */
 function initializeEmotionBaselines(db) {
-    if (schemaVersion(db) === 2 && tableExists(db, "inside_out_person_generations"))
-        return;
-    immediateTransaction(db, () => {
-        const version = schemaVersion(db);
-        if (version !== undefined && version !== 1 && version !== 2)
-            throw new Error("Unsupported Inside Out baseline storage version");
-        // Unreleased v1 kept every raw-value revision. Both tables are derived and rebuild from grades.
-        if (version === 1)
-            db.exec("DROP TABLE IF EXISTS inside_out_deviations; DROP TABLE IF EXISTS person_emotion_baselines;");
-        db.exec(`CREATE TABLE IF NOT EXISTS person_emotion_baselines (
+    if (schemaVersion(db) !== 2 || !tableExists(db, "inside_out_person_generations"))
+        immediateTransaction(db, () => {
+            const version = schemaVersion(db);
+            if (version !== undefined && version !== 1 && version !== 2)
+                throw new Error("Unsupported Inside Out baseline storage version");
+            // Unreleased v1 kept every raw-value revision. Both tables are derived and rebuild from grades.
+            if (version === 1)
+                db.exec("DROP TABLE IF EXISTS inside_out_deviations; DROP TABLE IF EXISTS person_emotion_baselines;");
+            db.exec(`CREATE TABLE IF NOT EXISTS person_emotion_baselines (
       person_id TEXT NOT NULL, rubric TEXT NOT NULL, model TEXT NOT NULL, week_start INTEGER NOT NULL,
       id TEXT NOT NULL, version TEXT NOT NULL, week_end INTEGER NOT NULL, computed_at INTEGER NOT NULL, weekly_json TEXT NOT NULL,
       PRIMARY KEY(person_id,rubric,model,week_start)
@@ -59,7 +59,8 @@ function initializeEmotionBaselines(db) {
     CREATE INDEX IF NOT EXISTS inside_out_deviations_interaction ON inside_out_deviations(interaction_id,rubric);
     CREATE INDEX IF NOT EXISTS inside_out_deviations_person ON inside_out_deviations(person_id);
     INSERT OR REPLACE INTO memory_schema VALUES ('emotion-baselines',2);`);
-    });
+        });
+    return baselineSourceRevision(db);
 }
 /** Identity of one grade's inputs; an `inside_out_deviations` row describes a grade only while signatures match. */
 export function gradeSignature(row) {
@@ -172,18 +173,90 @@ function readSnapshot(db, fn) {
     }
 }
 /** Queue writes and commit them in short IMMEDIATE transactions. Only call between completed reads. */
-function batches(db) {
+const populationKey = ({ person, rubric, model }) => JSON.stringify([person, rubric, model]);
+function baselineSourceRevision(db) {
+    // Links and raw-message tombstones update inside_out; profile-only erasures advance the generations.
+    const people = tableExists(db, "people");
+    const watched = [["inside_out", ["INSERT", "UPDATE", "DELETE"]],
+        ["inside_out_person_generations", ["INSERT", "UPDATE", "DELETE"]],
+        ...(people ? [["people", ["INSERT", "UPDATE OF id", "DELETE"]]] : [])];
+    const triggers = watched.flatMap(([table, operations]) => operations.map(operation => ({
+        name: `baseline_source_${table}_${operation.split(" ")[0].toLowerCase()}`, operation, table,
+    })));
+    const hasTrigger = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name=?");
+    ensureSchemaUnderWriteLock(db, () => triggers.every(({ name }) => hasTrigger.get(name)), () => {
+        db.exec(`CREATE TABLE IF NOT EXISTS inside_out_baseline_revision (
+      singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL
+    ) STRICT; INSERT OR IGNORE INTO inside_out_baseline_revision VALUES(1,0)`);
+        for (const { name, operation, table } of triggers) {
+            db.exec(`CREATE TRIGGER IF NOT EXISTS ${name} AFTER ${operation} ON ${table} BEGIN
+        UPDATE inside_out_baseline_revision SET revision=revision+1 WHERE singleton=1;
+      END`);
+        }
+    });
+    const revision = db.prepare("SELECT revision FROM inside_out_baseline_revision WHERE singleton=1");
+    // A new People schema has no triggers from this pass: use the in-lock path until the next pass installs them.
+    return () => people === tableExists(db, "people") ? revision.get()?.revision : undefined;
+}
+function batches(db, now, sourceRevision, checkAbort) {
     const pending = [];
+    const cache = new Map();
+    let cachedRevision;
+    const prepare = () => {
+        for (const { population } of pending) {
+            checkAbort?.();
+            if (!population || cache.has(populationKey(population)))
+                continue;
+            const { person, rubric, model } = population;
+            cache.set(populationKey(population), loadPopulationDigests(db, person, rubric, model, now));
+        }
+    };
+    const publish = () => {
+        checkAbort?.();
+        const tx = { populationDigests: cache, personGenerations: new Map() };
+        for (const { write } of pending)
+            write(tx);
+        pending.length = 0;
+    };
     const flush = () => {
         if (!pending.length)
             return;
-        const tx = { populationDigests: new Map(), personGenerations: new Map() };
-        immediateTransaction(db, () => { for (const write of pending)
-            write(tx); });
-        pending.length = 0;
+        for (let attempt = 0; attempt < 3; attempt++) {
+            checkAbort?.();
+            const revision = readSnapshot(db, () => {
+                const revision = sourceRevision();
+                if (revision === undefined || revision !== cachedRevision) {
+                    cache.clear();
+                    cachedRevision = revision;
+                }
+                if (revision !== undefined)
+                    prepare();
+                return revision;
+            });
+            if (revision === undefined)
+                break;
+            const committed = immediateTransaction(db, () => {
+                if (sourceRevision() !== revision)
+                    return false;
+                publish();
+                return true;
+            });
+            if (committed)
+                return;
+        }
+        // A busy grade writer cannot make this pass retry forever.
+        immediateTransaction(db, () => {
+            cache.clear();
+            cachedRevision = undefined;
+            prepare();
+            publish();
+        });
     };
-    return { write(change) { pending.push(change); if (pending.length >= BATCH)
-            flush(); }, flush };
+    return { write(write, population) {
+            pending.push({ write, population });
+            if (pending.length >= BATCH)
+                flush();
+        }, flush };
 }
 function loadPersonGenerations(db) {
     const generations = new Map();
@@ -225,27 +298,18 @@ function loadPopulationDigests(db, person, rubric, model, now) {
     }
     return { totalRows, checkpoints };
 }
-function getPopulationDigests(tx, db, person, rubric, model, now) {
-    const key = JSON.stringify([person, rubric, model]);
-    let cached = tx.populationDigests.get(key);
-    if (!cached) {
-        cached = loadPopulationDigests(db, person, rubric, model, now);
-        tx.populationDigests.set(key, cached);
-    }
-    return cached;
-}
-function populationPrefixDigest(tx, db, person, rubric, model, now, end) {
-    const cached = getPopulationDigests(tx, db, person, rubric, model, now);
+function populationPrefixDigest(cached, end) {
     if (cached.totalRows === 0)
         return end === Infinity ? EMPTY_POPULATION_DIGEST : null;
-    let match = null;
-    for (const checkpoint of cached.checkpoints) {
-        if (checkpoint.end <= end)
-            match = checkpoint.digest;
+    let low = 0, high = cached.checkpoints.length;
+    while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (cached.checkpoints[mid].end <= end)
+            low = mid + 1;
         else
-            break;
+            high = mid;
     }
-    return match;
+    return cached.checkpoints[low - 1]?.digest ?? null;
 }
 function createGradeAssessor(db, queue, options, personGenerationMatches, onComparison) {
     const { now, minimum, recompare } = options;
@@ -253,7 +317,7 @@ function createGradeAssessor(db, queue, options, personGenerationMatches, onComp
     WHERE interaction_id=? AND rubric=? AND grade_signature=? ORDER BY assessed_at DESC,rowid DESC LIMIT 1`);
     const save = db.prepare("INSERT OR IGNORE INTO inside_out_deviations VALUES (?,?,?,?,?,?,?,?)");
     const grade = db.prepare(`SELECT ${GRADE} FROM inside_out WHERE interaction_id=? AND rubric=?`);
-    return (row, signature, decide, fence) => {
+    return (row, signature, decide, fence, population) => {
         const previous = prior.get(row.interaction_id, row.rubric, signature);
         // An existing assessment stands for its grade, except future_time: that only described the clock.
         if (!recompare && previous && previous.status !== "future_time")
@@ -268,6 +332,7 @@ function createGradeAssessor(db, queue, options, personGenerationMatches, onComp
         // Chaining records permits an explicit return to an earlier baseline without
         // selecting an obsolete intervening assessment or losing either observation.
         const id = jsonHash([key(result), previous?.id ?? null]);
+        const json = JSON.stringify(result);
         queue.write(tx => {
             // Rechecked under the write lock: a purge, regrade, relink, or population-prefix change wins.
             if (personId !== null && !personGenerationMatches(tx, personId))
@@ -275,10 +340,10 @@ function createGradeAssessor(db, queue, options, personGenerationMatches, onComp
             if (fence && !fence(tx))
                 return;
             const current = grade.get(row.interaction_id, row.rubric);
-            if (!current || gradeSignature(current) !== signature)
+            if (!current || gradeFields.some(field => current[field] !== row[field]))
                 return;
-            onComparison(Number(save.run(id, row.interaction_id, row.rubric, signature, now, result.baselineId, result.personId, JSON.stringify(result)).changes));
-        });
+            onComparison(Number(save.run(id, row.interaction_id, row.rubric, signature, now, result.baselineId, result.personId, json).changes));
+        }, population);
     };
 }
 function* iterateComparableGrades(page, person, rubric, model, now) {
@@ -291,12 +356,12 @@ function* iterateComparableGrades(page, person, rubric, model, now) {
         last = batch.at(-1);
     }
 }
-function refreshPopulation(db, queue, assess, statements, group, options, personGenerationMatches, onSnapshot) {
+function refreshPopulation(queue, assess, statements, group, options, personGenerationMatches, onSnapshot) {
     const { person, rubric, model } = group;
     const personId = String(person);
     const { now, cutoff, minimum } = options;
     /** Whether this population's committed grades up to `end` still hash to what this pass read. */
-    const prefixMatches = (tx, end, expected) => populationPrefixDigest(tx, db, person, rubric, model, now, end) === expected;
+    const prefixMatches = (tx, end, expected) => populationPrefixDigest(tx.populationDigests.get(populationKey(group)), end) === expected;
     const existing = new Map(statements.stored.all(person, rubric, model).map(row => [Number(row.week_start), String(row.id)]));
     const source = iterateComparableGrades(statements.page, person, rubric, model, now);
     let next = source.next(), previous;
@@ -323,7 +388,7 @@ function refreshPopulation(db, queue, assess, statements, group, options, person
                 result.cumulative = compare(row, frozen.cumulative, minimum);
                 result.weekly = compare(row, frozen.weekly, minimum);
                 result.status = result.cumulative.status;
-            }, prefixFence);
+            }, prefixFence, group);
             if (start < cutoff) {
                 signatures.push(signature);
                 add(weekly, row);
@@ -347,7 +412,7 @@ function refreshPopulation(db, queue, assess, statements, group, options, person
                     prefixMatches(tx, end, expectedPrefix)) {
                     onSnapshot(Number(statements.upsert.run(person, rubric, model, start, id, VERSION, end, now, json).changes));
                 }
-            });
+            }, group);
         }
         previous = { id, end, weekly, expectedPrefix };
     }
@@ -360,7 +425,7 @@ function refreshPopulation(db, queue, assess, statements, group, options, person
                     prefixMatches(tx, Infinity, expectedFull)) {
                     statements.remove.run(person, rubric, model, start, id);
                 }
-            });
+            }, group);
         }
     }
 }
@@ -397,15 +462,16 @@ function assessNonComparableGrades(db, queue, assess, options) {
  * No inference and no changes to raw grades.
  */
 export function refreshEmotionBaselines(db, options) {
+    options.checkAbort?.();
     const now = options.now ?? Date.now(), cutoff = weekStart(now), minimum = options.minInteractions;
     if (!Number.isFinite(now) || !Number.isInteger(minimum) || minimum < 1)
         throw new Error("Invalid baseline settings");
-    initializeEmotionBaselines(db);
+    const sourceRevision = initializeEmotionBaselines(db);
     const expectedGenerations = options.expectedGenerations ?? loadPersonGenerations(db);
     const readGeneration = db.prepare("SELECT generation FROM inside_out_person_generations WHERE person_id=?");
     const personGenerationMatches = (tx, personId) => getPersonGeneration(tx, readGeneration, personId) === (expectedGenerations.get(personId) ?? 0);
     let snapshots = 0, comparisons = 0;
-    const queue = batches(db), people = tableExists(db, "people");
+    const queue = batches(db, now, sourceRevision, options.checkAbort), people = tableExists(db, "people");
     const assess = createGradeAssessor(db, queue, { now, minimum, recompare: options.recompare }, personGenerationMatches, changes => { comparisons += changes; });
     const populations = new Set();
     if (people) {
@@ -421,9 +487,10 @@ export function refreshEmotionBaselines(db, options) {
         const groups = db.prepare(`SELECT DISTINCT e.person_id,e.rubric,e.model FROM inside_out e JOIN people p ON p.id=e.person_id
       WHERE ${COMPARABLE}`).all(now, now);
         for (const group of groups) {
+            options.checkAbort?.();
             const { person_id: person, rubric, model } = group;
             populations.add(JSON.stringify([person, rubric, model]));
-            refreshPopulation(db, queue, assess, statements, { person, rubric, model }, { now, cutoff, minimum }, personGenerationMatches, changes => { snapshots += changes; });
+            refreshPopulation(queue, assess, statements, { person, rubric, model }, { now, cutoff, minimum }, personGenerationMatches, changes => { snapshots += changes; });
         }
     }
     // Populations without linked grades (removed identity or person) lose their snapshots.
@@ -431,13 +498,14 @@ export function refreshEmotionBaselines(db, options) {
     for (const row of db.prepare("SELECT DISTINCT person_id,rubric,model FROM person_emotion_baselines").all()) {
         if (!populations.has(JSON.stringify([row.person_id, row.rubric, row.model]))) {
             const personId = String(row.person_id);
+            const population = { person: row.person_id, rubric: row.rubric, model: row.model };
             queue.write(tx => {
                 // Fence against concurrent purges, links, or new grades populating this person since the scan.
                 if (personGenerationMatches(tx, personId) &&
-                    getPopulationDigests(tx, db, row.person_id, row.rubric, row.model, now).totalRows === 0) {
+                    tx.populationDigests.get(populationKey(population)).totalRows === 0) {
                     drop.run(row.person_id, row.rubric, row.model);
                 }
-            });
+            }, population);
         }
     }
     assessNonComparableGrades(db, queue, assess, { people, now });

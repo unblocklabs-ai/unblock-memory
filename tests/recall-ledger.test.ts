@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, mkdtempDisposable, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, mkdtempDisposable, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -393,6 +393,67 @@ test("RecallLedgerWriter reuses a persistent worker, orders purge behind queued 
     }
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("SQLITE_BUSY preserves batch and purge order without blocking another agent database", async t => {
+  const root = await tempDir();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, MEMORY_DATABASE);
+  const defaults = join(root, "defaults.json");
+  await writeFile(defaults, JSON.stringify({ sqlite: { mainBusyTimeoutMs: 25 } }));
+  const previous = process.env.UNBLOCK_MEMORY_DEFAULTS_FILE;
+  process.env.UNBLOCK_MEMORY_DEFAULTS_FILE = defaults;
+  t.after(() => {
+    if (previous === undefined) delete process.env.UNBLOCK_MEMORY_DEFAULTS_FILE;
+    else process.env.UNBLOCK_MEMORY_DEFAULTS_FILE = previous;
+  });
+  const db = openRecallLedger(path);
+  const otherPath = join(root, "agent-b", MEMORY_DATABASE);
+  const other = openRecallLedger(otherPath);
+  const writer = new RecallLedgerWriter({ shutdownTimeoutMs: 0 });
+  const agentB = async (key: string) => {
+    writer.enqueue(otherPath, { kind: "query", record: sampleQuery({ eventKey: key, agentId: "agent-b" }) });
+    const barrier = writer.purgePerson(otherPath, { provider: "slack", accountId: "default", senderId: "unrelated" });
+    const result = await Promise.race([barrier, new Promise<"blocked">(resolve => setTimeout(() => resolve("blocked"), 400))]);
+    assert.notEqual(result, "blocked", "agent B must finish while agent A still owns its write lock");
+    assert.equal(other.prepare("SELECT event_key FROM recall_queries WHERE event_key=?").get(key)?.event_key, key);
+  };
+  try {
+    writer.enqueue(path, { kind: "query", record: sampleQuery({ eventKey: "warm" }) });
+    await writer.flush();
+    db.exec("BEGIN IMMEDIATE");
+    writer.enqueue(path, { kind: "query", record: sampleQuery({ eventKey: "first", senderId: "U-ERASE" }) });
+    await new Promise(resolve => setTimeout(resolve, 150)); // Several unsuccessful busy waits on the already-warm worker.
+    writer.enqueue(path, { kind: "query", record: sampleQuery({ eventKey: "later", senderId: "U-KEEP" }) });
+    const purge = writer.purgePerson(path, { provider: "slack", accountId: "default", senderId: "U-ERASE" });
+    await agentB("b-during-batch");
+    db.exec("ROLLBACK");
+    assert.equal((await purge).queries, 1, "the first write must not be lost or moved behind erasure");
+    await writer.flush();
+    assert.deepEqual(db.prepare("SELECT id,event_key FROM recall_queries ORDER BY id").all().map(r => [r.id, r.event_key]),
+      [[1, "warm"], [3, "later"]], "the later write publishes after the first, not just before erasure");
+    db.exec("BEGIN IMMEDIATE");
+    const busyPurge = writer.purgePerson(path, { provider: "slack", accountId: "default", senderId: "U-KEEP" });
+    void busyPurge.catch(() => {});
+    writer.enqueue(path, { kind: "query", record: sampleQuery({ eventKey: "after-purge", senderId: "U-KEEP" }) });
+    await agentB("b-during-purge");
+    db.exec("ROLLBACK");
+    assert.equal((await busyPurge).queries, 1, "the purge itself retries SQLITE_BUSY");
+    await writer.flush();
+    assert.deepEqual(db.prepare("SELECT event_key FROM recall_queries ORDER BY id").all().map(r => r.event_key),
+      ["warm", "after-purge"], "a later batch cannot overtake the purge barrier");
+    for (const table of ["recall_queries", "recall_turns", "fallback_search_events", "skill_open_events", "skill_routing_events"]) {
+      assert.ok(db.prepare("SELECT name FROM pragma_index_list(?)").all(table).some(({ name }) => {
+        const columns = db.prepare("SELECT name FROM pragma_index_info(?) ORDER BY seqno LIMIT 2").all(name);
+        return columns[0]?.name === "agent_id" && columns[1]?.name === "run_id";
+      }), `${table} must support an agent/run seek`);
+    }
+  } finally {
+    if (db.isTransaction) db.exec("ROLLBACK");
+    await writer.close();
+    db.close();
+    other.close();
   }
 });
 

@@ -1,5 +1,6 @@
 import type { PeopleStore, PersonDossier } from "./people-store.js";
 import { reviewWindow } from "./people-learning-time.js";
+import { type PeopleLearningStore } from "./people-learning-store.js";
 export type ReviewKind = "nightly" | "weekly";
 type ReviewGap = {
     id: string;
@@ -54,9 +55,19 @@ export declare function blurbSentenceSpans(blurb: string): {
 }[];
 export declare function dossierAssertions(personId: string, dossier: PersonDossier): ReviewAssertion[];
 /** Atomically publishes a flushed 0o600 private JSON artifact; never accepts a truncated partial file. */
-export declare function privateJson(root: string, name: string, value: unknown): string;
+export declare function privateJson(root: string, name: string, value: unknown, onCreate?: (file: string) => void): string;
 /** Publishes a review manifest's private artifact under its content revision. */
-export declare function publishPeopleManifest(root: string, manifest: ReviewManifest): string;
+export declare function publishPeopleManifest(root: string, manifest: ReviewManifest, onCreate?: (file: string) => void): string;
+/** Serialize immutable publication and rollback, not the shared database's writers. */
+export declare function lockPeopleArtifacts(root: string, signal?: AbortSignal): Promise<() => void>;
+/** Keep the publication lock through rollback, including restored files from older committed inventories. */
+export declare function withPeopleArtifacts<T>(root: string, ledger: PeopleLearningStore, publish: (artifacts: {
+    onCreate: (path: string) => void;
+    manifest: (manifest: ReviewManifest) => string;
+    committed: () => void;
+}) => T, { alreadyLocked }?: {
+    alreadyLocked?: boolean | undefined;
+}): T;
 export declare function inventoryPeople(options: {
     agentId: string;
     timezone: string;
@@ -68,5 +79,7 @@ export declare function inventoryPeople(options: {
     exportRoot: string;
     maxSessionEvents?: number;
     maxSessionBytes?: number;
+    checkAbort?: () => void;
+    onCreate?: (file: string) => void;
 }): ReviewManifest;
 export {};

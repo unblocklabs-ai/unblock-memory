@@ -31,3 +31,31 @@ export declare function readExtractionChunk(params: {
     kind: "reset";
     cursor: null;
 }>;
+export type ExtractionChunkInput = {
+    cursor: string | null;
+    context: ExtractionMessage[];
+    historyMessages: number;
+    since: number;
+};
+export declare function prepareExtractionChunk(input: ExtractionChunkInput, fetchPage: ReturnType<typeof bindExtractionPageReader>): Promise<{
+    kind: "reset";
+    cursor: string;
+} | {
+    kind: "missing";
+} | {
+    kind: "unavailable";
+} | {
+    kind: "reset";
+    cursor: null;
+} | {
+    eligibleIds: string[];
+    context: ExtractionMessage[];
+    inputTokens: number;
+    kind: "page";
+    messages: ExtractionMessage[];
+    newIds: string[];
+    entryCount: number;
+    fence: string;
+    exhausted: boolean;
+    cursor: string;
+}>;

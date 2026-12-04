@@ -52,7 +52,12 @@ export declare function responseEpisodes(session: ResponseSession, rows: readonl
 /** Bounded, read-only active transcript snapshot; cold history is deferred, inactive branches excluded. */
 export declare class ResponseTranscriptReader {
     #private;
+    readonly agentId: string;
     constructor(path: string, agentId: string);
+    candidates(config: ResponseAuditConfig, since: number, after: string): {
+        page: ResponseSession[];
+        next: string | undefined;
+    };
     sessions(config: ResponseAuditConfig, now: number, after?: string, signal?: AbortSignal): Promise<{
         sessions: ResponseSession[];
         oversizedSessionIds: Set<string>;
@@ -67,45 +72,64 @@ export declare class ResponseTranscriptReader {
         unchanged: true;
         revision: string;
     } | null | undefined;
+    admit(session: ResponseSession | string, config: ResponseAuditConfig, since?: number, previousRevision?: string): {
+        value: (ReturnType<typeof responseEpisodes> & {
+            revision: string;
+        }) | {
+            unchanged: true;
+            revision: string;
+        } | null | undefined;
+        unavailable?: "oversized" | "unreadable" | "cold" | "stale";
+    };
     close(): void;
 }
 type ResponseSessions = Awaited<ReturnType<ResponseTranscriptReader["sessions"]>>;
 type ResponseRead = ReturnType<ResponseTranscriptReader["read"]>;
-/** One read-only transcript request: candidate discovery, or one session's streamed episode read. */
+type CandidatePage = ReturnType<ResponseTranscriptReader["candidates"]>;
+type ResponseAdmission = ReturnType<ResponseTranscriptReader["admit"]>;
 export type ResponseTranscriptRequest = {
     op: "sessions";
     config: ResponseAuditConfig;
     now: number;
     after: string;
 } | {
+    op: "candidates";
+    config: ResponseAuditConfig;
+    since: number;
+    after: string;
+} | {
+    op: "admit";
+    input: ResponseSession | string;
+    config: ResponseAuditConfig;
+    since?: number;
+    previousRevision?: string;
+} | {
     op: "read";
     input: ResponseSession | string;
     config: ResponseAuditConfig;
     previousRevision?: string;
 };
-/** `response-episodes-worker` `workerData`. */
 export type ResponseTranscriptWorkerData = {
     databasePath: string;
     agentId: string;
-    request: ResponseTranscriptRequest;
 };
-/** Runs one request on its own read-only connection (the worker's body, and the source-checkout inline fallback). */
-export declare function runResponseTranscriptRequest({ databasePath, agentId, request }: ResponseTranscriptWorkerData, signal?: AbortSignal): Promise<ResponseSessions | ResponseRead>;
 /**
  * Response Audit's transcript access off the gateway event loop: candidate discovery and each session read run on a
- * short-lived `worker_threads` worker with its own read-only SQLite connection (`query_only`), streaming decoded rows
- * straight into the extractor. A worker lives only for one request, so runtime drains never wait on inference between
- * reads. Abort terminates the in-flight worker (tracked by `workers` until it exits) and rejects with the abort reason.
- * Compiled builds always run off-thread; only a source (`.ts`) checkout whose harness cannot load a worker runs inline.
+ * `worker_threads` worker with its own read-only SQLite connection. A scoped audit reuses it through discovery,
+ * extraction and freshness checks. Standalone calls own just one request.
  */
 export declare class ResponseTranscriptSource {
     #private;
     constructor(databasePath: string, agentId: string, options?: {
         signal?: AbortSignal;
         workers?: WorkerTracker;
+        reuse?: boolean;
     });
     sessions(config: ResponseAuditConfig, now: number, after?: string): Promise<ResponseSessions>;
+    candidates(config: ResponseAuditConfig, since: number, after: string): Promise<CandidatePage>;
+    admit(input: ResponseSession | string, config: ResponseAuditConfig, since?: number, previousRevision?: string): Promise<ResponseAdmission>;
     /** null = confirmed absent/ineligible; undefined = unavailable/over budget, never evidence of deletion. */
     read(input: ResponseSession | string, config: ResponseAuditConfig, previousRevision?: string): Promise<ResponseRead>;
+    close(): Promise<void>;
 }
 export {};

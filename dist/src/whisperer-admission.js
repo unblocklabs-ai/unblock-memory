@@ -105,8 +105,8 @@ export class WhispererAdmissionTracker {
         this.#sessions.clear();
     }
     /** Register `session_end` and `gateway_stop` cleanup on a plugin API. */
-    attach(api) {
+    attach(api, cleanup) {
         api.on("session_end", (event, context) => this.endSession(event, context));
-        api.on("gateway_stop", () => this.stop());
+        api.on("gateway_stop", () => { this.stop(); cleanup?.(); });
     }
 }

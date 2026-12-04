@@ -14,6 +14,7 @@ import { readSessionMessageSalience, resolveEmotionalSalienceOptions, salienceKe
 import { redactSecrets } from "./expectations-store.js";
 import { immediateTransaction, tableExists } from "./memory-database.js";
 import { resolveTimezone } from "./session-projector.js";
+import { waitForPublicationLock } from "./skill-proposals-store.js";
 import { claimMissStatus, createStewardFence, releaseFencedClaim } from "./steward-pass.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import {
@@ -261,7 +262,9 @@ type PassOutcome =
     sectionHash: string; capturedAtMs: number; entries: AppendedCaptainsLogEntry[];
   }
   | { status: "failed"; reason: string };
-export type CaptainsLogPassResult = { sessions: number; nextDueAt?: number; usage?: StewardUsage } & PassOutcome;
+export type CaptainsLogPassResult = {
+  sessions: number; nextDueAt?: number; usage?: StewardUsage; recoveredEntryIds?: string[];
+} & PassOutcome;
 
 const LOG_HEADING = "## Captain's Log (";
 /**
@@ -390,16 +393,14 @@ function readDaily(path: string): string {
 }
 
 function appendDaily(workspaceDir: string, expectedPath: string, markdown: string, receipt: PendingAppend,
-  withFence: (append: () => void) => void): void {
+  verifyFence: () => void): void {
   if (dailyPath(workspaceDir, receipt.day) !== expectedPath) throw new Error("Captain's Log workspace changed during completion");
   mkdirSync(dirname(expectedPath), { recursive: true });
   if (dailyPath(workspaceDir, receipt.day) !== expectedPath) throw new Error("Captain's Log workspace changed before append");
   withDailyFile(expectedPath, constants.O_RDWR | constants.O_APPEND | constants.O_CREAT, fd => {
-    withFence(() => {
-      if (sectionMatches(readFileSync(fd, "utf8"), receipt.hash, receipt.sectionChars) <= receipt.priorMatches) {
-        appendFileSync(fd, markdown, "utf8");
-      }
-    });
+    const append = sectionMatches(readFileSync(fd, "utf8"), receipt.hash, receipt.sectionChars) <= receipt.priorMatches;
+    verifyFence();
+    if (append) appendFileSync(fd, markdown, "utf8");
     fsyncSync(fd);
   });
 }
@@ -635,8 +636,10 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
   const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs: options.heartbeatMs, now });
   const { signal } = fence;
   let sessions = 0, usage: StewardUsage | undefined, nextDueAt: number | undefined;
+  const recoveredEntryIds: string[] = [];
   const result = (outcome: PassOutcome): CaptainsLogPassResult =>
-    ({ sessions, ...(usage ? { usage } : {}), ...(nextDueAt !== undefined ? { nextDueAt } : {}), ...outcome });
+    ({ sessions, ...(usage ? { usage } : {}), ...(nextDueAt !== undefined ? { nextDueAt } : {}),
+      ...(recoveredEntryIds.length ? { recoveredEntryIds } : {}), ...outcome });
   const acquireClaim = (at: number) => workStore.claim({ ...key, owner: options.owner, leaseMs, now: at });
   const unavailable = () => {
     const miss = claimMissStatus(workStore, key);
@@ -667,19 +670,25 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
       fence.stopHeartbeat();
       nextDueAt = dueAt;
     };
-    let snapshot = readWatermark();
-    while (claim && snapshot.recovered) {
-      // Commit the recovered rows before a fresh receipt can replace their only durable copy.
-      const { watermark, recovered } = snapshot;
-      // The previous attempt may have stopped after writing bytes but before its fsync.
-      withDailyFile(dailyPath(workspaceDir, recovered.day), constants.O_RDWR, fsyncSync);
-      const at = now();
-      finish(watermark, db => persistEntries(db, agentId, recovered), at);
-      claim = acquireClaim(at);
-      if (!claim) return unavailable();
-      fence.startHeartbeat(claim);
+    const lockPath = join(realpathSync(workspaceDir), ".unblock-memory-captains-log.lock");
+    let snapshot: ReturnType<typeof readWatermark>;
+    const recover = claim ? await waitForPublicationLock(lockPath, signal) : undefined;
+    try {
       snapshot = readWatermark();
-    }
+      while (claim && snapshot.recovered) {
+        // Commit the recovered rows before a fresh receipt can replace their only durable copy.
+        const { watermark, recovered } = snapshot;
+        // The previous attempt may have stopped after writing bytes but before its fsync.
+        withDailyFile(dailyPath(workspaceDir, recovered.day), constants.O_RDWR, fsyncSync);
+        const at = now();
+        finish(watermark, db => persistEntries(db, agentId, recovered), at);
+        recoveredEntryIds.push(...(recovered.entries ?? []).map((_, ordinal) => entryId(agentId, recovered, ordinal)));
+        claim = acquireClaim(at);
+        if (!claim) return unavailable();
+        fence.startHeartbeat(claim);
+        snapshot = readWatermark();
+      }
+    } finally { recover?.(); }
 
     const { watermark, pending } = snapshot;
     // Catch up from the last capture after a failed pass or downtime instead of dropping that activity.
@@ -750,15 +759,15 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
       priorMatches: sectionMatches(rawExisting, digest, section.length),
       ...capture, entries };
     signal.throwIfAborted();
-    workStore.stageArtifact(claim, { stage: "pending_append", artifactJson: JSON.stringify({ ...watermark, pendingAppend: receipt }), now: now() });
     const held = claim;
-    // Serialize marker-check and write with lease takeover; keep fsync outside the SQLite write transaction.
-    appendDaily(workspaceDir, filePath, markdown, receipt, write => workStore.withFence(held, () => {
-      signal.throwIfAborted();
-      write();
-    }));
     let published: CapturedEntry[] = [];
-    finish(applyCapture(watermark, receipt, receipt.hash), db => { published = persistEntries(db, agentId, receipt); });
+    const releaseAppend = await waitForPublicationLock(lockPath, signal);
+    try {
+      workStore.stageArtifact(held, { stage: "pending_append", artifactJson: JSON.stringify({ ...watermark, pendingAppend: receipt }), now: now() });
+      // Successors cannot recover or replace the staged receipt while this writer finishes the file.
+      appendDaily(workspaceDir, filePath, markdown, receipt, () => workStore.withFence(held, () => signal.throwIfAborted()));
+      finish(applyCapture(watermark, receipt, receipt.hash), db => { published = persistEntries(db, agentId, receipt); });
+    } finally { releaseAppend(); }
     return result({ status: "appended", filePath, markdown, sectionHash: digest, capturedAtMs: startedAt,
       // Grade payloads stay in the private ledger; the CLI result carries only the scalar scores.
       entries: published.map(({ salienceSignals: _signals, ...entry }, ordinal) => ({ ...entry, id: entryId(agentId, receipt, ordinal) })) });

@@ -23,4 +23,10 @@ export declare function ensureSchemaUnderWriteLock(db: DatabaseSync, ready: () =
 export declare function tableExists(db: DatabaseSync, name: string): boolean;
 export declare function readTableColumns(db: DatabaseSync, name: string): ReadonlySet<string>;
 /** File existence no longer tells us which feature has initialized its tables. */
-export declare function hasMemoryTable(path: string, table: string): boolean;
+export declare function hasMemoryTable(path: string, table: string, legacyPath?: string): boolean;
+/** Per-owner hot-path readers. Cache only one query scope per agent, invalidated by identity or an external commit. */
+export declare function createMemoryReaders<Cache>(busyTimeoutMs?: number): {
+    start(): void;
+    stop(): void;
+    read<T>(agentId: string, path: string, key: string, load: (db: DatabaseSync) => Cache, use: (data: Cache, db: DatabaseSync) => T, fallback: T): T;
+};

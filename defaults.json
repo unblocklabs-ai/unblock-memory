@@ -228,6 +228,7 @@
     "defaultMaxTurnContexts": 4096
   },
   "steward": {
+    "outcomePublicationChunkSize": 200,
     "leaseMs": 300000,
     "shutdownGraceMs": 5000,
     "work": { "maxStrikes": 3 },

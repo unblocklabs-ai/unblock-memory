@@ -7,7 +7,7 @@ import { listAgentIds } from "openclaw/plugin-sdk/agent-runtime";
 import type { UnblockMemoryConfig } from "./config.js";
 import { MEMORY_DATABASE } from "./memory-database.js";
 import { dateOption } from "./date-option.js";
-import { interruptInsideOut, linkInsideOutPeople, purgeInsideOutPerson, repairInsideOutIdentities, reportInsideOut, runInsideOut, refreshInsideOutBaselinesAsync, reportInsideOutBaselineOverview, reportInsideOutBaselines, reportInsideOutDrift, userTurnClassifier } from "./inside-out.js";
+import { interruptInsideOut, linkInsideOutPeople, purgeInsideOutPerson, repairInsideOutIdentities, reportInsideOut, runInsideOut, refreshInsideOutBaselinesAsync, reportInsideOutBaselineOverview, reportInsideOutBaselines, reportInsideOutDrift } from "./inside-out.js";
 import { SENTIMENT_DRIFT_METRICS, type SentimentDriftMetric, type SentimentDriftOptions } from "./emotion-baselines.js";
 
 type DriftCliOptions = { person?: string; rubric?: string; cohort?: string; recentWeeks?: string; anchorWeeks?: string;
@@ -71,7 +71,7 @@ export function registerInsideOut(api: OpenClawPluginApi, config: UnblockMemoryC
       .option("--repair-identities", "Recover legacy sender/channel metadata for unlinked reviews")
       .action(async (opts: { agent: string; repairIdentities?: boolean }) => {
         const p = paths(cfg, opts.agent);
-        const repair = opts.repairIdentities ? await repairInsideOutIdentities({ ...p, classifyUserTurn: userTurnClassifier(config.syntheticInput) }) : undefined;
+        const repair = opts.repairIdentities ? await repairInsideOutIdentities({ ...p, syntheticInput: config.syntheticInput }) : undefined;
         console.log(JSON.stringify({ ...repair, ...linkInsideOutPeople(p.storePath) }, null, 2));
         await refreshInsideOutBaselinesAsync(p.storePath, { minInteractions: config.insideOut.baselineMinInteractions, link: false });
         if (repair?.errors.length) process.exitCode = 1;

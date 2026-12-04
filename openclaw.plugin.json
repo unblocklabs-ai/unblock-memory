@@ -2022,6 +2022,11 @@
                 "type": "integer",
                 "minimum": 0
               },
+              "publicationChunkSize": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Rows per fenced publication transaction; does not limit the pass."
+              },
               "matchWindowMs": {
                 "type": "integer",
                 "minimum": 1

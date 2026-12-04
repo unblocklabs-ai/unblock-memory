@@ -27,7 +27,7 @@ export declare function refreshInsideOutBaselines(path: string, options?: Baseli
  */
 export declare function refreshWithFingerprint(path: string, options: BaselineOptions & {
     unless?: string;
-}): {
+}, control?: SharedArrayBuffer): {
     result: {
         snapshots: number;
         comparisons: number;

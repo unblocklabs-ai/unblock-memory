@@ -111,6 +111,7 @@ type StewardOutcomeLedgerConfig = {
   lookbackMs: number;
   /** Exposures scored per pass; a capped pass resumes from its cursor next pass (`0` = unlimited). */
   maxRowsPerPass: number;
+  publicationChunkSize: number;
   /** How long after an exposure its use/outcome evidence may arrive, in ms. */
   matchWindowMs: number;
   /** Days `memory_outcomes` rows are kept (`0` = unlimited). */
@@ -322,6 +323,7 @@ const DEFAULT_STEWARD_CONFIG: StewardConfig = {
     intervalMinutes: 60,
     lookbackMs: 604_800_000,
     maxRowsPerPass: 0,
+    publicationChunkSize: DEFAULTS.steward.outcomePublicationChunkSize,
     matchWindowMs: 1_800_000,
     retentionDays: 0,
   },
@@ -553,6 +555,7 @@ export function resolveStewardConfig(value: unknown): StewardConfig {
       intervalMinutes: integer(o.intervalMinutes, 1, "outcomeLedger.intervalMinutes"),
       lookbackMs: integer(o.lookbackMs, 0, "outcomeLedger.lookbackMs"),
       maxRowsPerPass: integer(o.maxRowsPerPass, 0, "outcomeLedger.maxRowsPerPass"),
+      publicationChunkSize: integer(o.publicationChunkSize, 1, "outcomeLedger.publicationChunkSize"),
       matchWindowMs: integer(o.matchWindowMs, 1, "outcomeLedger.matchWindowMs"),
       retentionDays: integer(o.retentionDays, 0, "outcomeLedger.retentionDays"),
       ...(o.lateEvidenceRescanMs === undefined ? {}

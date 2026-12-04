@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { setTimeout as retryDelay } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
@@ -155,6 +156,7 @@ CREATE TABLE IF NOT EXISTS skill_routing_events (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_skill_routing_agent_time ON skill_routing_events (agent_id, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_skill_routing_time ON skill_routing_events (created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_skill_routing_agent_run ON skill_routing_events (agent_id, run_id);
 
 CREATE TABLE IF NOT EXISTS skill_open_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -170,6 +172,7 @@ CREATE TABLE IF NOT EXISTS skill_open_events (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_skill_open_agent_time ON skill_open_events (agent_id, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_skill_open_time ON skill_open_events (created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_skill_open_agent_run ON skill_open_events (agent_id, run_id);
 
 CREATE TABLE IF NOT EXISTS recall_turns (
   event_key           TEXT PRIMARY KEY,
@@ -188,6 +191,7 @@ CREATE TABLE IF NOT EXISTS recall_turns (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_recall_turns_agent_time ON recall_turns (agent_id, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_recall_turns_time ON recall_turns (created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_recall_turns_agent_run ON recall_turns (agent_id, run_id);
 
 CREATE TABLE IF NOT EXISTS fallback_search_events (
   event_key            TEXT PRIMARY KEY,
@@ -211,6 +215,7 @@ CREATE TABLE IF NOT EXISTS fallback_search_events (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_fallback_search_agent_time ON fallback_search_events (agent_id, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_fallback_search_time ON fallback_search_events (created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_fallback_search_agent_run ON fallback_search_events (agent_id, run_id);
 `;
 const ADDITIVE_TABLES = ["recall_queries", "recall_hits", "recall_reads", "skill_routing_events", "skill_open_events",
     "recall_turns", "fallback_search_events"];
@@ -229,7 +234,8 @@ const ADDITIVE_COLUMNS = {
 // Turn and fallback-search tables (and their indexes) are additive too: an older v1 ledger gains them on its next open.
 const ADDITIVE_INDEXES = ["recall_queries_agent_run", "idx_recall_hits_path_time", "idx_skill_routing_time", "idx_skill_open_time",
     "idx_recall_turns_agent_time", "idx_recall_turns_time", "idx_fallback_search_agent_time", "idx_fallback_search_time",
-    "idx_fallback_search_turn"];
+    "idx_fallback_search_turn", "idx_skill_routing_agent_run", "idx_skill_open_agent_run",
+    "idx_recall_turns_agent_run", "idx_fallback_search_agent_run"];
 /** Pre-release Phase B builds stamped 2 for the same additive layout; heal those back to 1 for rollback safety. */
 const PRE_RELEASE_VERSION = 2;
 function ensureRecallLedgerSchema(db) {
@@ -278,8 +284,8 @@ function ensureRecallLedgerSchema(db) {
       ON CONFLICT(component) DO UPDATE SET version = excluded.version`).run(RECALL_LEDGER_SCHEMA_VERSION);
     });
 }
-export function openRecallLedger(path) {
-    const db = openMemoryDatabase(path);
+export function openRecallLedger(path, busyTimeoutMs) {
+    const db = openMemoryDatabase(path, { busyTimeoutMs });
     try {
         ensureRecallLedgerSchema(db);
         return db;
@@ -735,12 +741,12 @@ function purgeRecallPersonInDb(db, { provider, senderId, accountId }) {
  * Operator erasure for one person's recall history (queries, hits, linked skill events, turns and fallback searches);
  * never creates tables.
  */
-export function purgeRecallPerson(path, identity) {
+export function purgeRecallPerson(path, identity, busyTimeoutMs) {
     // Validate the required keys even if there is no database; account scope only matters once open.
     const keys = recallPersonKeys(identity, false);
     if (!existsSync(path))
         return emptyPurge();
-    const db = openMemoryDatabase(path);
+    const db = openMemoryDatabase(path, { busyTimeoutMs });
     try {
         return purgeRecallPersonInDb(db, { ...keys, accountId: recallAccountKey(identity) });
     }
@@ -758,7 +764,8 @@ export function createRecallWorkerHandler() {
     const getDb = (path) => {
         let db = openDbs.get(path);
         if (!db) {
-            db = openRecallLedger(path);
+            // Back off in the per-path queue, not on the worker shared by other paths.
+            db = openRecallLedger(path, 0);
             openDbs.set(path, db);
         }
         return db;
@@ -787,19 +794,21 @@ export function createRecallWorkerHandler() {
             if (existing) {
                 return { id: request.id, ok: true, result: purgeRecallPersonInDb(existing, recallPersonKeys(request.identity, true)) };
             }
-            return { id: request.id, ok: true, result: purgeRecallPerson(request.path, request.identity) };
+            return { id: request.id, ok: true, result: purgeRecallPerson(request.path, request.identity, 0) };
         }
         catch (error) {
+            const busy = error instanceof Error && "errcode" in error && typeof error.errcode === "number" && (error.errcode & 255) === 5;
             // Drop potentially broken handle so the next batch reopens cleanly.
             const broken = openDbs.get(request.path);
-            if (broken) {
+            if (!busy && broken) {
                 openDbs.delete(request.path);
                 try {
                     broken.close();
                 }
                 catch { /* ignore */ }
             }
-            return { id: request.id, ok: false, error: error instanceof Error ? error.message : String(error) };
+            return { id: request.id, ok: false, error: error instanceof Error ? error.message : String(error),
+                busy };
         }
     };
     return { handle, closeAll };
@@ -809,13 +818,13 @@ export function createRecallWorkerHandler() {
  * `enqueue` is strictly O(1) and synchronous with zero SQLite I/O on the Gateway thread.
  */
 export class RecallLedgerWriter {
-    #queue = [];
+    #queues = new Map();
     #queuedEvents = 0;
     #inFlightEvents = 0;
     #lastPrunedAt = new Map();
     #handle;
     #nextRpcId = 1;
-    #draining;
+    #draining = new Map();
     #closePromise;
     #retentionDays;
     #maxQueueSize;
@@ -845,16 +854,17 @@ export class RecallLedgerWriter {
             this.#onDrop?.();
             return false;
         }
-        const tail = this.#queue.at(-1);
-        if (tail && tail.kind === "batch" && tail.dbPath === dbPath) {
+        const queue = this.#queueFor(dbPath);
+        const tail = queue.at(-1);
+        if (tail?.kind === "batch") {
             tail.events.push(event);
         }
         else {
-            this.#queue.push({ kind: "batch", dbPath, events: [event] });
+            queue.push({ kind: "batch", dbPath, events: [event] });
         }
         this.#queuedEvents++;
         this.#enqueued++;
-        this.#scheduleDrain();
+        this.#scheduleDrain(dbPath);
         return true;
     }
     /** One turn (prompt build); non-blocking, written by the background worker. */
@@ -873,8 +883,8 @@ export class RecallLedgerWriter {
             return purgeRecallPerson(dbPath, identity);
         }
         return new Promise((resolve, reject) => {
-            this.#queue.push({ kind: "purge", dbPath, identity, resolve, reject });
-            this.#scheduleDrain();
+            this.#queueFor(dbPath).push({ kind: "purge", dbPath, identity, resolve, reject });
+            this.#scheduleDrain(dbPath);
         });
     }
     #ensureWorker() {
@@ -949,33 +959,52 @@ export class RecallLedgerWriter {
         });
     }
     #discardPendingQueue(reason) {
-        while (this.#queue.length > 0) {
-            const task = this.#queue.shift();
-            if (task.kind === "batch") {
-                this.#queuedEvents = Math.max(0, this.#queuedEvents - task.events.length);
-                this.#dropped += task.events.length;
-                for (let i = 0; i < task.events.length; i++)
-                    this.#onDrop?.();
+        for (const queue of this.#queues.values())
+            for (const task of queue) {
+                if (task.kind === "batch") {
+                    this.#dropped += task.events.length;
+                    for (let i = 0; i < task.events.length; i++)
+                        this.#onDrop?.();
+                }
+                else {
+                    task.reject(reason);
+                }
             }
-            else {
-                task.reject(reason);
-            }
-        }
+        this.#queues.clear();
         this.#queuedEvents = 0;
     }
-    #scheduleDrain() {
-        if (this.#draining || this.#aborted)
-            return;
-        // Coalesce synchronous bursts on the same tick before shipping a batch to the worker.
-        this.#draining = Promise.resolve().then(() => this.#drainLoop()).finally(() => {
-            this.#draining = undefined;
-            if (this.#queue.length > 0 && !this.#closed && !this.#aborted)
-                this.#scheduleDrain();
-        });
+    #queueFor(path) {
+        let queue = this.#queues.get(path);
+        if (!queue)
+            this.#queues.set(path, queue = []);
+        return queue;
     }
-    async #drainLoop() {
-        while (this.#queue.length > 0 && !this.#aborted) {
-            const task = this.#queue.shift();
+    #scheduleDrain(path) {
+        if (this.#draining.has(path) || this.#aborted)
+            return;
+        const queue = this.#queues.get(path);
+        // Coalesce synchronous bursts on the same tick before shipping a batch to the worker.
+        this.#draining.set(path, Promise.resolve().then(() => this.#drainLoop(queue)).finally(() => {
+            this.#draining.delete(path);
+            if (queue.length && !this.#aborted)
+                this.#scheduleDrain(path);
+            else
+                this.#queues.delete(path);
+        }));
+    }
+    async #rpcWithBusyRetry(request) {
+        for (let attempt = 0;; attempt++) {
+            const response = await this.#rpc(request);
+            if (response.ok)
+                return response;
+            if (!response.busy || attempt >= 8 || this.#aborted)
+                throw new Error(response.error);
+            await retryDelay(Math.min(10 * 2 ** attempt, 100));
+        }
+    }
+    async #drainLoop(queue) {
+        while (queue.length > 0 && !this.#aborted) {
+            const task = queue.shift();
             if (task.kind === "batch") {
                 this.#queuedEvents = Math.max(0, this.#queuedEvents - task.events.length);
                 this.#inFlightEvents += task.events.length;
@@ -983,14 +1012,12 @@ export class RecallLedgerWriter {
                 const lastPruned = this.#lastPrunedAt.get(task.dbPath) ?? 0;
                 const prune = nowMs - lastPruned >= this.#pruneIntervalMs;
                 try {
-                    const response = await this.#rpc({
+                    const response = await this.#rpcWithBusyRetry({
                         kind: "batch",
                         path: task.dbPath,
                         events: task.events,
                         options: { retentionDays: this.#retentionDays, nowMs, prune },
                     });
-                    if (!response.ok)
-                        throw new Error(response.error);
                     if (response.result && "written" in response.result) {
                         this.#written += response.result.written;
                     }
@@ -1008,13 +1035,11 @@ export class RecallLedgerWriter {
             }
             else {
                 try {
-                    const response = await this.#rpc({
+                    const response = await this.#rpcWithBusyRetry({
                         kind: "purge",
                         path: task.dbPath,
                         identity: task.identity,
                     });
-                    if (!response.ok)
-                        throw new Error(response.error);
                     task.resolve(response.result ?? emptyPurge());
                 }
                 catch (error) {
@@ -1026,11 +1051,8 @@ export class RecallLedgerWriter {
         }
     }
     async flush() {
-        while (!this.#aborted && (this.#draining || this.#queue.length > 0)) {
-            if (!this.#draining && this.#queue.length > 0)
-                this.#scheduleDrain();
-            await this.#draining;
-        }
+        while (!this.#aborted && this.#draining.size)
+            await Promise.all(this.#draining.values());
     }
     /** Timeout 0 drains all accepted work before shutting down the worker. */
     close(timeoutMs = this.#shutdownTimeoutMs) {

@@ -631,20 +631,23 @@ type BlockerEntry = {
   id: string; topic: string; summary: string; labels: string[]; natives: string[]; sessionRefs: string[]; day: string; capturedAtMs: number;
 };
 
-function syncCaptainsLog(db: DatabaseSync, agentId: string, nowMs: number, expireMinutes: number, result: DeterministicSyncResult): void {
+function syncCaptainsLog(db: DatabaseSync, agentId: string, nowMs: number, expireMinutes: number, result: DeterministicSyncResult,
+  changedIds?: readonly string[]): void {
   result.captainsLog.skipped = false;
   const native = columnExists(db, "captains_log_entries", "native_channels_json") ? "native_channels_json" : "'[]'";
   const groups = new Map<string, BlockerEntry[]>();
   for (const row of db.prepare(`SELECT id, topic, summary, channels_json, ${native} AS native_channels_json, session_refs_json,
       captured_at_ms, day FROM captains_log_entries WHERE agent_id=? AND blocked=1 AND resolved_at_ms IS NULL
-      ORDER BY captured_at_ms, id`).all(agentId)) {
+      ${changedIds ? "AND id IN (SELECT value FROM json_each(?))" : ""}
+      ORDER BY captured_at_ms, id`).all(agentId, ...changedIds ? [JSON.stringify(changedIds)] : [])) {
     const entry: BlockerEntry = {
       id: String(row.id), topic: oneLine(String(row.topic)), summary: oneLine(String(row.summary)),
       labels: parseStringArray(row.channels_json), natives: parseStringArray(row.native_channels_json),
       sessionRefs: parseStringArray(row.session_refs_json), day: String(row.day), capturedAtMs: Number(row.captured_at_ms),
     };
     const key = normalizeBlockerTopic(entry.topic) || normalizeBlockerTopic(entry.summary) || `entry ${entry.id}`;
-    groups.set(key, [...(groups.get(key) ?? []), entry]);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(entry);
   }
 
   const byKey = db.prepare("SELECT * FROM expectations WHERE agent_id=? AND dedup_key=?");
@@ -670,21 +673,34 @@ function syncCaptainsLog(db: DatabaseSync, agentId: string, nowMs: number, expir
     const entryIds = [...new Set([...previous, ...entries.map(entry => entry.id)])];
     const labels = [...new Set([...latest.labels, ...entries.flatMap(entry => entry.labels)])];
     const natives = [...new Set(entries.flatMap(entry => entry.natives))];
+    const previousEvidence = changedIds ? parseJson(existing?.evidence_json, {}) : undefined;
+    const priorEvidence = isRecord(previousEvidence) ? previousEvidence : undefined;
+    const priorTriggers = changedIds ? parseJson(existing?.trigger_spec_json, {}) : undefined;
+    const channels = [...new Set([...labels, ...natives, ...(isRecord(priorTriggers) ? uniqueStrings(priorTriggers.channels) : [])])];
+    const priorAt = Number(priorEvidence?.lastCapturedAtMs ?? priorEvidence?.capturedAtMs ?? -1);
+    const prior = changedIds && existing && (priorAt > latest.capturedAtMs ||
+      (priorAt === latest.capturedAtMs && String(existing.source_ref) > latest.id)) ? existing : undefined;
+    const lastCapturedAtMs = prior ? priorAt : latest.capturedAtMs;
+    const lastId = prior ? String(prior.source_ref) : latest.id;
     // A fresh capture after a deterministic or Steward resolution is the blocker resurfacing; an operator dismissal stands.
     const reopen = !!existing && existing.status !== "open" && CAPTAINS_LOG_REOPENABLE.has(String(evidenceSource(existing.resolution_evidence_json))) &&
       entries.some(entry => entry.capturedAtMs > Number(existing.resolved_at_ms ?? Infinity));
     const upsert = upsertExpectation(db, {
-      agentId, dedupKey, kind: "blocker", sourceKind: "captains_log", sourceRef: latest.id,
-      audienceKey: WORKSPACE_AUDIENCE, chatType: "workspace", channel: labels[0] ?? null,
-      summary: latest.topic || latest.summary || "Captain's Log blocker", expectedState: latest.summary || latest.topic || "Blocker resolved",
+      agentId, dedupKey, kind: "blocker", sourceKind: "captains_log", sourceRef: lastId,
+      audienceKey: WORKSPACE_AUDIENCE, chatType: "workspace", channel: prior ? nullableText(prior.channel) : labels[0] ?? null,
+      summary: prior ? String(prior.summary) : latest.topic || latest.summary || "Captain's Log blocker",
+      expectedState: prior ? String(prior.expected_state) : latest.summary || latest.topic || "Blocker resolved",
       // Native ids make `channel_match` fire on real hook contexts (which carry ids, not `#labels`).
-      triggerSpec: { channels: [...labels, ...natives] },
-      evidence: { source: "captains_log", topicKey, entryIds, entryId: latest.id, day: latest.day, capturedAtMs: latest.capturedAtMs,
-        lastCapturedAtMs: latest.capturedAtMs, sessionRefs: [...new Set(entries.flatMap(entry => entry.sessionRefs))] },
+      triggerSpec: { channels },
+      evidence: { source: "captains_log", topicKey, entryIds, entryId: lastId, day: prior ? priorEvidence?.day : latest.day,
+        capturedAtMs: lastCapturedAtMs, lastCapturedAtMs,
+        sessionRefs: [...new Set([...uniqueStrings(priorEvidence?.sessionRefs), ...entries.flatMap(entry => entry.sessionRefs)])] },
       reopen, nowMs,
     });
     if (upsert.action !== "unchanged") result.captainsLog.upserted++;
   }
+  // This is an append notification, not a scheduled reconciliation of resolved/expired blockers and People todos.
+  if (changedIds) return;
 
   const linked = db.prepare(`SELECT id, captured_at_ms, resolved_at_ms, resolution_note FROM captains_log_entries
     WHERE agent_id=? AND id IN (SELECT value FROM json_each(?)) ORDER BY captured_at_ms, id`);
@@ -720,6 +736,13 @@ function syncCaptainsLog(db: DatabaseSync, agentId: string, nowMs: number, expir
       result.captainsLog.expired++;
     }
   }
+}
+
+/** Mirror just the appended entries. Existing topic receipts supply the previous references without a source rescan. */
+export function mirrorCaptainsLogAppend(db: DatabaseSync, agentId: string, ids: readonly string[], nowMs = Date.now()) {
+  if (!ids.length) return;
+  ensureExpectationsSchema(db);
+  atomically(db, () => syncCaptainsLog(db, agentId, nowMs, 0, emptyDeterministicResult(), ids));
 }
 
 function syncPeopleTodos(db: DatabaseSync, agentId: string, nowMs: number, result: DeterministicSyncResult): void {
@@ -776,16 +799,20 @@ function syncPeopleTodos(db: DatabaseSync, agentId: string, nowMs: number, resul
  * Steward rows whose audience cannot be proven. Missing source tables are skipped. Runs in one transaction (or the
  * caller's, e.g. a `WorkStore` fence).
  */
+function emptyDeterministicResult(): DeterministicSyncResult {
+  return {
+    captainsLog: { upserted: 0, resolved: 0, expired: 0, skipped: true },
+    peopleTodos: { upserted: 0, resolved: 0, reopened: 0, suppressed: 0, skipped: true },
+    retired: 0,
+  };
+}
+
 export function syncDeterministicExpectations(db: DatabaseSync, agentId: string, nowMs = Date.now(),
   options: DeterministicSyncOptions = {}): DeterministicSyncResult {
   requireText(agentId, "agentId");
   const expireMinutes = options.blockerAutoExpireMinutes ?? DEFAULT_BLOCKER_AUTO_EXPIRE_MINUTES;
   if (!Number.isSafeInteger(expireMinutes) || expireMinutes < 0) throw new RangeError("blockerAutoExpireMinutes must be a non-negative integer");
-  const result: DeterministicSyncResult = {
-    captainsLog: { upserted: 0, resolved: 0, expired: 0, skipped: true },
-    peopleTodos: { upserted: 0, resolved: 0, reopened: 0, suppressed: 0, skipped: true },
-    retired: 0,
-  };
+  const result = emptyDeterministicResult();
   ensureExpectationsSchema(db);
   return atomically(db, () => {
     // 0.19 pooled channel/group sessions into `workspace` and keyed DMs without a provider: fail closed.

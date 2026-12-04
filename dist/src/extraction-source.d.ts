@@ -6,6 +6,15 @@ export declare function extractionSessions(databasePath: string, agentId: string
 export declare class ExtractionHostCapacityError extends Error {
     constructor(requiredBytes: number, cause: unknown);
 }
+type VisibleDeltaRequest = {
+    agentId: string;
+    sessionId: string;
+    sessionKey: string;
+    cursor?: string;
+    maxMessages: number;
+    maxBytes: number;
+};
+export declare function readHostVisibleDelta(params: VisibleDeltaRequest): Promise<unknown>;
 export type ExtractionPage = {
     kind: "page";
     cursor: string;
@@ -34,6 +43,8 @@ export declare function readExtractionPage(agentId: string, agentName: string, s
     cursor?: string;
     maxMessages: number;
     maxBytes: number;
-}) => Promise<unknown>, signal?: AbortSignal, syntheticInput?: SessionProjectionInput["syntheticInput"], { maxEntryBytes }?: {
+}) => Promise<unknown>, signal?: AbortSignal, syntheticInput?: SessionProjectionInput["syntheticInput"], { maxEntryBytes, decoded }?: {
     maxEntryBytes?: number;
+    decoded?: boolean;
 }): Promise<ExtractionPage>;
+export {};

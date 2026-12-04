@@ -5,6 +5,7 @@ import {
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delayAsync } from "node:timers/promises";
 import picomatch from "picomatch";
 import { isMap, isNode, isScalar, parseDocument, type Document } from "yaml";
 import { DEFAULTS } from "./defaults.js";
@@ -494,7 +495,7 @@ const DIR_FSYNC_UNSUPPORTED = new Set(["EINVAL", "ENOTSUP", "EOPNOTSUPP", "EPERM
  * Make a directory entry change (rename / link / mkdir / unlink) durable. Best-effort where the filesystem cannot fsync a
  * directory at all: the entry change itself already happened, so failing here would only strand an applied proposal.
  */
-function fsyncDirectory(dir: string): void {
+export function fsyncDirectory(dir: string): void {
   if (process.platform === "win32") return; // Windows cannot open a directory for fsync; NTFS journals the entry itself.
   const descriptor = openSync(dir, "r");
   try { fsyncSync(descriptor); }
@@ -503,11 +504,11 @@ function fsyncDirectory(dir: string): void {
 }
 
 /** Fully written + fsynced sibling temp file; the caller links or renames it into place. Never leaves a partial temp. */
-function writeTemp(target: string, content: string, mode: number): string {
+function writeTemp(target: string, content: string | Buffer, mode: number): string {
   const temp = join(dirname(target), `.${SKILL_FILE_NAME}.${randomUUID()}.tmp`);
   const descriptor = openSync(temp, "wx", mode);
   try {
-    writeAll(descriptor, Buffer.from(content, "utf8"));
+    writeAll(descriptor, typeof content === "string" ? Buffer.from(content, "utf8") : content);
     fsyncSync(descriptor);
   } catch (error) {
     try { closeSync(descriptor); } catch { /* already closed */ }
@@ -523,10 +524,12 @@ function writeTemp(target: string, content: string, mode: number): string {
  * replacing anything, so two concurrent creates can never overwrite each other (or an operator's hand-written file).
  * The directory entry is fsynced before returning.
  */
-export function createFileExclusively(target: string, content: string, mode = 0o644): void {
+export function createFileExclusively(target: string, content: string, mode = 0o644, installed?: (identity: string) => void): void {
   const temp = writeTemp(target, content, mode);
   try {
+    const identity = installed && fileIdentity(temp);
     linkSync(temp, target);
+    if (identity) installed?.(identity);
   } catch (error) {
     if (errorCode(error) === "EEXIST") throw new SkillProposalError("target_exists", `${target} already exists`);
     throw error;
@@ -537,13 +540,21 @@ export function createFileExclusively(target: string, content: string, mode = 0o
 }
 
 /** Replace `target` only while it still hashes to `expectedSha`, via temp file + rename + directory fsync. */
-function replaceAtomically(target: string, content: string, mode: number, expectedSha: string): void {
+function fileIdentity(path: string) {
+  const info = lstatSync(path, { throwIfNoEntry: false, bigint: true });
+  return info?.isFile() ? `${info.dev}:${info.ino}:${info.birthtimeNs}` : undefined;
+}
+
+function replaceAtomically(target: string, content: string | Buffer, mode: number, expectedSha: string,
+  installed?: (identity: string) => void): void {
   const temp = writeTemp(target, content, mode);
   try {
     // Re-check right before the rename: the window for a non-cooperating editor is only this one syscall.
     const live = lstatSync(target, { throwIfNoEntry: false });
     if (!live?.isFile() || sha256(readFileSync(target)) !== expectedSha) throw new SkillProposalError("conflict", `${target} changed during apply`);
+    const identity = installed && fileIdentity(temp);
     renameSync(temp, target);
+    if (identity) installed?.(identity);
   } catch (error) {
     try { unlinkSync(temp); } catch { /* already renamed or gone */ }
     throw error;
@@ -575,13 +586,17 @@ function lockOwner(raw: string): Partial<LockOwner> | undefined {
 }
 
 /**
- * Stale = a same-host owner whose pid is gone (`ESRCH`). An owner this host cannot check (another host, or no readable
- * `{token,pid,host}`) is stale only past `staleMs` (`0` = never). A live same-host pid is NEVER stale, however old.
+ * Same-process owners must still hold their token. Other local owners are checked by PID, never by age.
+ * Uncheckable owners are stale only past `staleMs` (`0` = never).
  */
+const heldLocksKey = Symbol.for("unblock-memory.publication-locks");
+const lockGlobal = globalThis as typeof globalThis & { [heldLocksKey]?: Set<string> };
+const heldLocks = lockGlobal[heldLocksKey] ??= new Set<string>();
 function lockIsStale(raw: string, ageMs: number, staleMs: number): boolean {
   const owner = lockOwner(raw);
   const checkable = owner?.host === hostname() && typeof owner.token === "string" && Number.isSafeInteger(owner.pid) && owner.pid! > 0;
   if (!checkable) return staleMs > 0 && ageMs > staleMs;
+  if (owner.pid === process.pid) return !heldLocks.has(owner.token!);
   try { process.kill(owner.pid!, 0); return false; } catch (error) { return errorCode(error) === "ESRCH"; }
 }
 
@@ -636,16 +651,59 @@ function breakStaleLock(path: string, staleMs: number, owner: LockOwner): boolea
 }
 
 /** Acquire the per-target apply lock (an `O_EXCL` lock file holding `{token,pid,host}`); returns its release function. */
+function fileLockAttempt(path: string, staleMs: number) {
+  const owner: LockOwner = { token: randomUUID(), pid: process.pid, host: hostname(), acquiredAtMs: Date.now() };
+  return () => {
+    heldLocks.add(owner.token);
+    let acquired = false;
+    try {
+      // A stale-break race is also contention; let the caller bound the wait.
+      for (let i = 0; i < 2; i++) {
+        if (createOwnerFile(path, owner)) {
+          acquired = true;
+          return () => {
+            try { unlinkIfUnchanged(path, JSON.stringify(owner)); } catch { /* no longer ours */ }
+            finally { heldLocks.delete(owner.token); }
+          };
+        }
+        if (!breakStaleLock(path, staleMs, owner)) break;
+      }
+    } finally { if (!acquired) heldLocks.delete(owner.token); }
+  };
+}
+
+const PUBLICATION_DELAYS_MS = [0, 5, 10, 20, 40];
+
+/** Brief bounded wait for other local file writers (distinct lock paths, same stale-owner rules). */
+export function tryPublicationLock(path: string): () => void {
+  const attempt = fileLockAttempt(path, DEFAULT_LOCK_STALE_MS);
+  for (const delay of PUBLICATION_DELAYS_MS) {
+    sleepSync(delay);
+    const release = attempt();
+    if (release) return release;
+  }
+  throw new Error("Another publication holds the file lock; retry");
+}
+
+/** Async publishers let another publisher on this thread finish while they wait. */
+export async function waitForPublicationLock(path: string, signal?: AbortSignal): Promise<() => void> {
+  const attempt = fileLockAttempt(path, DEFAULT_LOCK_STALE_MS);
+  for (const delay of PUBLICATION_DELAYS_MS) {
+    if (delay) await delayAsync(delay, undefined, { signal });
+    signal?.throwIfAborted();
+    const release = attempt();
+    if (release) return release;
+  }
+  throw new Error("Another publication holds the file lock; retry");
+}
+
 function acquireApplyLock(dir: string, waitMs: number, staleMs: number): () => void {
   const path = join(dir, APPLY_LOCK_NAME);
-  const owner: LockOwner = { token: randomUUID(), pid: process.pid, host: hostname(), acquiredAtMs: Date.now() };
+  const attempt = fileLockAttempt(path, staleMs);
   const deadline = waitMs > 0 ? Date.now() + waitMs : Infinity;
   for (let delay = 5; ; delay = Math.min(delay * 2, 100)) {
-    if (createOwnerFile(path, owner)) {
-      // Token-verified release: a lock that is no longer ours (never expected: live owners are never broken) is left alone.
-      return () => { try { unlinkIfUnchanged(path, JSON.stringify(owner)); } catch { /* nothing of ours to remove */ } };
-    }
-    if (breakStaleLock(path, staleMs, owner)) continue;
+    const release = attempt();
+    if (release) return release;
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new SkillProposalError("locked", `Another skill apply holds ${path}`);
     sleepSync(Math.min(delay, remaining));
@@ -684,7 +742,7 @@ function targetOf(current: SkillProposal, input: ApplyInput): string {
 }
 
 /** What an apply would do to the live file right now; throws `conflict` / `target_exists` when it must not. */
-function planApply(current: SkillProposal, target: string): { alreadyApplied: boolean; diff: string; mode: number } {
+function planApply(current: SkillProposal, target: string): { alreadyApplied: boolean; diff: string; mode: number; prior?: Buffer } {
   const live = statSync(target, { throwIfNoEntry: false });
   const bytes = live?.isFile() ? readFileSync(target) : undefined;
   // Crash recovery: an earlier apply wrote exactly these bytes but died before recording that.
@@ -697,7 +755,7 @@ function planApply(current: SkillProposal, target: string): { alreadyApplied: bo
   if (sha256(bytes) !== current.baseSha256) {
     throw new SkillProposalError("conflict", `${target} changed since the proposal was drafted (base SHA-256 mismatch)`);
   }
-  return { alreadyApplied: false, diff: lineDiff(bytes.toString("utf8"), current.proposedContent), mode: live.mode & 0o777 };
+  return { alreadyApplied: false, diff: lineDiff(bytes.toString("utf8"), current.proposedContent), mode: live.mode & 0o777, prior: bytes };
 }
 
 /**
@@ -710,6 +768,7 @@ function planApply(current: SkillProposal, target: string): { alreadyApplied: bo
  * changing state.
  */
 export function applyApprovedProposal(db: DatabaseSync, input: ApplyInput): ApplySkillProposalResult {
+  if (!input.dryRun && db.isTransaction) throw new Error("Skill apply must own its publication transaction");
   if (!hasTable(db)) throw new SkillProposalError("not_found", `Skill proposal ${input.id} not found`);
   const lockWaitMs = input.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS, lockStaleMs = input.lockStaleMs ?? DEFAULT_LOCK_STALE_MS;
   for (const [name, value] of [["lockWaitMs", lockWaitMs], ["lockStaleMs", lockStaleMs]] as const) {
@@ -733,22 +792,37 @@ export function applyApprovedProposal(db: DatabaseSync, input: ApplyInput): Appl
   // Lock order is always file lock, then SQLite write lock, so two appliers can never deadlock on each other.
   const release = acquireApplyLock(dirname(target), lockWaitMs, lockStaleMs);
   try {
-    // One `BEGIN IMMEDIATE` spans the approval re-check, the base-SHA check, the file write and the `applied` receipt: no
-    // other writer of this database can review, supersede or apply the row in between.
-    return atomically(db, () => {
-      // Under the fence: the approval, the target and the live bytes are re-read, never trusted from before the lock.
-      const current = approvedProposal(db, input);
-      if (targetOf(current, input) !== target) throw new SkillProposalError("conflict", `Skill proposal ${input.id} target changed during apply`);
-      const plan = planApply(current, target);
-      let bytesWritten = 0;
+    const current = approvedProposal(db, input);
+    if (targetOf(current, input) !== target) throw new SkillProposalError("conflict", `Skill proposal ${input.id} target changed during apply`);
+    const plan = planApply(current, target);
+    const expectedSha = sha256(current.proposedContent);
+    const bytesWritten = plan.alreadyApplied ? 0 : Buffer.byteLength(current.proposedContent);
+    let installed: string | undefined;
+    try {
       if (plan.alreadyApplied) fsyncDirectory(dirname(target)); // the earlier writer may have died before its fsync
-      else if (current.kind === "new_skill") createFileExclusively(target, current.proposedContent, plan.mode);
-      else replaceAtomically(target, current.proposedContent, plan.mode, current.baseSha256!);
-      if (!plan.alreadyApplied) bytesWritten = Buffer.byteLength(current.proposedContent);
-      const applied = markSkillProposalApplied(db, { id: current.id, agentId: current.agentId, appliedPath: target,
-        ...(input.nowMs === undefined ? {} : { nowMs: input.nowMs }) });
+      else {
+        const onInstall = (identity: string) => { installed = identity; };
+        if (current.kind === "new_skill") createFileExclusively(target, current.proposedContent, plan.mode, onInstall);
+        else replaceAtomically(target, current.proposedContent, plan.mode, current.baseSha256!, onInstall);
+      }
+      const applied = immediateTransaction(db, () => {
+        const live = db.prepare(`SELECT 1 FROM skill_proposals WHERE id=? AND agent_id=? AND status='approved'
+          AND skill_path=? AND kind=? AND proposed_content=? AND base_sha256 IS ? AND updated_at_ms=?`)
+          .get(current.id, current.agentId, current.skillPath, current.kind, current.proposedContent, current.baseSha256, current.updatedAtMs);
+        if (!live) throw new SkillProposalError("conflict", `Skill proposal ${input.id} changed during apply`);
+        return markSkillProposalApplied(db, { id: current.id, agentId: current.agentId, appliedPath: target,
+          ...(input.nowMs === undefined ? {} : { nowMs: input.nowMs }) });
+      });
       return { status: "applied" as const, proposal: applied, targetPath: target, diff: plan.diff, bytesWritten };
-    });
+    } catch (error) {
+      // Restore only our own still-live install, never an independently edited target or a recovered prior install.
+      if (installed && targetOf(current, input) === target && fileIdentity(target) === installed &&
+        sha256(readFileSync(target)) === expectedSha) {
+        if (plan.prior) replaceAtomically(target, plan.prior, plan.mode, expectedSha);
+        else { unlinkSync(target); fsyncDirectory(dirname(target)); }
+      }
+      throw error;
+    }
   } finally { release(); }
 }
 

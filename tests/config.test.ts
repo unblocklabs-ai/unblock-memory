@@ -534,7 +534,8 @@ test("steward is optional and enabled by default; host manifest and runtime reso
     assert.equal(steward.peopleShadow.includeInteractionLearning, undefined);
     assert.equal(steward.peopleShadow.includeResponseAudit, true);
     assert.deepEqual(steward.outcomeLedger, {
-      enabled: true, intervalMinutes: 60, lookbackMs: 604_800_000, maxRowsPerPass: 0, matchWindowMs: 1_800_000, retentionDays: 0,
+      enabled: true, intervalMinutes: 60, lookbackMs: 604_800_000, maxRowsPerPass: 0, publicationChunkSize: 200,
+      matchWindowMs: 1_800_000, retentionDays: 0,
     }, "lateEvidenceRescanMs stays unset: the ledger's own two-day default applies");
     assert.deepEqual(steward.expectations, {
       enabled: true, intervalMinutes: 60, lookbackMinutes: 70, dueLeadMinutes: 60, sweepAfterMinutes: 1440, maxSessionsPerRun: 0,
@@ -566,7 +567,7 @@ test("steward is optional and enabled by default; host manifest and runtime reso
       },
       outcomeLedger: {
         enabled: false, intervalMinutes: 30, lookbackMs: 86_400_000, maxRowsPerPass: 5_000, matchWindowMs: 600_000, retentionDays: 90,
-        lateEvidenceRescanMs: 0,
+        lateEvidenceRescanMs: 0, publicationChunkSize: 11,
       },
       expectations: {
         enabled: false, intervalMinutes: 30, lookbackMinutes: 40, dueLeadMinutes: 0, sweepAfterMinutes: 0, maxSessionsPerRun: 10,

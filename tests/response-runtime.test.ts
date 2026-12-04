@@ -36,7 +36,7 @@ test("decision model opt-out and zero interval prevent response scheduling", () 
   }
 });
 
-test("the report CLI includes old episodes when lookbackDays is zero", async t => {
+test("the report CLI sees legacy-only results, including old episodes when lookbackDays is zero", async t => {
   await using root = await mkdtempDisposable(join(tmpdir(), "response-report-"));
   const previous = process.env.OPENCLAW_STATE_DIR;
   process.env.OPENCLAW_STATE_DIR = root.path;
@@ -44,11 +44,15 @@ test("the report CLI includes old episodes when lookbackDays is zero", async t =
   const config = resolveConfig({ responseAudit: { enabled: true, senderIds: ["owner"], lookbackDays: 0, intervalMinutes: 0 } });
   const storePath = join(agentStateDir("main"), MEMORY_DATABASE);
   await mkdir(dirname(storePath), { recursive: true });
-  new ResponseAuditStore(storePath).close();
-  using db = new DatabaseSync(storePath);
+  const legacyPath = join(dirname(storePath), "response-audit.sqlite");
+  new ResponseAuditStore(legacyPath).close();
   const cohort = responseCohort(config.responseAudit, config.decisionModel.model, config.decisionModel.endpoint);
-  db.prepare(`INSERT INTO response_results (cohort,id,session_id,input_hash,episode_at,active,status)
-    VALUES (?, 'old', 's', 'hash', ?, 1, 'pending')`).run(cohort, Date.UTC(2020, 0, 1));
+  {
+    using db = new DatabaseSync(legacyPath);
+    db.exec("DROP TABLE memory_schema"); // Match the legacy on-disk layout.
+    db.prepare(`INSERT INTO response_results (cohort,id,session_id,input_hash,episode_at,active,status)
+      VALUES (?, 'old', 's', 'hash', ?, 1, 'pending')`).run(cohort, Date.UTC(2020, 0, 1));
+  }
 
   const commander = createRequire(import.meta.resolve("openclaw/plugin-sdk/session-store-runtime")).resolve("commander");
   const { Command } = await import(pathToFileURL(commander).href) as { Command: new () => { parseAsync(args: string[]): Promise<unknown> } };

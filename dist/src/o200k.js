@@ -55,6 +55,9 @@ export function o200kTokenIds(text) {
     let ids;
     const append = (segment) => { for (const id of encode(segment))
         ids.push(id); };
+    // Consecutive equal chunks are common in long repeated runs. Reuse their exact IDs without
+    // retaining a dictionary of arbitrary transcript fragments across requests.
+    let lastChunk, lastIds = [];
     let start = 0;
     for (const match of text.matchAll(pieces)) {
         const piece = match[0];
@@ -64,8 +67,14 @@ export function o200kTokenIds(text) {
         ids ??= [];
         if (match.index > start)
             append(text.slice(start, match.index));
-        for (const chunk of chunks(piece))
-            append(chunk);
+        for (const chunk of chunks(piece)) {
+            if (chunk !== lastChunk) {
+                lastChunk = chunk;
+                lastIds = encode(chunk);
+            }
+            for (const id of lastIds)
+                ids.push(id);
+        }
         start = match.index + piece.length;
     }
     if (!ids)

@@ -1,4 +1,4 @@
-import { Worker, type WorkerOptions } from "node:worker_threads";
+import { Worker, type MessagePort, type WorkerOptions } from "node:worker_threads";
 /** One runtime's worker threads of one kind, each tracked from spawn until its thread has actually exited. */
 export type WorkerTracker = ReturnType<typeof createWorkerTracker>;
 export declare function createWorkerTracker(): {
@@ -8,7 +8,7 @@ export declare function createWorkerTracker(): {
     fence(reason: string): void;
     /** Reopens admission: only a rolled-back reload (or a standalone close-all that did not shut down) calls it. */
     unfence(): void;
-    track(exited: Promise<void>): void;
+    track(exited: Promise<void>, cancel?: (reason: Error) => void): void;
     /** Workers spawned and not yet exited (diagnostics and tests). */
     readonly size: number;
     /**
@@ -43,3 +43,17 @@ export declare function resolveWorkerSpec(source: URL): WorkerSpec;
 export declare function spawnWorker(spec: WorkerSpec, options: Omit<WorkerOptions, "execArgv">): Worker;
 /** Node 22 warns "SQLite is an experimental feature" in every new thread: silence it when the gateway's flags allow. */
 export declare function spawnQuietWorker(spec: WorkerSpec, options: Omit<WorkerOptions, "execArgv">): Worker;
+/** Transport failure, distinct from a read error reported by a working thread. */
+export declare class ReaderWorkerFailure extends Error {
+}
+/** A scoped, serial reader. Abort and close retire the thread even while a synchronous read is running. */
+export declare function openWorkerReader<Request, Result>(spec: WorkerSpec, { signal, tracker, closeOnFence, sdkImports, ...options }?: Omit<WorkerOptions, "execArgv"> & {
+    signal?: AbortSignal;
+    tracker?: WorkerTracker;
+    closeOnFence?: boolean;
+    sdkImports?: readonly string[];
+}): {
+    request(request: Request): Promise<Result>;
+    close: (reason?: unknown) => Promise<void>;
+};
+export declare function serveWorkerReader<T>(port: MessagePort, read: (request: T) => unknown): void;

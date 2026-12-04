@@ -31,7 +31,7 @@ import {
 } from "./deep-thought-store.js";
 import { WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { computeBrightnessMap, type BrightnessConfig } from "./memory-brightness.js";
-import { findMatchingCrystalsReadOnly, recordCrystalHitsAtPath, type CrystalMatch, type CrystalTier } from "./memory-crystals.js";
+import { createCrystalLookup, recordCrystalHitsAtPath, type CrystalMatch, type CrystalTier } from "./memory-crystals.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { filterActiveFleetCitations } from "./fleet-commons.js";
 import type { WhispererTurnOutcome } from "./fallback-search.js";
@@ -467,6 +467,10 @@ export function registerMemoryWhisperer(
 ): WhispererPrompt | undefined {
   if (!config.enabled || !decisionModel.enabled) return;
   const { derivedObservations, crystals, recipeHash } = options;
+  const crystalReader = crystals && createCrystalLookup();
+  if (crystalReader) {
+    api.on("gateway_start", () => crystalReader.start());
+  }
   const brightness = options.brightness && options.brightness.recipe !== "off" && options.brightness.weight > 0
     ? options.brightness : undefined;
   const recordCrystalHits = crystals?.recordHits ?? ((agentId: string, ids: readonly string[]) => {
@@ -614,10 +618,10 @@ export function registerMemoryWhisperer(
     let derivedLookup: { matches: DerivedObservationMatch[]; pending: boolean } | undefined;
     let readyManager: MemoryCandidateManager | undefined;
     // Memory Crystals: one local read-only lookup (zero model calls), also off the retrieval critical path.
-    const crystalLookup = startOptionalLookup(signal, log, "crystals_unavailable", crystals ? () => {
+    const crystalLookup = startOptionalLookup(signal, log, "crystals_unavailable", crystals && crystalReader ? () => {
       const audience = derivedAudienceContext(hostContext, agentId, sessionKey);
       const audienceKey = nonBlank((crystals.audienceKey ?? deepThoughtAudienceKey)(audience));
-      const matches = findMatchingCrystalsReadOnly(crystals.dbPathForAgent(agentId), {
+      const matches = crystalReader.find(crystals.dbPathForAgent(agentId), {
         agentId, queryText: currentRequest, audienceKeys: [WORKSPACE_AUDIENCE, ...(audienceKey ? [audienceKey] : [])], allowedCorpora: corpora,
         ...(crystals.minTokenOverlap !== undefined ? { minTokenOverlap: crystals.minTokenOverlap } : {}),
         ...(crystals.minSharedTokens !== undefined ? { minSharedTokens: crystals.minSharedTokens } : {}),
@@ -944,6 +948,6 @@ export function registerMemoryWhisperer(
     });
   };
 
-  sessions.attach(api);
+  sessions.attach(api, crystalReader?.stop);
   return beforePrompt;
 }

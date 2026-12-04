@@ -109,7 +109,11 @@ export function refreshInsideOutBaselines(path, options = {}) {
  * previous refresh; unchanged inputs skip the pass.
  * @public loaded by name from the worker thread
  */
-export function refreshWithFingerprint(path, options) {
+export function refreshWithFingerprint(path, options, control) {
+    const cancelled = control && new Int32Array(control);
+    const checkAbort = () => { if (cancelled && Atomics.load(cancelled, 0))
+        throw new Error("Inside Out baseline refresh cancelled"); };
+    checkAbort();
     if (!existsSync(path))
         return { result: { snapshots: 0, comparisons: 0 } };
     const db = openInsideOutStore(path);
@@ -132,7 +136,7 @@ export function refreshWithFingerprint(path, options) {
             beforeInputs = before.inputFingerprint;
             expectedGenerations = before.personGenerations;
         }
-        const result = refreshEmotionBaselines(db, { ...settings, expectedGenerations });
+        const result = refreshEmotionBaselines(db, { ...settings, expectedGenerations, checkAbort });
         const after = baselineFingerprints(db, settings);
         // Only certify the post-pass fingerprint if grades, People inputs, and purge generations stayed unchanged mid-pass.
         const fingerprint = after.inputFingerprint === beforeInputs ? after.fullFingerprint : undefined;
@@ -144,20 +148,25 @@ export function refreshWithFingerprint(path, options) {
 }
 function runBaselineWorker(path, options, signal) {
     return new Promise((resolve, reject) => {
+        const control = new SharedArrayBuffer(4);
         const worker = new Worker(`
       const { parentPort, workerData } = require("node:worker_threads");
       // tsx's CLI preload only registers on the main thread. Source-mode
       // development needs explicit registration; compiled installs do not.
       if (workerData.module.endsWith(".ts")) require("node:module").createRequire(workerData.module)("tsx/esm/api").register();
       import(workerData.module).then(({ refreshWithFingerprint }) => {
-        parentPort.postMessage(refreshWithFingerprint(workerData.path, workerData.options));
+        parentPort.postMessage(refreshWithFingerprint(workerData.path, workerData.options, workerData.control));
       }).catch(error => { throw error; });
-    `, { eval: true, workerData: { module: import.meta.url, path, options } });
+    `, { eval: true, workerData: { module: import.meta.url, path, options, control } });
         let outcome;
         let workerError;
         let hasError = false;
         let aborted = false;
-        const abort = () => { aborted = true; void worker.terminate(); };
+        const abort = () => {
+            Atomics.store(new Int32Array(control), 0, 1);
+            aborted = true;
+            void worker.terminate();
+        };
         signal?.addEventListener("abort", abort, { once: true });
         worker.once("message", (value) => { outcome = value; });
         // Record worker errors and settle only on "exit" so the next queued job cannot open SQLite early.

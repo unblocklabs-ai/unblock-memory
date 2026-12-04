@@ -8,7 +8,8 @@ import { messageText } from "./whisperer-context.js";
 import { responseUserText } from "./response-text.js";
 import { jsonHash } from "./json-hash.js";
 import { detachString, record } from "./guards.js";
-import { createWorkerTracker, resolveWorkerSpec, spawnQuietWorker } from "./worker-threads.js";
+import { readTableColumns } from "./memory-database.js";
+import { createWorkerTracker, openWorkerReader, resolveWorkerSpec } from "./worker-threads.js";
 // Loaded by `response-episodes-worker` under plain Node: keep this module's import graph free of `openclaw`.
 export const RESPONSE_EXTRACTOR_VERSION = 7;
 const DISCOVERY_PAGE_SIZE = 101;
@@ -23,14 +24,17 @@ const IGNORE = { kind: "ignore" };
 const BOUNDARY = { kind: "boundary" };
 const FILTERED = { kind: "filtered", partialFollowup: false };
 /** Classifies one transcript row without touching episode state. */
-function classifyEvent(row, session, config) {
-    let e;
+function decodeResponseRow(row) {
     try {
-        e = record(JSON.parse(row.eventJson));
+        return record(JSON.parse(row.eventJson));
     }
     catch {
-        return FILTERED;
+        return null;
     }
+}
+function classifyEvent(e, session, config) {
+    if (e === null)
+        return FILTERED;
     if (e?.type !== "message") {
         // Compaction/context rewrites cannot silently join unrelated transcript segments.
         return e?.type === "compaction" ? BOUNDARY : IGNORE;
@@ -181,8 +185,8 @@ function responseEpisodeExtractor(session, config) {
         current.timestamp = row.createdAt;
         current.final ||= reply.final;
     };
-    const add = (row) => {
-        const event = classifyEvent(row, session, config);
+    const add = (row, decoded = decodeResponseRow(row)) => {
+        const event = classifyEvent(decoded, session, config);
         switch (event.kind) {
             case "ignore": break;
             case "boundary":
@@ -216,16 +220,7 @@ function responseEpisodeExtractor(session, config) {
     };
 }
 /** Whether one row is an approved human sender's message inside the lookback (discovery's admission probe). */
-function approvedSenderRow(row, since, config) {
-    if (row.createdAt < since)
-        return false;
-    let event;
-    try {
-        event = record(JSON.parse(row.eventJson));
-    }
-    catch {
-        return false;
-    }
+function approvedSenderEvent(event, config) {
     const message = record(event?.message), meta = record(message?.__openclaw), sender = meta?.senderId;
     return event?.type === "message" && message?.role === "user" && isHumanSender(meta) &&
         typeof sender === "string" && isApprovedSender(config.senderIds, sender);
@@ -246,30 +241,63 @@ function streamingRowsHash(head, tail) {
 }
 /** Bounded, read-only active transcript snapshot; cold history is deferred, inactive branches excluded. */
 export class ResponseTranscriptReader {
+    agentId;
     #db;
     #transcripts;
+    #owner;
+    #coldActivity;
+    #last;
     constructor(path, agentId) {
+        this.agentId = agentId;
         this.#db = new DatabaseSync(path, { readOnly: true });
         try {
             this.#db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${DEFAULTS.sqlite.readerBusyTimeoutMs}`);
             this.#transcripts = new AgentTranscriptReader(this.#db, agentId, "Unsupported response-audit transcript schema or agent");
+            this.#owner = this.#db.prepare("SELECT role,agent_id FROM schema_meta WHERE meta_key='primary'");
+            const windows = readTableColumns(this.#db, "session_windows");
+            const archives = readTableColumns(this.#db, "session_transcript_cold_archives");
+            const activity = ["transcript_updated_at", "ended_at", "updated_at"].filter(column => windows.has(column));
+            const latest = activity.length ? `(SELECT max(t) FROM (${activity.map(column => `SELECT w.${column} t`).join(" UNION ALL ")}))` : "NULL";
+            this.#coldActivity = `coalesce(${latest},${windows.has("created_at") ? "w.created_at" : "NULL"},
+        ${archives.has("archived_at") ? "(SELECT archived_at FROM session_transcript_cold_archives WHERE session_id=w.session_id)" : "NULL"},?)`;
         }
         catch (error) {
             this.#db.close();
             throw error;
         }
     }
-    async sessions(config, now, after = "", signal) {
-        // Page metadata candidates, then apply the approved-sender filter to decoded
-        // events before the audit cap. Unrelated Slack traffic must not hide previews.
-        const candidates = this.#db.prepare(`SELECT w.session_id sessionId, COALESCE(w.account_id,c.account_id,'') accountId,
+    #checkOwner() {
+        // Check inside the snapshot, including when a cached revision would otherwise skip the read.
+        const owner = this.#owner.get();
+        if (owner?.role !== "agent" || owner.agent_id !== this.agentId)
+            throw new Error("Unsupported response-audit transcript schema or agent");
+    }
+    candidates(config, since, after) {
+        const snapshot = !this.#db.isTransaction;
+        if (snapshot)
+            this.#db.exec("BEGIN");
+        try {
+            this.#checkOwner();
+            const page = this.#db.prepare(`SELECT w.session_id sessionId, COALESCE(w.account_id,c.account_id,'') accountId,
       w.chat_type chatType, w.primary_conversation_id conversationId
       FROM session_windows w JOIN conversations c ON c.conversation_id=w.primary_conversation_id
       WHERE COALESCE(w.channel,c.channel)='slack' AND w.chat_type IN (${config.chatTypes.map(() => "?").join(",")})
       AND w.session_id>?
-      AND EXISTS (SELECT 1 FROM transcript_events e JOIN session_transcript_active_events a
+      AND (EXISTS (SELECT 1 FROM transcript_events e JOIN session_transcript_active_events a
         ON a.session_id=e.session_id AND a.event_seq=e.seq WHERE e.session_id=w.session_id AND e.created_at >= ?)
-      ORDER BY w.session_id LIMIT ${DISCOVERY_PAGE_SIZE}`);
+        OR (NOT (${this.#transcripts.currentProjectionSql("w.session_id")})
+          AND EXISTS (SELECT 1 FROM transcript_events e WHERE e.session_id=w.session_id AND e.created_at>=?))
+        OR (${this.#transcripts.coldSql("w.session_id")} AND ${this.#coldActivity}>=?))
+      ORDER BY w.session_id LIMIT ${DISCOVERY_PAGE_SIZE}`).all(...config.chatTypes, after, since, since, since, since);
+            return { page, next: page.length === DISCOVERY_PAGE_SIZE ? page.at(-1).sessionId : undefined };
+        }
+        finally {
+            if (snapshot)
+                this.#db.exec("COMMIT");
+        }
+    }
+    async sessions(config, now, after = "", signal) {
+        // Standalone discovery; an audit uses candidates() and reads+admits each session in one decode pass.
         const since = responseLookbackStart(config.lookbackDays, now);
         const sessionLimit = config.maxSessionsPerPass || Infinity;
         const sessions = [];
@@ -280,12 +308,12 @@ export class ResponseTranscriptReader {
         try {
             for (;;) {
                 signal?.throwIfAborted();
-                const page = candidates.all(...config.chatTypes, after, since);
+                const { page, next } = this.candidates(config, since, after);
                 for (const session of page) {
                     // Streams the whole budgeted transcript (an over-budget tail still disqualifies), parsing only until approved.
                     let approved = false;
                     const snapshot = this.#transcripts.forEachActiveEvent(session.sessionId, row => {
-                        approved ||= approvedSenderRow(row, since, config);
+                        approved ||= row.createdAt >= since && approvedSenderEvent(decodeResponseRow(row), config);
                     }, limits);
                     // Saved unavailable sessions are reconciled separately by the caller.
                     if (snapshot.kind === "oversized")
@@ -297,9 +325,9 @@ export class ResponseTranscriptReader {
                     if (sessions.length > sessionLimit)
                         return { sessions, oversizedSessionIds };
                 }
-                if (page.length < DISCOVERY_PAGE_SIZE)
+                if (next === undefined)
                     break;
-                after = page.at(-1).sessionId;
+                after = next;
                 await setImmediate();
             }
             return { sessions, oversizedSessionIds };
@@ -309,16 +337,31 @@ export class ResponseTranscriptReader {
         }
     }
     read(input, config, previousRevision) {
+        return this.#read(input, config, previousRevision).value;
+    }
+    admit(session, config, since, previousRevision) {
+        return this.#read(session, config, previousRevision, since);
+    }
+    #read(input, config, previousRevision, admitSince) {
+        const sessionId = typeof input === "string" ? input : input.sessionId;
+        const key = JSON.stringify([sessionId, config]);
         this.#db.exec("BEGIN");
         try {
-            const sessionId = typeof input === "string" ? input : input.sessionId;
+            this.#checkOwner();
+            const version = this.#db.prepare("PRAGMA data_version").get()?.data_version;
+            if (typeof input === "string" && admitSince === undefined && previousRevision !== undefined &&
+                this.#last?.key === key && this.#last.version === version && this.#last.revision === previousRevision) {
+                return { value: { unchanged: true, revision: previousRevision } };
+            }
             const window = this.#db.prepare(`SELECT w.chat_type chatType,COALESCE(w.channel,c.channel) provider,
         COALESCE(w.account_id,c.account_id,'') accountId,w.primary_conversation_id conversationId
         FROM session_windows w JOIN conversations c ON c.conversation_id=w.primary_conversation_id WHERE w.session_id=?`).get(sessionId);
-            if (!window || window.provider !== "slack" || !config.chatTypes.some(type => type === window.chatType) ||
-                (typeof input !== "string" && (window.accountId !== input.accountId ||
-                    window.conversationId !== input.conversationId || window.chatType !== input.chatType)))
-                return null;
+            if (!window || window.provider !== "slack" || !config.chatTypes.some(type => type === window.chatType))
+                return { value: null };
+            if (typeof input !== "string" && (window.accountId !== input.accountId ||
+                window.conversationId !== input.conversationId || window.chatType !== input.chatType)) {
+                return admitSince === undefined ? { value: null } : { value: undefined, unavailable: "stale" };
+            }
             const session = { sessionId, accountId: String(window.accountId),
                 conversationId: String(window.conversationId), chatType: String(window.chatType) };
             const limits = responseEpisodeLimits(config);
@@ -328,16 +371,22 @@ export class ResponseTranscriptReader {
             const revisionHash = streamingRowsHash([RESPONSE_EXTRACTOR_VERSION, session, config.historyMessages, [...config.senderIds].sort()], Object.keys(overrides).length ? [overrides] : []);
             // One streaming pass: rows are hashed and extracted as they decode, never collected.
             const extractor = responseEpisodeExtractor(session, config);
+            let approved = admitSince === undefined;
             const snapshot = this.#transcripts.forEachActiveEvent(session.sessionId, row => {
+                const decoded = decodeResponseRow(row);
+                approved ||= row.createdAt >= admitSince && approvedSenderEvent(decoded, config);
                 revisionHash.add(row);
-                extractor.add(row);
+                extractor.add(row, decoded);
             }, { maxEvents: limits.maxSessionEvents || Infinity, maxBytes: limits.maxSessionBytes || Infinity });
             if (snapshot.kind !== "ready")
-                return undefined;
+                return { value: undefined, unavailable: snapshot.kind };
+            if (!approved)
+                return { value: null };
             const revision = revisionHash.digest();
+            this.#last = { key, version, revision };
             if (revision === previousRevision)
-                return { unchanged: true, revision };
-            return { ...extractor.finish(), revision };
+                return { value: { unchanged: true, revision } };
+            return { value: { ...extractor.finish(), revision } };
         }
         finally {
             this.#db.exec("COMMIT");
@@ -345,78 +394,54 @@ export class ResponseTranscriptReader {
     }
     close() { this.#db.close(); }
 }
-/** Runs one request on its own read-only connection (the worker's body, and the source-checkout inline fallback). */
-export async function runResponseTranscriptRequest({ databasePath, agentId, request }, signal) {
-    const reader = new ResponseTranscriptReader(databasePath, agentId);
-    try {
-        return request.op === "sessions" ? await reader.sessions(request.config, request.now, request.after, signal)
-            : reader.read(request.input, request.config, request.previousRevision);
-    }
-    finally {
-        reader.close();
-    }
-}
 /** Tracker for audits run outside a runtime (CLI, tests); each runtime drains its own. */
 const defaultResponseTranscriptWorkers = createWorkerTracker();
 /**
  * Response Audit's transcript access off the gateway event loop: candidate discovery and each session read run on a
- * short-lived `worker_threads` worker with its own read-only SQLite connection (`query_only`), streaming decoded rows
- * straight into the extractor. A worker lives only for one request, so runtime drains never wait on inference between
- * reads. Abort terminates the in-flight worker (tracked by `workers` until it exits) and rejects with the abort reason.
- * Compiled builds always run off-thread; only a source (`.ts`) checkout whose harness cannot load a worker runs inline.
+ * `worker_threads` worker with its own read-only SQLite connection. A scoped audit reuses it through discovery,
+ * extraction and freshness checks. Standalone calls own just one request.
  */
 export class ResponseTranscriptSource {
     #databasePath;
     #agentId;
     #signal;
     #workers;
+    #reuse;
+    #reader;
     constructor(databasePath, agentId, options = {}) {
         this.#databasePath = databasePath;
         this.#agentId = agentId;
         this.#signal = options.signal;
         this.#workers = options.workers ?? defaultResponseTranscriptWorkers;
+        this.#reuse = options.reuse ?? false;
     }
     sessions(config, now, after = "") {
         return this.#run({ op: "sessions", config, now, after });
+    }
+    candidates(config, since, after) {
+        return this.#run({ op: "candidates", config, since, after });
+    }
+    admit(input, config, since, previousRevision) {
+        return this.#run({ op: "admit", config, input, since, previousRevision });
     }
     /** null = confirmed absent/ineligible; undefined = unavailable/over budget, never evidence of deletion. */
     read(input, config, previousRevision) {
         return this.#run({ op: "read", input, config, ...(previousRevision !== undefined ? { previousRevision } : {}) });
     }
-    #run(request) {
-        const signal = this.#signal;
-        if (signal?.aborted)
-            return Promise.reject(signal.reason);
-        const workerData = { databasePath: this.#databasePath, agentId: this.#agentId, request };
-        return new Promise((resolve, reject) => {
-            let settled = false, online = false;
-            this.#workers.admit(); // A retired or closed runtime's tracker rejects here, before any thread exists.
-            const spec = resolveWorkerSpec(new URL("./response-episodes-worker.ts", import.meta.url));
-            const worker = spawnQuietWorker(spec, { workerData });
-            const exited = new Promise(done => worker.once("exit", () => done()));
-            this.#workers.track(exited);
-            const finish = (settle) => {
-                if (settled)
-                    return;
-                settled = true;
-                signal?.removeEventListener("abort", abort);
-                worker.removeAllListeners("message");
-                settle();
-                worker.terminate().catch(() => { });
-            };
-            const abort = () => finish(() => reject(signal.reason));
-            signal?.addEventListener("abort", abort, { once: true });
-            worker.once("online", () => { online = true; });
-            worker.once("message", (message) => finish(() => message.ok ? resolve(message.value) : reject(new Error(message.error))));
-            worker.once("messageerror", error => finish(() => reject(error)));
-            worker.once("error", error => finish(() => {
-                if (online || spec.compiled) {
-                    reject(error);
-                    return;
-                }
-                runResponseTranscriptRequest(workerData, signal).then(resolve, reject);
-            }));
-            worker.once("exit", code => finish(() => reject(new Error(`Response transcript worker exited with code ${code}`))));
-        });
+    async #run(request) {
+        this.#signal?.throwIfAborted();
+        this.#workers.admit();
+        const workerData = { databasePath: this.#databasePath, agentId: this.#agentId };
+        const reader = this.#reader ?? openWorkerReader(resolveWorkerSpec(new URL("./response-episodes-worker.ts", import.meta.url)), { workerData, signal: this.#signal, tracker: this.#workers, closeOnFence: this.#reuse });
+        if (this.#reuse)
+            this.#reader = reader;
+        try {
+            return await reader.request(request);
+        }
+        finally {
+            if (!this.#reuse)
+                void reader.close();
+        }
     }
+    async close() { await this.#reader?.close(); }
 }

@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { canonicalCorpora, derivedObservationTokens } from "./deep-thought-store.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
-import { immediateTransaction, openMemoryDatabase, tableExists } from "./memory-database.js";
+import { createMemoryReaders, immediateTransaction, openMemoryDatabase, tableExists } from "./memory-database.js";
 // Loaded by plain-Node workers (Steward crystallizer) and the Memory Whisperer hot path: keep this module free of `openclaw`.
 /**
  * Memory Crystals: durable, citation-anchored syntheses of many memory chunks.
@@ -583,16 +583,20 @@ function resolveMatchQuery(query) {
     return { agentId: query.agentId, queryTokens, audiences, allowed, minOverlap, minShared, maxResults, ltmBoost, now,
         includeMembers: query.includeMembers === true };
 }
-function matchIn(db, resolved) {
-    const { queryTokens, audiences, allowed, minOverlap, minShared, maxResults, ltmBoost, now } = resolved;
+function readCrystalCandidates(db, { agentId, audiences }) {
     if (!hasTables(db, ["memory_crystals"]))
         return [];
-    const rows = db.prepare(`SELECT * FROM memory_crystals WHERE agent_id=? AND status='active'
-      AND audience_key IN (${audiences.map(() => "?").join(",")}) AND (stale_after_ms IS NULL OR stale_after_ms > ?)`)
-        .all(resolved.agentId, ...audiences, now);
+    return db.prepare(`SELECT * FROM memory_crystals WHERE agent_id=? AND status='active'
+      AND audience_key IN (${audiences.map(() => "?").join(",")})`).all(agentId, ...audiences)
+        .map(row => {
+        const value = crystal(row);
+        return { value, tokens: derivedObservationTokens(`${value.title} ${value.summary}`) };
+    });
+}
+function matchIn(db, resolved, candidates = readCrystalCandidates(db, resolved)) {
+    const { queryTokens, audiences, allowed, minOverlap, minShared, maxResults, ltmBoost, now } = resolved;
     const matches = [];
-    for (const row of rows) {
-        const found = crystal(row);
+    for (const { value: found, tokens: stored } of candidates) {
         // Defense in depth on top of the SQL filter: exact agent, allowed audience, live, every corpus allowed.
         if (found.agentId !== resolved.agentId || found.status !== "active" || !audiences.includes(found.audienceKey))
             continue;
@@ -601,7 +605,6 @@ function matchIn(db, resolved) {
         // `crystal()` already decoded `corpora_json` (malformed JSON decodes to `[]`, which never matches).
         if (!found.corpora.length || !found.corpora.every(corpus => allowed.has(corpus)))
             continue;
-        const stored = derivedObservationTokens(`${found.title} ${found.summary}`);
         if (!stored.size)
             continue;
         let shared = 0;
@@ -614,7 +617,7 @@ function matchIn(db, resolved) {
         if (matchScore < minOverlap)
             continue;
         const score = matchScore * (0.7 + 0.3 * clampUnit(found.brightness)) + (found.tier === "ltm" ? ltmBoost : 0);
-        matches.push({ crystal: found, score, matchScore, sharedTokens: shared });
+        matches.push({ crystal: { ...found, corpora: [...found.corpora] }, score, matchScore, sharedTokens: shared });
     }
     matches.sort((a, b) => b.score - a.score
         || Number(b.crystal.tier === "ltm") - Number(a.crystal.tier === "ltm")
@@ -627,6 +630,19 @@ function matchIn(db, resolved) {
             match.crystal.members = readMembers(db, match.crystal.id);
     }
     return limitedMatches;
+}
+/** Owned by one Memory Whisperer registration, not by the module or store. */
+export function createCrystalLookup() {
+    const readers = createMemoryReaders();
+    return {
+        start: readers.start, stop: readers.stop,
+        find(path, query) {
+            const resolved = resolveMatchQuery(query);
+            if (!resolved)
+                return [];
+            return readers.read(query.agentId, path, JSON.stringify([...resolved.audiences].sort()), db => readCrystalCandidates(db, resolved), (rows, db) => matchIn(db, resolved, rows), []);
+        },
+    };
 }
 /**
  * Deterministic, zero-LLM crystal lookup for the Memory Whisperer. Never writes; a path is opened read-only and a

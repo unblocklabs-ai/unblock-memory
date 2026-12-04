@@ -27,6 +27,7 @@ import { ResponseAuditStore } from "../src/response-store.js";
 import { responseOutcome } from "../src/response-outcome.js";
 import { responseMemoryCandidates } from "../src/response-memory.js";
 import { resolveSource } from "../src/sources.js";
+import { createWorkerTracker } from "../src/worker-threads.js";
 import { compressAgentTranscripts, createAgentDatabase, insertSession } from "./helpers/session-database.js";
 import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
 import { ResponsePeople } from "../src/response-identity.js";
@@ -443,8 +444,26 @@ test("oversized saved sessions defer reconciliation instead of masquerading as d
   db.prepare("UPDATE transcript_events SET event_json=? WHERE seq=4").run(JSON.stringify({ type: "message", message: answer("x".repeat(2_000_001)) }));
   const result = await auditResponses(capped);
   assert.equal(result.coverage?.reconciliationDeferred, 1);
+  assert.equal(result.coverage?.sessionsOverBudget, 1);
   const store = new ResponseAuditStore(options.storePath); t.after(() => store.close());
   assert.equal(store.report(responseCohort(responseAudit), 0).stored, 1);
+});
+
+test("a stale untracked transcript is deferred, even if its active index is empty", async t => {
+  const { db, options } = await fixture(t); t.after(() => db.close());
+  db.exec(`CREATE TABLE session_transcript_index_state (session_id TEXT PRIMARY KEY,indexed_seq INTEGER,needs_rebuild INTEGER);
+    INSERT INTO session_transcript_index_state VALUES ('s',0,1);
+    DELETE FROM session_transcript_active_events`);
+  const result = await auditResponses({ ...options, dryRun: true });
+  assert.equal(result.status, "dry_run");
+  assert.equal(result.coverage?.reconciliationDeferred, 1);
+  assert.equal(result.coverage?.unavailableSessions.stale, 1);
+  assert.equal(result.coverage?.sessionsOverBudget, 0);
+  db.exec(`INSERT INTO session_transcript_active_events SELECT session_id,seq-1,seq,seq-1 FROM transcript_events;
+    UPDATE session_transcript_index_state SET indexed_seq=4,needs_rebuild=0`);
+  const recovered = await auditResponses({ ...options, dryRun: true });
+  assert.equal(recovered.coverage?.reconciliationDeferred, 0);
+  assert.equal(recovered.coverage?.eligible, 1);
 });
 
 test("unrelated later tool appends do not discard an unchanged episode or consume retries", async t => {
@@ -558,11 +577,15 @@ test("the default session limit visits past the first page with unlimited episod
   assert.equal(preview.coverage?.sessionLimitReached, true);
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) =>
     Response.json(payload(JSON.parse(String(init.body)))));
-  const result = await auditResponses({ ...options, config: cfg });
+  const workers = createWorkerTracker();
+  const tracked = t.mock.method(workers, "track");
+  const result = await auditResponses({ ...options, config: cfg, workers });
   assert.equal(result.status, "ok");
   assert.equal(result.coverage?.sessions, 102);
   assert.equal(result.coverage?.sessionLimitReached, false);
   assert.equal(result.coverage?.evaluated, 1);
+  assert.equal(tracked.mock.callCount(), 1, "the same thread covers discovery, extraction and freshness across pages");
+  assert.equal(workers.size, 0, "audit completion waits for worker teardown");
 });
 
 test("reader budgets decoded UTF-8 bytes regardless of database encoding", async t => {

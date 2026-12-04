@@ -10,6 +10,7 @@ import { AgentTranscriptReader, inspectTranscriptColumns } from "./agent-transcr
 import { detachString, record } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
 import { messageText } from "./whisperer-context.js";
+import { openWorkerReader, resolveWorkerSpec } from "./worker-threads.js";
 /**
  * Marks a streamed live user turn whose `message.content` is already grading's visible text (a {@link UserTurnDecision}
  * `keep`). A symbol, never a JSON field: raw file/archive JSONL can never carry it, so those turns are always classified.
@@ -113,6 +114,32 @@ function compactLiveEvent(event, classify) {
     return { ...base, ...(parsed.role === "user" ? { [INSIDE_OUT_PRECLASSIFIED]: true } : {}),
         message: message };
 }
+export class InsideOutTranscriptUnavailable extends Error {
+    reason;
+    constructor(reason) {
+        super(`Transcript unavailable: ${reason}`);
+        this.reason = reason;
+    }
+}
+export function openInsideOutTranscriptReader(paths, storePath, signal) {
+    const reader = openWorkerReader(resolveWorkerSpec(new URL("./inside-out-transcript-worker.ts", import.meta.url)), {
+        signal, workerData: { paths, storePath }, sdkImports: ["openclaw/plugin-sdk/text-chunking"],
+    });
+    return {
+        ...reader,
+        async *sources(errors) {
+            for (;;) {
+                const result = await reader.request({ op: "next_source" });
+                if (result.kind !== "source")
+                    throw new Error("Invalid Inside Out source response");
+                errors.push(...result.errors);
+                if (!result.source)
+                    return;
+                yield result.source;
+            }
+        },
+    };
+}
 /** Files contain branch trees; keep the selected leaf, not abandoned sibling conversations. */
 function selectedBranch(events) {
     const nodes = new Map(events.filter(e => e.id).map(e => [e.id, e]));
@@ -198,7 +225,7 @@ export async function* readInsideOutSources(paths, errors) {
                                     events.push(event);
                             }, { ...paths.limits, maxSeq: Number(s.tail) });
                             if (snapshot.kind !== "ready")
-                                throw new Error(`Transcript unavailable: ${snapshot.kind}`);
+                                throw new InsideOutTranscriptUnavailable(snapshot.kind);
                             return { sessionId, source, events, lastSeq, ...metadata.get(sessionId) };
                         }
                         finally {

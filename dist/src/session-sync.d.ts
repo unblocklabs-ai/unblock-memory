@@ -157,7 +157,7 @@ export declare const defaultSessionSyncWorkers: {
     admit(): void;
     fence(reason: string): void;
     unfence(): void;
-    track(exited: Promise<void>): void;
+    track(exited: Promise<void>, cancel?: (reason: Error) => void): void;
     readonly size: number;
     drain(): Promise<void>;
 };

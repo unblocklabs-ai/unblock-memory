@@ -1,7 +1,8 @@
 import { DEFAULTS } from "./defaults.js";
-import { closeSync, constants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync } from "node:fs";
+import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 
 // Loaded by the Inside Out baseline worker (see inside-out-store.ts): keep this module free of `openclaw`.
 
@@ -75,7 +76,7 @@ export function openMemoryDatabase(path: string, { busyTimeoutMs = DEFAULTS.sqli
 export function immediateTransaction<T>(db: DatabaseSync, fn: () => T): T {
   db.exec("BEGIN IMMEDIATE");
   try { const result = fn(); db.exec("COMMIT"); return result; }
-  catch (error) { db.exec("ROLLBACK"); throw error; }
+  catch (error) { if (db.isTransaction) db.exec("ROLLBACK"); throw error; }
 }
 
 /** Runs `fn` with a temporary per-connection busy timeout, restoring the previous one afterwards. */
@@ -192,10 +193,84 @@ export function readTableColumns(db: DatabaseSync, name: string): ReadonlySet<st
 }
 
 /** File existence no longer tells us which feature has initialized its tables. */
-export function hasMemoryTable(path: string, table: string): boolean {
-  if (!existsSync(path) && !(basename(path) === MEMORY_DATABASE &&
-      legacyStores.some(source => existsSync(join(dirname(path), source.file))))) return false;
-  const db = openMemoryDatabase(path);
+export function hasMemoryTable(path: string, table: string, legacyPath?: string): boolean {
+  const stat = (file: string) => lstatSync(file, { throwIfNoEntry: false, bigint: true });
+  const file = stat(path);
+  const missing = () => legacyPath ? hasMemoryTable(legacyPath, table) : false;
+  if (!file) {
+    // Probe the old store without opening the shared store's migration/write path.
+    return missing();
+  }
+  if (!file.isFile()) throw new Error("Memory database must be a regular file, not a symlink");
+  const hasJournal = () => stat(`${path}-wal`) || stat(`${path}-journal`);
+  const unchanged = () => {
+    const current = stat(path);
+    return current?.ino === file.ino && current.dev === file.dev && current.ctimeNs === file.ctimeNs && !hasJournal();
+  };
+  if (!hasJournal()) {
+    // A normal read-only open of a quiescent WAL-mode file creates -wal and -shm. Probe the main file
+    // without them only while its identity and contents stayed stable and no journal appeared.
+    try {
+      using db = new DatabaseSync(`${pathToFileURL(path).href}?immutable=1`, { readOnly: true });
+      const present = tableExists(db, table);
+      if (unchanged()) return present;
+    } catch (error) { if (unchanged()) throw error; }
+    if (!stat(path)) return missing();
+    requireRegularFile(path);
+  }
+  let db: DatabaseSync;
+  try { db = new DatabaseSync(path, { readOnly: true }); }
+  catch (error) {
+    if (!stat(path)) return missing();
+    throw error;
+  }
   try { return tableExists(db, table); }
   finally { db.close(); }
+}
+
+/** Per-owner hot-path readers. Cache only one query scope per agent, invalidated by identity or an external commit. */
+export function createMemoryReaders<Cache>(busyTimeoutMs = HOT_PATH_BUSY_TIMEOUT_MS) {
+  type Reader = { path: string; identity: string; db: DatabaseSync; revision: ReturnType<DatabaseSync["prepare"]>;
+    version?: ReturnType<ReturnType<DatabaseSync["prepare"]>["get"]>; cache?: { key: string; data: Cache } };
+  const open = new Map<string, Reader>();
+  let stopped = false;
+  const close = (agentId: string) => {
+    const reader = open.get(agentId);
+    open.delete(agentId);
+    reader?.db.close();
+  };
+  return {
+    start() { stopped = false; },
+    stop() {
+      stopped = true;
+      for (const agent of open.keys()) close(agent);
+    },
+    read<T>(agentId: string, path: string, key: string, load: (db: DatabaseSync) => Cache,
+      use: (data: Cache, db: DatabaseSync) => T, fallback: T): T {
+      if (stopped) return fallback;
+      try {
+        const stat = lstatSync(path, { throwIfNoEntry: false, bigint: true });
+        if (!stat?.isFile()) { close(agentId); return fallback; }
+        const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+        let reader = open.get(agentId);
+        if (!reader || reader.path !== path || reader.identity !== identity) {
+          close(agentId);
+          const db = new DatabaseSync(path, { readOnly: true });
+          try {
+            db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${Math.max(0, Math.trunc(busyTimeoutMs))}`);
+            reader = { path, identity, db, revision: db.prepare("PRAGMA data_version") };
+            open.set(agentId, reader);
+          } catch (error) { db.close(); throw error; }
+        }
+        const version = reader.revision.get();
+        if (reader.version?.data_version !== version?.data_version) reader.cache = undefined;
+        reader.version = version;
+        if (reader.cache?.key !== key) reader.cache = { key, data: load(reader.db) };
+        return use(reader.cache.data, reader.db);
+      } catch {
+        close(agentId);
+        return fallback;
+      }
+    },
+  };
 }

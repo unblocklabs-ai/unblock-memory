@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempDisposableSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdtempDisposableSync, readFileSync, readdirSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -11,6 +11,7 @@ import {
   type ExpectationsWhispererConfig,
 } from "../src/expectations-whisperer.js";
 import { ensureExpectationsSchema } from "../src/expectations-store.js";
+import { runPlainNode } from "./helpers/plain-node.js";
 
 const HOUR = 3_600_000;
 const NOW = Date.UTC(2026, 10, 27, 13);
@@ -96,6 +97,49 @@ test("missing DB and missing table quietly emit nothing without creating or migr
   assert.equal(await whisper(event, { ...shared, runId: "run-2" }), undefined);
   assert.deepEqual(readFileSync(path), original);
   assert.deepEqual(readdirSync(dir.path), ["unblock-memory.sqlite"]);
+});
+
+test("expectation turns see cross-process WAL writes, deletion, and gateway stop/start", async t => {
+  const dir = mkdtempDisposableSync(join(tmpdir(), "expectations-whisperer-reuse-"));
+  t.after(() => dir.remove());
+  const path = join(dir.path, "unblock-memory.sqlite");
+  const original = new DatabaseSync(path);
+  original.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
+  ensureExpectationsSchema(original);
+  seed(original, { id: "before", dueAtMs: 1 });
+  const hooks = new Map<string, () => void>();
+  const whisper = createExpectationsWhisperer({ on: (name, callback) => hooks.set(name, callback as () => void) }, () => path, { cooldownTurns: 0 });
+  const turn = (n: number) => whisper(event, { ...shared, runId: `reuse-${n}` });
+  const readers = new Set<DatabaseSync>(), prepare = DatabaseSync.prototype.prepare;
+  t.mock.method(DatabaseSync.prototype, "prepare", function(this: DatabaseSync, sql: string) {
+    if (sql === "PRAGMA data_version") readers.add(this);
+    return prepare.call(this, sql);
+  });
+  assert.deepEqual(hints(await turn(1)).map(x => x.id), ["before"]);
+  runPlainNode(`
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(${JSON.stringify(path)});
+    db.exec("PRAGMA wal_autocheckpoint=0; UPDATE expectations SET id='external', dedup_key='external', summary='external'");
+    db.close();
+  `);
+  assert.deepEqual(hints(await turn(2)).map(x => x.id), ["external"]);
+  assert.equal(readers.size, 1);
+  original.close();
+  unlinkSync(path);
+  assert.equal(await turn(3), undefined);
+  assert.ok([...readers].every(db => !db.isOpen));
+  hooks.get("gateway_stop")!();
+  const other = new DatabaseSync(path);
+  ensureExpectationsSchema(other);
+  seed(other, { id: "replacement", dueAtMs: 1 });
+  other.close();
+  assert.equal(await turn(4), undefined, "a replacement is not opened while stopped");
+  hooks.get("gateway_start")!();
+  assert.deepEqual(hints(await turn(5)).map(x => x.id), ["replacement"]);
+  assert.equal(readers.size, 2);
+  assert.equal([...readers].filter(db => db.isOpen).length, 1);
+  hooks.get("gateway_stop")!();
+  assert.equal([...readers].filter(db => db.isOpen).length, 0);
 });
 
 test("selects exact channels, scoped people, due windows, blockers, and whole phrases in priority order", t => {

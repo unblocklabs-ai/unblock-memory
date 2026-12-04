@@ -128,26 +128,38 @@ export function readActiveSessionWindows(options, empty, read, missing = empty) 
     }
 }
 /**
- * Synchronous, read-only re-check of a paged sweep's transcript snapshot at the publication boundary: run inside the
- * commit transaction, with no `await` between it and the write, so nothing can land unseen in between. Returns the
+ * Read-only re-check of a paged sweep's transcript snapshot before taking the memory write lock. Returns the
  * sessions whose evidence changed since the sweep read them — a watched session whose rewrite generation moved (or that
  * left the window), or any listed, non-`skip` session that still owes activity in `[from, to]` past what the sweep
  * consumed under the page reader's exact rule ({@link owedActivityProbe}: a hot active event, an unindexed event behind a
  * stale active index, or a cold archive that may hold an unseen sequence; one that newly entered the window included) —
  * or `undefined` when the database no longer exists. Indexed probes per session, on a `readOnly` connection: the agent
- * database is never write-locked.
+ * database is never write-locked. Keep the connection open just long enough to validate its cheap revision at commit.
  */
 export function verifySweepSnapshotUnchanged(options) {
     const excluded = options.excludeChatTypes ?? ["direct"];
     const chatTypes = ["channel", "group", "direct"].filter(type => !excluded.includes(type));
-    if (!statSync(options.databasePath, { throwIfNoEntry: false }))
+    const file = statSync(options.databasePath, { throwIfNoEntry: false });
+    if (!file)
         return undefined;
     const changed = new Set();
     if (!chatTypes.length)
-        return changed;
-    const db = new DatabaseSync(options.databasePath, { readOnly: true });
+        return { changed, stillCurrent: () => true, close: () => { } };
+    let db;
     try {
-        db.exec(`PRAGMA query_only = ON; PRAGMA busy_timeout = ${DEFAULTS.sqlite.mainBusyTimeoutMs}; BEGIN`);
+        db = new DatabaseSync(options.databasePath, { readOnly: true });
+    }
+    catch (error) {
+        if (!statSync(options.databasePath, { throwIfNoEntry: false }))
+            return undefined;
+        throw error;
+    }
+    try {
+        // Give a concurrent WAL transition a short chance to finish before deferring the sweep.
+        db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=25");
+        const revision = db.prepare("PRAGMA data_version");
+        const expected = revision.get()?.data_version;
+        db.exec("BEGIN");
         const placeholders = chatTypes.map(() => "?").join(",");
         const rewrites = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'transcript_rewrite_watermarks'").get();
         const sessions = db.prepare(`SELECT w.session_id AS sessionId, w.session_key AS sessionKey,
@@ -177,10 +189,23 @@ export function verifySweepSnapshotUnchanged(options) {
         for (const id of options.generations.keys())
             if (!listed.has(id))
                 changed.add(id);
-        return changed;
+        db.exec("COMMIT");
+        // No host scan, open or long busy wait at publication. Fail closed if its identity/revision moved.
+        return { changed, close: () => db.close(), stillCurrent: () => {
+                try {
+                    const live = statSync(options.databasePath, { throwIfNoEntry: false });
+                    return live?.ino === file.ino && live.dev === file.dev && revision.get()?.data_version === expected;
+                }
+                catch {
+                    return false;
+                }
+            } };
     }
-    finally {
+    catch (error) {
         db.close();
+        if (error instanceof Error && "errcode" in error && typeof error.errcode === "number" && (error.errcode & 255) === 5)
+            return undefined;
+        throw error;
     }
 }
 /** Every spawned transcript worker until its thread has actually exited (including ones terminated after abort). */

@@ -417,8 +417,8 @@ export async function runExpectationsPass(options) {
         //    `workspaceSweepChatTypes` chat type, default channels only), recorded since it opened or was last swept.
         const resolutions = [];
         const swept = { ...watermark.sweptAtMs };
-        /** Due items whose evidence changed after the sweep read it: evaluated synchronously inside the commit (step 4). */
-        let changedAtBoundary;
+        /** Prepare the host transcript check before acquiring the memory writer lock. */
+        let checkBoundary;
         let sweepCalls = 0;
         const workspaceSweepChatTypes = new Set(options.workspaceSweepChatTypes ?? ["channel"]);
         /** Evidence an audience's items may be judged on: its own conversation, or (workspace items) a sweep chat type. */
@@ -559,23 +559,34 @@ export async function runExpectationsPass(options) {
             }
             // The final page's judgment (and every await after it) ran after its read: a rewrite, or a new in-window event past
             // what was judged, landing meanwhile shows only in one more read at the publication boundary. It runs synchronously
-            // inside the commit transaction, so nothing lands unseen between it and the write. An audience whose evidence changed
+            // before taking the memory write lock. An audience whose evidence changed
             // commits no verdict and keeps its items' marks; a session the sweep never saw or could not attribute to an audience
             // (or a vanished source) holds every item.
             if (!stalled && due.length > 0) {
                 const firstGenerations = new Map([...generations].map(([sessionId, seen]) => [sessionId, seen.generation]));
-                changedAtBoundary = () => {
-                    const changed = verifySweepSnapshotUnchanged({ databasePath, excludeChatTypes: options.excludeChatTypes, from, to: startedAt,
+                checkBoundary = () => {
+                    const probe = () => verifySweepSnapshotUnchanged({ databasePath, excludeChatTypes: options.excludeChatTypes, from, to: startedAt,
                         generations: firstGenerations, consumed: cursor,
                         skip: sessionKey => AUTOMATION.test(sessionKey) || isCronSessionKey(sessionKey, options.syntheticInput) });
+                    let changed;
+                    for (let attempt = 0; attempt < 2; attempt++) {
+                        const snapshot = probe();
+                        try {
+                            if (snapshot?.stillCurrent()) {
+                                changed = snapshot.changed;
+                                break;
+                            }
+                        }
+                        finally {
+                            snapshot?.close();
+                        }
+                    }
                     const seen = changed && [...changed].map(sessionId => generations.get(sessionId));
                     // A changed session the sweep never saw, or one whose audience it could not establish when read (e.g. a channel
                     // whose native id arrived mid-judgment), may hold evidence for any audience: every due item is held.
                     const audiences = seen && seen.every(session => session?.audienceKey && session.chatType)
                         ? seen.map(session => ({ audienceKey: session.audienceKey, chatType: session.chatType })) : undefined;
-                    if (!audiences)
-                        return new Set(due.map(item => item.id));
-                    return new Set(due.flatMap(item => audiences.some(audience => sessionMatchesSweepAudience(audience, item.audienceKey)) ? [item.id] : []));
+                    return !audiences ? new Set(due.map(item => item.id)) : new Set(due.flatMap(item => audiences.some(audience => sessionMatchesSweepAudience(audience, item.audienceKey)) ? [item.id] : []));
                 };
             }
             // Terminal verdicts commit only for items whose audience window was completely drained this pass; a `still_open`
@@ -619,10 +630,9 @@ export async function runExpectationsPass(options) {
                 : !extractOn && watermark.resumeAtMs !== undefined ? { resumeAtMs: watermark.resumeAtMs } : {}),
         };
         const at = now();
+        const heldAudiences = checkBoundary?.() ?? new Set();
         finish(db => {
-            // Synchronous publication-boundary check (no await before the write below): held items keep their previous marks.
-            const held = changedAtBoundary?.() ?? new Set();
-            for (const id of held) {
+            for (const id of heldAudiences) {
                 const previous = watermark.sweptAtMs?.[id];
                 if (previous === undefined)
                     delete captured.sweptAtMs[id];
@@ -643,7 +653,7 @@ export async function runExpectationsPass(options) {
                     counts.extracted++;
             }
             for (const resolution of resolutions) {
-                if (held.has(resolution.id))
+                if (heldAudiences.has(resolution.id))
                     continue;
                 if (!resolveExpectation(db, { id: resolution.id, agentId, status: resolution.status, surpriseScore: resolution.surpriseScore,
                     resolutionNote: resolution.note || null, resolutionEvidence: { source: "steward_sweep", sessionRefs: resolution.sessionRefs },

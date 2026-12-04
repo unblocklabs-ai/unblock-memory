@@ -12,7 +12,7 @@ import type { UnblockMemoryConfig } from "./config.js";
 import { decideWithModel, resolveDecisionCredential } from "./decision-client.js";
 import { runDeepThoughtInvestigation, type DeepThoughtDeps } from "./deep-thought.js";
 import { DEFAULTS } from "./defaults.js";
-import { EXPECTATION_STATUSES, ExpectationsStore, syncDeterministicExpectations } from "./expectations-store.js";
+import { EXPECTATION_STATUSES, ExpectationsStore, mirrorCaptainsLogAppend } from "./expectations-store.js";
 import { readFleetCommonsEntries, summarizeFleetCommons, type FleetCommonsSyncResult } from "./fleet-commons.js";
 import {
   buildNodeBriefSnapshot, buildNodeTelemetrySnapshot, formatPrometheusMetrics, pushNodeSnapshot, renderFleetMorningBrief,
@@ -148,10 +148,10 @@ async function afterCaptainsLogAppend(options: StewardRuntimeOptions, params: {
 }): Promise<CaptainsLogFollowUp | undefined> {
   const { store, agentId, result, signal, warn } = params;
   const expectations = options.config.expectations;
-  if (result.status !== "appended" || !expectations.enabled) return undefined;
+  if (!expectations.enabled || (result.status !== "appended" && !result.recoveredEntryIds?.length)) return undefined;
   const followUp: CaptainsLogFollowUp = {};
   const decisionModel = options.pluginConfig?.decisionModel;
-  if (expectations.captainsLogDecisionResolve && decisionModel?.enabled && !signal?.aborted) {
+  if (result.status === "appended" && expectations.captainsLogDecisionResolve && decisionModel?.enabled && !signal?.aborted) {
     try {
       followUp.resolution = await resolveExpectationsFromCaptainsLog({
         db: store.db, agentId, decisionModel,
@@ -166,9 +166,9 @@ async function afterCaptainsLogAppend(options: StewardRuntimeOptions, params: {
       if (!signal?.aborted) warn(`unblock-memory steward captains-log expectations check (${agentId}): ${String(error)}`);
     }
   }
-  if (signal?.aborted) return followUp;
   try {
-    syncDeterministicExpectations(store.db, agentId, Date.now(), { blockerAutoExpireMinutes: expectations.blockerAutoExpireMinutes });
+    mirrorCaptainsLogAppend(store.db, agentId, [...result.recoveredEntryIds ?? [],
+      ...(result.status === "appended" ? result.entries.map(entry => entry.id) : [])]);
   } catch (error) {
     warn(`unblock-memory steward captains-log expectations sync (${agentId}): ${String(error)}`);
   }
@@ -498,6 +498,7 @@ export function registerStewardRuntime(api: OpenClawPluginApi, options: StewardR
                 intervalMinutes: outcomeLedger.intervalMinutes,
                 lookbackMs: outcomeLedger.lookbackMs,
                 maxRowsPerPass: outcomeLedger.maxRowsPerPass,
+                publicationChunkSize: outcomeLedger.publicationChunkSize,
                 matchWindowMs: outcomeLedger.matchWindowMs,
                 retentionDays: outcomeLedger.retentionDays,
                 ...(outcomeLedger.lateEvidenceRescanMs === undefined ? {} : { lateEvidenceRescanMs: outcomeLedger.lateEvidenceRescanMs }),

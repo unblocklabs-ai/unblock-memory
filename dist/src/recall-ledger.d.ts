@@ -217,7 +217,7 @@ export type RecallPersonIdentity = {
 };
 /** Parses YYYY-MM-DD.md filenames (both `2026-11-20.md` under a rooted `memory/` source and `memory/2026-11-20.md`). */
 export declare function parseDailyFilenameDateMs(path: string): number | undefined;
-export declare function openRecallLedger(path: string): DatabaseSync;
+export declare function openRecallLedger(path: string, busyTimeoutMs?: number): DatabaseSync;
 /** Direct synchronous batch committer (also used in tests and standalone scripts). */
 export declare function writeRecallBatch(path: string, events: readonly RecallLedgerEvent[], options?: {
     retentionDays?: number;
@@ -264,7 +264,7 @@ export type RecallPurgeResult = {
  * Operator erasure for one person's recall history (queries, hits, linked skill events, turns and fallback searches);
  * never creates tables.
  */
-export declare function purgeRecallPerson(path: string, identity: RecallPersonIdentity): RecallPurgeResult;
+export declare function purgeRecallPerson(path: string, identity: RecallPersonIdentity, busyTimeoutMs?: number): RecallPurgeResult;
 type WorkerRequestPayload = {
     kind: "batch";
     path: string;
@@ -295,6 +295,7 @@ type WorkerResponse = {
     id: number;
     ok: false;
     error: string;
+    busy?: boolean;
 };
 /**
  * Persistent worker handler exported by name so the single background worker thread

@@ -41,6 +41,11 @@ export declare function auditResponses(options: ResponseAuditOptions): Promise<{
         completedResponses: number;
         reconciledSessions: number;
         reconciliationDeferred: number;
+        unavailableSessions: {
+            stale: number;
+            cold: number;
+            unreadable: number;
+        };
         extractedSessions: number;
         unchangedSessions: number;
         stageAttempts: number;
@@ -70,6 +75,11 @@ export declare function auditResponses(options: ResponseAuditOptions): Promise<{
         completedResponses: number;
         reconciledSessions: number;
         reconciliationDeferred: number;
+        unavailableSessions: {
+            stale: number;
+            cold: number;
+            unreadable: number;
+        };
         extractedSessions: number;
         unchangedSessions: number;
         stageAttempts: number;

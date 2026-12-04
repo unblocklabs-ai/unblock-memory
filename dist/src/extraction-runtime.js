@@ -6,7 +6,6 @@ import { callGatewayFromCli, errorShape, ErrorCodes } from "openclaw/plugin-sdk/
 import { listAgentIds, resolveAgentIdentity } from "openclaw/plugin-sdk/agent-runtime";
 import { MEMORY_DATABASE, hasMemoryTable } from "./memory-database.js";
 import { ExtractionStore } from "./extraction-store.js";
-import { extractionSessions } from "./extraction-source.js";
 import { dateOption } from "./date-option.js";
 import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
 import { afterStartupJitter } from "./startup-jitter.js";
@@ -35,7 +34,7 @@ export function registerExtraction(api, config, runtime, deps) {
             throw new Error("Unknown extraction agent");
         return { agentId, agentName: resolveAgentIdentity(cfg, agentId)?.name?.trim() || agentId,
             config, storePath: join(agentStateDir(agentId), MEMORY_DATABASE),
-            sessions: () => extractionSessions(agentTranscriptDatabase(cfg, agentId), agentId, config.extraction.chatTypes) };
+            databasePath: agentTranscriptDatabase(cfg, agentId) };
     };
     const run = (cfg, agentId, signal, since, sessionId, scheduled = false) => track((async () => {
         signal.throwIfAborted();

@@ -213,6 +213,7 @@ export type CaptainsLogPassResult = {
     sessions: number;
     nextDueAt?: number;
     usage?: StewardUsage;
+    recoveredEntryIds?: string[];
 } & PassOutcome;
 type Message = {
     role: TranscriptRole;

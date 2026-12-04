@@ -22,6 +22,8 @@ export type OutcomeLedgerPassOptions = {
     /** History to re-score behind the watermark. 0 uses the full lookback; omitted uses up to two days unless lookback is unlimited. */
     lateEvidenceRescanMs?: number;
     maxRowsPerPass?: number;
+    /** Transaction size, independent of maxRowsPerPass (which may be unlimited). */
+    publicationChunkSize?: number;
     matchWindowMs?: number;
     retentionDays?: number;
     leaseMs?: number;
@@ -46,7 +48,7 @@ export type OutcomeLedgerPassResult = {
     status: "failed";
     reason: string;
 };
-/** No model call. Read first, then atomically publish outcomes, retention and the sweep cursor under the lease fence. */
+/** No model call. Publish idempotent chunks under the lease fence; only a finished pass advances the sweep cursor. */
 export declare function runOutcomeLedgerPass(options: OutcomeLedgerPassOptions): Promise<OutcomeLedgerPassResult>;
 type VerdictCounts = Record<Verdict, number>;
 type Metrics = {

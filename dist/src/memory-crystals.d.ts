@@ -280,6 +280,12 @@ export declare function recordCrystalHits(db: DatabaseSync, ids: readonly string
 export declare function recordCrystalHitsAtPath(path: string, ids: readonly string[], agentId: string): number;
 /** Read-only counts by tier and status plus core-memory counts. A path is opened read-only; missing DB/table → zeros. */
 export declare function summarizeCrystals(source: DbSource, agentId: string): MemoryCrystalsSummary;
+/** Owned by one Memory Whisperer registration, not by the module or store. */
+export declare function createCrystalLookup(): {
+    start: () => void;
+    stop: () => void;
+    find(path: string, query: CrystalMatchQuery): CrystalMatch[];
+};
 /**
  * Deterministic, zero-LLM crystal lookup for the Memory Whisperer. Never writes; a path is opened read-only and a
  * missing database/table returns `[]` without creating anything.

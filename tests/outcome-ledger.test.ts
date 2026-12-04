@@ -4,8 +4,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setImmediate } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
-import { openInsideOutStore } from "../src/inside-out-store.js";
+import { openInsideOutStore, purgeInsideOutPerson } from "../src/inside-out-store.js";
 import {
   getSubjectOutcomeStats, OUTCOME_LEDGER_KIND, OutcomeLedgerStore, runOutcomeLedgerPass,
   summarizeOutcomeMetrics, type OutcomeLedgerPassOptions,
@@ -321,6 +322,41 @@ test("an earlier grade for a different account cannot hide the matching grade", 
   assert.equal(JSON.parse(String(db.prepare("SELECT signals_json FROM memory_outcomes").get()?.signals_json)).insideOutValence, 0.8);
 });
 
+test("a person purge between outcome evaluation and chunk publication cannot resurrect emotion", async t => {
+  const { dbPath, db, workStore, run } = fixture(t);
+  const memory = "qmd://memory/guide.md";
+  writeRecallBatch(dbPath, [query("run", base, [hit(memory)]), query("unlinked-run", base, [hit(memory)], "unlinked")]);
+  openInsideOutStore(dbPath).close();
+  const grade = db.prepare(`INSERT INTO inside_out (interaction_id,rubric,session_id,message_id,assistant_id,human_key,
+    sender_id,channel,source,target_at,reviewed_at,model,context_trimmed,joy,sadness,fear,anger,disgust,surprise,intensity,person_id)
+    VALUES (?,'v1',?,'message','assistant',?,'sender','slack','transcript',?,?,'model',0,0.8,0,0,0,0,0,2.5,?)`);
+  const human = JSON.stringify(["slack", "workspace", "sender"]);
+  grade.run("reply", "session", human, base + 20, base + 30, "person");
+  grade.run("history", "past", human, base - 60, base - 50, "person");
+  grade.run("unlinked", "unlinked", human, base + 20, base + 30, null);
+  const withFence = workStore.withFence.bind(workStore);
+  let purged = false;
+  t.mock.method(workStore, "withFence", (claim: Parameters<WorkStore["withFence"]>[0], write: (db: DatabaseSync) => unknown) => {
+    if (!purged) {
+      assert.deepEqual(db.prepare("SELECT id FROM memory_outcomes").all(), []);
+      assert.equal(purgeInsideOutPerson(dbPath, "person", { grades: true }).grades, 2);
+      purged = true;
+    }
+    return withFence(claim, write);
+  });
+  assert.equal((await run(base + 1_000, { publicationChunkSize: 2, baselineMinInteractions: 1 })).status, "ok");
+  assert.ok(purged);
+  const outcomes = db.prepare("SELECT session_id,signals_json FROM memory_outcomes ORDER BY session_id").all();
+  assert.deepEqual(outcomes.map(row => row.session_id), ["session", "unlinked"]);
+  for (const row of outcomes) {
+    const signals = JSON.parse(String(row.signals_json));
+    assert.equal(signals.delivered, true, "the non-emotion outcome still publishes");
+    for (const key of ["insideOutValence", "insideOutIntensity", "insideOutDelta", "baselineCount", "sharpDrop"]) {
+      assert.equal(Object.hasOwn(signals, key), false, `${row.session_id}: ${key}`);
+    }
+  }
+});
+
 test("zero lookback includes older exposures even after a bounded pass advanced the watermark", async t => {
   const { dbPath, db, run } = fixture(t);
   writeRecallBatch(dbPath, [query("old", base - 20 * day, [hit("qmd://memory/old.md")])]);
@@ -459,4 +495,31 @@ test("leases gate periodic work, tied timestamps page without loss, and a failed
   const pruned = await run(base + 301_000, { retentionDays: 1 });
   assert.equal(pruned.status === "ok" && pruned.pruned, 1);
   assert.equal(summarizeOutcomeMetrics(db, { agentId }).totalOutcomes, 3);
+});
+
+test("an unlimited sweep publishes bounded chunks and stops publishing on attempt takeover", async t => {
+  const { dbPath, db, workStore, run } = fixture(t);
+  writeRecallBatch(dbPath, Array.from({ length: 24 }, (_, i) =>
+    query(`chunk:${i}`, base + i, [hit(`qmd://memory/chunk-${i}.md`)])));
+  const external = new WorkStore(dbPath);
+  t.after(() => external.close());
+  const size = () => Number(db.prepare("SELECT count(*) n FROM memory_outcomes").get()?.n);
+  const at = base + 1_000;
+  let partial = 0;
+  const takeover = (async () => {
+    do {
+      await setImmediate();
+      partial = size();
+    } while (!partial);
+    assert.ok(partial < 24 && partial % 3 === 0, `only whole chunks are visible before takeover: ${partial}`);
+    assert.equal(external.interruptOwner("worker", at), 1);
+    assert.ok(external.claim({ ...job, owner: "successor", leaseMs: 500, now: at }));
+  })();
+  const result = await run(at, { publicationChunkSize: 3, maxRowsPerPass: 0 });
+  await takeover;
+  assert.deepEqual(result, { status: "failed", reason: "fence_lost" });
+  assert.equal(size(), partial);
+  assert.equal(workStore.get(job.kind, job.scope)?.artifactJson, null);
+  assert.equal((await run(at + 1_000, { publicationChunkSize: 3, maxRowsPerPass: 0 })).status, "ok");
+  assert.equal(size(), 24);
 });

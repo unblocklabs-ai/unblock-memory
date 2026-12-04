@@ -302,6 +302,22 @@ function closeLoopHarness(t: TestContext, entries: ClEntry[], decide: CaptainsLo
 
 const APPROVAL: ClEntry = { topic: "Fred order approved", summary: "Greg approved Fred's FIPL order in #fipl-customer-alerts.", sessionRefs: ["s1"] };
 
+test("Captain's Log crash recovery mirrors blockers even without a new append", async t => {
+  const h = closeLoopHarness(t, [{ topic: "Acme quota", summary: "Acme sync blocked on the Shopify quota", blocked: true,
+    sessionRefs: ["s1"] }], async () => assert.fail("no fresh entries to judge"));
+  using db = new DatabaseSync(h.dbPath);
+  db.exec(`CREATE TRIGGER fail_final_watermark BEFORE UPDATE OF stage ON work_items
+    WHEN NEW.kind='captains_log' AND NEW.stage='watermark' AND json_extract(NEW.artifact_json,'$.lastCapturedAtMs')>0
+    BEGIN SELECT RAISE(ABORT,'post-append failure'); END`);
+  assert.equal((await h.run("captains-log")).status, "failed");
+  assert.ok(!h.rows().some(row => row.dedupKey === "captains_log_topic:acme quota"));
+  db.exec("DROP TRIGGER fail_final_watermark; UPDATE work_items SET due_at=0 WHERE kind='captains_log'");
+  const recovered = await h.run("captains-log");
+  assert.equal(recovered.status, "empty");
+  assert.ok(Array.isArray(recovered.recoveredEntryIds) && recovered.recoveredEntryIds.length === 1);
+  assert.equal(h.rows().find(row => row.dedupKey === "captains_log_topic:acme quota")?.status, "open");
+});
+
 test("tick(): right after Captain's Log appends, d1.2 closes the resolved blocker, then the new blockers are mirrored", async t => {
   const calls: string[][] = [];
   const decide: CaptainsLogDecide = async (state, questions) => {

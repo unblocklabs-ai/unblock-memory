@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { join } from "node:path";
+import { MessageChannel, Worker } from "node:worker_threads";
 import { readExtractionPage, type ExtractionPage } from "../src/extraction-source.js";
 import { extractionHistory, readExtractionChunk } from "../src/extraction-chunk.js";
 import { EXTRACTION_INPUT_LIMIT, EXTRACTION_INPUT_TARGET, EXTRACTION_VERSION, extractionMessageTokens, extractionOverhead,
@@ -9,6 +10,8 @@ import { extractionPolicyFingerprint, ExtractionStore, type ExtractionSession } 
 import { resolveConfig } from "../src/config.js";
 import { runExtraction } from "../src/extraction-worker.js";
 import { DEFAULTS } from "../src/defaults.js";
+import { openWorkerReader, resolveWorkerSpec, serveWorkerReader } from "../src/worker-threads.js";
+import type { ExtractionTranscriptRequest, ExtractionTranscriptResult } from "../src/extraction-transcript-worker.js";
 import { tempDir } from "./helpers/temp-dir.js";
 
 const session: ExtractionSession = { sessionId: "s1", sessionKey: "agent:main:slack:channel:test", chatType: "channel", startedAt: 1 };
@@ -105,6 +108,74 @@ test("the transcript reader fragments oversized serialized state even when token
   assert.equal(second.exhausted, true);
   const parts = [...first.messages, ...second.messages.filter(m => second.newIds.includes(m.id))];
   assert.equal(parts.map(m => m.text).join(""), original.text);
+});
+
+test("a 512 KiB unbroken entry budgets promptly and produces a stable first fragment", async t => {
+  extractionOverhead(); // Warm tokenizer initialization is not part of this regression.
+  const original = message("large-entry", "x".repeat(512 * 1024));
+  const read = fixture([[original]]);
+  const start = performance.now();
+  const first = await readExtractionChunk(params(read));
+  const elapsed = performance.now() - start;
+  t.diagnostic(`first 512 KiB fragment: ${elapsed.toFixed(0)} ms`);
+  assert.ok(elapsed < 2_000, `oversized-entry budgeting stalled for ${elapsed.toFixed(0)} ms`);
+  assert.equal(first.kind, "page");
+  if (first.kind !== "page") return;
+  assert.equal(first.exhausted, false);
+  assert.equal(first.messages[0]?.sourceMessageId, original.id);
+  assert.equal(first.messages[0]?.text, original.text.slice(0, first.messages[0]?.text.length));
+  assert.deepEqual(await readExtractionChunk(params(read)), first);
+});
+
+test("the extraction worker projects host-visible pages and stops a blocked read on abort", async t => {
+  const host = new MessageChannel(), abort = new AbortController();
+  const reader = openWorkerReader<ExtractionTranscriptRequest, ExtractionTranscriptResult>(
+    resolveWorkerSpec(new URL("../src/extraction-transcript-worker.ts", import.meta.url)),
+    { workerData: { host: host.port2 }, transferList: [host.port2], signal: abort.signal });
+  t.after(async () => { host.port1.close(); await reader.close(); });
+  const scope = { session, agentId: "main", agentName: "Bill", syntheticInput: undefined, maxEntryBytes: 0 };
+  let block = false, started!: () => void;
+  const parked = new Promise<void>(resolve => { started = resolve; });
+  serveWorkerReader(host.port1, () => {
+    if (block) { started(); return new Promise(() => {}); }
+    return { kind: "page", cursor: "host-fence", hasMore: false, entries: [
+      { entryId: "visible", createdAt: "2026-11-17", message: { role: "assistant", content: [
+        { type: "text", text: "Visible answer" }, { type: "thinking", thinking: "Private reasoning" },
+      ] } },
+    ] };
+  });
+  const result = await reader.request({ ...scope, op: "chunk", input: { cursor: null, context: [], since: 0, historyMessages: 0 } });
+  assert.ok(!Array.isArray(result) && "messages" in result);
+  assert.deepEqual(result.messages.map(row => [row.id, row.text]), [["visible", "Visible answer"]]);
+  block = true;
+  const pending = reader.request({ ...scope, op: "verify", cursor: "host-fence" });
+  await parked;
+  abort.abort(new Error("Gateway stopping"));
+  await assert.rejects(pending, /Gateway stopping/u);
+});
+
+test("an unexpected transcript worker exit fails the extraction run without marking the remaining sessions", async t => {
+  const dir = await tempDir(t, "extraction-worker-exit-");
+  const storePath = join(dir, "memory.sqlite");
+  const config = resolveConfig({ decisionModel: { apiKey: "test" }, corpora: [
+    { name: "memory", kind: "files", paths: ["memory/**/*.md"] }, { name: "sessions", kind: "sessions", chatTypes: ["channel"] },
+  ], extraction: { enabled: true, chatTypes: ["channel"], intervalMinutes: 0, maxBatches: 0 } });
+  const post = Worker.prototype.postMessage;
+  t.mock.method(Worker.prototype, "postMessage", function(this: Worker, ...args: Parameters<typeof post>) {
+    const message: unknown = args[0];
+    if (message && typeof message === "object" && "op" in message && message.op === "chunk") { void this.terminate(); return; }
+    return post.apply(this, args);
+  });
+  const next = { ...session, sessionId: "not-started" };
+  await assert.rejects(runExtraction({ config, storePath, agentId: "main", agentName: "Bill",
+    signal: new AbortController().signal, since: 0, sessions: () => [session, next] }), /Reader worker exited/u);
+  const store = new ExtractionStore(storePath);
+  try {
+    assert.equal(store.db.prepare("SELECT 1 FROM extraction_sessions WHERE session_id=?").get(next.sessionId), undefined);
+    const owner = store.claim(false, 0);
+    assert.ok(owner, "a failed run releases its lease");
+    store.release(owner);
+  } finally { store.close(); }
 });
 
 test("source rewrites discard a chunk collected across pages and partial bookmarks", async () => {

@@ -156,11 +156,20 @@ export type SkillSource = {
  */
 export declare function isAdmittedSkillPath(path: string, sources: readonly SkillSource[]): boolean;
 /**
+ * Make a directory entry change (rename / link / mkdir / unlink) durable. Best-effort where the filesystem cannot fsync a
+ * directory at all: the entry change itself already happened, so failing here would only strand an applied proposal.
+ */
+export declare function fsyncDirectory(dir: string): void;
+/**
  * Atomic no-clobber create: the complete file appears at `target` via `link(2)`, which fails with `EEXIST` instead of
  * replacing anything, so two concurrent creates can never overwrite each other (or an operator's hand-written file).
  * The directory entry is fsynced before returning.
  */
-export declare function createFileExclusively(target: string, content: string, mode?: number): void;
+export declare function createFileExclusively(target: string, content: string, mode?: number, installed?: (identity: string) => void): void;
+/** Brief bounded wait for other local file writers (distinct lock paths, same stale-owner rules). */
+export declare function tryPublicationLock(path: string): () => void;
+/** Async publishers let another publisher on this thread finish while they wait. */
+export declare function waitForPublicationLock(path: string, signal?: AbortSignal): Promise<() => void>;
 type ApplyInput = {
     id: string;
     agentId: string;

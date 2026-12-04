@@ -97,6 +97,7 @@ type StewardOutcomeLedgerConfig = {
     lookbackMs: number;
     /** Exposures scored per pass; a capped pass resumes from its cursor next pass (`0` = unlimited). */
     maxRowsPerPass: number;
+    publicationChunkSize: number;
     /** How long after an exposure its use/outcome evidence may arrive, in ms. */
     matchWindowMs: number;
     /** Days `memory_outcomes` rows are kept (`0` = unlimited). */

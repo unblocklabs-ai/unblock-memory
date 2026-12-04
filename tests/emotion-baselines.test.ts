@@ -331,6 +331,27 @@ test("a refresh never writes back a person purged after it read their grades", a
   assert.equal(db.prepare("SELECT count(*) n FROM person_emotion_baselines WHERE person_id=?").get(two)?.n, 3);
 });
 
+test("unrelated commits at the baseline write boundary do not cause any retry", async t => {
+  const { path, now } = await gradedStore(t, [{ account: "one", grades: 20, weeks: 1 }]);
+  purgeInsideOutPerson(path, "nobody"); // Initialize the schema before counting write attempts.
+  using db = openInsideOutStore(path);
+  using other = new DatabaseSync(path);
+  other.exec("CREATE TABLE unrelated_heartbeats (n INTEGER)");
+  const beat = other.prepare("INSERT INTO unrelated_heartbeats VALUES (?)");
+  const exec = DatabaseSync.prototype.exec;
+  let attempts = 0;
+  t.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
+    if (this === db && sql === "BEGIN IMMEDIATE") {
+      // Bound the negative control too: the old DB-wide check retries every heartbeat.
+      assert.ok(++attempts < 8, "repeated unrelated commits must not starve a baseline batch");
+      beat.run(attempts);
+    }
+    return exec.call(this, sql);
+  });
+  assert.deepEqual(refreshEmotionBaselines(db, { minInteractions: 20, now }), { snapshots: 1, comparisons: 20 });
+  assert.equal(attempts, 1);
+});
+
 test("purging grades first links replies whose identity arrived after the last refresh", async t => {
   const { path, ids: [one] } = await gradedStore(t, [{ account: "one", grades: 60, weeks: 3 }]);
   const db = new DatabaseSync(path);

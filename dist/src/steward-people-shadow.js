@@ -7,7 +7,7 @@ import { Value } from "typebox/value";
 import { DEFAULTS } from "./defaults.js";
 import { jsonHash } from "./json-hash.js";
 import { record, nonBlank } from "./guards.js";
-import { blurbSentenceSpans, dossierAssertions, publishPeopleManifest } from "./people-learning-inventory.js";
+import { blurbSentenceSpans, dossierAssertions, withPeopleArtifacts } from "./people-learning-inventory.js";
 import { manifestRevision, LEARNING_RECEIPT_SCHEMA, PeopleLearningStore } from "./people-learning-store.js";
 import { PeopleStore, peopleStoreOptions, recordDossierVerificationInTransaction, VERIFIED_DOSSIER_SQL } from "./people-store.js";
 import { startWorkHeartbeat, WorkFenceLostError } from "./work-store.js";
@@ -953,9 +953,8 @@ function checkpointManifest(input) {
         // Bind full validation to the dossier revisions observed now; any later edit fails the finalizer's revision check.
         // Only people whose dossier assertions were adjudicated: an interaction-only review never read the rest of the
         // dossier, so it must not certify that revision (Steward's own appends re-stamp an already-verified dossier).
-        const verificationTargets = [...assertionCohort].flatMap(personId => input.people.getDossier(personId)
-            ? [{ personId, revision: input.people.getDossierRevision(personId) }] : []);
-        const coverage = ledger.checkpoint(manifest.id, patch, input.now, undefined, (receiptId, db) => {
+        let verificationTargets = [];
+        const coverage = withPeopleArtifacts(join(dirname(input.dbPath), "people-learning"), ledger, artifacts => ledger.checkpoint(manifest.id, patch, input.now, undefined, (receiptId, db) => {
             for (const target of verificationTargets) {
                 recordDossierVerificationInTransaction(db, target.personId, target.revision, `Steward People Learning complete source validation receipt ${receiptId}`);
             }
@@ -965,6 +964,8 @@ function checkpointManifest(input) {
             // Interaction-only people contribute ONLY the claims Steward published: their verified dossier assertions were
             // intentionally omitted from the manifest and must not be reopened (e.g. by a no_new_claims review).
             collectAssertions: current => {
+                verificationTargets = [...assertionCohort].flatMap(personId => input.people.getDossier(personId)
+                    ? [{ personId, revision: input.people.getDossierRevision(personId) }] : []);
                 const known = new Set(current.assertions.map(a => a.id));
                 return cohort.flatMap(personId => {
                     const dossier = input.people.getDossier(personId)?.dossier;
@@ -975,11 +976,9 @@ function checkpointManifest(input) {
                     return published ? added.filter(a => published.has(claimKey(a.category, a.statement))) : [];
                 });
             },
-            beforeManifestCommit: published => {
-                publishPeopleManifest(join(dirname(input.dbPath), "people-learning"), published);
-            },
+            beforeManifestCommit: artifacts.manifest,
             shouldFinalize: current => current.fullValidation,
-        });
+        }));
         return { ...base, status: coverage.status, receiptId: coverage.receiptId, assertionReviews: assertionReviews.length,
             peopleReviews: freshPeople.length, changes: changes.length, errors: coverage.errors };
     }
@@ -1070,11 +1069,11 @@ function commit(store, claim, publish) {
 const SYSTEMIC_FAILURES = new Set(["missing_credentials", "auth_denied", "lifecycle_reload", "transient_provider"]);
 /** Codes that are this item's fault (bad output, oversized packet, a packet too slow to adjudicate): strike toward quarantine. */
 const ITEM_FAILURES = new Set(["invalid_output", "context_overflow", "timeout"]);
-async function ensureManifests(context, agentId) {
+async function ensureManifests(context, agentId, signal) {
     try {
         // Lazy: shadow passes (and plain proposal tooling) never load the cron/tool runtime.
         const { ensurePeopleLearningManifests } = await import("./people-learning-runtime.js");
-        return ensurePeopleLearningManifests({ cfg: context.cfg, config: context.config, agentId,
+        return await ensurePeopleLearningManifests({ cfg: context.cfg, config: context.config, agentId, signal,
             ...(context.stateRoot !== undefined ? { stateRoot: context.stateRoot } : {}) });
     }
     catch (error) {
@@ -1168,7 +1167,7 @@ export async function runPeopleShadowPass(options) {
     // Scheduled publishing then adjudicates ONLY those authorized runs: a disabled (opted-out) agent or review kind, or
     // one whose inventory failed, contributes nothing, never a fallback to stored manifests. Explicit ids still win.
     if (publishing && options.inventoryContext && !options.signal?.aborted) {
-        result.inventory = await ensureManifests(options.inventoryContext, options.agentId);
+        result.inventory = await ensureManifests(options.inventoryContext, options.agentId, options.signal);
     }
     let manifestIds = options.manifestIds;
     if (publishing && options.inventoryContext && !manifestIds?.length) {

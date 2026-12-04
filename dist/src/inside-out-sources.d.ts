@@ -1,4 +1,6 @@
 import { type TranscriptReadLimits } from "./agent-transcript.js";
+import type { InsideOutTranscriptRequest, InsideOutTranscriptReply } from "./inside-out-transcript-worker.js";
+import type { SyntheticInputFilterConfig } from "./synthetic-input.js";
 /**
  * Marks a streamed live user turn whose `message.content` is already grading's visible text (a {@link UserTurnDecision}
  * `keep`). A symbol, never a JSON field: raw file/archive JSONL can never carry it, so those turns are always classified.
@@ -86,12 +88,14 @@ export type InsideOutSource = {
     events: InsideOutEvent[];
     lastSeq?: number;
 };
-type SourceReader = {
+type SourceReader = InsideOutSourceRef & {
+    read: () => InsideOutSource;
+};
+export type InsideOutSourceRef = {
     source: string;
     sessionId?: string;
     signature: string;
     revision: string;
-    read: () => InsideOutSource;
 };
 type Paths = {
     agentId: string;
@@ -102,6 +106,18 @@ type Paths = {
     limits?: Omit<TranscriptReadLimits, "maxSeq">;
     /** Grading's exact user-turn classifier: every live user turn is decided by it while streaming. */
     classifyUserTurn: UserTurnClassifier;
+};
+export type InsideOutSourcePaths = Omit<Paths, "classifyUserTurn"> & {
+    syntheticInput?: SyntheticInputFilterConfig;
+};
+export declare class InsideOutTranscriptUnavailable extends Error {
+    readonly reason: "cold" | "oversized" | "unreadable" | "stale";
+    constructor(reason: "cold" | "oversized" | "unreadable" | "stale");
+}
+export declare function openInsideOutTranscriptReader(paths: InsideOutSourcePaths, storePath: string, signal?: AbortSignal): {
+    sources(errors: string[]): AsyncGenerator<InsideOutSourceRef, void, unknown>;
+    request(request: InsideOutTranscriptRequest): Promise<InsideOutTranscriptReply>;
+    close: (reason?: unknown) => Promise<void>;
 };
 /** No age cutoff. Visit live sessions, then archives, then files, newest first within each tier. */
 export declare function readInsideOutSources(paths: Paths, errors: string[]): AsyncGenerator<SourceReader>;

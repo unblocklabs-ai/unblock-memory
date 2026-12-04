@@ -9,7 +9,7 @@ import test, { type TestContext } from "node:test";
 import {
   appendSkillPitfalls, applyApprovedProposal, createFileExclusively, ensureSkillProposalsSchema, isAdmittedSkillPath, getSkillProposal, listSkillProposals, markSkillProposalApplied,
   readSkillDescription, replaceSkillDescription, reviewSkillProposal, sha256, SkillProposalError, summarizeSkillProposals,
-  upsertSkillProposal, withReadOnlySkillProposals, type SkillProposalInput, type SkillReplayMetrics,
+  tryPublicationLock, upsertSkillProposal, withReadOnlySkillProposals, type SkillProposalInput, type SkillReplayMetrics,
 } from "../src/skill-proposals-store.js";
 
 const AGENT = "main";
@@ -468,8 +468,9 @@ test("apply waits on another live holder's lock and fails `locked` without touch
   const { db, skillsDir, skillPath } = fixture(t);
   const proposal = approvedDescription(db, skillPath);
   const lock = join(skillsDir, "deploy", LOCK);
-  const held = JSON.stringify({ token: "other", pid: process.pid, host: hostname(), acquiredAtMs: Date.now() });
-  writeFileSync(lock, held);
+  const release = tryPublicationLock(lock);
+  t.after(release);
+  const held = readFileSync(lock, "utf8");
   const started = Date.now();
   assert.throws(() => applyApprovedProposal(db, { id: proposal.id, agentId: AGENT, allowedSources: sources(skillsDir), lockWaitMs: 60 }), code("locked"));
   assert.ok(Date.now() - started >= 50, "it waited before giving up");
@@ -511,23 +512,31 @@ test("only one breaker at a time: a live `.break` guard keeps even a dead owner'
   const lock = join(skillsDir, "deploy", LOCK), guard = `${lock}.break`;
   const stale = JSON.stringify({ token: "crashed", pid: dead, host: hostname(), acquiredAtMs: Date.now() });
   writeFileSync(lock, stale);
-  writeFileSync(guard, JSON.stringify({ token: "breaker", pid: process.pid, host: hostname(), acquiredAtMs: Date.now() }));
+  const release = tryPublicationLock(guard);
+  t.after(release);
   assert.throws(() => applyApprovedProposal(db, { id: proposal.id, agentId: AGENT, allowedSources: sources(skillsDir), lockWaitMs: 30 }),
     code("locked"));
   assert.equal(readFileSync(lock, "utf8"), stale, "never unlinked or renamed aside without holding the guard");
   // A guard left by a dead breaker is freed, then the dead owner's lock is broken.
+  release();
   writeFileSync(guard, JSON.stringify({ token: "breaker", pid: dead, host: hostname(), acquiredAtMs: Date.now() }));
   assert.equal(applyApprovedProposal(db, { id: proposal.id, agentId: AGENT, allowedSources: sources(skillsDir), lockWaitMs: 1_000 }).proposal.status, "applied");
   assert.deepEqual(readdirSync(join(skillsDir, "deploy")), ["SKILL.md"]);
 });
 
-test("one BEGIN IMMEDIATE spans the approval re-check, the file write and the applied receipt", t => {
+test("file writes run before the metadata transaction, and a failed receipt restores the base bytes", t => {
   const { db, skillsDir, skillPath } = fixture(t);
   const proposal = approvedDescription(db, skillPath);
   const writes: boolean[] = [];
   mockFs(t, "writeSync", (original, ...args) => { writes.push(db.isTransaction); return original(...args); });
+  db.exec(`CREATE TRIGGER abort_apply BEFORE UPDATE ON skill_proposals WHEN NEW.status='applied'
+    BEGIN SELECT RAISE(ABORT, 'receipt rejected'); END`);
+  assert.throws(() => applyApprovedProposal(db, { id: proposal.id, agentId: AGENT, allowedSources: sources(skillsDir) }), /receipt rejected/u);
+  assert.ok(writes.length > 1 && writes.every(inside => !inside), "install and rollback never write files under BEGIN IMMEDIATE");
+  assert.equal(readFileSync(skillPath, "utf8"), SKILL);
+  assert.equal(getSkillProposal(db, proposal.id, AGENT)?.status, "approved");
+  db.exec("DROP TRIGGER abort_apply");
   applyApprovedProposal(db, { id: proposal.id, agentId: AGENT, allowedSources: sources(skillsDir) });
-  assert.deepEqual(writes, [false, true], "the lock file is written before the transaction, the skill file inside it");
   assert.equal(db.isTransaction, false);
   assert.equal(getSkillProposal(db, proposal.id, AGENT)?.status, "applied");
 });
@@ -639,8 +648,13 @@ test("a first new_skill under a configured root that does not exist yet is creat
     return proposal;
   };
   const freshRoot = join(root, "workspace", "skills-drafts");
-  const created = applyApprovedProposal(db, { id: newSkill("fresh").id, agentId: AGENT, allowedSources: sources(freshRoot),
-    targetDirForNewSkills: freshRoot });
+  const input = { id: newSkill("fresh").id, agentId: AGENT, allowedSources: sources(freshRoot), targetDirForNewSkills: freshRoot };
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    assert.throws(() => applyApprovedProposal(db, input), /must own its publication transaction/u);
+    assert.equal(existsSync(freshRoot), false, "a rejected transaction never creates the target directory");
+  } finally { db.exec("ROLLBACK"); }
+  const created = applyApprovedProposal(db, input);
   assert.equal(created.targetPath, join(freshRoot, "fresh", "SKILL.md"));
   assert.equal(readFileSync(created.targetPath, "utf8"), content);
   assert.deepEqual(readdirSync(join(freshRoot, "fresh")), ["SKILL.md"]);

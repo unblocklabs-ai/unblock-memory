@@ -71,6 +71,7 @@ const DEFAULT_STEWARD_CONFIG = {
         intervalMinutes: 60,
         lookbackMs: 604_800_000,
         maxRowsPerPass: 0,
+        publicationChunkSize: DEFAULTS.steward.outcomePublicationChunkSize,
         matchWindowMs: 1_800_000,
         retentionDays: 0,
     },
@@ -314,6 +315,7 @@ export function resolveStewardConfig(value) {
             intervalMinutes: integer(o.intervalMinutes, 1, "outcomeLedger.intervalMinutes"),
             lookbackMs: integer(o.lookbackMs, 0, "outcomeLedger.lookbackMs"),
             maxRowsPerPass: integer(o.maxRowsPerPass, 0, "outcomeLedger.maxRowsPerPass"),
+            publicationChunkSize: integer(o.publicationChunkSize, 1, "outcomeLedger.publicationChunkSize"),
             matchWindowMs: integer(o.matchWindowMs, 1, "outcomeLedger.matchWindowMs"),
             retentionDays: integer(o.retentionDays, 0, "outcomeLedger.retentionDays"),
             ...(o.lateEvidenceRescanMs === undefined ? {}
