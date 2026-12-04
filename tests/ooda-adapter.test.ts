@@ -357,6 +357,59 @@ test("OODA service reconciles real QMD, indexes only dirty sessions on commits, 
   assert.equal(reader.readActiveBranch("session")?.rewriteGeneration, "2", "SDK reader is borrowed, not closed");
 });
 
+test("OODA stop closes the index within two seconds while embedding is still running", async t => {
+  const source = fixture(t);
+  const { service } = await registerMemory(t, source, { embeddings: true });
+  const probe = await createStore({ dbPath: ":memory:" });
+  function gate() {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    return { promise, resolve };
+  }
+  const embeddingStarted = gate(), embedding = gate(), disposal = gate(), disposed = gate();
+  assert.ok(probe.internal.llm);
+  const llm: NonNullable<QMDStore["internal"]["llm"]> = Object.getPrototypeOf(probe.internal.llm);
+  await probe.close();
+  t.mock.method(llm, "withEmbeddingPool", async () => {
+    embeddingStarted.resolve();
+    await embedding.promise;
+    throw new Error("embedding backend failed after stop");
+  });
+  const dispose = llm.dispose;
+  const disposeModel = t.mock.method(llm, "dispose", async function (this: typeof llm) {
+    await disposal.promise;
+    try { await dispose.call(this); }
+    finally { disposed.resolve(); }
+  });
+  const qmdRequire = createRequire(import.meta.resolve("@unblocklabs/qmd"));
+  const { prototype: driver } = qmdRequire("better-sqlite3") as { prototype: QMDStore["internal"]["db"] };
+  const close = driver.close;
+  let indexClosed = false;
+  t.mock.method(driver, "close", function (this: typeof driver) {
+    close.call(this);
+    if ("name" in this && this.name === join(source.root, "unblock-memory", "qmd.sqlite")) indexClosed = true;
+    return this;
+  });
+
+  const deadline = new AbortController();
+  try {
+    await service.start();
+    assert.equal(await Promise.race([embeddingStarted.promise.then(() => true), delay(1_000, false, { signal: deadline.signal })]),
+      true, "initial sync must reach the embedding backend");
+    assert.equal(await Promise.race([Promise.resolve(service.stop()).then(() => true), delay(1_950, false, { signal: deadline.signal })]),
+      true, "stop waited for the stalled embedding");
+    assert.ok(indexClosed, "the QMD database must be closed when stop returns");
+    assert.equal(disposeModel.mock.callCount(), 1, "QMD model disposal must be started");
+  } finally {
+    deadline.abort();
+    embedding.resolve();
+    disposal.resolve();
+    await service.stop();
+    if (disposeModel.mock.callCount()) await disposed.promise;
+    await delay(0); // Let Node report any unhandled rejection from the late failure.
+  }
+});
+
 test("OODA adds only missing QMD collections and leaves existing catalog metadata intact", async t => {
   const source = fixture(t);
   const { service, workspace } = await registerMemory(t, source);

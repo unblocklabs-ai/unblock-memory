@@ -26,6 +26,7 @@ const PROJECTED = { projected: true, includeByDefault: false } as const;
 const DEFAULT_LANES: TurnLane[] = ["user", "cron", "heartbeat"];
 const ALL_LANES = new Set<string>([...DEFAULT_LANES, "subagent", "api", "cli"]);
 const WAKE_DEADLINE_MS = 2_500;
+const EMBEDDING_STOP_BUDGET_MS = 1_500;
 const string = { type: "string", minLength: 1 } as const;
 const count = { type: "integer", minimum: 1 } as const;
 type Request = Pick<ToolCallContext, "agentId" | "conversationId" | "signal">;
@@ -222,14 +223,29 @@ function register(api: OodaPluginApi): void {
   }
 
   function embed(index: QMDStore) {
-    if (!embeddings || embeddingJob || lifecycle?.signal.aborted) return;
+    const signal = lifecycle?.signal;
+    if (!embeddings || embeddingJob || !signal || signal.aborted) return;
     embeddingStatus = "running";
     embeddingJob = index.embed().then(result => {
-      embeddingStatus = result.errors ? "unavailable" : "ready";
+      if (!signal.aborted) embeddingStatus = result.errors ? "unavailable" : "ready";
     }).catch(error => {
+      if (signal.aborted) return;
       embeddingStatus = "unavailable";
       host.logger.warn("Unblock Memory embeddings unavailable; lexical search remains available", errorDetail(error));
-    }).finally(() => { embeddingJob = undefined; });
+    }).finally(() => { if (!signal.aborted) embeddingJob = undefined; });
+  }
+
+  async function embeddingTimedOut(job: Promise<void> | undefined): Promise<boolean> {
+    if (!job) return false;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        job.then(() => false, () => false),
+        new Promise<true>(resolve => { timeout = setTimeout(() => resolve(true), EMBEDDING_STOP_BUDGET_MS); }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   function publish(sessionId: string, projection: Projection | null) {
@@ -418,15 +434,33 @@ function register(api: OodaPluginApi): void {
     unsubscribeCommitted?.();
     unsubscribeCommitted = undefined;
     stopping = (async () => {
-      await Promise.allSettled([opening, syncJob?.promise, embeddingJob, ...active]);
+      const [timedOut] = await Promise.all([
+        embeddingTimedOut(embeddingJob),
+        Promise.allSettled([opening, syncJob?.promise, ...active]),
+      ]);
       const index = store, personStore = people;
       adapter = people = store = undefined;
+      embeddingJob = undefined;
+      embeddingStatus = embeddings ? "pending" : "disabled";
       clearProjections();
       legacyCollections = [];
       dirtySessions.clear();
       fullSyncPending = rerun = false;
       try { personStore?.close(); }
-      finally { await index?.close(); }
+      finally {
+        if (index && timedOut) {
+          // QMD closes SQLite after native model disposal, which can itself stall.
+          // Close SQLite now to fence late writes; its later close is idempotent.
+          try { index.internal.close(); }
+          finally {
+            void index.close().catch(error => {
+              host.logger.warn("Unblock Memory QMD close failed", errorDetail(error));
+            });
+          }
+        } else {
+          await index?.close();
+        }
+      }
     })().finally(() => { lifecycle = undefined; stopping = undefined; });
     return stopping;
   }

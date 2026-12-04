@@ -21,6 +21,7 @@ const PROJECTED = { projected: true, includeByDefault: false };
 const DEFAULT_LANES = ["user", "cron", "heartbeat"];
 const ALL_LANES = new Set([...DEFAULT_LANES, "subagent", "api", "cli"]);
 const WAKE_DEADLINE_MS = 2_500;
+const EMBEDDING_STOP_BUDGET_MS = 1_500;
 const string = { type: "string", minLength: 1 };
 const count = { type: "integer", minimum: 1 };
 function audienceKey({ medium, accountId, chatType, nativeChannelId, nativePeerId }) {
@@ -217,15 +218,34 @@ function register(api) {
         return operation.finally(() => { active.delete(operation); });
     }
     function embed(index) {
-        if (!embeddings || embeddingJob || lifecycle?.signal.aborted)
+        const signal = lifecycle?.signal;
+        if (!embeddings || embeddingJob || !signal || signal.aborted)
             return;
         embeddingStatus = "running";
         embeddingJob = index.embed().then(result => {
-            embeddingStatus = result.errors ? "unavailable" : "ready";
+            if (!signal.aborted)
+                embeddingStatus = result.errors ? "unavailable" : "ready";
         }).catch(error => {
+            if (signal.aborted)
+                return;
             embeddingStatus = "unavailable";
             host.logger.warn("Unblock Memory embeddings unavailable; lexical search remains available", errorDetail(error));
-        }).finally(() => { embeddingJob = undefined; });
+        }).finally(() => { if (!signal.aborted)
+            embeddingJob = undefined; });
+    }
+    async function embeddingTimedOut(job) {
+        if (!job)
+            return false;
+        let timeout;
+        try {
+            return await Promise.race([
+                job.then(() => false, () => false),
+                new Promise(resolve => { timeout = setTimeout(() => resolve(true), EMBEDDING_STOP_BUDGET_MS); }),
+            ]);
+        }
+        finally {
+            clearTimeout(timeout);
+        }
     }
     function publish(sessionId, projection) {
         const previous = allProjections.get(sessionId);
@@ -438,9 +458,14 @@ function register(api) {
         unsubscribeCommitted?.();
         unsubscribeCommitted = undefined;
         stopping = (async () => {
-            await Promise.allSettled([opening, syncJob?.promise, embeddingJob, ...active]);
+            const [timedOut] = await Promise.all([
+                embeddingTimedOut(embeddingJob),
+                Promise.allSettled([opening, syncJob?.promise, ...active]),
+            ]);
             const index = store, personStore = people;
             adapter = people = store = undefined;
+            embeddingJob = undefined;
+            embeddingStatus = embeddings ? "pending" : "disabled";
             clearProjections();
             legacyCollections = [];
             dirtySessions.clear();
@@ -449,7 +474,21 @@ function register(api) {
                 personStore?.close();
             }
             finally {
-                await index?.close();
+                if (index && timedOut) {
+                    // QMD closes SQLite after native model disposal, which can itself stall.
+                    // Close SQLite now to fence late writes; its later close is idempotent.
+                    try {
+                        index.internal.close();
+                    }
+                    finally {
+                        void index.close().catch(error => {
+                            host.logger.warn("Unblock Memory QMD close failed", errorDetail(error));
+                        });
+                    }
+                }
+                else {
+                    await index?.close();
+                }
             }
         })().finally(() => { lifecycle = undefined; stopping = undefined; });
         return stopping;
