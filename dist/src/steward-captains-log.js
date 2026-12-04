@@ -7,12 +7,12 @@ import { abortable } from "./abortable.js";
 import { DEFAULTS } from "./defaults.js";
 import { purgedMessageReader } from "./emotion-baselines.js";
 import { readSessionMessageSalience, resolveEmotionalSalienceOptions, salienceKey } from "./emotional-salience.js";
-import { redactSecrets } from "./expectations-store.js";
+import { conversationAudienceKey, directAudienceKey, redactSecrets } from "./expectations-store.js";
 import { immediateTransaction, tableExists } from "./memory-database.js";
 import { resolveTimezone } from "./session-projector.js";
 import { waitForPublicationLock } from "./skill-proposals-store.js";
-import { claimMissStatus, createStewardFence, releaseFencedClaim } from "./steward-pass.js";
-import { budgetSequencePrefix, earliestOwed, humanChannelLabel, isCronSessionKey, outstandingAt, readActiveSessionWindows, readSessionCandidates, runStewardExcerptRead, visibleTranscriptMessage, } from "./steward-transcript.js";
+import { claimMissStatus, createStewardFence, mergeCompletionUsage, releaseFencedClaim } from "./steward-pass.js";
+import { budgetSequencePrefix, earliestOwed, humanChannelLabel, isCronSessionKey, outstandingAt, readActiveSessionWindows, readSessionCandidates, runStewardExcerptRead, UNSEEN_SEQUENCE, visibleTranscriptMessage, } from "./steward-transcript.js";
 export const CAPTAINS_LOG_KIND = "captains_log";
 export const CAPTAINS_LOG_SCHEMA = Type.Object({
     shouldAppend: Type.Boolean(),
@@ -26,11 +26,11 @@ export const CAPTAINS_LOG_SCHEMA = Type.Object({
     }, { additionalProperties: false })),
     skipReason: Type.Optional(Type.String()),
 }, { additionalProperties: false });
-const SEQUENCES = Type.Record(Type.String(), Type.Integer({ minimum: 0 }));
+const SEQUENCES = Type.Record(Type.String(), Type.Integer({ minimum: UNSEEN_SEQUENCE }));
 const HASH = Type.String({ pattern: "^[a-f0-9]{64}$" });
 /** Messages larger than a whole character budget, emitted in slices: resume `seq` at redacted-text `offset`. */
 const PARTIALS = Type.Record(Type.String(), Type.Object({
-    seq: Type.Integer({ minimum: 1 }), offset: Type.Integer({ minimum: 1 }),
+    seq: Type.Integer({ minimum: 0 }), offset: Type.Integer({ minimum: 1 }),
     /** 16-hex SHA-256 prefix of the redacted text `offset` applies to (older watermarks omit it). */
     contentHash: Type.Optional(Type.String({ pattern: "^[a-f0-9]{16}$" })),
 }, { additionalProperties: false }));
@@ -56,6 +56,7 @@ const SALIENCE_SIGNALS = Type.Object({
 const CAPTURED_ENTRY = Type.Object({
     topic: Type.String(), summary: Type.String(), blocked: Type.Boolean(),
     channels: Type.Array(Type.String()), sessionRefs: Type.Array(Type.String()),
+    audienceKey: Type.Optional(Type.String()),
     // Native conversation ids (e.g. Slack `C0…`) for trigger matching; ledger-only, never rendered. Older receipts omit it.
     nativeChannels: Type.Optional(Type.Array(Type.String())),
     // Grounded emotional salience; ledger- and receipt-only, never rendered into Markdown. Older receipts omit it.
@@ -96,6 +97,9 @@ CREATE INDEX IF NOT EXISTS captains_log_entries_blockers ON captains_log_entries
 /** Additive columns, upgraded in place on older ledgers. Salience stays private to the ledger. */
 const ADDITIVE_COLUMNS = [
     ["native_channels_json", "TEXT NOT NULL DEFAULT '[]'"],
+    ["audience_key", "TEXT NOT NULL DEFAULT ''"],
+    ["follow_up_pending", "INTEGER NOT NULL DEFAULT 0"],
+    ["mirror_pending", "INTEGER NOT NULL DEFAULT 0"],
     ["salience_score", "REAL"],
     ["emotional_intensity", "REAL"],
     ["relative_salience", "REAL"],
@@ -135,7 +139,7 @@ const optionalNumber = (value) => typeof value === "number" && Number.isFinite(v
  * section in rendered order. Zero or omitted limit is unlimited.
  */
 export function listCaptainsLogEntries(db, options) {
-    const { agentId, day, sinceMs, blockedOnly, openOnly, limit = 0 } = options;
+    const { agentId, day, sinceMs, blockedOnly, openOnly, audienceKey, limit = 0 } = options;
     if (!Number.isSafeInteger(limit) || limit < 0)
         throw new RangeError("limit must be a non-negative integer");
     if (!tableExists(db, LEDGER_TABLE))
@@ -153,6 +157,12 @@ export function listCaptainsLogEntries(db, options) {
         where.push("blocked=1");
     if (openOnly)
         where.push("resolved_at_ms IS NULL");
+    if (audienceKey !== undefined) {
+        if (!ledgerColumns(db).has("audience_key"))
+            return [];
+        where.push("audience_key=?");
+        params.push(audienceKey);
+    }
     // Read paths never migrate: a pre-salience ledger simply orders without the salience key.
     const salient = ledgerColumns(db).has("salience_signals_json")
         ? "CASE WHEN json_extract(salience_signals_json, '$.highSalience') = 1 THEN salience_score END DESC NULLS LAST," : "";
@@ -166,12 +176,41 @@ export function listCaptainsLogEntries(db, options) {
             blocked: row.blocked === 1, resolvedAtMs: row.resolved_at_ms === null ? null : Number(row.resolved_at_ms),
             resolutionNote: row.resolution_note === null ? null : String(row.resolution_note),
             channels: JSON.parse(String(row.channels_json)), sessionRefs: JSON.parse(String(row.session_refs_json)),
+            ...(typeof row.audience_key === "string" && row.audience_key ? { audienceKey: row.audience_key } : {}),
             nativeChannels: typeof row.native_channels_json === "string" ? JSON.parse(row.native_channels_json) : [],
             ...(salienceScore !== undefined ? { salienceScore } : {}),
             ...(emotionalIntensity !== undefined ? { emotionalIntensity } : {}),
             ...(relativeSalience !== undefined ? { relativeSalience } : {}),
         };
     });
+}
+/** Outbox entries are committed with the log receipt, including when recovery publishes it. */
+export function pendingCaptainsLogFollowUp(db, agentId, enabled, expireMinutes) {
+    if (!ledgerColumns(db).has("follow_up_pending"))
+        return [];
+    const rows = db.prepare(`SELECT id,audience_key,topic,summary,channels_json,blocked,captured_at_ms,mirror_pending,follow_up_pending
+    FROM captains_log_entries WHERE agent_id=? AND (follow_up_pending>0 OR mirror_pending>0)
+    ORDER BY captured_at_ms, section_hash, ordinal`).all(agentId);
+    if (!rows.length)
+        return [];
+    const unproven = (key) => ["", "workspace"].includes(String(key).trim());
+    if (!enabled || rows.some(row => unproven(row.audience_key)))
+        db.prepare(`UPDATE captains_log_entries
+    SET follow_up_pending=0, mirror_pending=0 WHERE agent_id=? AND (follow_up_pending>0 OR mirror_pending>0)
+    AND (? OR TRIM(audience_key) IN ('', 'workspace'))`).run(agentId, Number(!enabled));
+    if (!enabled)
+        return [];
+    const cutoff = expireMinutes > 0 ? Date.now() - expireMinutes * 60_000 : -Infinity;
+    if (rows.some(row => Number(row.follow_up_pending) > 0 && Number(row.captured_at_ms) <= cutoff)) {
+        db.prepare(`UPDATE captains_log_entries SET follow_up_pending=0
+      WHERE agent_id=? AND follow_up_pending>0 AND captured_at_ms<=?`).run(agentId, cutoff);
+    }
+    return rows.filter(row => !unproven(row.audience_key) && (Number(row.mirror_pending) > 0 || Number(row.captured_at_ms) > cutoff)).map(row => ({
+        id: String(row.id), audienceKey: String(row.audience_key), topic: String(row.topic), summary: String(row.summary),
+        channels: JSON.parse(String(row.channels_json)), blocked: row.blocked === 1, capturedAtMs: Number(row.captured_at_ms),
+        mirrorPending: Number(row.mirror_pending) > 0,
+        decisionPending: Number(row.follow_up_pending) > 0 && Number(row.captured_at_ms) > cutoff,
+    }));
 }
 export function listOpenBlockers(db, agentId, limit) {
     return listCaptainsLogEntries(db, { agentId, blockedOnly: true, openOnly: true, limit });
@@ -207,22 +246,27 @@ function transcriptMessage(eventJson, syntheticInput) {
 /** Pure, structured-cloneable excerpt read: runs on the steward transcript worker (see `runStewardExcerptRead`). */
 export function readCaptainsLogExcerpts(input) {
     const { databasePath, agentId, excludeChatTypes, from, to, cursor } = input;
-    return readActiveSessionWindows({ databasePath, agentId, excludeChatTypes, from, to, cursor }, { excerpts: [] }, (windows, reader) => {
+    return readActiveSessionWindows({ databasePath, agentId, excludeChatTypes, from, to, cursor, identity: true }, { excerpts: [] }, (windows, reader) => {
         const excerpts = [];
         let handle = 0, resumeAtMs = Infinity;
         const { maxSessions, maxCharsPerSession: maxChars } = input;
-        const skipped = ({ sessionId, sessionKey, latestSeq }) => latestSeq <= (Object.hasOwn(cursor, sessionId) ? cursor[sessionId] : 0) || AUTOMATION.test(sessionKey) ||
+        const skipped = ({ sessionId, sessionKey, latestSeq }) => latestSeq <= (Object.hasOwn(cursor, sessionId) ? cursor[sessionId] : UNSEEN_SEQUENCE) || AUTOMATION.test(sessionKey) ||
             isCronSessionKey(sessionKey, input.syntheticInput);
         for (const [index, window] of windows.entries()) {
-            const { sessionId, chatType, conversationLabel, conversationKind, nativeChannelId } = window;
+            const { sessionId, chatType, conversationLabel, conversationKind, nativeChannelId, pooled } = window;
             // Other in-window sessions remain unread: capture time must not pass the earliest message they still owe.
             if (maxSessions > 0 && excerpts.length >= maxSessions) {
                 resumeAtMs = Math.min(resumeAtMs, earliestOwed(windows.slice(index), skipped));
                 break;
             }
-            const seenSeq = Object.hasOwn(cursor, sessionId) ? cursor[sessionId] : 0;
+            const seenSeq = Object.hasOwn(cursor, sessionId) ? cursor[sessionId] : UNSEEN_SEQUENCE;
             if (skipped(window))
                 continue;
+            // The primary conversation is only a routing hint for shared-main windows, not proof of message ownership.
+            if (pooled) {
+                resumeAtMs = Math.min(resumeAtMs, window.earliestAt);
+                continue;
+            }
             const resume = input.partial?.[sessionId];
             // The shared reader handles active branches, cold storage, index readiness, and compression.
             const read = readSessionCandidates(reader, sessionId, { seenSeq, from, to, maxChars, resume,
@@ -247,7 +291,11 @@ export function readCaptainsLogExcerpts(input) {
             const native = effective !== "direct" && typeof nativeChannelId === "string" && nativeChannelId.trim()
                 ? nativeChannelId.trim().split(/:(?:thread|topic):/iu, 1)[0] : undefined;
             if (messages.length) {
-                excerpts.push({ sessionId, chatType, ...(channel ? { channel } : {}), ...(native ? { nativeChannelId: native } : {}), messages, maxSeq,
+                const { provider, accountId, senderId } = window;
+                const audienceKey = effective === "direct" ? directAudienceKey(provider, accountId, senderId)
+                    : conversationAudienceKey(effective, provider, accountId, native);
+                excerpts.push({ sessionId, chatType: effective, ...(audienceKey ? { audienceKey } : {}),
+                    ...(channel ? { channel } : {}), ...(native ? { nativeChannelId: native } : {}), messages, maxSeq,
                     ...(partial ? { partial } : {}) });
             }
         }
@@ -388,7 +436,7 @@ function groundSalience(cited, grounding) {
 }
 /** High-salience rank for ordering; everything else ties and keeps the model's order. */
 const salienceRank = (entry) => entry.salienceSignals?.highSalience ? entry.salienceScore ?? 0 : -1;
-function captureEntries(entries, excerpts) {
+function captureEntries(entries, excerpts, audienceKey) {
     const sessions = new Map(excerpts.map((excerpt, i) => [`s${i + 1}`, excerpt]));
     const messages = new Map(excerpts.flatMap(excerpt => excerpt.messages.map(message => [message.ref, { excerpt, message }])));
     const captured = entries.flatMap(entry => {
@@ -432,19 +480,21 @@ function captureEntries(entries, excerpts) {
             }
         }
         return [{ topic, summary, blocked: entry.blocked === true, channels: [...channels], sessionRefs: [...sessionRefs],
-                nativeChannels: [...nativeChannels], ...salience }];
+                nativeChannels: [...nativeChannels], ...(audienceKey ? { audienceKey } : {}), ...salience }];
     });
     // Stable: blockers, then high-salience entries strongest first, then the model's chronological order.
     return captured.sort((a, b) => Number(b.blocked) - Number(a.blocked) || salienceRank(b) - salienceRank(a));
 }
-const entryId = (agentId, receipt, ordinal) => hash(JSON.stringify([agentId, receipt.day, receipt.hash, ordinal]));
+const entryId = (agentId, receipt, ordinal) => hash(JSON.stringify([agentId, receipt.day, receipt.hash, ordinal, ...(receipt.entries?.[ordinal]?.audienceKey
+        ? [receipt.entries[ordinal].audienceKey, receipt.priorMatches] : [])]));
 function persistEntries(db, agentId, receipt) {
     if (!receipt.entries?.length)
         return [];
     const insert = db.prepare(`INSERT INTO captains_log_entries
     (id, agent_id, day, captured_at_ms, section_hash, ordinal, topic, summary, blocked, channels_json, session_refs_json,
-     native_channels_json, salience_score, emotional_intensity, relative_salience, salience_signals_json)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`);
+     native_channels_json, salience_score, emotional_intensity, relative_salience, salience_signals_json,
+     audience_key, follow_up_pending, mirror_pending)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`);
     let purged;
     return receipt.entries.map((entry, ordinal) => {
         const id = entryId(agentId, receipt, ordinal);
@@ -452,7 +502,7 @@ function persistEntries(db, agentId, receipt) {
         // Match the purge path: if any cited grade was erased, discard the whole derived signal, not the log text.
         if (salienceSignals?.signals.some(({ sessionId, messageId }) => (purged ??= purgedMessageReader(db))(sessionId, messageId)))
             entry = text;
-        insert.run(id, agentId, receipt.day, receipt.capturedAtMs, receipt.hash, ordinal, entry.topic, entry.summary, Number(entry.blocked), JSON.stringify(entry.channels), JSON.stringify(entry.sessionRefs), JSON.stringify(entry.nativeChannels ?? []), entry.salienceScore ?? null, entry.emotionalIntensity ?? null, entry.relativeSalience ?? null, entry.salienceSignals ? JSON.stringify(entry.salienceSignals) : null);
+        insert.run(id, agentId, receipt.day, receipt.capturedAtMs, receipt.hash, ordinal, entry.topic, entry.summary, Number(entry.blocked), JSON.stringify(entry.channels), JSON.stringify(entry.sessionRefs), JSON.stringify(entry.nativeChannels ?? []), entry.salienceScore ?? null, entry.emotionalIntensity ?? null, entry.relativeSalience ?? null, entry.salienceSignals ? JSON.stringify(entry.salienceSignals) : null, entry.audienceKey ?? "", Number(!!entry.audienceKey), Number(!!entry.audienceKey && entry.blocked));
         return entry;
     });
 }
@@ -510,7 +560,7 @@ function captureOf(watermark, read, startedAt) {
 function applyCapture(watermark, capture, lastEntryHash = watermark.lastEntryHash) {
     const sessionMaxSeq = { ...watermark.sessionMaxSeq, ...capture.sessionMaxSeq };
     // A session read this pass replaces its partial; a partial its sequence has passed is spent.
-    const partials = Object.entries({ ...watermark.sessionPartial }).filter(([id, partial]) => !Object.hasOwn(capture.sessionMaxSeq, id) && partial.seq > (sessionMaxSeq[id] ?? 0));
+    const partials = Object.entries({ ...watermark.sessionPartial }).filter(([id, partial]) => !Object.hasOwn(capture.sessionMaxSeq, id) && partial.seq > (sessionMaxSeq[id] ?? UNSEEN_SEQUENCE));
     partials.push(...Object.entries(capture.sessionPartial ?? {}));
     // A completed read covered any window a missing source held (`resumeAtMs`), so the hold is spent.
     const { sessionPartial: _previous, resumeAtMs: _held, ...rest } = watermark;
@@ -542,9 +592,10 @@ export async function runCaptainsLogPass(options) {
     let claim;
     const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs: options.heartbeatMs, now });
     const { signal } = fence;
-    let sessions = 0, usage, nextDueAt;
+    let sessions = 0, usage, nextDueAt, distillationError;
     const recoveredEntryIds = [];
     const result = (outcome) => ({ sessions, ...(usage ? { usage } : {}), ...(nextDueAt !== undefined ? { nextDueAt } : {}),
+        ...(distillationError && outcome.status !== "failed" && outcome.status !== "aborted" ? { distillationError } : {}),
         ...(recoveredEntryIds.length ? { recoveredEntryIds } : {}), ...outcome });
     const acquireClaim = (at) => workStore.claim({ ...key, owner: options.owner, leaseMs, now: at });
     const unavailable = () => {
@@ -630,33 +681,60 @@ export async function runCaptainsLogPass(options) {
         const stamp = dailyStamp(startedAt, resolveTimezone(options.timezone?.trim()));
         const filePath = dailyPath(workspaceDir, stamp.day);
         const rawExisting = readDaily(filePath);
-        let existing = redactSecrets(rawExisting);
         const maxExisting = options.maxExistingLogChars ?? 0;
-        if (maxExisting > 0 && existing.length > maxExisting)
-            existing = existing.slice(-maxExisting).replace(/^[\uDC00-\uDFFF]/u, "");
-        const prompt = JSON.stringify({ existingDailyLog: existing, sessions: excerpts.map(({ chatType, channel, messages }, i) => ({ ref: `s${i + 1}`, chatType, ...(channel ? { channel } : {}), messages: messages.map(promptMessage) })) });
-        const cued = excerpts.filter(excerpt => excerpt.messages.some(message => message.salience?.highSalience));
-        // Personal milestones are durable memory only where the operator explicitly opted DMs in (a 1:1 assistant), never on
-        // the default group sessions.
         const directOptIn = !(options.excludeChatTypes ?? ["direct"]).includes("direct");
-        const systemPrompt = !cued.length ? SYSTEM_PROMPT : [SYSTEM_PROMPT, SALIENCE_PROMPT,
-            ...(directOptIn && cued.some(excerpt => excerpt.chatType !== "channel") ? [PERSONAL_SALIENCE_PROMPT] : [])].join(" ");
-        const completion = await abortable(options.runner.complete({
-            schema: CAPTAINS_LOG_SCHEMA, purpose: CAPTAINS_LOG_KIND, systemPrompt,
-            userPrompt: prompt, timeoutMs: options.timeoutMs ?? 0, signal,
-        }), signal);
-        usage = completion.usage;
-        if (!completion.ok) {
-            if (completion.code === "aborted")
-                return release("aborted");
-            return release("failed", completion.code);
+        const groups = new Map();
+        for (const excerpt of excerpts) {
+            const group = groups.get(excerpt.audienceKey);
+            if (group)
+                group.push(excerpt);
+            else
+                groups.set(excerpt.audienceKey, [excerpt]);
         }
-        const capture = captureOf(watermark, read, startedAt);
-        const entries = completion.data.shouldAppend ? captureEntries(completion.data.entries, excerpts) : [];
+        const entries = [];
+        const completed = [];
+        let skipReason;
+        for (const [audienceKey, bucket] of groups) {
+            // A scoped distillation never sees the shared file or another audience's excerpts. Legacy unscoped excerpts
+            // can still enter the daily file, but cannot feed any expectation mirror or decision.
+            let existing = redactSecrets(audienceKey ? listCaptainsLogEntries(workStore.db, { agentId, day: stamp.day, audienceKey })
+                .sort((a, b) => a.capturedAtMs - b.capturedAtMs || a.ordinal - b.ordinal)
+                .map(({ topic, summary }) => `${topic}: ${summary}`).join("\n") : rawExisting);
+            if (maxExisting > 0 && existing.length > maxExisting)
+                existing = existing.slice(-maxExisting).replace(/^[\uDC00-\uDFFF]/u, "");
+            const prompt = JSON.stringify({ existingDailyLog: existing, sessions: bucket.map(({ chatType, channel, messages }, i) => ({ ref: `s${i + 1}`, chatType, ...(channel ? { channel } : {}), messages: messages.map(promptMessage) })) });
+            const cued = bucket.filter(excerpt => excerpt.messages.some(message => message.salience?.highSalience));
+            const systemPrompt = !cued.length ? SYSTEM_PROMPT : [SYSTEM_PROMPT, SALIENCE_PROMPT,
+                ...(directOptIn && cued.some(excerpt => excerpt.chatType !== "channel") ? [PERSONAL_SALIENCE_PROMPT] : [])].join(" ");
+            try {
+                const completion = await abortable(options.runner.complete({
+                    schema: CAPTAINS_LOG_SCHEMA, purpose: CAPTAINS_LOG_KIND, systemPrompt,
+                    userPrompt: prompt, timeoutMs: options.timeoutMs ?? 0, signal,
+                }), signal);
+                usage = mergeCompletionUsage(usage, completion.usage);
+                if (!completion.ok) {
+                    distillationError ??= completion.code;
+                    continue;
+                }
+                skipReason ??= completion.data.skipReason;
+                if (completion.data.shouldAppend)
+                    entries.push(...captureEntries(completion.data.entries, bucket, audienceKey));
+                completed.push(...bucket);
+            }
+            catch (error) {
+                signal.throwIfAborted();
+                distillationError ??= redactSecrets(error instanceof Error ? error.message : String(error));
+            }
+        }
+        if (distillationError && !completed.length)
+            return release(distillationError === "aborted" ? "aborted" : "failed", distillationError);
+        const capture = captureOf(watermark, distillationError ? { excerpts: completed, resumeAtMs: windowStart } : read, startedAt);
+        const dueAt = distillationError ? retryDueAt() : targetDueAt;
         if (!entries.length) {
-            finish(applyCapture(watermark, capture));
-            return result({ status: "no_append", ...(completion.data.skipReason ? { skipReason: oneLine(completion.data.skipReason) } : {}) });
+            finish(applyCapture(watermark, capture), undefined, dueAt);
+            return result({ status: "no_append", ...(skipReason ? { skipReason: oneLine(skipReason) } : {}) });
         }
+        entries.sort((a, b) => Number(b.blocked) - Number(a.blocked) || salienceRank(b) - salienceRank(a));
         const bullets = entries.map(({ topic, summary, blocked }) => `- **${blocked ? "[BLOCKED] " : ""}${topic}:** ${summary}`);
         const section = `${LOG_HEADING}${stamp.time})\n\n${bullets.join("\n")}\n`;
         const markdown = `\n\n${section}`;
@@ -676,7 +754,7 @@ export async function runCaptainsLogPass(options) {
             workStore.stageArtifact(held, { stage: "pending_append", artifactJson: JSON.stringify({ ...watermark, pendingAppend: receipt }), now: now() });
             // Successors cannot recover or replace the staged receipt while this writer finishes the file.
             appendDaily(workspaceDir, filePath, markdown, receipt, () => workStore.withFence(held, () => signal.throwIfAborted()));
-            finish(applyCapture(watermark, receipt, receipt.hash), db => { published = persistEntries(db, agentId, receipt); });
+            finish(applyCapture(watermark, receipt, receipt.hash), db => { published = persistEntries(db, agentId, receipt); }, dueAt);
         }
         finally {
             releaseAppend();

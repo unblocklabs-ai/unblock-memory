@@ -25,6 +25,7 @@ declare const CAPTURED_ENTRY: Type.TObject<{
     blocked: Type.TBoolean;
     channels: Type.TArray<Type.TString>;
     sessionRefs: Type.TArray<Type.TString>;
+    audienceKey: Type.TOptional<Type.TString>;
     nativeChannels: Type.TOptional<Type.TArray<Type.TString>>;
     salienceScore: Type.TOptional<Type.TNumber>;
     emotionalIntensity: Type.TOptional<Type.TNumber>;
@@ -72,6 +73,7 @@ declare const ARTIFACT: Type.TObject<{
             blocked: Type.TBoolean;
             channels: Type.TArray<Type.TString>;
             sessionRefs: Type.TArray<Type.TString>;
+            audienceKey: Type.TOptional<Type.TString>;
             nativeChannels: Type.TOptional<Type.TArray<Type.TString>>;
             salienceScore: Type.TOptional<Type.TNumber>;
             emotionalIntensity: Type.TOptional<Type.TNumber>;
@@ -132,7 +134,20 @@ export declare function listCaptainsLogEntries(db: DatabaseSync, options: {
     blockedOnly?: boolean;
     openOnly?: boolean;
     limit?: number;
+    audienceKey?: string;
 }): CaptainsLogEntry[];
+/** Outbox entries are committed with the log receipt, including when recovery publishes it. */
+export declare function pendingCaptainsLogFollowUp(db: DatabaseSync, agentId: string, enabled: boolean, expireMinutes: number): {
+    id: string;
+    audienceKey: string;
+    topic: string;
+    summary: string;
+    channels: string[];
+    blocked: boolean;
+    capturedAtMs: number;
+    mirrorPending: boolean;
+    decisionPending: boolean;
+}[];
 export declare function listOpenBlockers(db: DatabaseSync, agentId: string, limit?: number): CaptainsLogEntry[];
 /** Resolve an open blocker once, without modifying its original capture or reopening it on replay. */
 export declare function resolveCaptainsLogBlocker(db: DatabaseSync, options: {
@@ -214,6 +229,7 @@ export type CaptainsLogPassResult = {
     nextDueAt?: number;
     usage?: StewardUsage;
     recoveredEntryIds?: string[];
+    distillationError?: string;
 } & PassOutcome;
 type Message = {
     role: TranscriptRole;
@@ -224,6 +240,7 @@ type SessionExcerpt = {
     chatType: ChatType;
     channel?: string;
     nativeChannelId?: string;
+    audienceKey?: string;
     maxSeq: number;
     messages: Message[];
     /** The last message was only partly emitted; resume it here next pass. */

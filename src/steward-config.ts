@@ -154,8 +154,8 @@ type StewardExpectationsConfig = {
   /** Auto-expire mirrored Captain's Log blockers not re-captured within this many minutes (default 4320 = 72h; `0` = never). */
   blockerAutoExpireMinutes: number;
   /**
-   * After each Captain's Log append, close open expectations (filtered by `captainsLogResolveChatTypes`) that the new
-   * entries explicitly resolve or break, with batched d1.2 `choice` calls (needs `decisionModel.enabled`).
+   * After each Captain's Log append, check open expectations in the exact same audience, filtered by
+   * `captainsLogResolveChatTypes`, with batched d1.2 `choice` calls (needs `decisionModel.enabled`).
    */
   captainsLogDecisionResolve: boolean;
   /** Expectation chat types checked after Captain's Log (default: `["workspace", "channel"]`; add `"group"` / `"direct"` to opt in). */
@@ -268,7 +268,7 @@ export type StewardConfig = {
 
 const DEFAULT_STEWARD_CONFIG: StewardConfig = {
   enabled: true, model: "gpt-6.2-sol", reasoning: "medium", endpoint: "https://codex.unblocklabs.ai/v1/responses",
-  maxActiveBackground: 1,
+  maxActiveBackground: DEFAULTS.steward.maxActiveBackground,
   shutdownGraceMs: DEFAULTS.steward.shutdownGraceMs,
   work: DEFAULTS.steward.work,
   provider: DEFAULTS.steward.provider,
@@ -492,7 +492,7 @@ export function resolveStewardConfig(value: unknown): StewardConfig {
   if (apiKey && /\s/u.test(apiKey)) throw new Error("steward.apiKey must not contain whitespace");
   return { enabled: enabled(c.enabled, "steward"), model: text(c.model, "model"), reasoning, endpoint: endpoint(c.endpoint),
     ...(apiKey ? { apiKey } : {}), ...(c.apiKeyFile === undefined ? {} : { apiKeyFile: absolutePath(c.apiKeyFile) }),
-    maxActiveBackground: integer(c.maxActiveBackground, 1, "maxActiveBackground"),
+    maxActiveBackground: integer(c.maxActiveBackground, 0, "maxActiveBackground"),
     shutdownGraceMs: integer(c.shutdownGraceMs, 0, "shutdownGraceMs", 2_147_483_647),
     work: { maxStrikes: integer(w.maxStrikes, 0, "work.maxStrikes") },
     provider: {

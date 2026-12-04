@@ -276,6 +276,15 @@ test("caller corpus ACL: unknown/skill corpora are refused, narrowed corpora bou
 test("lookup_person is account-fenced and only registered with people enabled plus a caller account", async t => {
   const people = peopleFixture();
   t.after(people.cleanup);
+  const store = people.stores.get("main");
+  store.replaceVerifiedDossier(people.mira.id, "Reviewed preferences", {
+    ...DOSSIER,
+    sections: [{ category: "preferences", claims: [...DOSSIER.sections[0]!.claims, {
+      statement: "EXPIRED_LESSON_MARKER", epistemicType: "agent_assessment", scope: "Release check",
+      reviewedAt: "2020-01-01T00:00:00Z", expiresAt: "2020-01-02T00:00:00Z",
+      evidence: [{ source: "manual", locator: "Release review" }],
+    }] }],
+  }, "Verified lesson expiry");
   const { runtime } = fakeRuntime();
   const probe = () => scriptedRunner([{ submit: () => ({ answer: "n/a", confidence: "low", citations: [] }) }]);
 
@@ -299,6 +308,7 @@ test("lookup_person is account-fenced and only registered with people enabled pl
     { submit: outputs => {
       for (const output of outputs.slice(0, 3)) assert.equal((output as { status: string }).status, "not_found", "cross-account person invisible");
       const found = outputs[3] as { matches: { source: string; identities: { externalId: string }[]; dossierStatus: string }[] };
+      assert.doesNotMatch(JSON.stringify(found), /EXPIRED_LESSON_MARKER/u);
       assert.deepEqual(found.matches.map(m => m.source), [`person:${people.mira.id}`]);
       assert.deepEqual(found.matches[0]!.identities.map(i => i.externalId), ["U1"], "only caller-account identities are returned");
       assert.equal(found.matches[0]!.dossierStatus, "verified");
@@ -891,6 +901,115 @@ test("derived observations: repeat asks are served cached in 0 hops; generation 
     assert.equal(anonymous.derivedObservationId, undefined, `${sessionKey}: never saved under a pooled key`);
   }
   assert.equal(store.listDerivedObservations({ agentId: "main", limit: 0 }).length, saved);
+});
+
+test("only a proven owner on the same QMD generations can join an in-flight job at capacity", async () => {
+  const { runtime } = fakeRuntime();
+  let generation = 1;
+  let release!: () => void, begin!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { begin = resolve; });
+  const inner = scriptedRunner(GROUNDED);
+  const runner: RunRunner = { async run<T>(request: StewardRunRequest<T>): Promise<StewardRunResult<T>> {
+    begin();
+    await held;
+    return inner.runner.run<T>(request);
+  } };
+  const tool = (sender?: string) => createDeepThoughtTool(toolContext({ requesterSenderId: sender, sessionKey: "agent:main:slack:channel:C1" }),
+    deps(runtime, runner, { config: { ...CONFIG, maxConcurrent: 1, syncWaitMs: 0 }, getCollectionGenerations: () => ({ memory: generation }) }));
+  const params = { question: "When did the launch move?" };
+  const first = execute(tool("U1"), params);
+  await started;
+  const joined = execute(tool("U1"), params);
+  try {
+    assert.equal((await execute(tool("U2"), params)).status, "busy", "another caller cannot join");
+    generation++;
+    const result = await Promise.race([execute(tool("U1"), params), new Promise<undefined>(resolve => setImmediate(() => resolve(undefined)))]);
+    assert.equal(result?.status, "busy", "a generation bump cannot join the old investigation");
+  }
+  finally { release(); }
+  const results = await Promise.all([first, joined]);
+  assert.deepEqual(results.map(result => result.answer), ["The launch moved to Friday.", "The launch moved to Friday."]);
+  assert.ok(results.every(result => result.jobId === undefined));
+  assert.equal(inner.requests.length, 1);
+});
+
+test("deep thought detaches an aborted waiter and cancels the runner only after the last live waiter aborts", async () => {
+  const { runtime } = fakeRuntime();
+  const firstSignal = new AbortController(), secondSignal = new AbortController();
+  let started!: (signal: AbortSignal) => void;
+  const running = new Promise<AbortSignal>(resolve => { started = resolve; });
+  const runner: RunRunner = { async run<T>(request: StewardRunRequest<T>): Promise<StewardRunResult<T>> {
+    const signal = request.signal!;
+    started(signal);
+    if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+    return { ok: false, code: "aborted", error: "Steward aborted", retryable: false, turns: 0, toolCalls: 0, usage: { requests: 1 } };
+  } };
+  const tool = createDeepThoughtTool(toolContext({ requesterSenderId: "U1" }), deps(runtime, runner, {
+    config: { ...CONFIG, maxConcurrent: 1, syncWaitMs: 0 }, getCollectionGenerations: () => ({ memory: 1 }),
+  }));
+  const params = { question: "Did the launch move?" };
+  const first = execute(tool, params, firstSignal.signal);
+  const jobSignal = await running;
+  const second = execute(tool, params, secondSignal.signal);
+  await new Promise(resolve => setImmediate(resolve));
+  try {
+    firstSignal.abort();
+    const detached = await first;
+    assert.equal(detached.status, "cancelled");
+    assert.equal(detached.jobId, undefined);
+    assert.equal(jobSignal.aborted, false);
+  } finally { firstSignal.abort(); secondSignal.abort(); }
+  assert.equal((await second).status, "cancelled");
+  assert.equal(jobSignal.aborted, true);
+});
+
+test("anonymous callers in a shared channel cannot join a cancellable investigation", async () => {
+  const { runtime } = fakeRuntime();
+  const inner = scriptedRunner(GROUNDED);
+  let begin!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { begin = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const tool = createDeepThoughtTool(toolContext({ sessionKey: "agent:main:slack:channel:C1" }), deps(runtime, {
+    async run<T>(request: StewardRunRequest<T>): Promise<StewardRunResult<T>> {
+      begin(); await held; return inner.runner.run<T>(request);
+    },
+  }, { config: { ...CONFIG, maxConcurrent: 1, syncWaitMs: 0 }, getCollectionGenerations: () => ({ memory: 1 }) }));
+  const params = { question: "When did the launch move?" };
+  const first = execute(tool, params);
+  await started;
+  const second = execute(tool, params);
+  try {
+    const result = await Promise.race([second, new Promise<void>(resolve => setImmediate(resolve))]);
+    assert.equal(result?.status, "busy", "a shared read audience is not a verified owner");
+  } finally { release(); await Promise.all([first, second]); }
+});
+
+for (const bumpGeneration of [true, false]) test(`a deep thought cannot supersede a concurrently published answer (generation bump=${bumpGeneration})`, async t => {
+  const store = storeFixture(t).open();
+  const { runtime } = fakeRuntime();
+  const inner = scriptedRunner(GROUNDED);
+  let release!: () => void, begin!: () => void, generation = 1;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { begin = resolve; });
+  const tool = (runner: RunRunner) => createDeepThoughtTool(toolContext({ requesterSenderId: "U1" }), deps(runtime, runner, {
+    store, config: { ...CONFIG, syncWaitMs: 0 }, getCollectionGenerations: () => ({ memory: generation }),
+  }));
+  const stale = execute(tool({ async run<T>(request: StewardRunRequest<T>): Promise<StewardRunResult<T>> {
+    begin();
+    await held;
+    return inner.runner.run<T>(request);
+  } }), { question: "When did the launch move?", fresh: true });
+  await started;
+  if (bumpGeneration) generation = 2;
+  try {
+    const current = await execute(tool(inner.runner), { question: "When did the launch move?" });
+    assert.ok(current.derivedObservationId);
+    release();
+    assert.equal((await stale).derivedObservationId, undefined);
+    assert.equal((await execute(tool(inner.runner), { question: "When did the launch move?" })).derivedObservationId,
+      current.derivedObservationId, "the concurrently published observation remains cached");
+  } finally { release(); await stale; }
 });
 
 test("derived observations are never saved or served without generations, and never for fabricated-citation answers", async t => {

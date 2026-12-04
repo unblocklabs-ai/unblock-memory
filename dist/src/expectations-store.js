@@ -16,7 +16,7 @@ import { immediateTransaction, openMemoryDatabase, tableExists } from "./memory-
  *   read-only consumers (whisperers, diagnostics) can share them.
  */
 export const EXPECTATIONS_COMPONENT = "expectations";
-export const EXPECTATIONS_SCHEMA_VERSION = 1;
+export const EXPECTATIONS_SCHEMA_VERSION = 2;
 const TABLE = "expectations";
 export const EXPECTATION_KINDS = ["commitment", "prediction", "blocker", "decision_outcome", "todo"];
 export const EXPECTATION_SOURCE_KINDS = ["captains_log", "people_todo", "session_steward", "manual"];
@@ -24,8 +24,8 @@ export const EXPECTATION_CHAT_TYPES = ["channel", "group", "direct", "workspace"
 export const EXPECTATION_STATUSES = ["open", "kept", "broken", "right", "wrong", "expired", "dismissed"];
 export const RESOLVED_EXPECTATION_STATUSES = ["kept", "broken", "right", "wrong", "expired", "dismissed"];
 /**
- * Workspace-wide audience. Reserved for explicitly workspace-approved sources (Captain's Log workspace blockers, active
- * people todos, operator items); a channel or group conversation is NEVER pooled into it.
+ * Workspace-wide audience. Reserved for explicitly workspace-approved sources (active people todos, operator items);
+ * a channel or group conversation is NEVER pooled into it.
  */
 export const WORKSPACE_AUDIENCE = "workspace";
 const audiencePart = (value) => typeof value === "string" && value.trim() ? value.trim() : undefined;
@@ -71,6 +71,7 @@ export const EXPECTATIONS_SCHEMA = `CREATE TABLE IF NOT EXISTS expectations (
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL,
   resolved_at_ms INTEGER,
+  revision INTEGER NOT NULL DEFAULT 0,
   UNIQUE(agent_id, dedup_key)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_expectations_agent_status_due ON expectations(agent_id, status, due_at_ms);
@@ -296,18 +297,19 @@ function expectation(row) {
         status: row.status, surpriseScore: nullableNumber(row.surprise_score),
         resolutionNote: nullableText(row.resolution_note), resolutionEvidence: parseJson(row.resolution_evidence_json, null),
         createdAtMs: Number(row.created_at_ms), updatedAtMs: Number(row.updated_at_ms), resolvedAtMs: nullableNumber(row.resolved_at_ms),
+        revision: Number(row.revision ?? 0),
     };
 }
 /** Runs `fn` atomically, joining a caller's open transaction (e.g. `WorkStore.commitWithDomain`) instead of nesting. */
 function atomically(db, fn) {
     return db.isTransaction ? fn() : immediateTransaction(db, fn);
 }
-/** Create the table and register `memory_schema('expectations', 1)`. Idempotent; refuses unknown future versions. */
+/** Create or migrate Expectations in place; read-only consumers can still decode v1 rows. */
 export function ensureExpectationsSchema(db) {
     db.exec("CREATE TABLE IF NOT EXISTS memory_schema (component TEXT PRIMARY KEY, version INTEGER NOT NULL) STRICT");
     const ready = () => {
         const version = db.prepare("SELECT version FROM memory_schema WHERE component=?").get(EXPECTATIONS_COMPONENT)?.version;
-        if (version !== undefined && version !== EXPECTATIONS_SCHEMA_VERSION)
+        if (version !== undefined && version !== 1 && version !== EXPECTATIONS_SCHEMA_VERSION)
             throw new Error("Unsupported expectations schema version");
         return version === EXPECTATIONS_SCHEMA_VERSION && tableExists(db, TABLE);
     };
@@ -317,7 +319,10 @@ export function ensureExpectationsSchema(db) {
         if (ready())
             return;
         db.exec(EXPECTATIONS_SCHEMA);
-        db.prepare("INSERT OR IGNORE INTO memory_schema VALUES (?,?)").run(EXPECTATIONS_COMPONENT, EXPECTATIONS_SCHEMA_VERSION);
+        if (!columnExists(db, TABLE, "revision"))
+            db.exec("ALTER TABLE expectations ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
+        db.prepare("INSERT INTO memory_schema VALUES (?,?) ON CONFLICT(component) DO UPDATE SET version=excluded.version")
+            .run(EXPECTATIONS_COMPONENT, EXPECTATIONS_SCHEMA_VERSION);
     });
 }
 function hasTable(db) {
@@ -349,6 +354,7 @@ export function upsertExpectation(db, input) {
         throw new TypeError("Expectation summary and expectedState must not be blank after redaction");
     const dueAtMs = optionalTime(input.dueAtMs, "dueAtMs");
     const now = optionalTime(input.nowMs, "nowMs") ?? Date.now();
+    const occurrence = optionalTime(input.occurrenceAtMs, "occurrenceAtMs");
     const triggerJson = jsonText(normalizeTriggerSpec(input.triggerSpec ?? {}), "triggerSpec");
     const evidenceJson = jsonText(input.evidence ?? {}, "evidence");
     const personId = optionalText(input.subjectPersonId), label = optionalText(input.subjectLabel), channel = optionalText(input.channel);
@@ -362,10 +368,27 @@ export function upsertExpectation(db, input) {
                 .run(id, agentId, dedupKey, kind, sourceKind, sourceRef, audienceKey, chatType, personId, label, channel, summary, expectedState, dueAtMs, triggerJson, evidenceJson, now, now);
             return { action: "inserted", expectation: expectation(db.prepare("SELECT * FROM expectations WHERE id=?").get(id)) };
         }
-        const reopen = input.reopen === true && existing.status !== "open";
-        const params = [sourceRef, personId, label, channel, summary, expectedState, dueAtMs, triggerJson, evidenceJson];
+        const recurring = occurrence !== null && sourceKind === "session_steward" && existing.source_kind === sourceKind &&
+            existing.audience_key === audienceKey && existing.status !== "dismissed" &&
+            typeof existing.resolved_at_ms === "number" && occurrence > existing.resolved_at_ms;
+        const reopen = existing.status !== "open" && (input.reopen === true || recurring);
+        let evidence = evidenceJson;
+        if (!reopen && sourceKind === "session_steward" && existing.source_kind === sourceKind && evidence !== existing.evidence_json) {
+            const before = parseJson(existing.evidence_json, null), after = parseJson(evidence, null);
+            if (isRecord(before) && isRecord(after)) {
+                const { extractedAtMs: _beforeAt, ...previous } = before;
+                const { extractedAtMs: _afterAt, ...current } = after;
+                // The extraction clock is bookkeeping, not new evidence for an already-running sweep.
+                if (JSON.stringify(previous) === JSON.stringify(current))
+                    evidence = String(existing.evidence_json);
+            }
+        }
+        const openedAt = !reopen ? null : input.reopen === true
+            ? Math.max(now, Number(existing.created_at_ms) + 1, Number(existing.resolved_at_ms ?? 0)) : occurrence;
+        const params = [sourceRef, personId, label, channel, summary, expectedState, dueAtMs, triggerJson, evidence];
         const changed = Number(db.prepare(`UPDATE expectations SET source_ref=?, subject_person_id=?, subject_label=?, channel=?, summary=?,
-        expected_state=?, due_at_ms=?, trigger_spec_json=?, evidence_json=?, updated_at_ms=?,
+        expected_state=?, due_at_ms=?, trigger_spec_json=?, evidence_json=?, updated_at_ms=?, revision=revision+1,
+        created_at_ms=COALESCE(?, created_at_ms),
         status=CASE WHEN ? THEN 'open' ELSE status END,
         surprise_score=CASE WHEN ? THEN NULL ELSE surprise_score END,
         resolution_note=CASE WHEN ? THEN NULL ELSE resolution_note END,
@@ -373,7 +396,7 @@ export function upsertExpectation(db, input) {
         resolved_at_ms=CASE WHEN ? THEN NULL ELSE resolved_at_ms END
       WHERE id=? AND (? OR source_ref IS NOT ? OR subject_person_id IS NOT ? OR subject_label IS NOT ? OR channel IS NOT ? OR summary IS NOT ?
         OR expected_state IS NOT ? OR due_at_ms IS NOT ? OR trigger_spec_json IS NOT ? OR evidence_json IS NOT ?)`)
-            .run(...params, now, ...Array(5).fill(Number(reopen)), String(existing.id), Number(reopen), ...params).changes) > 0;
+            .run(...params, now, openedAt, ...Array(5).fill(Number(reopen)), String(existing.id), Number(reopen), ...params).changes) > 0;
         const row = expectation(db.prepare("SELECT * FROM expectations WHERE id=?").get(String(existing.id)));
         return { action: reopen ? "reopened" : changed ? "updated" : "unchanged", expectation: row };
     });
@@ -382,14 +405,16 @@ export function upsertExpectation(db, input) {
 export function resolveExpectation(db, input) {
     if (!hasTable(db))
         return false;
+    ensureExpectationsSchema(db);
     const status = requireEnum(input.status, RESOLVED_EXPECTATION_STATUSES, "status");
     const surprise = requireSurprise(input.surpriseScore);
     const resolvedAt = optionalTime(input.resolvedAtMs, "resolvedAtMs") ?? Date.now();
     const note = optionalText(input.resolutionNote);
     const evidence = input.resolutionEvidence === undefined || input.resolutionEvidence === null ? null : jsonText(input.resolutionEvidence, "resolutionEvidence");
     return Number(db.prepare(`UPDATE expectations SET status=?, surprise_score=?, resolution_note=?, resolution_evidence_json=?,
-      resolved_at_ms=?, updated_at_ms=? WHERE id=? AND agent_id=? AND status='open'`)
-        .run(status, surprise, note, evidence, resolvedAt, resolvedAt, input.id, input.agentId).changes) > 0;
+      resolved_at_ms=?, updated_at_ms=?, revision=revision+1 WHERE id=? AND agent_id=? AND status='open'
+      AND (? IS NULL OR revision=?)`)
+        .run(status, surprise, note, evidence, resolvedAt, resolvedAt, input.id, input.agentId, input.expectedRevision ?? null, input.expectedRevision ?? null).changes) > 0;
 }
 const asList = (value) => value === undefined ? undefined : Array.isArray(value) ? value : [value];
 /** Due-first (undated last), then oldest first. Missing table → `[]`. Safe on read-only connections. */
@@ -580,11 +605,15 @@ function todoFields(kind, contextJson) {
     return { personId, label, summary, expectedState, senderIds };
 }
 function syncCaptainsLog(db, agentId, nowMs, expireMinutes, result, changedIds) {
-    result.captainsLog.skipped = false;
+    // Legacy ledger rows have no trustworthy conversation identity. Do not turn them into workspace expectations.
+    const scoped = columnExists(db, "captains_log_entries", "audience_key");
+    result.captainsLog.skipped = !scoped;
     const native = columnExists(db, "captains_log_entries", "native_channels_json") ? "native_channels_json" : "'[]'";
     const groups = new Map();
-    for (const row of db.prepare(`SELECT id, topic, summary, channels_json, ${native} AS native_channels_json, session_refs_json,
+    for (const row of !scoped ? [] : db.prepare(`SELECT id, topic, summary, channels_json, ${native} AS native_channels_json, session_refs_json,
+      audience_key,
       captured_at_ms, day FROM captains_log_entries WHERE agent_id=? AND blocked=1 AND resolved_at_ms IS NULL
+      AND TRIM(audience_key) NOT IN ('', 'workspace')
       ${changedIds ? "AND id IN (SELECT value FROM json_each(?))" : ""}
       ORDER BY captured_at_ms, id`).all(agentId, ...changedIds ? [JSON.stringify(changedIds)] : [])) {
         const entry = {
@@ -592,22 +621,26 @@ function syncCaptainsLog(db, agentId, nowMs, expireMinutes, result, changedIds) 
             labels: parseStringArray(row.channels_json), natives: parseStringArray(row.native_channels_json),
             sessionRefs: parseStringArray(row.session_refs_json), day: String(row.day), capturedAtMs: Number(row.captured_at_ms),
         };
-        const key = normalizeBlockerTopic(entry.topic) || normalizeBlockerTopic(entry.summary) || `entry ${entry.id}`;
-        if (!groups.has(key))
-            groups.set(key, []);
-        groups.get(key).push(entry);
+        const audienceKey = String(row.audience_key);
+        const chatType = audienceKey.split(":", 1)[0];
+        if (chatType !== "direct" && chatType !== "group" && chatType !== "channel")
+            continue;
+        const topicKey = normalizeBlockerTopic(entry.topic) || normalizeBlockerTopic(entry.summary) || `entry ${entry.id}`;
+        const dedupKey = CAPTAINS_LOG_TOPIC_PREFIX + JSON.stringify([audienceKey, topicKey]);
+        if (!groups.has(dedupKey))
+            groups.set(dedupKey, { audienceKey, chatType, topicKey, entries: [] });
+        groups.get(dedupKey).entries.push(entry);
     }
     const byKey = db.prepare("SELECT * FROM expectations WHERE agent_id=? AND dedup_key=?");
-    for (const [topicKey, entries] of groups) {
-        const dedupKey = CAPTAINS_LOG_TOPIC_PREFIX + topicKey;
+    for (const [dedupKey, { audienceKey, chatType, topicKey, entries }] of groups) {
         // Pre-0.20 rows were keyed per entry: adopt the first as the topic row, retire the rest as merged duplicates.
         const legacy = entries.flatMap(entry => {
             const row = byKey.get(agentId, LEGACY_CAPTAINS_LOG_PREFIX + entry.id);
-            return row && row.status === "open" ? [row] : [];
+            return row && row.status === "open" && row.audience_key === audienceKey ? [row] : [];
         });
         let existing = byKey.get(agentId, dedupKey);
         if (!existing && legacy.length) {
-            db.prepare("UPDATE expectations SET dedup_key=? WHERE id=?").run(dedupKey, String(legacy[0].id));
+            db.prepare("UPDATE expectations SET dedup_key=?, revision=revision+1 WHERE id=?").run(dedupKey, String(legacy[0].id));
             existing = byKey.get(agentId, dedupKey);
         }
         for (const duplicate of legacy) {
@@ -635,7 +668,7 @@ function syncCaptainsLog(db, agentId, nowMs, expireMinutes, result, changedIds) 
             entries.some(entry => entry.capturedAtMs > Number(existing.resolved_at_ms ?? Infinity));
         const upsert = upsertExpectation(db, {
             agentId, dedupKey, kind: "blocker", sourceKind: "captains_log", sourceRef: lastId,
-            audienceKey: WORKSPACE_AUDIENCE, chatType: "workspace", channel: prior ? nullableText(prior.channel) : labels[0] ?? null,
+            audienceKey, chatType, channel: prior ? nullableText(prior.channel) : labels[0] ?? null,
             summary: prior ? String(prior.summary) : latest.topic || latest.summary || "Captain's Log blocker",
             expectedState: prior ? String(prior.expected_state) : latest.summary || latest.topic || "Blocker resolved",
             // Native ids make `channel_match` fire on real hook contexts (which carry ids, not `#labels`).
@@ -651,13 +684,31 @@ function syncCaptainsLog(db, agentId, nowMs, expireMinutes, result, changedIds) 
     // This is an append notification, not a scheduled reconciliation of resolved/expired blockers and People todos.
     if (changedIds)
         return;
-    const linked = db.prepare(`SELECT id, captured_at_ms, resolved_at_ms, resolution_note FROM captains_log_entries
+    const linked = db.prepare(`SELECT id, captured_at_ms, resolved_at_ms, resolution_note,
+      ${scoped ? "audience_key" : "''"} AS audience_key FROM captains_log_entries
     WHERE agent_id=? AND id IN (SELECT value FROM json_each(?)) ORDER BY captured_at_ms, id`);
     const closeEntry = db.prepare(`UPDATE captains_log_entries SET resolved_at_ms=?, resolution_note=?
     WHERE id=? AND agent_id=? AND blocked=1 AND resolved_at_ms IS NULL`);
     const expireMs = expireMinutes * 60_000;
     for (const row of db.prepare("SELECT * FROM expectations WHERE agent_id=? AND status='open' AND source_kind='captains_log'").all(agentId)) {
         const entries = linked.all(agentId, JSON.stringify(linkedEntryIds(row)));
+        const audience = String(row.audience_key).trim();
+        if (!audience || audience === WORKSPACE_AUDIENCE || !entries.length ||
+            entries.some(entry => entry.audience_key !== row.audience_key)) {
+            const note = "Captain's Log audience could not be proven";
+            if (resolveExpectation(db, { id: String(row.id), agentId, status: "dismissed", resolvedAtMs: nowMs,
+                resolutionNote: note, resolutionEvidence: { source: "audience_retired" } })) {
+                for (const entry of entries) {
+                    // A bad legacy link must not close a blocker proven to belong to a different conversation.
+                    const linkedAudience = String(entry.audience_key).trim();
+                    if (!linkedAudience || linkedAudience === WORKSPACE_AUDIENCE || entry.audience_key === row.audience_key) {
+                        closeEntry.run(nowMs, note, String(entry.id), agentId);
+                    }
+                }
+                result.retired++;
+            }
+            continue;
+        }
         const open = entries.filter(entry => entry.resolved_at_ms === null);
         const resolved = entries.filter(entry => entry.resolved_at_ms !== null)
             .sort((a, b) => Number(a.resolved_at_ms) - Number(b.resolved_at_ms));
@@ -688,6 +739,13 @@ function syncCaptainsLog(db, agentId, nowMs, expireMinutes, result, changedIds) 
                 closeEntry.run(nowMs, note, String(entry.id), agentId);
             result.captainsLog.expired++;
         }
+    }
+    if (expireMs > 0) {
+        const note = `Auto-expired: unscoped Captain's Log blocker older than ${expireMinutes} minutes`;
+        result.captainsLog.expired += Number(db.prepare(`UPDATE captains_log_entries SET resolved_at_ms=?, resolution_note=?
+      WHERE agent_id=? AND blocked=1 AND resolved_at_ms IS NULL AND captured_at_ms<=?
+      ${scoped ? "AND TRIM(audience_key) IN ('', 'workspace')" : ""}`)
+            .run(nowMs, note, agentId, nowMs - expireMs).changes);
     }
 }
 /** Mirror just the appended entries. Existing topic receipts supply the previous references without a source rescan. */
@@ -771,7 +829,7 @@ export function syncDeterministicExpectations(db, agentId, nowMs = Date.now(), o
     return atomically(db, () => {
         // 0.19 pooled channel/group sessions into `workspace` and keyed DMs without a provider: fail closed.
         result.retired = Number(db.prepare(`UPDATE expectations SET status='dismissed', resolution_note=?, resolution_evidence_json=?,
-        resolved_at_ms=?, updated_at_ms=?
+        resolved_at_ms=?, updated_at_ms=?, revision=revision+1
       WHERE agent_id=? AND status='open' AND source_kind='session_steward' AND (
         (audience_key='workspace' AND chat_type!='workspace')
         OR (chat_type IN ('channel', 'group', 'direct') AND audience_key NOT GLOB chat_type || ':?*:?*:?*'))`)

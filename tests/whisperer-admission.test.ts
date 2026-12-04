@@ -121,3 +121,17 @@ test("admission keys separate agents sharing a session scope", () => {
   sessions.admit({ ...target("r1", "s", "theo"), init });
   assert.equal(bill.signal.aborted, false);
 });
+
+test("a compacted window's end leaves its same-key successor live, including key-scoped admission", () => {
+  for (const sessionKeyScope of [false, true]) {
+    const sessions = new WhispererAdmissionTracker<Data, string>({ maxSessions: 0, maxRunsPerSession: 0, sessionKeyScope });
+    const sessionKey = "agent:bill:slack:channel:shared";
+    const entry = sessions.admit({ ...target("successor", sessionKeyScope ? sessionKey : "new"), sessionId: "new", sessionKey, init });
+    sessions.endSession({ sessionId: "old", sessionKey }, { agentId: "bill", sessionKey });
+    assert.equal(entry.signal.aborted, false);
+    assert.equal(sessions.isCurrent(entry), true);
+    sessions.endSession({ sessionId: "new", sessionKey }, { agentId: "bill" });
+    assert.equal(entry.signal.aborted, true);
+    assert.equal(sessions.size, 0);
+  }
+});

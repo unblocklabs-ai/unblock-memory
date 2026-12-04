@@ -580,8 +580,9 @@ export const feedOrigin = (config: FleetCommonsConfig) => jsonHash(config.feedPa
   ? ["file", resolve(config.feedPath)] : ["http", config.endpoint]);
 
 function revisionReader(db: DatabaseSync, origin: string) {
-  const lookup = db.prepare("SELECT content_sha256 FROM fleet_commons_revisions WHERE feed_origin=? AND id=? AND revision=?");
-  return (entry: FleetCommonsEntry) => lookup.get(origin, entry.id, entry.revision)?.content_sha256;
+  const lookup = db.prepare(`SELECT revision,content_sha256 FROM fleet_commons_revisions
+    WHERE feed_origin=? AND id=? ORDER BY revision DESC LIMIT 1`);
+  return (id: string) => lookup.get(origin, id);
 }
 
 function servableEntry(db: DatabaseSync, expectedOrigin?: string) {
@@ -590,7 +591,11 @@ function servableEntry(db: DatabaseSync, expectedOrigin?: string) {
   if (expectedOrigin !== undefined && origin !== expectedOrigin) return () => false;
   // A legacy writer can retract immediately, but after origin activation only a validated fetch can mint revisions.
   const identity = origin === undefined ? undefined : revisionReader(db, origin);
-  return (entry: FleetCommonsEntry) => (!identity || identity(entry) === revisionContent(entry)) && passesPolicy(entry, policy);
+  return (entry: FleetCommonsEntry) => {
+    const pinned = identity?.(entry.id);
+    return (!identity || (pinned?.revision === entry.revision && pinned.content_sha256 === revisionContent(entry))) &&
+      passesPolicy(entry, policy);
+  };
 }
 
 /** Policy changes take effect even if the new request is slow or fails. Never adopt another feed's body. */
@@ -624,16 +629,6 @@ function activatePolicy(db: DatabaseSync, config: FleetCommonsConfig, origin: st
     writeMeta(db, "sync_generation", generation);
     return generation;
   });
-}
-
-/** Why `entry` may not replace the cached `pinned` entry: a revision rollback or a same-revision content change. */
-function immutabilityViolation(entry: FleetCommonsEntry, pinned: FleetCommonsEntry | undefined): string | undefined {
-  if (!pinned) return undefined;
-  if (entry.revision < pinned.revision) return `revision rollback: r${entry.revision} is older than cached r${pinned.revision}`;
-  if (entry.revision === pinned.revision && revisionContent(entry) !== revisionContent(pinned)) {
-    return `conflicting content for cached revision r${entry.revision}`;
-  }
-  return undefined;
 }
 
 const severityRank = (entry: FleetCommonsEntry) => FLEET_COMMONS_SEVERITIES.indexOf(entry.severity);
@@ -671,22 +666,28 @@ function resolveSnapshot(db: DatabaseSync, origin: string, prepared: PreparedSyn
   const { terms, now } = prepared;
   const policy = { terms, maxTitleChars: config.maxTitleChars, maxBodyChars: config.maxBodyChars };
   const identity = revisionReader(db, origin);
-  const cached = new Map(current.filter(entry => identity(entry) === revisionContent(entry)).map(entry => [entry.id, entry]));
+  const cached = new Map(current.filter(entry => {
+    const pinned = identity(entry.id);
+    return pinned?.revision === entry.revision && pinned.content_sha256 === revisionContent(entry);
+  }).map(entry => [entry.id, entry]));
   const remember = db.prepare("INSERT OR IGNORE INTO fleet_commons_revisions VALUES (?,?,?,?)");
   const latest = new Map<string, FleetCommonsEntry>();
   const rejected = [...prepared.rejected];
   const pinned = new Set<string>();
-  const incoming = prepared.status === "not_modified" ? [...cached.values()].filter(entry => passesPolicy(entry, policy)) : prepared.entries;
+  const incoming = prepared.status === "not_modified" ? [...cached.values()].filter(entry => passesPolicy(entry, policy))
+    : [...prepared.entries].sort((a, b) => b.revision - a.revision);
   for (const entry of incoming) {
-    const pinnedDigest = identity(entry), digest = revisionContent(entry);
-    const violation = immutabilityViolation(entry, cached.get(entry.id)) ??
-      (pinnedDigest !== undefined && pinnedDigest !== digest ? `conflicting content for revision r${entry.revision}` : undefined);
+    const prior = identity(entry.id), digest = revisionContent(entry);
+    const violation = prior && entry.revision < Number(prior.revision)
+      ? `revision rollback: r${entry.revision} is older than accepted r${prior.revision}`
+      : prior?.revision === entry.revision && prior.content_sha256 !== digest
+        ? `conflicting content for revision r${entry.revision}` : undefined;
     if (violation) {
       rejected.push({ id: entry.id, reasons: [violation] });
       pinned.add(entry.id);
       continue;
     }
-    if (pinnedDigest === undefined) remember.run(origin, entry.id, entry.revision, digest);
+    if (prior?.revision !== entry.revision) remember.run(origin, entry.id, entry.revision, digest);
     const previous = latest.get(entry.id);
     if (!previous || entry.revision > previous.revision) latest.set(entry.id, entry);
   }

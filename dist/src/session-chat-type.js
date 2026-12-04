@@ -1,4 +1,17 @@
 // Plain module (no `openclaw` import): loaded by the Gateway hooks and by plain-Node steward workers alike.
+/** Host-owned standalone runs; a heartbeat turn inside an ordinary session is not a standalone window. */
+export function isStandaloneAutomationSession(key, createdVia, heartbeatBase, spawnedBy) {
+    if (createdVia === "cron" || createdVia === "spawn" || (typeof heartbeatBase === "string" && !!heartbeatBase.trim()) ||
+        (typeof spawnedBy === "string" && !!spawnedBy.trim()))
+        return true;
+    if (createdVia === "channel" || createdVia === "talk" || createdVia === "operator")
+        return false;
+    if (typeof key !== "string")
+        return false;
+    const sessionKey = key.trim();
+    return (createdVia === "internal" && /:heartbeat$/iu.test(sessionKey)) ||
+        /^(?:agent:[^:]+:(?:(?:cron|heartbeat):|heartbeat$)|(?:agent:[^:]+:)?subagent:)/iu.test(sessionKey);
+}
 const CHAT_TYPES = new Set(["direct", "group", "channel", "dm"]);
 function asChatType(segment) {
     const lower = segment?.trim().toLowerCase();

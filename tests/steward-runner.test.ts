@@ -106,6 +106,7 @@ test("config defaults, nested overrides and strict boundaries", () => {
   assert.equal(overridden.endpoint, "http://localhost:123/v1/responses");
   assert.equal(overridden.deepThought.maxTurns, 40);
   assert.equal(overridden.deepThought.timeoutMs, 600_000);
+  assert.equal(resolveStewardConfig({ maxActiveBackground: 0 }).maxActiveBackground, 0);
   assert.equal(overridden.deepThought.syncWaitMs, 0);
   assert.equal(overridden.deepThought.reasoning, "low");
   assert.equal(overridden.deepThought.searchRanking, "decision");
@@ -117,7 +118,7 @@ test("config defaults, nested overrides and strict boundaries", () => {
     overridden.captainsLog.minAbsoluteIntensity, overridden.captainsLog.minRelativeIntensity], [false, 0.5, 3, 0]);
   for (const bad of [null, [], { extra: false }, { deepThought: { extra: 0 } }, { peopleShadow: { other: true } },
     { captainsLog: { extra: true } }, { enabled: null }, { peopleShadow: { enabled: 1 } }, { deepThought: [] }, { model: " " }, { reasoning: "adaptive" },
-    { apiKey: "bad key" }, { apiKeyFile: 2 }, { apiKeyFile: "relative/secret.env" }, { apiKeyFile: "./secret.env" }, { maxActiveBackground: 0 },
+    { apiKey: "bad key" }, { apiKeyFile: 2 }, { apiKeyFile: "relative/secret.env" }, { apiKeyFile: "./secret.env" }, { maxActiveBackground: -1 },
     { deepThought: { maxTurns: -1 } }, { deepThought: { maxToolCalls: -1 } }, { deepThought: { maxConcurrent: 1.5 } },
     { deepThought: { timeoutMs: -1 } }, { deepThought: { syncWaitMs: -1 } }, { deepThought: { jobRetentionMs: -1 } },
     { deepThought: { wrapUpReserveMs: -1 } }, { deepThought: { reasoning: "adaptive" } }, { deepThought: { maxToolResultChars: -1 } },

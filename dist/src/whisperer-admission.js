@@ -1,6 +1,13 @@
 export function admissionKey(agentId, scope) {
     return JSON.stringify([agentId, scope]);
 }
+export function matchesEndedSession(active, ended, context) {
+    const id = ended.sessionId;
+    if (active.sessionId && id)
+        return active.sessionId === id;
+    const key = ended.sessionKey || context.sessionKey;
+    return !!key && active.sessionKey === key;
+}
 export class WhispererAdmissionTracker {
     #sessions = new Map();
     #maxSessions;
@@ -91,9 +98,7 @@ export class WhispererAdmissionTracker {
         for (const [key, entry] of this.#sessions) {
             if (!this.#sessionKeyScope && context.agentId && entry.agentId !== context.agentId)
                 continue;
-            const matchesId = (!this.#sessionKeyScope || Boolean(event.sessionId)) && entry.sessionId === event.sessionId;
-            if (matchesId ||
-                (entry.sessionKey && (entry.sessionKey === event.sessionKey || entry.sessionKey === context.sessionKey))) {
+            if (matchesEndedSession(entry, event, context)) {
                 this.#forget(key);
             }
         }

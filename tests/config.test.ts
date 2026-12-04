@@ -3,6 +3,7 @@ import test from "node:test";
 import { LEGACY_SYSTEMONE_ENDPOINT } from "@unblocklabs/decisions";
 import manifest from "../openclaw.plugin.json" with { type: "json" };
 import { DEFAULT_CORPORA, DEFAULT_PEOPLE_CONFIG, resolveConfig } from "../src/config.js";
+import { DEFAULTS } from "../src/defaults.js";
 
 test("whisperer trigger allowlists default empty and deduplicate in input order", () => {
   assert.deepEqual(resolveConfig({}).whispererTriggers, { cron: [], subagent: [], heartbeat: [] });
@@ -168,6 +169,33 @@ test("validates the session sync interval and manual-only opt-out", () => {
   }
 });
 
+test("host schema and runtime agree on configurable QMD session retention and automation", async () => {
+  const validate = await manifestValidator("unblock-memory:test:session-retention");
+  const input = (settings: Record<string, unknown> = {}) =>
+    ({ corpora: [...DEFAULT_CORPORA, { name: "sessions", kind: "sessions", ...settings }] });
+  const schema = manifest.configSchema.properties.corpora.items.oneOf.find(entry => entry.properties.kind.const === "sessions")!;
+  assert.deepEqual({ includeAutomation: schema.properties.includeAutomation?.default, maxAgeDays: schema.properties.maxAgeDays?.default },
+    { includeAutomation: DEFAULTS.sessionSync.includeAutomation, maxAgeDays: DEFAULTS.sessionSync.maxAgeDays });
+  for (const settings of [{}, { includeAutomation: true, maxAgeDays: 0 }, { includeAutomation: false, maxAgeDays: 7 },
+    { maxAgeDays: Number.MAX_SAFE_INTEGER }]) {
+    const validated = validate(input(settings));
+    assert.ok(validated.ok);
+    assert.partialDeepStrictEqual(resolveConfig(validated.value).corpora[1],
+      { includeAutomation: false, maxAgeDays: 0, ...settings });
+  }
+  for (const settings of [{ includeAutomation: "true" }, { includeAutomation: null }, { maxAgeDays: -1 }, { maxAgeDays: 0.5 },
+    { maxAgeDays: Number.MAX_SAFE_INTEGER + 1 }, { maxAgeDays: "0" }, { maxAgeDays: null }]) {
+    assert.equal(validate(input(settings)).ok, false);
+    assert.throws(() => resolveConfig(input(settings)), /includeAutomation|maxAgeDays/u);
+  }
+  const unlimited = validate({ steward: { maxActiveBackground: 0 } });
+  assert.ok(unlimited.ok);
+  assert.equal(resolveConfig(unlimited.value).steward.maxActiveBackground, 0);
+  const unsafe = { steward: { maxActiveBackground: Number.MAX_SAFE_INTEGER + 1 } };
+  assert.equal(validate(unsafe).ok, false);
+  assert.throws(() => resolveConfig(unsafe), /maxActiveBackground/u);
+});
+
 test("keeps the embedding model warm by default and accepts an opt-out", () => {
   assert.equal(resolveConfig(undefined).keepEmbeddingModelWarm, true);
   assert.equal(resolveConfig({ keepEmbeddingModelWarm: false }).keepEmbeddingModelWarm, false);
@@ -297,6 +325,8 @@ test("validates the optional sessions corpus and defaults its chat types", () =>
         chatTypes: ["channel", "group"],
         maxExpandedTokens: 500,
         syncIntervalMinutes: 5,
+        includeAutomation: false,
+        maxAgeDays: 0,
       },
     ],
   );
@@ -317,6 +347,8 @@ test("validates the optional sessions corpus and defaults its chat types", () =>
       chatTypes: ["direct"],
       maxExpandedTokens: 500,
       syncIntervalMinutes: 5,
+      includeAutomation: false,
+      maxAgeDays: 0,
     },
   );
   assert.deepEqual(resolveConfig({
@@ -331,6 +363,8 @@ test("validates the optional sessions corpus and defaults its chat types", () =>
     chatTypes: ["channel", "group"],
     maxExpandedTokens: 800,
     syncIntervalMinutes: 5,
+    includeAutomation: false,
+    maxAgeDays: 0,
   });
 });
 
@@ -526,7 +560,7 @@ test("steward is optional and enabled by default; host manifest and runtime reso
   for (const fleet of [{}, { decisionModel: { enabled: true } }]) {
     const host = validate(fleet);
     assert.equal(host.ok, true);
-    assert.deepEqual(host.value?.steward, { enabled: true });
+    assert.deepEqual(host.value?.steward, { enabled: true, maxActiveBackground: 1 });
     const steward = resolveConfig(host.value).steward;
     assert.equal(steward.enabled, true);
     assert.equal(steward.deepThought.enabled, true);
@@ -639,7 +673,7 @@ test("steward is optional and enabled by default; host manifest and runtime reso
     { steward: { endpoint: "http://remote.example/v1/responses" } },
     { steward: { endpoint: "https://user:pass@remote.example/v1/responses" } },
     { steward: { apiKey: "two words" } },
-    { steward: { maxActiveBackground: 0 } },
+    { steward: { maxActiveBackground: -1 } },
     { steward: { peopleShadow: { includeInteractionLearning: "yes" } } },
     { steward: { peopleShadow: { maxNewClaimsPerPerson: -1 } } },
     { steward: { peopleShadow: { maxInteractionHandles: 1.5 } } },

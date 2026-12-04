@@ -140,8 +140,8 @@ type StewardExpectationsConfig = {
     /** Auto-expire mirrored Captain's Log blockers not re-captured within this many minutes (default 4320 = 72h; `0` = never). */
     blockerAutoExpireMinutes: number;
     /**
-     * After each Captain's Log append, close open expectations (filtered by `captainsLogResolveChatTypes`) that the new
-     * entries explicitly resolve or break, with batched d1.2 `choice` calls (needs `decisionModel.enabled`).
+     * After each Captain's Log append, check open expectations in the exact same audience, filtered by
+     * `captainsLogResolveChatTypes`, with batched d1.2 `choice` calls (needs `decisionModel.enabled`).
      */
     captainsLogDecisionResolve: boolean;
     /** Expectation chat types checked after Captain's Log (default: `["workspace", "channel"]`; add `"group"` / `"direct"` to opt in). */

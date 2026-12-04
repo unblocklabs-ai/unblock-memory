@@ -8,6 +8,7 @@ import test, { type TestContext } from "node:test";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { QMDStore } from "@unblocklabs/qmd";
 import { resolveConfig } from "../src/config.js";
+import { overnightLocalParts } from "../src/steward-overnight.js";
 import { listExpectations } from "../src/expectations-store.js";
 import { syncFleetCommons, type FleetCommonsEntry } from "../src/fleet-commons.js";
 import { createFleetOrganismHub } from "../src/fleet-organism-hub.js";
@@ -60,14 +61,15 @@ function harness(t: TestContext, steward: unknown = {}, overrides: (root: string
     registerCli: (register: CliRegistrar) => { cli = register; },
   } as unknown as OpenClawPluginApi;
   let runnerRequests = 0;
-  const runtime = registerStewardRuntime(api, {
+  const runtimeOptions = {
     config: resolveStewardConfig(steward),
     // No model credential: model-backed passes skip, the deterministic Outcome Ledger must still run.
     createRunner: () => { runnerRequests += 1; return undefined; },
     dbPathForAgent: () => dbPath,
     listAgents: () => ["main"],
     ...overrides(root),
-  });
+  } satisfies RuntimeOptions;
+  const runtime = registerStewardRuntime(api, runtimeOptions);
   /** `name <positional...> --flag value ...`; commands declared as `"name <arg>"` receive positionals first, like commander. */
   const runText = async (...argv: string[]) => {
     const program = new FakeCommand();
@@ -87,7 +89,8 @@ function harness(t: TestContext, steward: unknown = {}, overrides: (root: string
     return lines.join("\n");
   };
   const run = async (...argv: string[]) => JSON.parse(await runText(...argv)) as Record<string, unknown>;
-  return { root, dbPath, runtime, handlers, warnings, run, runText, runnerRequests: () => runnerRequests };
+  return { root, dbPath, runtime, handlers, warnings, run, runText, runnerRequests: () => runnerRequests,
+    restart: async () => { await runtime.stop(); return registerStewardRuntime(api, runtimeOptions); } };
 }
 
 function deliveredMemory(at: number, runId: string): RecallLedgerEvent[] {
@@ -172,16 +175,17 @@ test("outcomes and blockers are read-only: a missing database is never created a
   assert.deepEqual(check.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(row => row.name), ["unrelated"]);
 });
 
-function seedBlocker(dbPath: string, id = "cl-1", topic = "Shopify quota") {
+function seedBlocker(dbPath: string, id = "cl-1", topic = "Shopify quota", audienceKey = "channel:slack:workspace:native-acme") {
   const store = new WorkStore(dbPath); // opens and marks the plugin memory database
   try {
     store.db.exec(`CREATE TABLE IF NOT EXISTS captains_log_entries (
       id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, day TEXT NOT NULL, captured_at_ms INTEGER NOT NULL, section_hash TEXT NOT NULL,
       ordinal INTEGER NOT NULL, topic TEXT NOT NULL, summary TEXT NOT NULL, blocked INTEGER NOT NULL CHECK(blocked IN (0, 1)),
       resolved_at_ms INTEGER, resolution_note TEXT, channels_json TEXT NOT NULL CHECK(json_valid(channels_json)),
-      session_refs_json TEXT NOT NULL CHECK(json_valid(session_refs_json))) STRICT`);
-    store.db.prepare("INSERT INTO captains_log_entries VALUES (?, 'main', '2026-11-27', ?, ?, 0, ?, 'Acme sync blocked', 1, NULL, NULL, '[\"#acme\"]', '[]')")
-      .run(id, Date.now() - HOUR, `h-${id}`, topic);
+      session_refs_json TEXT NOT NULL CHECK(json_valid(session_refs_json)), audience_key TEXT NOT NULL DEFAULT '') STRICT`);
+    store.db.prepare(`INSERT INTO captains_log_entries (id,agent_id,day,captured_at_ms,section_hash,ordinal,topic,summary,blocked,
+      channels_json,session_refs_json,audience_key) VALUES (?, 'main', '2026-11-27', ?, ?, 0, ?, 'Acme sync blocked', 1, '["#acme"]', '[]', ?)`)
+      .run(id, Date.now() - HOUR, `h-${id}`, topic, audienceKey);
   } finally { store.close(); }
 }
 
@@ -292,7 +296,7 @@ function closeLoopHarness(t: TestContext, entries: ClEntry[], decide: CaptainsLo
       captainsLogDecide: decide,
     };
   });
-  seedBlocker(h.dbPath, "fred-1", "Fred order approval");
+  seedBlocker(h.dbPath, "fred-1", "Fred order approval", "channel:slack:workspace:native-fipl");
   const rows = () => {
     const store = new WorkStore(h.dbPath);
     try { return listExpectations(store.db, { agentId: "main" }); } finally { store.close(); }
@@ -310,12 +314,12 @@ test("Captain's Log crash recovery mirrors blockers even without a new append", 
     WHEN NEW.kind='captains_log' AND NEW.stage='watermark' AND json_extract(NEW.artifact_json,'$.lastCapturedAtMs')>0
     BEGIN SELECT RAISE(ABORT,'post-append failure'); END`);
   assert.equal((await h.run("captains-log")).status, "failed");
-  assert.ok(!h.rows().some(row => row.dedupKey === "captains_log_topic:acme quota"));
+  assert.ok(!h.rows().some(row => row.summary === "Acme quota"));
   db.exec("DROP TRIGGER fail_final_watermark; UPDATE work_items SET due_at=0 WHERE kind='captains_log'");
   const recovered = await h.run("captains-log");
   assert.equal(recovered.status, "empty");
   assert.ok(Array.isArray(recovered.recoveredEntryIds) && recovered.recoveredEntryIds.length === 1);
-  assert.equal(h.rows().find(row => row.dedupKey === "captains_log_topic:acme quota")?.status, "open");
+  assert.equal(h.rows().find(row => row.summary === "Acme quota")?.status, "open");
 });
 
 test("tick(): right after Captain's Log appends, d1.2 closes the resolved blocker, then the new blockers are mirrored", async t => {
@@ -338,9 +342,9 @@ test("tick(): right after Captain's Log appends, d1.2 closes the resolved blocke
   assert.ok(readFileSync(appended.filePath, "utf8").includes("Fred order approved"));
   assert.deepEqual(h.runtime.lastCaptainsLogResolutions().get("main"), { checked: 1, resolved: 1 });
   assert.deepEqual(calls, [["Fred order approval"]], "the fresh Acme blocker is not judged against its own capture");
-  const byKey = new Map(h.rows().map(row => [row.dedupKey, row]));
-  assert.equal(byKey.get("captains_log_topic:fred order approval")?.status, "kept");
-  assert.equal(byKey.get("captains_log_topic:acme quota")?.status, "open", "the new blocker is mirrored right after the append");
+  const byTopic = new Map(h.rows().map(row => [row.summary, row]));
+  assert.equal(byTopic.get("Fred order approval")?.status, "kept");
+  assert.equal(byTopic.get("Acme quota")?.status, "open", "the new blocker is mirrored right after the append");
   const blockers = await h.run("blockers");
   assert.deepEqual((blockers.blockers as { topic: string }[]).map(entry => entry.topic), ["Acme quota"], "Fred's ledger entry closed");
 });
@@ -363,15 +367,172 @@ test("a d1.2 failure only warns; Captain's Log still appends and mirrors, and di
   } finally { console.warn = warn; }
   assert.equal(calls, 1);
   assert.ok(warnings.some(line => /captains-log expectations check \(main\): Error: d1\.2 unavailable/u.test(line)), JSON.stringify(warnings));
-  const byKey = new Map(h.rows().map(row => [row.dedupKey, row.status]));
-  assert.equal(byKey.get("captains_log_topic:fred order approval"), "open", "nothing was closed");
-  assert.equal(byKey.get("captains_log_topic:acme quota"), "open", "new blockers are still mirrored");
+  const byTopic = new Map(h.rows().map(row => [row.summary, row.status]));
+  assert.equal(byTopic.get("Fred order approval"), "open", "nothing was closed");
+  assert.equal(byTopic.get("Acme quota"), "open", "new blockers are still mirrored");
 
   const off = closeLoopHarness(t, [APPROVAL], failing, { expectations: { captainsLogDecisionResolve: false } });
   await off.runtime.tick();
   assert.equal(off.runtime.lastCaptainsLogResults().get("main")?.status, "appended");
   assert.equal(calls, 1, "captainsLogDecisionResolve=false never calls d1.2");
   assert.deepEqual(off.warnings, []);
+});
+
+test("a restarted Steward drains the committed Captain's Log outbox without sending another audience's entries or expectations", async t => {
+  const calls: string[][] = [];
+  const h = closeLoopHarness(t, [APPROVAL, { topic: "Fresh quota", summary: "Waiting for a quota increase", blocked: true, sessionRefs: ["s1"] }],
+    async state => {
+      calls.push(Object.values(state.openExpectations).map(item => item.summary));
+      if (calls.length === 1) throw new Error("decision interrupted");
+      return { answers: { e1: { type: "choice", choice: "resolved", confidence: 1,
+        probabilities: { resolved: 1, still_open: 0, broken: 0 } } } };
+    });
+  seedBlocker(h.dbPath, "other-scope", "OTHER_ACCOUNT Fred order approval", "channel:slack:other-account:native-fipl");
+  await h.run("expectations", "--run", "true");
+  using db = new DatabaseSync(h.dbPath);
+  db.exec(`CREATE TRIGGER interrupted_mirror BEFORE INSERT ON expectations WHEN NEW.summary='Fresh quota'
+    BEGIN SELECT RAISE(ABORT,'mirror interrupted'); END`);
+  assert.equal((await h.run("captains-log")).status, "appended");
+  assert.equal(h.rows().find(row => row.summary === "Fresh quota"), undefined);
+  db.exec("DROP TRIGGER interrupted_mirror");
+  const restarted = await h.restart();
+  t.after(() => restarted.stop());
+  await restarted.tick();
+  assert.equal(restarted.lastCaptainsLogResults().get("main")?.status, "not_due", "the append does not have to run again");
+  assert.deepEqual(calls, [["Fred order approval"], ["Fred order approval"]]);
+  const rows = new Map(h.rows().map(row => [row.summary, row]));
+  assert.equal(rows.get("Fred order approval")?.status, "kept");
+  assert.equal(rows.get("OTHER_ACCOUNT Fred order approval")?.status, "open");
+  assert.equal(rows.get("Fresh quota")?.audienceKey, "channel:slack:workspace:native-fipl");
+});
+
+test("the follow-up outbox bounds poison retries, drops stale decisions, and clears disabled follow-ups", async t => {
+  let calls = 0;
+  const poison: CaptainsLogDecide = async () => { calls++; throw new Error("poison receipt"); };
+  const h = closeLoopHarness(t, [APPROVAL], poison, { expectations: { blockerAutoExpireMinutes: 180 } });
+  await h.runtime.tick();
+  using db = new DatabaseSync(h.dbPath);
+  const pending = () => db.prepare("SELECT follow_up_pending FROM captains_log_entries WHERE topic=?").get(APPROVAL.topic)?.follow_up_pending;
+  assert.equal(calls, 1);
+  for (let i = 0; i < 4; i++) await h.runtime.tick();
+  assert.equal(calls, 3);
+  assert.equal(pending(), 0);
+
+  db.prepare("UPDATE captains_log_entries SET follow_up_pending=1,captured_at_ms=? WHERE topic=?")
+    .run(Date.now() - 24 * HOUR, APPROVAL.topic);
+  db.prepare("UPDATE expectations SET created_at_ms=? WHERE summary='Fred order approval'").run(Date.now() - 48 * HOUR);
+  await h.runtime.tick();
+  assert.equal(pending(), 0);
+  assert.equal(calls, 3, "stale decisions are acknowledged without inference");
+
+  const off = closeLoopHarness(t, [{ ...APPROVAL, blocked: true }], poison, { expectations: { enabled: false } });
+  await off.runtime.tick();
+  using disabled = new DatabaseSync(off.dbPath);
+  const flags = disabled.prepare("SELECT follow_up_pending, mirror_pending FROM captains_log_entries WHERE topic=?").get(APPROVAL.topic);
+  assert.deepEqual({ ...flags }, { follow_up_pending: 0, mirror_pending: 0 });
+  disabled.prepare("UPDATE captains_log_entries SET follow_up_pending=1,mirror_pending=1 WHERE topic=?").run(APPROVAL.topic);
+  const cleanup = harness(t, { ...OTHER_PASSES_OFF, outcomeLedger: { enabled: true } }, () => ({ dbPathForAgent: () => off.dbPath }));
+  await cleanup.runtime.tick();
+  const remaining = disabled.prepare("SELECT follow_up_pending, mirror_pending FROM captains_log_entries WHERE topic=?").get(APPROVAL.topic);
+  assert.deepEqual({ ...remaining }, { follow_up_pending: 0, mirror_pending: 0 }, "disabled capture does not leave old receipts pending");
+  assert.equal(calls, 3);
+});
+
+test("a slow due pass on one agent does not hold a different agent's pass behind it", async t => {
+  let release!: () => void, began!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { began = resolve; });
+  const h = harness(t, { ...OTHER_PASSES_OFF, maxActiveBackground: 2, outcomeLedger: { enabled: true },
+    expectations: { enabled: true, sweep: false } }, root => {
+    const path = (agent: string) => join(root, `${agent}-agent.sqlite`);
+    const db = createAgentDatabase(path("main"));
+    insertSession(db, { sessionId: "s", chatType: "channel", message: { type: "message", message: { role: "user", content: "Send the board packet." } } });
+    db.prepare("UPDATE transcript_events SET created_at=?").run(Date.now() - 1000);
+    db.close();
+    return {
+      listAgents: () => ["main", "other"],
+      dbPathForAgent: agent => join(root, `${agent}-memory.sqlite`),
+      transcriptDbForAgent: (_cfg, agent) => path(agent),
+      createRunner: () => ({
+        async complete<T>(): Promise<StewardCompleteResult<T>> {
+          began();
+          await held;
+          return { ok: true, data: { expectations: [] } as T, usage: { requests: 1 }, backend: "responses_api" };
+        },
+      }),
+    };
+  });
+  const tick = h.runtime.tick();
+  try {
+    await started;
+    assert.equal(h.runtime.lastOutcomeLedgerResults().get("other")?.status, "ok");
+    assert.equal(h.runtime.lastExpectationsResults().get("main"), undefined);
+  } finally { release(); await tick; }
+});
+
+test("Gateway wakes an agent at its persisted due time between the regular discovery ticks", async t => {
+  const start = Date.now(), due = start + 2 * 60_000;
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: start });
+  const h = harness(t, { ...OTHER_PASSES_OFF, outcomeLedger: { enabled: true, intervalMinutes: 60 }, skills: { enabled: false } },
+    root => ({
+      startupJitterMaxMs: 0, listAgents: () => ["main", "other"],
+      dbPathForAgent: agent => join(root, `${agent}-memory.sqlite`),
+    }));
+  const other = new WorkStore(join(h.root, "other-memory.sqlite"));
+  try { other.enqueue({ kind: OUTCOME_LEDGER_KIND, scope: "other", mode: "run", recipeHash: "default", dueAt: due, now: start }); }
+  finally { other.close(); }
+  try {
+    h.handlers.get("gateway_start")!();
+    await h.runtime.tick(); // Wait for the startup sweep before advancing the clock.
+    assert.equal(h.runtime.lastOutcomeLedgerResults().get("main")?.status, "ok");
+    assert.equal(h.runtime.lastOutcomeLedgerResults().get("other")?.status, "not_due");
+    t.mock.timers.tick(due - start);
+    for (let i = 0; i < 10 && h.runtime.lastOutcomeLedgerResults().get("other")?.status !== "ok"; i++) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(h.runtime.lastOutcomeLedgerResults().get("other")?.status, "ok");
+  } finally { await h.runtime.stop(); }
+});
+
+test("Gateway retries a declined Overnight pass at the start of quiet hours, not its full interval", async t => {
+  const start = Date.parse("2026-11-27T12:00:00Z");
+  const hour = overnightLocalParts(start + HOUR, Intl.DateTimeFormat().resolvedOptions().timeZone).hour;
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: start });
+  const h = harness(t, { ...OTHER_PASSES_OFF, skills: { enabled: false }, overnight: {
+    enabled: true, intervalMinutes: 360, quietHoursStartHour: hour, quietHoursEndHour: (hour + 2) % 24,
+  } }, () => ({ startupJitterMaxMs: 0, createRunner: () => createStewardRunner({
+    config: resolveStewardConfig(undefined), resolveApiKey: async () => undefined,
+  }) }));
+  try {
+    h.handlers.get("gateway_start")!();
+    await h.runtime.tick();
+    assert.equal(h.runtime.lastOvernightResults().get("main")?.status, "outside_quiet_hours");
+    t.mock.timers.tick(HOUR);
+    for (let i = 0; i < 10 && h.runtime.lastOvernightResults().get("main")?.status !== "empty"; i++) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(h.runtime.lastOvernightResults().get("main")?.status, "empty");
+  } finally { await h.runtime.stop(); }
+});
+
+test("Gateway discovers a CLI requeue on its next discovery tick even for a long-interval pass", async t => {
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: start });
+  const h = harness(t, { ...OTHER_PASSES_OFF, skills: { enabled: false }, outcomeLedger: { enabled: true, intervalMinutes: 360 } },
+    () => ({ startupJitterMaxMs: 0 }));
+  try {
+    h.handlers.get("gateway_start")!();
+    await h.runtime.tick();
+    using db = new DatabaseSync(h.dbPath, { readOnly: true });
+    const dueAt = () => db.prepare("SELECT due_at FROM work_items WHERE kind=? AND scope='main'").get(OUTCOME_LEDGER_KIND)?.due_at;
+    assert.equal(dueAt(), start + 6 * HOUR);
+    t.mock.timers.tick(1);
+    assert.equal((await h.run("requeue", "--kind", OUTCOME_LEDGER_KIND, "--scope", "main")).status, "requeued");
+    assert.equal(dueAt(), start + 1);
+    t.mock.timers.tick(HOUR - 1);
+    for (let i = 0; i < 10 && dueAt() === start + 1; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(dueAt(), start + 7 * HOUR);
+  } finally { await h.runtime.stop(); }
 });
 
 /* ───────────── Pillar 1: Memory Crystals and Overnight Thinking ───────────── */

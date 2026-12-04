@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
@@ -14,6 +15,7 @@ import { buildCompleteRevision, ExtractionLeaseLostError, extractionPolicyFinger
 import { extractionRunFingerprint, runExtraction } from "../src/extraction-worker.js";
 import { readExtractionPage, type ExtractionPage } from "../src/extraction-source.js";
 import { registerExtraction } from "../src/extraction-runtime.js";
+import { registerUnblockMemory } from "../src/plugin.js";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { EXTRACTED_COLLECTION, extractedPath, syncExtractedIndex } from "../src/extraction-index.js";
 import { QmdMemoryManager } from "../src/manager.js";
@@ -291,22 +293,74 @@ test("scheduled cadence survives reopening the store, while manual runs remain p
   } finally { reopened.close(); }
 });
 
-test("maxBatches zero drains pending batches across and within sessions", async t => {
-  const f = await fixture(t);
-  const large = { ...messages[0]!, id: "large", text: " ordinary".repeat(EXTRACTION_INPUT_TARGET * 2) };
-  const result = await runExtraction({
-    config: config({ extraction: { enabled: true, chatTypes: ["channel"], maxBatches: 0, historyMessages: 0 } }),
-    storePath: f.storePath, agentId: "main", agentName: "Bill", since: 0, signal: signal(),
-    sessions: () => [session, { ...session, sessionId: "s2" }, { ...session, sessionId: "s3" }],
-    readPage: async (_agent, _name, candidate, cursor) =>
-      cursor === "c1" ? page("c1", []) : page("c1", candidate.sessionId === "s1" ? [large] : messages),
-    extract: async () => [], validate: acceptAll,
+test("unlimited maxBatches drains pending batches across and within sessions", async t => {
+  for (const maxBatches of [0, Infinity]) await t.test(String(maxBatches), async t => {
+    const f = await fixture(t);
+    const large = { ...messages[0]!, id: "large", text: " ordinary".repeat(EXTRACTION_INPUT_TARGET * 2) };
+    const resolved = config({ extraction: { enabled: true, chatTypes: ["channel"], maxBatches: 0, historyMessages: 0 } });
+    const result = await runExtraction({
+      config: { ...resolved, extraction: { ...resolved.extraction, maxBatches } },
+      storePath: f.storePath, agentId: "main", agentName: "Bill", since: 0, signal: signal(),
+      sessions: () => [session, { ...session, sessionId: "s2" }, { ...session, sessionId: "s3" }],
+      readPage: async (_agent, _name, candidate, cursor) =>
+        cursor === "c1" ? page("c1", []) : page("c1", candidate.sessionId === "s1" ? [large] : messages),
+      extract: async () => [], validate: acceptAll,
+    });
+    assert.equal(result.status, "completed");
+    assert.ok(result.processed > 3, "the large session requires more than one chunk");
+    const store = new ExtractionStore(f.storePath);
+    try { assert.deepEqual(["s1", "s2", "s3"].map(id => store.readCheckpoint(id)?.cursor), ["c1", "c1", "c1"]); }
+    finally { store.close(); }
   });
-  assert.equal(result.status, "completed");
-  assert.ok(result.processed > 3, "the large session requires more than one chunk");
-  const store = new ExtractionStore(f.storePath);
-  try { assert.deepEqual(["s1", "s2", "s3"].map(id => store.readCheckpoint(id)?.cursor), ["c1", "c1", "c1"]); }
-  finally { store.close(); }
+});
+
+test("registered Gateway extraction with maxBatches zero finishes a multi-chunk session in one RPC", async t => {
+  const { dir } = await fixture(t);
+  const oldStateDir = process.env.OPENCLAW_STATE_DIR;
+  process.env.OPENCLAW_STATE_DIR = dir;
+  t.after(() => { if (oldStateDir === undefined) delete process.env.OPENCLAW_STATE_DIR; else process.env.OPENCLAW_STATE_DIR = oldStateDir; });
+  const db = createAgentDatabase(join(dir, "openclaw-agent.sqlite"));
+  insertSession(db, { sessionId: "long", chatType: "channel", message: { type: "message", message: { role: "user", content: "seed" } } });
+  db.exec("ALTER TABLE session_windows ADD COLUMN updated_at INTEGER; ALTER TABLE session_windows ADD COLUMN transcript_updated_at INTEGER");
+  db.close();
+  const host = `export async function readSessionTranscriptVisibleMessageDelta({cursor}) {
+    return {kind:"page",cursor:"complete",hasMore:false,entries:cursor ? [] : [{
+      entryId:"large",createdAt:"2026-11-20T00:00:00Z",message:{role:"user",content:" ordinary".repeat(${EXTRACTION_INPUT_TARGET * 2})}
+    }]};
+  }`;
+  const hook = registerHooks({ resolve(specifier, context, next) {
+    return specifier === "openclaw/plugin-sdk/session-transcript-runtime"
+      ? { shortCircuit: true, url: "data:text/javascript," + encodeURIComponent(host) } : next(specifier, context);
+  } });
+  t.after(() => hook.deregister());
+  const model = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) =>
+    Response.json({ model: JSON.parse(String(init.body)).model, answers: { memories: { value: [] } } }));
+  type Rpc = (req: { params: unknown; respond: (ok: boolean, data?: unknown) => void }) => Promise<void>;
+  let rpc: Rpc | undefined;
+  registerUnblockMemory({
+    config: { agents: { entries: { main: { agentDir: dir, workspace: dir } } } },
+    pluginConfig: {
+      corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] },
+        { name: "sessions", kind: "sessions", chatTypes: ["channel"], syncIntervalMinutes: 0 }],
+      decisionModel: { apiKey: "test-key" },
+      extraction: { enabled: true, chatTypes: ["channel"], maxBatches: 0, historyMessages: 0, intervalMinutes: 0 },
+      steward: { enabled: false },
+    },
+    logger: { warn() {}, info() {}, error() {}, debug() {} }, on() {}, registerCli() {}, registerService() {},
+    registerMemoryCapability() {}, registerTool() {},
+    registerGatewayMethod(name: string, handler: Rpc) { if (name === "unblock-memory.extract") rpc = handler; },
+  } as unknown as OpenClawPluginApi);
+  assert.ok(rpc);
+  let outcome: unknown;
+  await rpc({ params: { agentId: "main", since: 0 }, respond(ok, data) { assert.ok(ok); outcome = data; } });
+  const store = new ExtractionStore(join(dir, "agents", "main", "unblock-memory", "unblock-memory.sqlite"));
+  try {
+    const checkpoint = store.readCheckpoint("long");
+    assert.equal(checkpoint?.error, null);
+    assert.partialDeepStrictEqual(outcome, { status: "completed", failed: 0 });
+    assert.ok(model.mock.callCount() > 1, "the RPC must revisit the partial chunk");
+    assert.equal(checkpoint?.cursor, "complete");
+  } finally { store.close(); }
 });
 
 test("incremental worker skips unchanged pages, retries failures and never loses its cursor", async t => {

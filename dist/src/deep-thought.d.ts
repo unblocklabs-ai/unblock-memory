@@ -87,6 +87,7 @@ type DossierLike = {
 /** Read-only structural subset of `PeopleStores`; `lookup_person` never writes. */
 type DeepThoughtPeopleSource = {
     get(agentId: string): {
+        readonly agentLessonMaxTtlMs?: number;
         listActivePeople(limit?: number, offset?: number, includeInactive?: boolean): PersonLike[];
         listIdentities(personId: string): IdentityLike[];
         getVerifiedDossier(personId: string): {

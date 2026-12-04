@@ -481,6 +481,32 @@ test("active skills survive provider errors/timeouts but never supersession or s
   assert.equal(diagnostic.active_reused, 3);
 });
 
+test("skill teardown trusts the ended window, not the live successor in hook context", async t => {
+  const candidates = [hit("deploy")];
+  let running!: AbortSignal;
+  let allow!: () => void;
+  let began!: () => void;
+  const started = new Promise<void>(resolve => { began = resolve; });
+  const release = new Promise<void>(resolve => { allow = resolve; });
+  const h = harness(catalogRuntime(candidates, async (_params, _query, _score, _limit, signal) => {
+    running = signal!;
+    began();
+    await release;
+    return candidates;
+  }), local);
+  t.after(() => h.stop());
+  const successor = { ...ctx("next", "new"), sessionKey: "agent:main:shared" };
+  const contribution = h.before(prompt(), successor);
+  await started;
+  try {
+    h.end({ sessionId: "old", sessionKey: successor.sessionKey, reason: "compaction" }, successor);
+    assert.equal(running.aborted, false);
+    h.end({ sessionId: "new", sessionKey: successor.sessionKey, reason: "reset" }, successor);
+    assert.equal(running.aborted, true);
+  } finally { allow(); }
+  assert.equal(await contribution, undefined);
+});
+
 test("real runtime persists routed and directly read skills across compaction and restart, then prunes and deletes", async t => {
   const directory = await mkdtempDisposable(join(tmpdir(), "unblock-skill-sessions-"));
   const root = await realpath(directory.path);

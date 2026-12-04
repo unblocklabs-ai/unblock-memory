@@ -15,7 +15,7 @@ export function isInteractionCategory(
 }
 
 export function isRenderableInteractionClaim(
-  claim: PersonDossier["sections"][number]["claims"][number],
+  claim: { scope?: string; reviewedAt?: string; expiresAt?: string; epistemicType: string },
   now = Date.now(),
   agentLessonMaxTtlMs = AGENT_LESSON_MAX_TTL_MS,
 ): boolean {

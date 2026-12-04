@@ -103,6 +103,8 @@ const ranges: Record<string, readonly [number, number]> = {
   "insideOut.defaultMaxContextTokens": [256, COUNT],
   "insideOut.defaultBaselineMinInteractions": [1, COUNT],
   "recallLedger.defaultRetentionDays": [0, COUNT],
+  "sessionSync.maxAgeDays": [0, COUNT],
+  "steward.maxActiveBackground": [0, COUNT],
   // `0` drains every accepted event before shutdown; 1..99 ms is raised to the writer's 100 ms floor.
   "recallLedger.shutdownTimeoutMs": [0, TIMER],
   // `0` = unlimited preview / never-expiring turn context / unlimited turn contexts (lazy cleanup, not a timer).
@@ -145,7 +147,7 @@ function validUrl(value: string, http: "none" | "loopback" | "any"): boolean {
 }
 
 function validLeaf(base: unknown, value: unknown, path: string, key: string): boolean {
-  if (path === "eventsTools.enabled") return typeof value === "boolean";
+  if (typeof base === "boolean") return typeof value === "boolean";
   if (typeof base === "number" && typeof value === "number") {
     if (probabilities.has(key)) return Number.isFinite(value) && value >= 0 && value <= 1;
     const [min, max] = ranges[path] ?? (unlimited.has(path) || unlimitedSections.some(prefix => path.startsWith(prefix))

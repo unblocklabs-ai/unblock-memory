@@ -62,6 +62,15 @@ function fixture(t: TestContext, storage: "file" | "memory" = "memory") {
     createExpectationsWhisperer(lifecycle, () => path, config) };
 }
 
+test("the whisperer suppresses unproven Captain's Log blockers before sync without hiding workspace items", async t => {
+  const { db, whisper } = fixture(t, "file");
+  seed(db, { id: "legacy", kind: "blocker", dueAtMs: 1 }, { id: "blank", kind: "blocker", audience: "", dueAtMs: 1 },
+    { id: "manual", kind: "blocker", dueAtMs: 1 }, { id: "todo", kind: "todo", dueAtMs: 1 });
+  db.exec(`UPDATE expectations SET source_kind='captains_log' WHERE id IN ('legacy','blank');
+    UPDATE expectations SET source_kind='people_todo' WHERE id='todo'`);
+  assert.deepEqual(hints(await whisper()(event, shared)).map(item => item.id).sort(), ["manual", "todo"]);
+});
+
 type Prompt = ReturnType<typeof createExpectationsWhisperer>;
 type Context = Parameters<Prompt>[1] & {
   chatType?: string;

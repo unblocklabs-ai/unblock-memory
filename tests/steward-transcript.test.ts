@@ -49,6 +49,22 @@ test("window selection prunes sessions whose newest event predates the window an
   assert.deepEqual(windows({ seen: 1, fresh: 2 }), []);
 });
 
+test("Steward transcript consumers read seq 0 exactly once, including a partial first message", t => {
+  const { databasePath, db } = agentDatabase(t);
+  insertSession(db, { sessionId: "first", chatType: "channel" });
+  db.prepare("INSERT INTO transcript_events VALUES ('first',0,?,?)").run(
+    JSON.stringify({ type: "message", message: { role: "user", content: "The first commitment is substantive." } }), NOW - MINUTE);
+  db.exec("INSERT INTO session_transcript_active_events VALUES ('first',0,0,0)");
+  for (const read of [readCaptainsLogExcerpts, readExpectationExcerpts]) {
+    const first = read(input(databasePath, { maxCharsPerSession: 16 })).excerpts[0];
+    assert.equal(first?.partial?.seq, 0);
+    const rest = read(input(databasePath, { cursor: { first: first!.maxSeq }, partial: { first: first!.partial! } })).excerpts[0];
+    assert.equal(first!.messages[0]!.text + rest!.messages[0]!.text, "The first commitment is substantive.");
+    assert.equal(rest!.maxSeq, 0);
+    assert.deepEqual(read(input(databasePath, { cursor: { first: 0 } })).excerpts, []);
+  }
+});
+
 test("excerpt reads run on a worker thread, match the in-process read, and surface worker errors", async t => {
   const { databasePath, db } = agentDatabase(t);
   insertSession(db, { sessionId: "work", chatType: "channel" });

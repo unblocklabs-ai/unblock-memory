@@ -79,6 +79,83 @@ test("quiet checks avoid manager initialization, persist empty sessions, and res
   assert.equal(managerCalls, 1);
 });
 
+test("QMD session retention honors automation opt-in, last activity and elapsed age without modifying host history", async t => {
+  const f = await fixture(t);
+  const day = 86_400_000, now = 1_800_000_000_000;
+  t.mock.timers.enable({ apis: ["Date"], now });
+  using db = new DatabaseSync(f.params.databasePath);
+  db.exec(`ALTER TABLE session_windows ADD COLUMN updated_at INTEGER;
+    ALTER TABLE session_windows ADD COLUMN transcript_updated_at INTEGER;
+    ALTER TABLE session_windows ADD COLUMN spawned_by TEXT;
+    CREATE TABLE session_nodes(session_key TEXT PRIMARY KEY,current_session_id TEXT,created_via TEXT,entry_json TEXT)`);
+  const message = (text: string) => ({ type: "message", message: { role: "user", content: text } });
+  for (const [id, key] of [
+    ["cron", "agent:main:cron:job:run:1"], ["subagent", "agent:main:subagent:child"],
+    ["heartbeat", "agent:main:custom-heartbeat"], ["spawned", "agent:main:custom-child"], ["ordinary", "agent:main:slack:channel:cron"],
+  ]) {
+    insertSession(db, { sessionId: id!, chatType: "channel", message: message(`Session ${id}`) });
+    db.prepare("UPDATE session_windows SET session_key=?,updated_at=? WHERE session_id=?").run(key!, now, id!);
+  }
+  db.prepare("INSERT INTO session_nodes VALUES ('agent:main:custom-heartbeat','heartbeat','internal',?)")
+    .run(JSON.stringify({ heartbeatIsolatedBaseSessionKey: "agent:main:main" }));
+  db.exec("UPDATE session_windows SET spawned_by='agent:main:main' WHERE session_id='spawned'");
+  db.prepare("UPDATE session_windows SET transcript_updated_at=? WHERE session_id='ordinary'").run(now - 1000);
+  const writeModes: string[] = [];
+  const index = { ...f.fake.index, mutateBatch: (mode: "removed" | "superseded", mutate: () => Promise<number | undefined>) => {
+    writeModes.push(mode); return mutate();
+  } };
+  const run = (settings: { includeAutomation?: boolean; maxAgeDays?: number } = {}) => f.run({ index, ...settings });
+  const defaults = await run();
+  assert.deepEqual(Object.keys(defaults.manifest.sessions).sort(), ["conversation", "ordinary"], "default omits only standalone automation");
+  assert.equal(await unchangedSessionSync({ ...f.params, includeAutomation: true }, f.indexPath), undefined);
+  const all = await run({ includeAutomation: true, maxAgeDays: 0 });
+  assert.deepEqual(Object.keys(all.manifest.sessions).sort(), ["conversation", "cron", "heartbeat", "ordinary", "spawned", "subagent"]);
+  const removedAutomation = await run();
+  assert.equal(removedAutomation.result.removed, 4);
+  assert.equal(writeModes.at(-1), "removed");
+  assert.equal(f.fake.documents.size, 2);
+  assert.equal(await unchangedSessionSync({ ...f.params, maxAgeDays: 1 }, f.indexPath), undefined);
+  const retained = await run({ maxAgeDays: 1 });
+  assert.equal(retained.result.removed, 1);
+  assert.deepEqual(Object.keys(retained.manifest.sessions), ["ordinary"], "old creation time doesn't hide recent activity");
+  assert.equal(writeModes.at(-1), "removed");
+  assert.equal((await unchangedSessionSync({ ...f.params, maxAgeDays: 1 }, f.indexPath))?.skipReason, "no_changes");
+  t.mock.timers.setTime(now + day + 1);
+  assert.equal(await unchangedSessionSync({ ...f.params, maxAgeDays: 1 }, f.indexPath), undefined, "aging alone invalidates the quiet check");
+  assert.equal((await run({ maxAgeDays: 1 })).result.removed, 1);
+  assert.equal(f.fake.documents.size, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM transcript_events").get()?.n, 6, "the lossless source is untouched");
+  assert.deepEqual(Object.keys((await run({ maxAgeDays: 0 })).manifest.sessions).sort(), ["conversation", "ordinary"]);
+});
+
+test("retention preserves human heartbeat keys and reads recent clocks only from the matching window", async t => {
+  const f = await fixture(t);
+  const now = 1_800_000_000_000;
+  t.mock.timers.enable({ apis: ["Date"], now });
+  using db = new DatabaseSync(f.params.databasePath);
+  db.exec(`ALTER TABLE session_windows ADD COLUMN transcript_updated_at INTEGER;
+    CREATE TABLE session_nodes(session_key TEXT,current_session_id TEXT,created_via TEXT,entry_json TEXT,last_activity_at INTEGER,last_interaction_at INTEGER)`);
+  for (const [id, key] of [["human", "heartbeat"], ["current", "inbox"], ["prior", "inbox"],
+    ["duplicate", "dup"], ["old-human", "shared-key"], ["new-cron", "shared-key"]]) {
+    insertSession(db, { sessionId: id!, chatType: "channel", message: { type: "message", message: { role: "user", content: `Human ${id}` } } });
+    db.prepare("UPDATE session_windows SET session_key=?,transcript_updated_at=1 WHERE session_id=?").run(`agent:main:${key}`, id!);
+  }
+  db.prepare("UPDATE transcript_events SET created_at=? WHERE session_id IN ('human','duplicate')").run(now - 1000);
+  const node = db.prepare("INSERT INTO session_nodes VALUES (?,?,?,'{}',?,?)");
+  node.run("agent:main:heartbeat", "human", "channel", null, null);
+  node.run("agent:main:inbox", "current", "channel", now - 2000, null);
+  node.run("agent:main:dup", "duplicate", "channel", null, null);
+  node.run("agent:main:dup", "duplicate", "channel", null, null);
+  node.run("agent:main:shared-key", "new-cron", "cron", null, now - 2000);
+
+  const all = await f.run({ maxAgeDays: 0 });
+  assert.deepEqual(Object.keys(all.manifest.sessions).sort(), ["conversation", "current", "duplicate", "human", "old-human", "prior"]);
+  const retained = await f.run({ maxAgeDays: 1 });
+  assert.deepEqual(Object.keys(retained.manifest.sessions).sort(), ["current", "duplicate", "human"]);
+  const duplicate = retained.manifest.sessions.duplicate!;
+  assert.equal(JSON.parse(duplicate.sourceFingerprint!).activeEventCount, 1);
+});
+
 test("assistant-only additions index; filtered events only advance the source checkpoint", async (t) => {
   const f = await fixture(t);
   const first = await f.run();
@@ -130,11 +207,14 @@ test("failed/incomplete indexing cannot certify a skip; arrivals during indexing
   const f = await fixture(t);
   await f.run();
   f.append("user", "New question");
-  const before = JSON.stringify(f.sqlite.state.readManifest());
+  const before = f.sqlite.state.readManifest();
   f.fake.hooks.embed = () => { throw Error("embedding failed"); };
   await assert.rejects(f.run(), /embedding failed/);
   delete f.fake.hooks.embed;
-  assert.equal(JSON.stringify(f.sqlite.state.readManifest()), before);
+  const incomplete = f.sqlite.state.readManifest();
+  assert.equal(incomplete.sessions.conversation?.maxSeq, 2, "metadata follows the already-committed QMD document");
+  assert.equal(incomplete.lastSuccessfulSyncAt, before.lastSuccessfulSyncAt, "failed embedding cannot acknowledge a successful sync");
+  assert.equal(incomplete.indexSignature, undefined, "a readable manifest is not a quiet-check receipt");
   assert.equal(await unchangedSessionSync(f.params, f.indexPath), undefined);
   f.fake.hooks.ready = () => false;
   await f.run();

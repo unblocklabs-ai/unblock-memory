@@ -454,6 +454,18 @@ test("evicting cached runs or sessions aborts in-flight controllers, and teardow
   assert.equal(signals.get("hang:run-0")?.aborted, true);
   assert.equal(await evictedRun, undefined);
 
+  // A delayed compaction teardown cannot cancel the successor's active check or evict its replay.
+  const successorContext = context({ sessionId: "successor", sessionKey: "agent:main:shared", runId: "new" });
+  const successor = h.before(ask("hang:successor"), successorContext);
+  await new Promise(resolve => setImmediate(resolve));
+  end({ sessionId: "predecessor", sessionKey: successorContext.sessionKey }, successorContext);
+  assert.equal(signals.get("hang:successor")?.aborted, false);
+  end({ sessionId: "successor", sessionKey: successorContext.sessionKey }, successorContext);
+  assert.equal(signals.get("hang:successor")?.aborted, true);
+  assert.equal(await successor, undefined);
+  await h.before(ask("rebuilt after teardown"), successorContext);
+  assert.ok(signals.has("rebuilt after teardown"), "genuine teardown forgets the cached run");
+
   // Uncached run without runId is still aborted by session_end.
   const uncachedSession = h.before(ask("hang:no-run-id"), context({ sessionId: "uncached-session", sessionKey: undefined, runId: undefined }));
   await new Promise(resolve => setImmediate(resolve));

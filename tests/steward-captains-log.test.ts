@@ -126,6 +126,31 @@ test("lookbackMinutes 0 reads all history natively; negative lookbacks are still
   await assert.rejects(f.run({ lookbackMinutes: -1 }), /lookbackMinutes must be an integer >= 0/u);
 });
 
+test("Captain's Log publishes successful audiences even if another fails, and retries only the failed evidence", async t => {
+  const f = fixture(t);
+  f.seed("a", "A_RELEASE");
+  f.seed("b", "B_RELEASE");
+  f.seed("pooled", "POOLED_PEER_ONE", "direct");
+  addEvent(f.database(), "pooled", 2, START - MINUTE, "user", "POOLED_PEER_TWO");
+  f.database().exec(`ALTER TABLE session_windows ADD COLUMN session_scope TEXT;
+    UPDATE session_windows SET session_scope='shared-main' WHERE session_id='pooled'`);
+  let fail = true;
+  const { runner, prompts } = provider(prompt => {
+    const text = prompt.sessions[0]!.messages[0]!.text;
+    return fail && text === "B_RELEASE" ? new Response("bad", { status: 400 }) : {
+      shouldAppend: true, entries: [{ topic: text, summary: "Approved rollout", sessionRefs: ["s1"] }],
+    };
+  });
+  assert.equal((await f.run({ runner, excludeChatTypes: [] })).status, "appended");
+  assert.deepEqual(listCaptainsLogEntries(f.store.db, { agentId: "main" }).map(entry => entry.topic), ["A_RELEASE"]);
+  fail = false;
+  f.advance(INTERVAL);
+  assert.equal((await f.run({ runner, excludeChatTypes: [] })).status, "appended");
+  assert.deepEqual(prompts.flatMap(prompt => prompt.sessions.flatMap(session => session.messages.map(message => message.text))),
+    ["A_RELEASE", "B_RELEASE", "B_RELEASE"]);
+  assert.deepEqual(listCaptainsLogEntries(f.store.db, { agentId: "main" }).map(entry => entry.topic).sort(), ["A_RELEASE", "B_RELEASE"]);
+});
+
 test("filters DMs and automation before the provider, including automation outside the window", async t => {
   const f = fixture(t);
   f.seed("public", "Approved the Friday release.");
@@ -158,14 +183,14 @@ test("filters DMs and automation before the provider, including automation outsi
   for (const excludeChatTypes of [undefined, ["direct"] as const]) {
     const result = await f.run({ dryRun: true, excludeChatTypes });
     assert.equal(result.sessions, 2);
-    const prompt = f.prompts.at(-1)!;
-    assert.deepEqual(prompt.sessions.flatMap(s => s.messages.map(m => m.text)),
+    const prompts = f.prompts.slice(-2);
+    assert.deepEqual(prompts.flatMap(prompt => prompt.sessions.flatMap(s => s.messages.map(m => m.text))),
       ["Rolled back the broken cache config.", "Approved the Friday release."]);
-    assert.doesNotMatch(JSON.stringify(prompt), /_MARKER|agent:main/u);
+    assert.doesNotMatch(JSON.stringify(prompts), /_MARKER|agent:main/u);
   }
   assert.equal((await f.run({ dryRun: true, excludeChatTypes: [] })).sessions, 4);
-  assert.match(JSON.stringify(f.prompts.at(-1)), /PRIVATE_DM_MARKER/u);
-  assert.doesNotMatch(JSON.stringify(f.prompts.at(-1)), /UNCLASSIFIED_DM_MARKER/u);
+  assert.match(JSON.stringify(f.prompts.slice(-4)), /PRIVATE_DM_MARKER/u);
+  assert.doesNotMatch(JSON.stringify(f.prompts.slice(-4)), /UNCLASSIFIED_DM_MARKER/u);
 });
 
 test("a human who mentions the Captain's Log keeps the whole session eligible", async t => {
@@ -228,7 +253,7 @@ test("appends to the local day without losing flush or human notes and only capt
   assert.equal(first.status, "appended");
   assert.equal(first.nextDueAt, START + INTERVAL);
   assert.equal(f.item()?.dueAt, START + INTERVAL);
-  assert.equal(prompts[0]?.existingDailyLog, flush);
+  assert.equal(prompts[0]?.existingDailyLog, "", "the unscoped daily file is not fed into an audience-specific capture");
   const section = "\n\n## Captain's Log (23:30 EST)\n\n- **Release:** Approved the Friday release.\n";
   assert.equal(readFileSync(f.file, "utf8"), flush + manual + section);
   assert.deepEqual(f.artifact()?.sessionMaxSeq, { release: 1 });
@@ -287,6 +312,8 @@ test("redacts transcript, existing notes and generated markdown; configured budg
   f.seed("first", "Bearer fixture-transcript-credential shipped Friday with a long follow-up.", "channel", START - 2 * MINUTE);
   addEvent(f.database(), "first", 2, START - 2 * MINUTE, "assistant", "This continuation must stay unseen under the budget.");
   f.seed("second", "SESSION_LIMIT_MARKER");
+  // Legacy notes lacking audience metadata can only inform the unscoped daily file, never the Expectations outbox.
+  f.database().exec("UPDATE session_windows SET account_id=NULL; UPDATE conversations SET account_id=NULL");
   const { runner, prompts } = provider(() => ({ shouldAppend: true, entries: [{ topic: "sk-fixture-output", summary: "password=fixture-output-password" }] }));
   const result = await f.run({ runner, maxSessionsPerRun: 1, maxCharsPerSession: 25, maxExistingLogChars: 20 });
   assert.equal(result.status, "appended");
@@ -303,7 +330,7 @@ test("redacts transcript, existing notes and generated markdown; configured budg
   assert.match(prompts[0]!.existingDailyLog, /\[redacted\]/u);
   assert.doesNotMatch(JSON.stringify(prompts), /fixture-(?:note|transcript)-credential|OLD_PREFIX|SESSION_LIMIT_MARKER/u);
   // The clipped first message is owed its suffix: the watermark stays below it and capture time stays in the window.
-  assert.deepEqual(f.artifact()?.sessionMaxSeq, { first: 0 });
+  assert.deepEqual(f.artifact()?.sessionMaxSeq, { first: -1 });
   const { contentHash, ...firstPartial } = f.artifact()!.sessionPartial!.first!;
   assert.deepEqual(firstPartial, { seq: 1, offset: 25 });
   assert.match(contentHash ?? "", /^[a-f0-9]{16}$/u, "the resume offset is pinned to the message text it slices");
@@ -569,20 +596,23 @@ test("appends ordered, queryable entries with sanitized channel context and reso
   f.seed("credential-label", "Recovered the queue.", "channel", START - 30_000);
   f.database().exec("UPDATE conversations SET label='slack:password=fixture-label-secret' WHERE conversation_id='conversation-credential-label'");
 
-  const { runner, prompts } = provider(() => ({
-    shouldAppend: true,
-    entries: [
+  const { runner, prompts } = provider(prompt => {
+    const text = prompt.sessions[0]?.messages[0]?.text;
+    const entries = text === "Policy requires approval for saved ads." ? [
       { topic: "Blastoise RAM upgrade", summary: "Host reports 235.5 GiB usable RAM." },
       { topic: "Loggie monthly quota", summary: "Exhausted 350,000-request cap; automations halted.", blocked: true,
-        sessionRefs: ["s1", "s1", "s2", "s3", "s4", "s5", "s99", "s01", "slack-named"] },
+        sessionRefs: ["s1", "s1", "s2", "s99", "s01", "slack-named"] },
+    ] : text === "Cleared disk caches." ? [
       { topic: "Mobile Shop menu", summary: "Published CSS scroll fix.", blocked: false },
       { topic: "[BLOCKED]: Email-agent sign-in", summary: "Daily sign-in failed with unrecognised-signin.", blocked: true },
-    ],
-  }));
+    ] : [];
+    return { shouldAppend: entries.length > 0, entries };
+  });
 
   const result = await f.run({ excludeChatTypes: [], runner });
   assert.equal(result.status, "appended");
-  assert.deepEqual(prompts[0]?.sessions.map(s => ({ chatType: s.chatType, channel: s.channel })), [
+  assert.ok(prompts.every(prompt => prompt.sessions.length === 1), "unrelated audiences never reach the same model call");
+  assert.deepEqual(prompts.flatMap(prompt => prompt.sessions.map(s => ({ chatType: s.chatType, channel: s.channel }))), [
     { chatType: "channel", channel: "#fga-unblocklabs" },
     { chatType: "channel", channel: undefined },
     { chatType: "group", channel: "unblock-labs-weekly-standup" },
@@ -606,8 +636,9 @@ test("appends ordered, queryable entries with sanitized channel context and reso
   ]);
   const [quota, signIn, upgrade] = rows;
   assert.ok(quota && signIn && upgrade);
-  assert.deepEqual(quota.sessionRefs, ["slack-named", "slack-opaque", "loggie-group", "dm-private", "credential-label"]);
-  assert.deepEqual(quota.channels, ["#fga-unblocklabs", "unblock-labs-weekly-standup"]);
+  assert.deepEqual(quota.sessionRefs, ["slack-named"]);
+  assert.deepEqual(quota.channels, ["#fga-unblocklabs"]);
+  assert.equal(quota.audienceKey, "channel:slack:workspace:native-slack-named");
   assert.deepEqual(signIn.channels, []);
   assert.deepEqual(signIn.sessionRefs, []);
   assert.deepEqual(listCaptainsLogEntries(db, { agentId: "main", sinceMs: START + 1 }), []);
@@ -688,6 +719,7 @@ test("high-salience joy and failure are cued, persisted privately and ranked rig
   seedMessage(f, "outage", "msg-fail", "The client migration failed and we lost a day of orders.", "channel", START - 3 * MINUTE);
   seedMessage(f, "routine", "msg-routine", "Updated the README badges.", "channel", START - 2 * MINUTE);
   seedMessage(f, "quota", "msg-quota", "The Loggie quota is exhausted.", "channel", START - MINUTE);
+  f.database().exec("UPDATE conversations SET native_channel_id='release-ops'");
   const grade = insideOutGrades(f.store.db);
   grade("launch", "msg-joy", { joy: 0.95 }, 2.6, 0.9);
   grade("outage", "msg-fail", { fear: 0.9, sadness: 0.4 }, 2.4, -0.8);
@@ -797,7 +829,7 @@ test("with excludeChatTypes: [] high-emotion personal milestones from DMs and gr
   const { runner, prompts } = provider(respond);
   const result = await f.run({ runner, excludeChatTypes: [] });
   assert.equal(result.status, "appended");
-  assert.deepEqual(asSalient(prompts[0]).sessions.map(s => [s.chatType, s.messages[0]?.salience]),
+  assert.deepEqual(prompts.flatMap(prompt => asSalient(prompt).sessions.map(s => [s.chatType, s.messages[0]?.salience])),
     [["direct", "high — joy/milestone"], ["group", "high — sadness/setback"]]);
   const rows = listCaptainsLogEntries(f.store.db, { agentId: "main" });
   assert.deepEqual(rows.map(row => [row.topic, row.emotionalIntensity]), [["New baby", 2.9], ["Family loss", 2.7]]);
@@ -906,6 +938,7 @@ test("a session-only citation inherits salience only from a session with exactly
   addMessageEvent(f.database(), "mixed", 1, START - 3 * MINUTE, "user", "My father passed away last night.", "msg-grief");
   addMessageEvent(f.database(), "mixed", 2, START - 2 * MINUTE, "user", "Also, I updated the README badges.", "msg-readme");
   seedMessage(f, "solo", "msg-solo", "We closed the Series A today!", "channel", START - MINUTE);
+  f.database().exec("UPDATE conversations SET native_channel_id='release-ops'");
   const grade = insideOutGrades(f.store.db);
   grade("mixed", "msg-grief", { sadness: 0.97 }, 3, -0.95);
   grade("solo", "msg-solo", { joy: 0.95 }, 2.6, 0.9);

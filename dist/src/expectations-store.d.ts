@@ -11,7 +11,7 @@ import { DatabaseSync } from "node:sqlite";
  *   read-only consumers (whisperers, diagnostics) can share them.
  */
 export declare const EXPECTATIONS_COMPONENT = "expectations";
-export declare const EXPECTATIONS_SCHEMA_VERSION = 1;
+export declare const EXPECTATIONS_SCHEMA_VERSION = 2;
 export declare const EXPECTATION_KINDS: readonly ["commitment", "prediction", "blocker", "decision_outcome", "todo"];
 export declare const EXPECTATION_SOURCE_KINDS: readonly ["captains_log", "people_todo", "session_steward", "manual"];
 export declare const EXPECTATION_CHAT_TYPES: readonly ["channel", "group", "direct", "workspace"];
@@ -23,8 +23,8 @@ export type ExpectationChatType = typeof EXPECTATION_CHAT_TYPES[number];
 export type ExpectationStatus = typeof EXPECTATION_STATUSES[number];
 export type ResolvedExpectationStatus = typeof RESOLVED_EXPECTATION_STATUSES[number];
 /**
- * Workspace-wide audience. Reserved for explicitly workspace-approved sources (Captain's Log workspace blockers, active
- * people todos, operator items); a channel or group conversation is NEVER pooled into it.
+ * Workspace-wide audience. Reserved for explicitly workspace-approved sources (active people todos, operator items);
+ * a channel or group conversation is NEVER pooled into it.
  */
 export declare const WORKSPACE_AUDIENCE = "workspace";
 /**
@@ -38,7 +38,7 @@ export declare function directAudienceKey(provider: unknown, accountId: unknown,
  * contexts carry a lowercased conversation id). Fails closed with `undefined` when any part is missing.
  */
 export declare function conversationAudienceKey(chatType: "channel" | "group", provider: unknown, accountId: unknown, nativeChannelId: unknown): string | undefined;
-export declare const EXPECTATIONS_SCHEMA = "CREATE TABLE IF NOT EXISTS expectations (\n  id TEXT PRIMARY KEY,\n  agent_id TEXT NOT NULL,\n  dedup_key TEXT NOT NULL,\n  kind TEXT NOT NULL CHECK(kind IN ('commitment', 'prediction', 'blocker', 'decision_outcome', 'todo')),\n  source_kind TEXT NOT NULL CHECK(source_kind IN ('captains_log', 'people_todo', 'session_steward', 'manual')),\n  source_ref TEXT NOT NULL,\n  audience_key TEXT NOT NULL,\n  chat_type TEXT NOT NULL CHECK(chat_type IN ('channel', 'group', 'direct', 'workspace')),\n  subject_person_id TEXT,\n  subject_label TEXT,\n  channel TEXT,\n  summary TEXT NOT NULL,\n  expected_state TEXT NOT NULL,\n  due_at_ms INTEGER,\n  trigger_spec_json TEXT NOT NULL CHECK(json_valid(trigger_spec_json)),\n  evidence_json TEXT NOT NULL CHECK(json_valid(evidence_json)),\n  status TEXT NOT NULL CHECK(status IN ('open', 'kept', 'broken', 'right', 'wrong', 'expired', 'dismissed')),\n  surprise_score REAL CHECK(surprise_score IS NULL OR (surprise_score >= 0.0 AND surprise_score <= 1.0)),\n  resolution_note TEXT,\n  resolution_evidence_json TEXT CHECK(resolution_evidence_json IS NULL OR json_valid(resolution_evidence_json)),\n  created_at_ms INTEGER NOT NULL,\n  updated_at_ms INTEGER NOT NULL,\n  resolved_at_ms INTEGER,\n  UNIQUE(agent_id, dedup_key)\n) STRICT;\nCREATE INDEX IF NOT EXISTS idx_expectations_agent_status_due ON expectations(agent_id, status, due_at_ms);\nCREATE INDEX IF NOT EXISTS idx_expectations_agent_audience ON expectations(agent_id, status, audience_key);\nCREATE INDEX IF NOT EXISTS idx_expectations_agent_channel ON expectations(agent_id, status, channel);\nCREATE INDEX IF NOT EXISTS idx_expectations_agent_person ON expectations(agent_id, status, subject_person_id);";
+export declare const EXPECTATIONS_SCHEMA = "CREATE TABLE IF NOT EXISTS expectations (\n  id TEXT PRIMARY KEY,\n  agent_id TEXT NOT NULL,\n  dedup_key TEXT NOT NULL,\n  kind TEXT NOT NULL CHECK(kind IN ('commitment', 'prediction', 'blocker', 'decision_outcome', 'todo')),\n  source_kind TEXT NOT NULL CHECK(source_kind IN ('captains_log', 'people_todo', 'session_steward', 'manual')),\n  source_ref TEXT NOT NULL,\n  audience_key TEXT NOT NULL,\n  chat_type TEXT NOT NULL CHECK(chat_type IN ('channel', 'group', 'direct', 'workspace')),\n  subject_person_id TEXT,\n  subject_label TEXT,\n  channel TEXT,\n  summary TEXT NOT NULL,\n  expected_state TEXT NOT NULL,\n  due_at_ms INTEGER,\n  trigger_spec_json TEXT NOT NULL CHECK(json_valid(trigger_spec_json)),\n  evidence_json TEXT NOT NULL CHECK(json_valid(evidence_json)),\n  status TEXT NOT NULL CHECK(status IN ('open', 'kept', 'broken', 'right', 'wrong', 'expired', 'dismissed')),\n  surprise_score REAL CHECK(surprise_score IS NULL OR (surprise_score >= 0.0 AND surprise_score <= 1.0)),\n  resolution_note TEXT,\n  resolution_evidence_json TEXT CHECK(resolution_evidence_json IS NULL OR json_valid(resolution_evidence_json)),\n  created_at_ms INTEGER NOT NULL,\n  updated_at_ms INTEGER NOT NULL,\n  resolved_at_ms INTEGER,\n  revision INTEGER NOT NULL DEFAULT 0,\n  UNIQUE(agent_id, dedup_key)\n) STRICT;\nCREATE INDEX IF NOT EXISTS idx_expectations_agent_status_due ON expectations(agent_id, status, due_at_ms);\nCREATE INDEX IF NOT EXISTS idx_expectations_agent_audience ON expectations(agent_id, status, audience_key);\nCREATE INDEX IF NOT EXISTS idx_expectations_agent_channel ON expectations(agent_id, status, channel);\nCREATE INDEX IF NOT EXISTS idx_expectations_agent_person ON expectations(agent_id, status, subject_person_id);";
 export type ExpectationTriggerSpec = {
     channels?: string[];
     personIds?: string[];
@@ -70,6 +70,7 @@ export type Expectation = {
     createdAtMs: number;
     updatedAtMs: number;
     resolvedAtMs: number | null;
+    revision: number;
 };
 export type ExpectationInput = {
     agentId: string;
@@ -89,6 +90,8 @@ export type ExpectationInput = {
     evidence?: unknown;
     /** Explicitly reopen a resolved row (clears its resolution). Without it a resolved status is preserved. */
     reopen?: boolean;
+    /** Timestamp of new transcript evidence, not the time the model processed it. */
+    occurrenceAtMs?: number;
     nowMs?: number;
 };
 export type ExpectationUpsertResult = {
@@ -103,6 +106,8 @@ export type ResolveExpectationInput = {
     resolutionNote?: string | null;
     resolutionEvidence?: unknown;
     resolvedAtMs?: number;
+    /** Required for asynchronous model verdicts; deterministic writers may already hold the write lock. */
+    expectedRevision?: number;
 };
 export type ExpectationFilter = {
     agentId: string;
@@ -135,7 +140,7 @@ export declare function redactSecrets(text: string): string;
 export declare function redactStructured(value: unknown, extraSecret?: string): unknown;
 /** Normalize a caller- or model-provided trigger spec, keeping only well-formed fields. */
 export declare function normalizeTriggerSpec(value: unknown): ExpectationTriggerSpec;
-/** Create the table and register `memory_schema('expectations', 1)`. Idempotent; refuses unknown future versions. */
+/** Create or migrate Expectations in place; read-only consumers can still decode v1 rows. */
 export declare function ensureExpectationsSchema(db: DatabaseSync): void;
 /** Upsert by `(agent_id, dedup_key)`, creating the table on first use. */
 export declare function upsertExpectation(db: DatabaseSync, input: ExpectationInput): ExpectationUpsertResult;

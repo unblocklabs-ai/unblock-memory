@@ -1,4 +1,6 @@
 export type SessionChatType = "direct" | "group" | "channel";
+/** Host-owned standalone runs; a heartbeat turn inside an ordinary session is not a standalone window. */
+export declare function isStandaloneAutomationSession(key: unknown, createdVia: unknown, heartbeatBase: unknown, spawnedBy?: unknown): boolean;
 /**
  * Best-effort chat type from a session key when the host supplied none: strips an optional `agent:<id>:` prefix first
  * so the agent id itself can never be mistaken for a chat type, then parses canonical per-peer (`direct:<peer>`,

@@ -13,7 +13,7 @@ import { createWorkerTracker, openWorkerReader, resolveWorkerSpec, type WorkerTr
 
 // Loaded by `response-episodes-worker` under plain Node: keep this module's import graph free of `openclaw`.
 
-export const RESPONSE_EXTRACTOR_VERSION = 7;
+export const RESPONSE_EXTRACTOR_VERSION = 8;
 const DISCOVERY_PAGE_SIZE = 101;
 type Row = { seq: number; eventJson: string; createdAt: number };
 export type ResponseSession = { sessionId: string; accountId: string; chatType: string; conversationId: string };
@@ -68,7 +68,7 @@ function classifyEvent(e: ReturnType<typeof decodeResponseRow>, session: Respons
   if (e === null) return FILTERED;
   if (e?.type !== "message") {
     // Compaction/context rewrites cannot silently join unrelated transcript segments.
-    return e?.type === "compaction" ? BOUNDARY : IGNORE;
+    return e?.type === "compaction" || e?.type === "reset" ? BOUNDARY : IGNORE;
   }
   const m = record(e.message), meta = record(m?.__openclaw);
   if (!m) return BOUNDARY;

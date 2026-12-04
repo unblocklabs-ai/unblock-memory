@@ -228,6 +228,7 @@
     "defaultMaxTurnContexts": 4096
   },
   "steward": {
+    "maxActiveBackground": 1,
     "outcomePublicationChunkSize": 200,
     "leaseMs": 300000,
     "shutdownGraceMs": 5000,
@@ -256,6 +257,8 @@
     "maxAliasLength": 64
   },
   "sessionSync": {
+    "includeAutomation": false,
+    "maxAgeDays": 0,
     "leaseMs": 120000,
     "heartbeatMs": 20000,
     "maxConcurrentWorkers": 2

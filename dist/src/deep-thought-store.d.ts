@@ -221,8 +221,11 @@ export declare class DeepThoughtStore {
     }): number;
     /** Delete finished jobs past their `expires_at`; rows with `expires_at IS NULL` (retention `0`) are kept. */
     pruneExpiredJobs(nowMs: number): number;
-    /** Persist a verified synthesis; any previous `fresh` row for the same key becomes `superseded` atomically. */
+    /** Read the publication revision for an exact synthesis key, without serving or invalidating it. */
+    freshDerivedObservationId(input: DerivedObservationKey): string | null;
+    /** Persist a verified synthesis; supersede its predecessor only if an optional publication fence still matches. */
     saveDerivedObservation(input: SaveDerivedObservationInput): DerivedObservation;
+    saveDerivedObservation(input: SaveDerivedObservationInput, expectedFreshId: string | null): DerivedObservation | undefined;
     /**
      * Exact-key lookup of the `fresh` observation. Hits (and counts the hit) only when `currentGenerations` records exactly
      * the same collections at exactly the same generations and every cited Fleet Commons entry is still active; otherwise the

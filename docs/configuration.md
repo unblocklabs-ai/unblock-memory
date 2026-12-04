@@ -477,6 +477,8 @@ contract; these tables explain their effects.
 | `corpora[].kind` | Required for explicit entries | `files`, `sessions`, or `skills` |
 | `corpora[].paths` | Required for files/skills | Nonempty exact-file/directory/glob list; workspace-relative, absolute or `~/`; directory means recursive Markdown; does not grant host write trust |
 | `corpora[sessions].chatTypes` | `['channel','group']` | Nonempty subset of channel/group/direct; DMs require `direct` |
+| `corpora[sessions].includeAutomation` | `false` | Opt in to indexing standalone cron, subagent and isolated heartbeat windows that match `chatTypes`. |
+| `corpora[sessions].maxAgeDays` | `0` | Retract QMD session projections older than this many days since activity; `0` = unlimited. Does not prune host transcripts or change `memory_events_*` access. |
 | `corpora[sessions].maxExpandedTokens` | `500` | Token budget for full turn/message expansion in host vector retrieval; `0` = unlimited. Public search and Whisperer still use complete-passage rendering. |
 | `corpora[sessions].syncIntervalMinutes` | `5` | `0` = manual-only. First sync is after one interval; maximum 35,791 minutes (Node timer range). |
 | `retrieval.defaultResults` / `retrieval.maxResults` | `5` / `0` | Default and operator ceiling for `memory_search` results; `0` ceiling means no cap. |
@@ -1214,7 +1216,7 @@ removed. It makes no decision model calls.
   rows in an affected session lose `insideOutValence`, `insideOutIntensity`,
   `insideOutDelta` and `sharpDrop` (verdicts stay); the counts are reported as
   `captainsLogEntries` and `outcomes`. Response Audit drift is attributed to a person
-  only when every graded reply in the session is theirs and none was purged. This
+  only when the audit's scoped human matches their graded replies and none of that human's grades in the session was purged. This
   cannot be undone.
 
 A refresh already running when `purge` commits rechecks every grade before writing,
@@ -1282,7 +1284,9 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
   to the manifest never re-learns an unchanged person; pause/opt-out is rechecked
   right before each model call, and an interaction-only person contributes only the
   claims Steward published to the manifest, never their verified dossier.
-- **Captain's Log**: entries are also recorded in `captains_log_entries`. With
+- **Captain's Log**: entries are also recorded in `captains_log_entries`. Scoped
+  distillation uses only that audience's excerpts and previous entries. The
+  Markdown remains a shared workspace file. With
   `includeEmotionalSalience` (default on), human messages whose Inside Out grade is
   high-salience (joy or grief alike; `minSalienceScore`, `minAbsoluteIntensity`,
   `minRelativeIntensity`) reach Steward with a neutral cue such as `joy/milestone`
@@ -1316,7 +1320,7 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 - **Expectations** (the 6th primitive, memory of the future): an hourly pass that
   keeps one `expectations` row per open commitment, prediction, blocker,
   decision-outcome hypothesis or todo. It always mirrors open Captain's Log
-  `[BLOCKED]` entries (recurring captures of one normalized topic collapse into one
+  `[BLOCKED]` entries in their own audience (recurring captures of one normalized topic collapse into one
   row that tracks every linked entry, and auto-expire after
   `blockerAutoExpireMinutes` without a fresh capture) and open, user-facing people
   todos (administrative todos such as `soft_delete_review` / `needs_enrichment`, and
@@ -1342,14 +1346,14 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
   resolved `kept` or `expired` also closes its ledger entries. Right after each
   Captain's Log append (background or `memory-steward captains-log`, never a dry
   run), with `captainsLogDecisionResolve` and `decisionModel.enabled`, one batched
-  d1.2 `choice` call checks every open `workspace`/`channel` expectation against the
-  new entries (`still_open`/`resolved`/`broken`) and applies only explicit
+  d1.2 `choice` call checks open expectations of eligible chat types against the
+  new entries from the same audience (`still_open`/`resolved`/`broken`) and applies only explicit
   `resolved` (→ `kept`/`right`, surprise 0.1) or `broken` (→ `broken`/`wrong`,
   surprise 0.85) answers at `>= captainsLogResolveMinConfidence`, closing a mirrored
-  blocker's ledger entries too. Group and DM expectations are never sent; a blocker
-  whose topic the same pass re-captured as `[BLOCKED]` is never judged; no new
-  entries or no candidates means no call; a failed check only logs a warning. The
-  new blockers are then mirrored immediately. Open pre-0.20
+  blocker's ledger entries too. Group and DM expectations require an explicit
+  `captainsLogResolveChatTypes` opt-in. A blocker still captured as `[BLOCKED]`
+  is not judged. Follow-up is saved with the capture and retried after a failure
+  or restart; a failed decision does not block mirroring. Open pre-0.20
   Steward rows whose audience cannot be proven (group/channel sessions pooled into
   `workspace`, DMs keyed without a provider) are retired as `dismissed`. `openclaw memory-steward expectations --agent main [--status <status>] [--limit <n>]`
   prints `{ agentId, summary, expectations }` read-only (an absent database is never
@@ -1456,7 +1460,7 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 | `steward.reasoning` | `medium` | `off`, `minimal`, `low`, `medium`, `high`, or `xhigh` |
 | `steward.endpoint` | `https://codex.unblocklabs.ai/v1/responses` | HTTPS (or loopback HTTP) Responses endpoint without credentials, query or fragment |
 | `steward.apiKey` / `steward.apiKeyFile` | Unset | Explicit Steward credential (`apiKeyFile` must be an absolute path). When unset, the `decisionModel` credential is reused **only** when both endpoints share an origin |
-| `steward.maxActiveBackground` | `1` | `>= 1` concurrent background Steward passes per Gateway process |
+| `steward.maxActiveBackground` | `1` | Concurrent background Steward passes per Gateway process, with independent due times per agent and pass; `0` = unlimited |
 | `steward.shutdownGraceMs` | `5000` | Background drain grace in ms; `0` skips the wait. |
 | `steward.work.maxStrikes` | `3` | Deterministic failures before quarantine; `0` disables auto-quarantine. |
 | `steward.provider.maxTransientRetries` / `retryBaseMs` | `2` / `100` | HTTP retry count and base backoff. Zero retries disables retries; zero backoff still honors Retry-After. |
@@ -1496,7 +1500,7 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 | `steward.captainsLog.lookbackMinutes` | `190` | `>= 1` minutes of recent session activity examined per pass, extended back to the last capture after a failed pass or downtime (deduplicated via watermark) |
 | `steward.captainsLog.maxSessionsPerRun` | `0` | `>= 0` eligible sessions distilled per pass (`0` = unlimited) |
 | `steward.captainsLog.maxCharsPerSession` | `0` | `>= 0` transcript characters per session (`0` = unlimited) |
-| `steward.captainsLog.maxExistingLogChars` | `0` | `>= 0` characters from existing `memory/YYYY-MM-DD.md` passed for dedup (`0` = unlimited) |
+| `steward.captainsLog.maxExistingLogChars` | `0` | Dedup context character budget (`0` = unlimited). Uses prior entries from the same audience, or the daily Markdown for unscoped captures that never feed Expectations. |
 | `steward.captainsLog.timeoutMs` | `0` | `>= 0` ms model timeout (`0` = unlimited) |
 | `steward.captainsLog.excludeChatTypes` | `["direct"]` | Chat types (`"channel"`, `"group"`, `"direct"`) excluded from workspace `memory/YYYY-MM-DD.md` |
 | `steward.captainsLog.includeEmotionalSalience` | `true` | Cue emotionally salient human messages (from Inside Out grades in the same database) to Steward, store the grounded salience privately in `captains_log_entries`, and rank high-salience entries right behind blockers. Missing or late grades never block a capture; `false` skips the lookup |
@@ -1525,7 +1529,7 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 | `steward.expectations.extract` | `true` | Model-backed extraction from sessions; `false` keeps deterministic ingestion and sweeps only |
 | `steward.expectations.sweep` | `true` | Model-backed due/resolution sweep; `false` never resolves rows by model |
 | `steward.expectations.blockerAutoExpireMinutes` | `4320` | `>= 0` minutes a mirrored Captain's Log blocker stays open without a fresh capture of its topic before it auto-expires (closing its ledger entries); `0` = never auto-expire |
-| `steward.expectations.captainsLogDecisionResolve` | `true` | After each Captain's Log append, close open expectations (matching `captainsLogResolveChatTypes`) its new entries explicitly resolve or break (batched d1.2 calls; needs `decisionModel.enabled`) |
+| `steward.expectations.captainsLogDecisionResolve` | `true` | Check new Captain's Log entries against open expectations in the same audience, filtered by `captainsLogResolveChatTypes`. Retries interrupted work. Requires `decisionModel.enabled`. |
 | `steward.expectations.captainsLogResolveChatTypes` | `["workspace", "channel"]` | Expectation chat types (`"workspace"`, `"channel"`, `"group"`, `"direct"`) evaluated by the post-Captain's-Log d1.2 check; add `"group"` or `"direct"` to opt in |
 | `steward.expectations.captainsLogResolveMinConfidence` | `0.85` | `0`–`1` minimum probability of the chosen `resolved`/`broken` option before the post-Captain's-Log check applies it |
 | `steward.expectations.captainsLogResolveTimeoutMs` | `15000` | `>= 0` ms for the post-Captain's-Log d1.2 request (`0` = no plugin-side limit; the decisions SDK still caps one request at 60 s, and larger values are clamped to it) |
@@ -1588,9 +1592,10 @@ opens to the Steward endpoint. Enabling the People shadow approves sending one
 dossier assertion and up to 16 approved, account-fenced excerpts per item. Enabling
 Expectations extraction or sweeps approves sending eligible session excerpts (one
 audience per request) and the open expectations of that audience. Leaving
-`captainsLogDecisionResolve` on approves sending each new Captain's Log section's
-entries plus the open workspace/channel expectations (never group or DM ones) to the
-`decisionModel` endpoint. Enabling Memory Crystals approves sending up to
+`captainsLogDecisionResolve` on approves sending new Captain's Log entries plus
+open expectations of the same audience and an opted-in chat type to the
+`decisionModel` endpoint. Unscoped captures cannot resolve or create expectations.
+Enabling Memory Crystals approves sending up to
 `maxMembersPerCluster` workspace memory excerpts per cluster; enabling Overnight
 Thinking approves `deep_thought` investigations of recurring questions in their own
 audience, sending both conclusions to compare, and sending each `hurt` outcome's

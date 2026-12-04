@@ -149,6 +149,15 @@ test("grounded extraction yields one query pair per verbatim topic and discards 
   assert.deepEqual(paths(requests), ["/v1/decisions", "/v1/extractions"]);
 });
 
+test("a negative recall gate remains authoritative when routing answers are absent", async t => {
+  mockModel(t, { gate: () => noul({ need_recall: 0.1 }), extract: (_body, init) => hang(init) });
+  const plan = await planRecall({ ...access, conversation, asOf, corpora: ["memory", "sessions"], signal: signal() });
+  assert.equal(plan.shouldRecall, false);
+  assert.equal(plan.gateScore, 0.1);
+  assert.equal(plan.gateFallback, undefined);
+  assert.deepEqual(plan.corpora, []);
+});
+
 test("gate and extraction failures fail open to deterministic fallback queries", async t => {
   const fallback = [fallbackQueries(conversation)];
   await t.test("gate http error searches every configured corpus with fallback queries when nothing is grounded", async t => {

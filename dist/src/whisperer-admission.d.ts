@@ -47,6 +47,11 @@ export type WhispererAdmissionOptions = {
     sessionKeyScope?: boolean;
 };
 export declare function admissionKey(agentId: string, scope: string): string;
+type SessionIdentity = {
+    sessionId?: string;
+    sessionKey?: string;
+};
+export declare function matchesEndedSession(active: SessionIdentity, ended: SessionIdentity, context: SessionIdentity): boolean;
 export declare class WhispererAdmissionTracker<TState, TResult> {
     #private;
     constructor(options: WhispererAdmissionOptions);
@@ -72,12 +77,8 @@ export declare class WhispererAdmissionTracker<TState, TResult> {
      */
     deadline(entry: AdmissionEntry<TState, TResult>, timeoutMs: number, message?: string): () => void;
     /** Abort and forget sessions matching a `session_end` event. */
-    endSession(event: {
-        sessionId?: string;
-        sessionKey?: string;
-    }, context: {
+    endSession(event: SessionIdentity, context: SessionIdentity & {
         agentId?: string;
-        sessionKey?: string;
     }): void;
     /** Abort and forget every session. */
     stop(): void;

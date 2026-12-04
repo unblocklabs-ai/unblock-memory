@@ -48,6 +48,8 @@ type SessionCorpusConfig = {
   chatTypes: readonly ChatType[];
   maxExpandedTokens: number;
   syncIntervalMinutes: number;
+  includeAutomation?: boolean;
+  maxAgeDays?: number;
 };
 
 export type CorpusConfig = FileCorpusConfig | SkillCorpusConfig | SessionCorpusConfig;
@@ -537,7 +539,7 @@ function resolveCorpora(value: unknown): readonly CorpusConfig[] {
     if (corpus.kind === "sessions") {
       assertOnlyKeys(
         corpus,
-        ["name", "kind", "chatTypes", "maxExpandedTokens", "syncIntervalMinutes"],
+        ["name", "kind", "chatTypes", "maxExpandedTokens", "syncIntervalMinutes", "includeAutomation", "maxAgeDays"],
         `corpora[${index}]`,
       );
       if (name !== "sessions") {
@@ -556,9 +558,13 @@ function resolveCorpora(value: unknown): readonly CorpusConfig[] {
       // The sync timer chunks long periods (`long-timer.ts`), so only the ms conversion bounds the interval.
       const syncIntervalMinutes = integer(corpus.syncIntervalMinutes, 5, "corpus sessions syncIntervalMinutes",
         0, Math.floor(Number.MAX_SAFE_INTEGER / 60_000));
+      const includeAutomation = corpus.includeAutomation === undefined ? DEFAULTS.sessionSync.includeAutomation : corpus.includeAutomation;
+      if (typeof includeAutomation !== "boolean") throw new Error("unblock-memory corpus sessions includeAutomation must be a boolean");
       return {
         name: "sessions",
         syncIntervalMinutes,
+        includeAutomation,
+        maxAgeDays: integer(corpus.maxAgeDays, DEFAULTS.sessionSync.maxAgeDays, "corpus sessions maxAgeDays"),
         kind: "sessions",
         chatTypes: [...new Set(chatTypes)] as ChatType[],
         maxExpandedTokens: integer(

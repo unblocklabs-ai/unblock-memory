@@ -556,7 +556,7 @@ test("gateway_stop interrupts the owner synchronously before aborting: 0 strikes
   // Abort and interruptOwner happen in one synchronous step: the pass only observes the abort afterwards, so its
   // late fail() is fenced out and adds no strike, and shutdown never waits on the release.
   assert.deepEqual(order.slice(0, 2), ["abort", "interrupt"], "in-flight calls are aborted alongside interruptOwner");
-  assert.equal(stores[0]!.interrupts[0], runtime.owner);
+  assert.deepEqual(stores.flatMap(store => store.interrupts), [runtime.owner]);
   assert.equal(activeBackgroundStewards(), 0);
   const result = runtime.lastResults().get("main")!;
   assert.equal(result.interrupted, true);

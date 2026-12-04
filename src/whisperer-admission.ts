@@ -52,6 +52,15 @@ export function admissionKey(agentId: string, scope: string): string {
   return JSON.stringify([agentId, scope]);
 }
 
+type SessionIdentity = { sessionId?: string; sessionKey?: string };
+
+export function matchesEndedSession(active: SessionIdentity, ended: SessionIdentity, context: SessionIdentity): boolean {
+  const id = ended.sessionId;
+  if (active.sessionId && id) return active.sessionId === id;
+  const key = ended.sessionKey || context.sessionKey;
+  return !!key && active.sessionKey === key;
+}
+
 export class WhispererAdmissionTracker<TState, TResult> {
   readonly #sessions = new Map<string, AdmissionEntry<TState, TResult>>();
   readonly #maxSessions: number;
@@ -148,12 +157,10 @@ export class WhispererAdmissionTracker<TState, TResult> {
   }
 
   /** Abort and forget sessions matching a `session_end` event. */
-  endSession(event: { sessionId?: string; sessionKey?: string }, context: { agentId?: string; sessionKey?: string }): void {
+  endSession(event: SessionIdentity, context: SessionIdentity & { agentId?: string }): void {
     for (const [key, entry] of this.#sessions) {
       if (!this.#sessionKeyScope && context.agentId && entry.agentId !== context.agentId) continue;
-      const matchesId = (!this.#sessionKeyScope || Boolean(event.sessionId)) && entry.sessionId === event.sessionId;
-      if (matchesId ||
-        (entry.sessionKey && (entry.sessionKey === event.sessionKey || entry.sessionKey === context.sessionKey))) {
+      if (matchesEndedSession(entry, event, context)) {
         this.#forget(key);
       }
     }

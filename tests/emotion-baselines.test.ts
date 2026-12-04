@@ -915,6 +915,8 @@ async function driftStore(t: AfterContext, people: string[]) {
 
 const find = (reports: SentimentDriftReport[], personId: string, metric: SentimentDriftReport["metric"]) =>
   reports.find(report => report.personId === personId && report.metric === metric)!;
+const responseHuman = (accountScope: string, personId: string | undefined) =>
+  ({ key: JSON.stringify(["slack", accountScope, "u"]), provider: "slack", accountScope, senderId: "u", personId });
 
 test("relative intensity is one-sided and person-relative, while absolute intensity is always kept", async t => {
   const { path, db, ids, add } = await driftStore(t, ["stoic", "expressive"]);
@@ -978,7 +980,7 @@ test("boiling-frog drift: slow weekly frustration creep is flagged against the a
   for (let week = 0; week < weeks; week++) {
     for (let i = 0; i < 3; i++) {
       const at = FIRST_WEEK + week * WEEK + i * 86400_000 + 1;
-      const result = JSON.stringify({ feedback: { annoyance: { noul: 0.05 }, frustration: { noul: 0.1 + 0.03 * week },
+      const result = JSON.stringify({ human: responseHuman("frog", ids.frog), feedback: { annoyance: { noul: 0.05 }, frustration: { noul: 0.1 + 0.03 * week },
         dissatisfactionIntensity: { score: 0.2 + 0.1 * week, confidence: i === 2 ? 0.5 : 0.9 } } });
       audit.run("current", `frog-${week}-${i}`, "session-frog", at, at, result);
       // The same episode re-assessed in an older cohort is not double counted.
@@ -1054,7 +1056,8 @@ test("purging a person's grades clears intensity, valence and every drift input;
   }
   new ResponseAuditStore(path).close();
   db.prepare(`INSERT INTO response_results (cohort,id,session_id,input_hash,episode_at,active,status,assessed_at,result)
-    VALUES ('c','e','session-one','h',?,1,'ok',?,?)`).run(FIRST_WEEK, FIRST_WEEK, JSON.stringify({ feedback: { frustration: { noul: 0.9 } } }));
+    VALUES ('c','e','session-one','h',?,1,'ok',?,?)`).run(FIRST_WEEK, FIRST_WEEK,
+    JSON.stringify({ human: responseHuman("one", ids.one), feedback: { frustration: { noul: 0.9 } } }));
   const now = FIRST_WEEK + 8 * WEEK - 1;
   assert.equal(detectSentimentDrift(db, { now, personId: ids.one, minRecentSamples: 1 }).length, 3);
   assert.deepEqual(purgeInsideOutPerson(path, ids.one!), { baselines: 0, assessments: 0, grades: 0, captainsLogEntries: 0, outcomes: 0 });
@@ -1087,15 +1090,23 @@ test("purging Bob in a shared session never hands his frustration to Alice, and 
     VALUES ('c',?,?,'h',?,1,'ok',?,?)`);
   for (let week = 0; week < 8; week++) {
     const at = FIRST_WEEK + week * WEEK + 3;
-    audit.run(`shared-${week}`, "shared", at, at, JSON.stringify({ feedback: { frustration: { noul: 0.95 } } }));
-    audit.run(`solo-${week}`, "session-alice", at, at, JSON.stringify({ feedback: { frustration: { noul: 0.05 } } }));
+    audit.run(`shared-${week}`, "shared", at, at, JSON.stringify({
+      human: responseHuman("bob", ids.bob), feedback: { frustration: { noul: 0.95 } },
+    }));
+    // Same sender id, wrong account: never attribute the audit to Alice just because she's the only grade in this session.
+    audit.run(`wrong-scope-${week}`, "session-alice", at, at, JSON.stringify({
+      human: responseHuman("bob", ids.bob), feedback: { frustration: { noul: 0.99 } },
+    }));
+    audit.run(`solo-${week}`, "session-alice", at, at, JSON.stringify({
+      human: responseHuman("alice", ids.alice), feedback: { frustration: { noul: 0.05 } },
+    }));
   }
   const now = FIRST_WEEK + 8 * WEEK - 1;
   const frustration = () => detectSentimentDrift(db, { now, minRecentSamples: 1, minAnchorSamples: 1 })
     .filter(report => report.metric === "agent_frustration")
-    .map(report => [report.personId, Number(report.recentMean!.toFixed(6))]);
-  assert.deepEqual(frustration(), [[ids.alice, 0.05]],
-    "a session with two humans is attributed to nobody");
+    .map(report => [report.personId, Number(report.recentMean!.toFixed(6))]).sort();
+  assert.deepEqual(frustration(), [[ids.alice, 0.05], [ids.bob, 0.95]].sort(),
+    "audit feedback follows its scoped human, including when sender ids are reused across accounts");
 
   // Derived ledgers that cite Bob's and Alice's graded messages.
   const bobMessage = String(db.prepare("SELECT message_id FROM inside_out WHERE person_id=? LIMIT 1").get(ids.bob!)!.message_id);

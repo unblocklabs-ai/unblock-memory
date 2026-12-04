@@ -744,6 +744,18 @@
                   "default": 5,
                   "description": "Check for session changes every N minutes while the Gateway runs; unchanged sessions skip indexing. 0 disables automatic sync. First check is after one interval."
                 },
+                "includeAutomation": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "Include standalone cron, subagent and isolated heartbeat windows in the QMD sessions corpus, subject to chatTypes."
+                },
+                "maxAgeDays": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991,
+                  "default": 0,
+                  "description": "Retract QMD sessions projections with no activity within this many days. 0 is unlimited. Lossless host transcripts are unchanged."
+                },
                 "chatTypes": {
                   "type": "array",
                   "minItems": 1,
@@ -1747,7 +1759,10 @@
           },
           "maxActiveBackground": {
             "type": "integer",
-            "minimum": 1
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "default": 1,
+            "description": "Maximum concurrent background Steward passes across agents. 0 is unlimited."
           },
           "shutdownGraceMs": {
             "type": "integer",
@@ -2126,7 +2141,7 @@
               },
               "captainsLogDecisionResolve": {
                 "type": "boolean",
-                "description": "After each Captain's Log append, close open expectations (filtered by captainsLogResolveChatTypes) the new entries explicitly resolve or break, with batched d1.2 choice calls (requires decisionModel.enabled). Default true."
+                "description": "After each Captain's Log append, check open expectations in the entries' exact audience (filtered by captainsLogResolveChatTypes) with batched d1.2 choice calls. Requires decisionModel.enabled. Default true."
               },
               "captainsLogResolveChatTypes": {
                 "type": "array",
@@ -2140,7 +2155,7 @@
                   ]
                 },
                 "uniqueItems": true,
-                "description": "Expectation chat types eligible for the post-Captain's-Log d1.2 check. Default [\"workspace\", \"channel\"]; add \"group\" or \"direct\" to opt in."
+                "description": "Expectation chat types eligible for the audience-scoped post-Captain's-Log d1.2 check. Default [\"workspace\", \"channel\"]; add \"group\" or \"direct\" to opt in."
               },
               "captainsLogResolveMinConfidence": {
                 "type": "number",

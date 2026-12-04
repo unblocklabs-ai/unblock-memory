@@ -78,6 +78,8 @@ type ProjectionOptions = {
     agentName: string;
     timezone: string;
     chatTypes: readonly ChatType[];
+    includeAutomation?: boolean;
+    maxAgeDays?: number;
     syntheticInput?: SessionProjectionInput["syntheticInput"];
 };
 /** A projected session document: QMD stores it directly; nothing is written to disk. */
@@ -135,6 +137,9 @@ export type SnapshotRequest = {
     databasePath: string;
     agentId: string;
     chatTypes: readonly ChatType[];
+    includeAutomation?: boolean;
+    maxAgeDays?: number;
+    retentionAsOfMs?: number;
     force: boolean;
     previousManifest: SnapshotManifest;
     currentProjectionKey: string;

@@ -153,7 +153,8 @@ function loadTriggers(db: DatabaseSync, query: Pick<ExpectationsQuery, keyof Tur
     SELECT id, kind, audience_key, chat_type, channel, subject_person_id, subject_label,
            summary, expected_state, due_at_ms, trigger_spec_json, updated_at_ms
     FROM expectations
-    WHERE agent_id = ? AND status = 'open' AND (
+    WHERE agent_id = ? AND status = 'open'
+    AND NOT (source_kind = 'captains_log' AND TRIM(audience_key) IN ('', 'workspace')) AND (
       (chat_type = 'workspace' AND audience_key = 'workspace')
       OR (chat_type = ? AND audience_key = ?)
     )

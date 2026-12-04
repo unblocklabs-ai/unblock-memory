@@ -404,7 +404,7 @@ function resolveCorpora(value) {
             return { name: "skills", kind: "skills", paths: corpusPaths(corpus.paths, name) };
         }
         if (corpus.kind === "sessions") {
-            assertOnlyKeys(corpus, ["name", "kind", "chatTypes", "maxExpandedTokens", "syncIntervalMinutes"], `corpora[${index}]`);
+            assertOnlyKeys(corpus, ["name", "kind", "chatTypes", "maxExpandedTokens", "syncIntervalMinutes", "includeAutomation", "maxAgeDays"], `corpora[${index}]`);
             if (name !== "sessions") {
                 throw new Error('unblock-memory session corpus must be named "sessions"');
             }
@@ -416,9 +416,14 @@ function resolveCorpora(value) {
             }
             // The sync timer chunks long periods (`long-timer.ts`), so only the ms conversion bounds the interval.
             const syncIntervalMinutes = integer(corpus.syncIntervalMinutes, 5, "corpus sessions syncIntervalMinutes", 0, Math.floor(Number.MAX_SAFE_INTEGER / 60_000));
+            const includeAutomation = corpus.includeAutomation === undefined ? DEFAULTS.sessionSync.includeAutomation : corpus.includeAutomation;
+            if (typeof includeAutomation !== "boolean")
+                throw new Error("unblock-memory corpus sessions includeAutomation must be a boolean");
             return {
                 name: "sessions",
                 syncIntervalMinutes,
+                includeAutomation,
+                maxAgeDays: integer(corpus.maxAgeDays, DEFAULTS.sessionSync.maxAgeDays, "corpus sessions maxAgeDays"),
                 kind: "sessions",
                 chatTypes: [...new Set(chatTypes)],
                 maxExpandedTokens: integer(corpus.maxExpandedTokens, DEFAULT_SESSION_MAX_EXPANDED_TOKENS, "corpus sessions maxExpandedTokens"),

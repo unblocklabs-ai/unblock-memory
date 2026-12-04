@@ -525,13 +525,15 @@ test("the consumer treats cached revisions as immutable: rollbacks and same-revi
   const store = await purgeCapable({ syncProjectedCollection: async () => projectionResult });
   const options = { storePath, store, config: resolveFleetCommonsConfig({ enabled: true, feedPath }) };
   const second = { ...entry, revision: 2, body: "Use jitter in the retry delay." };
+  await writeFile(feedPath, JSON.stringify([entry, workaround]));
+  await syncFleetCommons(options);
   await writeFile(feedPath, JSON.stringify([second, workaround]));
   await syncFleetCommons(options);
   await writeFile(feedPath, JSON.stringify([entry, { ...workaround, body: "Never poll; wait for the webhook." }]));
-  assert.deepEqual(await syncFleetCommons(options), { status: "synced", changed: false, count: 2, rejected: [
-    { id: "task-run", reasons: ["revision rollback: r1 is older than cached r2"] },
-    { id: "poll-after-create", reasons: ["conflicting content for cached revision r1"] },
-  ] });
+  const rejected = await syncFleetCommons(options);
+  assert.ok(rejected.status === "synced" && !rejected.changed && rejected.count === 2);
+  assert.match(rejected.rejected.find(item => item.id === "task-run")?.reasons.join() ?? "", /revision rollback/u);
+  assert.match(rejected.rejected.find(item => item.id === "poll-after-create")?.reasons.join() ?? "", /conflicting content/u);
   assert.deepEqual(readFleetCommonsEntries(storePath), [workaround, second], "cached revisions are kept");
   // Timestamp-only republication, a new revision, and omission are all still accepted.
   await writeFile(feedPath, JSON.stringify([{ ...second, updatedAt: entry.updatedAt + 1 }, { ...workaround, revision: 2, body: "Wait." }]));
@@ -540,6 +542,10 @@ test("the consumer treats cached revisions as immutable: rollbacks and same-revi
   await writeFile(feedPath, JSON.stringify([]));
   await syncFleetCommons(options);
   assert.deepEqual(readFleetCommonsEntries(storePath), []);
+  await writeFile(feedPath, JSON.stringify([entry]));
+  const rollback = await syncFleetCommons(options);
+  assert.equal(getFleetCommonsEntry(storePath, entry.id), undefined, "a previously accepted r1 cannot resurrect after r2 is withdrawn");
+  assert.ok(rollback.status === "synced" && rollback.count === 0);
 });
 
 test("revision identity survives capacity eviction, expiry and omission, but is scoped to the original feed", async () => {

@@ -628,8 +628,18 @@ export class DeepThoughtStore {
 
   /* ─────────── Derived observations ─────────── */
 
-  /** Persist a verified synthesis; any previous `fresh` row for the same key becomes `superseded` atomically. */
-  saveDerivedObservation(input: SaveDerivedObservationInput): DerivedObservation {
+  /** Read the publication revision for an exact synthesis key, without serving or invalidating it. */
+  freshDerivedObservationId(input: DerivedObservationKey): string | null {
+    const row = this.db.prepare(`SELECT id FROM derived_observations WHERE agent_id=? AND question_hash=?
+        AND audience_key=? AND corpora_json=? AND status='fresh'`).get(input.agentId,
+      deepThoughtQuestionHash(input.question, input.focus), input.audienceKey, JSON.stringify(canonicalCorpora(input.corpora)));
+    return typeof row?.id === "string" ? row.id : null;
+  }
+
+  /** Persist a verified synthesis; supersede its predecessor only if an optional publication fence still matches. */
+  saveDerivedObservation(input: SaveDerivedObservationInput): DerivedObservation;
+  saveDerivedObservation(input: SaveDerivedObservationInput, expectedFreshId: string | null): DerivedObservation | undefined;
+  saveDerivedObservation(input: SaveDerivedObservationInput, expectedFreshId?: string | null): DerivedObservation | undefined {
     requireText(input.agentId, "agentId"); requireText(input.audienceKey, "audienceKey");
     if (!input.answer.trim()) throw new Error("DeepThoughtStore answer is required");
     const generations = canonicalGenerations(input.collectionGenerations);
@@ -641,6 +651,7 @@ export class DeepThoughtStore {
     const questionHash = deepThoughtQuestionHash(input.question, input.focus);
     const corpora = JSON.stringify(canonicalCorpora(input.corpora));
     return immediateTransaction(this.db, () => {
+      if (expectedFreshId !== undefined && this.freshDerivedObservationId(input) !== expectedFreshId) return undefined;
       insertFreshObservationInTransaction(this.db, { id, agentId: input.agentId, question: input.question, questionHash,
         audienceKey: input.audienceKey, corporaJson: corpora, collectionGenerationsJson: JSON.stringify(generations),
         answer: input.answer, confidence: input.confidence, citationsJson: JSON.stringify(input.citations),

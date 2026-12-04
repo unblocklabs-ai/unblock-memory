@@ -30,6 +30,8 @@ type SessionCorpusConfig = {
     chatTypes: readonly ChatType[];
     maxExpandedTokens: number;
     syncIntervalMinutes: number;
+    includeAutomation?: boolean;
+    maxAgeDays?: number;
 };
 export type CorpusConfig = FileCorpusConfig | SkillCorpusConfig | SessionCorpusConfig;
 export declare const DEFAULT_CORPORA: readonly FileCorpusConfig[];

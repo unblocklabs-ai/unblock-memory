@@ -8,6 +8,7 @@ import type { Worker } from "node:worker_threads";
 import { AgentTranscriptReader, agentTranscriptSchemaVersion, assertAgentTranscriptIdentity, hostSessionCatalog,
   inspectTranscriptColumns, type TranscriptReadLimits } from "./agent-transcript.js";
 import type { ChatType } from "./config.js";
+import { isStandaloneAutomationSession } from "./session-chat-type.js";
 import {
   createSessionProjector,
   sessionDocumentPath,
@@ -169,6 +170,8 @@ type ProjectionOptions = {
   agentName: string;
   timezone: string;
   chatTypes: readonly ChatType[];
+  includeAutomation?: boolean;
+  maxAgeDays?: number;
   syntheticInput?: SessionProjectionInput["syntheticInput"];
 };
 
@@ -210,7 +213,13 @@ export type SessionManifestStore = { read(): SessionManifest; write(manifest: Se
 
 function projectionKey(params: ProjectionOptions): string {
   return JSON.stringify([PROJECTOR_VERSION, params.databasePath, params.agentId,
-    params.agentName, params.timezone, [...params.chatTypes].sort(), params.syntheticInput ?? null]);
+    params.agentName, params.timezone, [...params.chatTypes].sort(), params.syntheticInput ?? null,
+    ...retentionPolicy(params)]);
+}
+
+function retentionPolicy(params: Pick<ProjectionOptions, "includeAutomation" | "maxAgeDays">) {
+  return [params.includeAutomation ?? DEFAULTS.sessionSync.includeAutomation,
+    params.maxAgeDays ?? DEFAULTS.sessionSync.maxAgeDays] as const;
 }
 
 // Conservative proof: any index/WAL write, replacement or QMD upgrade invalidates it.
@@ -273,6 +282,9 @@ export type SnapshotRequest = {
   databasePath: string;
   agentId: string;
   chatTypes: readonly ChatType[];
+  includeAutomation?: boolean;
+  maxAgeDays?: number;
+  retentionAsOfMs?: number;
   force: boolean;
   previousManifest: SnapshotManifest;
   currentProjectionKey: string;
@@ -294,6 +306,21 @@ export function readSnapshot(params: SnapshotRequest, consume: (window: Snapshot
     const columns = inspectTranscriptColumns(db);
     assertSchema(db, params.agentId, columns);
     const transcripts = new AgentTranscriptReader(db, params.agentId, undefined, columns);
+    const [includeAutomation, maxAgeDays] = retentionPolicy(params);
+    const nodeColumns = columns("session_nodes"), windowColumns = columns("session_windows");
+    const joinNodes = (!includeAutomation || maxAgeDays > 0) && nodeColumns.has("session_key") &&
+      nodeColumns.has("current_session_id");
+    const createdVia = joinNodes && nodeColumns.has("created_via") ? "n.created_via" : "NULL";
+    const nodeSpawner = joinNodes && nodeColumns.has("spawned_by") ? "n.spawned_by" : "NULL";
+    const spawnedBy = windowColumns.has("spawned_by") ? `COALESCE(NULLIF(TRIM(w.spawned_by),''),${nodeSpawner})` : nodeSpawner;
+    const heartbeatBase = joinNodes && nodeColumns.has("entry_json") ? `CASE WHEN json_valid(n.entry_json)
+      THEN json_extract(n.entry_json,'$.heartbeatIsolatedBaseSessionKey') END` : "NULL";
+    if (!includeAutomation) db.function("standalone_automation", { deterministic: true },
+      (key, via, base, spawn) => Number(isStandaloneAutomationSession(key, via, base, spawn)));
+    const clocks = ["w.started_at", "w.ended_at", "(SELECT MAX(e.created_at) FROM transcript_events e WHERE e.session_id=w.session_id)",
+      ...["updated_at", "transcript_updated_at"].filter(col => windowColumns.has(col)).map(col => `w.${col}`),
+      ...["last_activity_at", "last_interaction_at"].filter(col => joinNodes && nodeColumns.has(col)).map(col => `n.${col}`)];
+    const activity = `MAX(w.created_at,${clocks.map(clock => `COALESCE(${clock},w.created_at)`).join(",")})`;
     const placeholders = params.chatTypes.map(() => "?").join(", ");
     const windows = db.prepare(`
       SELECT
@@ -309,14 +336,18 @@ export function readSnapshot(params: SnapshotRequest, consume: (window: Snapshot
         COUNT(active.event_seq) AS activeEventCount,
         ${transcripts.coldMarkerSql("w.session_id")} AS cold
       ${hostSessionCatalog.from}
+      ${joinNodes ? `LEFT JOIN session_nodes n ON n.session_key=w.session_key AND n.current_session_id=w.session_id
+        AND (SELECT COUNT(*) FROM session_nodes node WHERE node.session_key=w.session_key)=1` : ""}
       LEFT JOIN transcript_rewrite_watermarks AS rewrite
         ON rewrite.session_id = w.session_id
       LEFT JOIN session_transcript_active_events AS active
         ON active.session_id = w.session_id
       WHERE w.chat_type IN (${placeholders})
+      ${includeAutomation ? "" : `AND NOT standalone_automation(w.session_key,${createdVia},${heartbeatBase},${spawnedBy})`}
+      ${maxAgeDays ? `AND ${activity} >= ?` : ""}
       GROUP BY w.session_id
       ORDER BY w.created_at, w.session_id
-    `).all(...params.chatTypes) as WindowRow[];
+    `).all(...params.chatTypes, ...(maxAgeDays ? [(params.retentionAsOfMs ?? Date.now()) - maxAgeDays * 86_400_000] : [])) as WindowRow[];
     const documentPaths = resolveDocumentPaths(windows, params.previousManifest);
     const { projection: options } = params;
     const read = (window: WindowRow): SnapshotWindow => {
@@ -503,6 +534,9 @@ export async function unchangedSessionSync(
       databasePath: params.databasePath,
       agentId: params.agentId,
       chatTypes: params.chatTypes,
+      includeAutomation: params.includeAutomation,
+      maxAgeDays: params.maxAgeDays,
+      retentionAsOfMs: Date.now(),
       previousManifest: snapshotManifest(manifest),
       currentProjectionKey,
       force: false,
@@ -776,6 +810,9 @@ async function syncSessionSnapshot(params: SessionSyncParams) {
       databasePath: params.databasePath,
       agentId: params.agentId,
       chatTypes: params.chatTypes,
+      includeAutomation: params.includeAutomation,
+      maxAgeDays: params.maxAgeDays,
+      retentionAsOfMs: Date.now(),
       force: reconcile,
       previousManifest: snapshotManifest(previousManifest),
       currentProjectionKey,

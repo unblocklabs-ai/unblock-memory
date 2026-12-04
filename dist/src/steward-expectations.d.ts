@@ -20,8 +20,8 @@ import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
  *    audience has new activity in this pass — against evidence from THEIR OWN audience
  *    (workspace items: channel conversations only) recorded since the item opened or was last swept, judging
  *    `still_open | kept | broken | right | wrong | expired` with a surprise score.
- * 4. Extracted rows, resolutions (plus linked Captain's Log blocker writeback) and the watermark commit in one
- *    `commitWithDomain` transaction.
+ * 4. Each successful extraction commits with its audience's cursors; a failed audience cannot replay other audiences.
+ *    Sweep verdicts and their checkpoints publish together after the evidence boundary is verified.
  *
  * Separately, `resolveExpectationsFromCaptainsLog` closes workspace/channel expectations right after a Captain's Log
  * append, with one batched d1.2 `choice` call over the freshly distilled entries.
@@ -36,6 +36,8 @@ declare const EXPECTATION_EXTRACTION_SCHEMA: Type.TObject<{
         subjectLabel: Type.TOptional<Type.TString>;
         keywords: Type.TOptional<Type.TArray<Type.TString>>;
         sessionRefs: Type.TArray<Type.TString>;
+        /** Exact "at" of a cited message stating this occurrence, required to reopen a resolved item. */
+        evidenceTimestamp: Type.TOptional<Type.TString>;
     }>>;
     skipReason: Type.TOptional<Type.TString>;
 }>;
@@ -179,6 +181,7 @@ export type CaptainsLogResolveEntry = {
     blocked: boolean;
     channels: readonly string[];
     nativeChannels?: readonly string[];
+    audienceKey: string;
     /** When the entry was captured; defaults to `nowMs`. Expectations opened after the newest capture are never judged. */
     capturedAtMs?: number;
 };
@@ -228,6 +231,8 @@ export type ResolveFromCaptainsLogOptions = {
     timeoutMs?: number;
     /** Expectation chat types eligible for post-Captain's-Log d1.2 resolution (default `["workspace", "channel"]`). */
     chatTypes?: readonly ExpectationChatType[];
+    /** Capture chat types allowed to supply evidence for workspace expectations (default channels only). */
+    workspaceSweepChatTypes?: readonly ChatType[];
     /** Maximum open expectations judged per pass (default `0` = unlimited, batched in chunks of 24 per d1.2 call). */
     maxCandidates?: number;
     signal?: AbortSignal;
@@ -240,9 +245,8 @@ export type ResolveFromCaptainsLogResult = {
     skipped?: "disabled" | "no_credential";
 };
 /**
- * Right after a Captain's Log append: one batched d1.2 `choice` per open workspace / channel expectation over the new
- * entries, closing only explicit `resolved` / `broken` outcomes at `>= minConfidence`. DM and group expectations are
- * never sent (they stay in their own per-conversation Steward sweeps). A mirrored blocker whose topic was re-captured as
+ * Right after a Captain's Log append: one batched d1.2 `choice` per open expectation in the entries' audience,
+ * closing only explicit `resolved` / `broken` outcomes at `>= minConfidence`. A mirrored blocker whose topic was re-captured as
  * still `blocked`, or that the new entries themselves created, is never judged. No entries or no candidates → no call.
  */
 export declare function resolveExpectationsFromCaptainsLog(options: ResolveFromCaptainsLogOptions): Promise<ResolveFromCaptainsLogResult>;

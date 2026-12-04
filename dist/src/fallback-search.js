@@ -183,7 +183,7 @@ export class FallbackSearchTracker {
         const now = this.#now();
         const byRun = this.#get(key("run", agentId, runId), now);
         if (byRun)
-            return byRun;
+            return sessionId && byRun.sessionId && sessionId !== byRun.sessionId ? undefined : byRun;
         for (const entryKey of [key("sessionKey", agentId, sessionKey), key("sessionId", agentId, sessionId)]) {
             const found = this.#get(entryKey, now);
             if (!found)
@@ -208,11 +208,13 @@ export class FallbackSearchTracker {
             turnSource: classifyTurnSource({ sessionKey: call.sessionKey }), whispererState: "not_run",
             recipeHash: this.#options.recipeHash, injectedPaths: [],
         };
-        const sender = completeSender(call, call.runId && stored?.runId === call.runId ? stored.sender : undefined);
+        const verified = call.runId && stored?.runId === call.runId &&
+            (!stored.sessionId || !call.sessionId || stored.sessionId === call.sessionId) ? stored : undefined;
+        const sender = completeSender(call, verified?.sender);
         this.#options.writer.recordFallbackSearch(this.#options.dbPathForAgent(call.agentId), {
             eventKey: call.eventKey, createdAtMs: call.createdAtMs, agentId: call.agentId,
             sessionKey: call.sessionKey, sessionId: call.sessionId, runId: call.runId, ...sender,
-            turnEventKey: stored?.eventKey,
+            turnEventKey: verified?.eventKey,
             tool: call.tool, turnSource: context.turnSource, whispererState: context.whispererState, recipeHash: context.recipeHash,
             queryPreview: fallbackPreview(call.query, this.#options.previewMaxChars),
             resultCount: call.resultCount, whispererPaths: context.injectedPaths, resultPaths: call.resultPaths ?? [],

@@ -9,7 +9,9 @@ import { abortable } from "./abortable.js";
 import { createDisposableLongSignal, setLongTimeout, type LongTimeout } from "./long-timer.js";
 import { resolveDecisionCredential } from "./decision-client.js";
 import { nonBlank } from "./guards.js";
-import { canonicalCorpora, deepThoughtAudienceKey, DEFAULT_DEEP_THOUGHT_JOB_RETENTION_MS, type DeepThoughtStore } from "./deep-thought-store.js";
+import { canonicalCorpora, deepThoughtAudienceKey, derivedObservationGenerationsFresh, DEFAULT_DEEP_THOUGHT_JOB_RETENTION_MS,
+  type DeepThoughtStore } from "./deep-thought-store.js";
+import { isInteractionCategory, isRenderableInteractionClaim } from "./people-background.js";
 import { searchMemory, type MemoryCandidateManager } from "./memory-search.js";
 import { prepareQueryConversation } from "./query-contract.js";
 import { selectJudgeConversation } from "./judge-context.js";
@@ -122,6 +124,7 @@ type DossierLike = { blurb: string; sections: { category: string; claims: ClaimL
 /** Read-only structural subset of `PeopleStores`; `lookup_person` never writes. */
 type DeepThoughtPeopleSource = {
   get(agentId: string): {
+    readonly agentLessonMaxTtlMs?: number;
     listActivePeople(limit?: number, offset?: number, includeInactive?: boolean): PersonLike[];
     listIdentities(personId: string): IdentityLike[];
     getVerifiedDossier(personId: string): { dossier: DossierLike; reviewedAt: string } | undefined;
@@ -238,6 +241,11 @@ type DeepThoughtJob = {
   id: string;
   agentId: string;
   ownerKey: string;
+  joinKey?: string;
+  runtime?: DeepThoughtRuntime;
+  generations?: Record<string, number>;
+  waiters?: number;
+  handedOff?: boolean;
   question: string;
   focus?: string;
   started: number;
@@ -362,7 +370,7 @@ function resolveAudienceKey(active: ActiveContext, deps: DeepThoughtDeps): strin
 
 /** Only a complete, non-empty generations snapshot can key (or verify) a cached answer. */
 async function captureGenerations(deps: DeepThoughtDeps, corpora: readonly string[]): Promise<Record<string, number> | undefined> {
-  if (!deps.store || !deps.getCollectionGenerations) return undefined;
+  if (!deps.getCollectionGenerations) return undefined;
   try {
     const generations = await deps.getCollectionGenerations(corpora);
     if (!generations || typeof generations !== "object") return undefined;
@@ -513,6 +521,7 @@ async function settleWithin<T>(promise: Promise<T>, waitMs: number): Promise<{ s
 }
 
 function runningSnapshot(job: DeepThoughtJob, now: () => number): DeepThoughtOutcome {
+  job.handedOff = true;
   return {
     status: "running",
     jobId: job.id,
@@ -529,28 +538,22 @@ function runningSnapshot(job: DeepThoughtJob, now: () => number): DeepThoughtOut
 
 /**
  * Waits up to `syncWaitMs` (0 = forever) for a background job to finish.
- * When `abortJobOnCallerAbort` is true (initial call before handoff), caller abort cancels the job itself.
- * On poll calls (`abortJobOnCallerAbort === false`), caller abort only ends the wait.
+ * Before a job has been handed off, the last aborting waiter cancels it. A handed-off job has a durable handle
+ * and continues even when nobody is polling it.
  */
 async function awaitJob(
   job: DeepThoughtJob,
   syncWaitMs: number,
   signal: AbortSignal | undefined,
   now: () => number,
-  abortJobOnCallerAbort: boolean,
 ): Promise<{ finished: true; outcome: DeepThoughtOutcome } | { finished: false; outcome: DeepThoughtOutcome }> {
   if (job.outcome) return { finished: true, outcome: job.outcome };
-  if (signal?.aborted) {
-    if (abortJobOnCallerAbort) {
-      job.controller.abort(signal.reason);
-      return { finished: true, outcome: await job.promise };
-    }
-    return { finished: false, outcome: runningSnapshot(job, now) };
-  }
+  job.waiters = (job.waiters ?? 0) + 1;
   return await new Promise(resolve => {
     let settled = false;
     let timer: LongTimeout | undefined;
     const cleanup = () => {
+      job.waiters = (job.waiters ?? 1) - 1;
       timer?.clear();
       signal?.removeEventListener("abort", onAbort);
     };
@@ -558,14 +561,18 @@ async function awaitJob(
       if (settled) return;
       settled = true;
       cleanup();
-      if (abortJobOnCallerAbort) {
+      if (!job.handedOff && job.waiters === 0) {
         job.controller.abort(signal?.reason);
         void job.promise.then(outcome => resolve({ finished: true, outcome }));
-      } else {
+      } else if (job.handedOff) {
         resolve({ finished: false, outcome: runningSnapshot(job, now) });
+      } else {
+        resolve({ finished: true, outcome: { status: "cancelled", error: "cancelled by caller", citations: [],
+          openQuestions: [], hopsUsed: 0, toolCallsUsed: 0, elapsedMs: Math.max(0, now() - job.started), corpora: job.corpora } });
       }
     };
     signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) { onAbort(); return; }
     if (syncWaitMs > 0) {
       timer = setLongTimeout(() => {
         if (settled) return;
@@ -697,6 +704,7 @@ function lookupPersonTool({ active, remember, recordToolCall }: ToolBinding, peo
       markPeopleLookup();
       const { query } = Value.Parse(lookupPersonArgs, raw);
       const store = people.get(active.agentId);
+      const now = Date.now();
       const matches: unknown[] = [];
       for (let offset = 0; maxPeopleMatches <= 0 || matches.length < maxPeopleMatches; offset += PEOPLE_PAGE) {
         const page = store.listActivePeople(PEOPLE_PAGE, offset, false);
@@ -714,7 +722,10 @@ function lookupPersonTool({ active, remember, recordToolCall }: ToolBinding, peo
             handle: identity.handle, title: identity.title }));
           const sections = verified?.dossier.sections.map(section => ({
             category: section.category,
-            claims: section.claims.map(({ statement, epistemicType, confidence, scope, reviewedAt, expiresAt }) =>
+            claims: section.claims.filter(claim => isInteractionCategory(section.category) || claim.epistemicType === "agent_assessment"
+              ? isRenderableInteractionClaim(claim, now, store.agentLessonMaxTtlMs)
+              : !claim.expiresAt || Date.parse(claim.expiresAt) > now)
+              .map(({ statement, epistemicType, confidence, scope, reviewedAt, expiresAt }) =>
               ({ statement, epistemicType, confidence, scope, reviewedAt, expiresAt })),
           }));
           remember(handle, [name, person.displayName, ...identities.flatMap(i => [i.handle, i.title, i.externalId]),
@@ -769,7 +780,7 @@ async function pollDeepThoughtJob(active: ActiveContext, jobId: string, cancel: 
     if (store) safely(() => store.deleteJob(job.id));
     return outcome;
   }
-  const waited = await awaitJob(job, syncWaitMs, signal, now, false);
+  const waited = await awaitJob(job, syncWaitMs, signal, now);
   return waited.outcome;
 }
 
@@ -830,8 +841,13 @@ async function runDeepThought(
   // the cache lookup is skipped and the job (which still awaits the snapshot before its run) is handed off.
   const waitStarted = performance.now();
   let audienceKey: string | undefined;
-  try { audienceKey = store ? resolveAudienceKey(active, deps) : undefined; }
+  try { audienceKey = resolveAudienceKey(active, deps); }
   catch (error) { deadline?.dispose(); throw error; }
+  // Joining is stricter than cache identity: the same requester, window, policy and execution options.
+  const joinKey = JSON.stringify([caller, active.requestContext.sessionId, audienceKey, question, focus,
+    canonicalCorpora(approvedCorpora), params.maxHops, !!params.fresh, !!deps.bypassCache, !!deps.skipSave,
+    !!deps.reportGenerations, deps.config, callerOrigin(active)]);
+  const jobs = jobRegistry();
   const generationsReady = audienceKey ? captureGenerations(deps, approvedCorpora) : Promise.resolve(undefined);
   // A stalled lookup can never hold admission past the caller's cancellation or the job deadline.
   const admission = AbortSignal.any([...(signal ? [signal] : []), ...(timeoutSignal ? [timeoutSignal] : [])]);
@@ -850,6 +866,18 @@ async function runDeepThought(
     : undefined;
   const generations = timely.settled ? timely.value : undefined;
   const cacheKey = keyFor(generations);
+  if (generations && audienceKey && nonBlank(active.requesterSenderId)) {
+    const existing = [...jobs.values()].find(job => job.joinKey === joinKey && job.runtime === deps.runtime &&
+      !job.outcome && !job.controller.signal.aborted && job.generations && derivedObservationGenerationsFresh(job.generations, generations));
+    if (existing) {
+      deadline?.dispose();
+      const waitMs = syncWaitMs > 0 ? Math.max(1, syncWaitMs - (performance.now() - waitStarted)) : 0;
+      const waited = await awaitJob(existing, waitMs, signal, now);
+      if (!waited.finished) return waited.outcome;
+      const { jobId: _jobId, ...outcome } = waited.outcome;
+      return outcome;
+    }
+  }
   if (store && cacheKey && generations && !params.fresh && !deps.bypassCache) {
     // The running policy, never the last sync's persisted flag: flipping `allowExpired` off invalidates at once.
     const allowExpired = deps.runtime.fleetCommonsAllowExpired;
@@ -886,6 +914,7 @@ async function runDeepThought(
 
   /** Set once `lookup_person` runs: People dossiers can be corrected or revoked without a collection generation change. */
   let usedPeopleLookup = false;
+  let expectedFreshId: string | null | undefined;
   const executeJob = async (job: DeepThoughtJob): Promise<DeepThoughtOutcome> => {
     /** Text each visited path/handle actually returned to the model: citation quotes must be grounded in it. */
     const visitedEvidence = new Map<string, string[]>();
@@ -909,7 +938,9 @@ async function runDeepThought(
     const maxPeopleMatches = deps.config.maxPeopleMatches ?? 0;
 
     try {
-      await abortable(generationsReady, runSignal);
+      job.generations = generations ?? await abortable(generationsReady, runSignal);
+      const saveKey = keyFor(job.generations);
+      if (store && saveKey && !deps.skipSave) expectedFreshId = safely(() => store.freshDerivedObservationId(saveKey));
       const { manager, error } = await abortable(Promise.resolve(deps.runtime.getMemorySearchManager(active)), runSignal);
       if (!manager) return { ...base(), status: "unavailable", error: error ?? "memory unavailable" };
       let apiKey: string | undefined;
@@ -991,11 +1022,13 @@ async function runDeepThought(
     }
   };
 
-  const jobs = jobRegistry();
   const job: DeepThoughtJob = {
     id: jobId,
     agentId: active.agentId,
     ownerKey: caller,
+    joinKey,
+    generations,
+    runtime: deps.runtime,
     question,
     ...(focus ? { focus } : {}),
     started,
@@ -1007,27 +1040,32 @@ async function runDeepThought(
   };
   persistJob(store, job);
   job.promise = executeJob(job).then(async outcome => {
-    let finalOutcome = jobs.has(jobId) ? { ...outcome, jobId } : outcome;
+    let finalOutcome = outcome;
     // Compound: a complete answer with at least one grounded citation, none dropped, and no People lookup becomes the
     // cached answer for this exact key.
     const citationsVerified = finalOutcome.citations.length > 0 && !finalOutcome.unverifiedCitationsDropped;
-    // Bounded like setup: a cancelled or timed-out job never hangs on a capture that won't settle.
-    const snapshot = generations ?? await abortable(generationsReady, runSignal).catch(() => undefined);
+    const snapshot = job.generations;
     const saveKey = keyFor(snapshot);
     if (deps.reportGenerations && snapshot && Object.keys(snapshot).length) {
       finalOutcome = { ...finalOutcome, collectionGenerations: { ...snapshot } };
     }
     if (!deps.skipSave && store && saveKey && snapshot && finalOutcome.status === "complete" && nonBlank(finalOutcome.answer) &&
         finalOutcome.confidence && citationsVerified && !usedPeopleLookup) {
-      const saved = safely(() => store.saveDerivedObservation({
-        ...saveKey, collectionGenerations: snapshot, answer: finalOutcome.answer!, confidence: finalOutcome.confidence!,
-        citations: finalOutcome.citations, openQuestions: finalOutcome.openQuestions, sourceJobId: jobId,
-      }));
+      const predecessor = expectedFreshId;
+      const current = predecessor === undefined ? undefined :
+        await abortable(captureGenerations(deps, approvedCorpora), runSignal).catch(() => undefined);
+      const saved = predecessor !== undefined && derivedObservationGenerationsFresh(snapshot, current) && !runSignal.aborted ?
+        safely(() => store.saveDerivedObservation({
+          ...saveKey, collectionGenerations: snapshot, answer: finalOutcome.answer!, confidence: finalOutcome.confidence!,
+          citations: finalOutcome.citations, openQuestions: finalOutcome.openQuestions, sourceJobId: jobId,
+        }, predecessor)) : undefined;
       if (saved) finalOutcome = { ...finalOutcome, derivedObservationId: saved.id };
     }
+    if (job.handedOff) finalOutcome = { ...finalOutcome, jobId };
     persistJob(store, job, { outcome: { ...finalOutcome, jobId }, retentionMs: jobRetentionMs });
     job.outcome = finalOutcome;
-    if (jobs.has(jobId) && jobRetentionMs > 0) {
+    if (!job.handedOff) jobs.delete(jobId);
+    else if (jobs.has(jobId) && jobRetentionMs > 0) {
       job.expiresAt = Date.now() + jobRetentionMs;
       job.cleanupTimer = setLongTimeout(() => jobs.delete(jobId), jobRetentionMs, { unref: true });
     }
@@ -1037,10 +1075,8 @@ async function runDeepThought(
 
   // The generations wait already spent part of syncWaitMs (0 = wait forever stays forever).
   const remainingWaitMs = syncWaitMs > 0 ? Math.max(1, syncWaitMs - (performance.now() - waitStarted)) : 0;
-  const waited = await awaitJob(job, remainingWaitMs, signal, now, true);
+  const waited = await awaitJob(job, remainingWaitMs, signal, now);
   if (waited.finished) {
-    clearAnyTimer(job.cleanupTimer);
-    jobs.delete(jobId);
     const { jobId: _droppedJobId, ...syncOutcome } = waited.outcome;
     return syncOutcome;
   }

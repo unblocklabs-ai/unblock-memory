@@ -318,13 +318,14 @@ export async function runExtraction(params: { config: UnblockMemoryConfig; store
       .map(r => [String(r.session_id), Number(r.updated_at)]));
     sessions.sort((a, b) => (checked.get(a.sessionId) ?? 0) - (checked.get(b.sessionId) ?? 0));
     // Keep a bounded pass fair; an unlimited pass revisits only sessions that committed a partial chunk.
+    const unlimited = config.maxBatches === 0 || config.maxBatches === Infinity;
     for (let pending = sessions; pending.length;) {
       const next: ExtractionSession[] = [];
       for (const session of pending) {
         signal.throwIfAborted();
         if (params.sessionId && params.sessionId !== session.sessionId) continue;
         if (!checked.has(session.sessionId) && (session.changedAt ?? Infinity) < (params.since ?? store.liveSince())) continue;
-        if (config.maxBatches > 0 && processed >= config.maxBatches) break;
+        if (!unlimited && processed >= config.maxBatches) break;
         const scope = { agentId: params.agentId, agentName: params.agentName, session, syntheticInput: params.config.syntheticInput,
           maxEntryBytes: config.maxEntryBytes };
         const fetchPage = params.readPage && bindExtractionPageReader({ ...scope, signal, readPage: params.readPage });
@@ -353,7 +354,7 @@ export async function runExtraction(params: { config: UnblockMemoryConfig; store
         rejectedCount += outcome.rejected;
         unchanged += outcome.unchanged;
         failed += outcome.failed;
-        if (config.maxBatches === 0 && outcome.more) next.push(session);
+        if (unlimited && outcome.more) next.push(session);
       }
       pending = next;
     }

@@ -1001,12 +1001,11 @@ function driftSamples(db: DatabaseSync, options: { now: number; personId?: strin
     samples.get("anger")!.push({ ...base, value: Number(row.anger) });
   }
   if (!tableExists(db, "response_results")) return samples;
-  // Response Audit is session-keyed; attribute a session only when its graded replies name exactly one person.
-  // Every grade counts, linked or not: a session with any other human, any unlinked reply or any purged reply is
-  // never pinned on the one person still linked there (purging Bob must not hand Bob's frustration to Alice).
-  const audit = db.prepare(`WITH session_person AS (
-      SELECT session_id,min(person_id) person_id FROM inside_out GROUP BY session_id
-      HAVING count(DISTINCT human_key)=1 AND count(person_id)=count(*) AND count(DISTINCT person_id)=1
+  // Match the audit's own scoped human, not the most convenient person in that session. Unscoped legacy
+  // results supply no identity evidence; a purged grade still blocks attribution for its own human.
+  const audit = db.prepare(`WITH scoped_person AS (
+      SELECT session_id,human_key,min(person_id) person_id FROM inside_out GROUP BY session_id,human_key
+      HAVING count(person_id)=count(*) AND count(DISTINCT person_id)=1
         AND coalesce(sum(error IS '${PURGED_GRADE}'),0)=0
     ), latest AS (
       SELECT r.session_id,r.episode_at,r.result,row_number() OVER (PARTITION BY r.session_id,r.id ORDER BY r.assessed_at DESC,r.cohort) rn
@@ -1017,7 +1016,10 @@ function driftSamples(db: DatabaseSync, options: { now: number; personId?: strin
       json_extract(l.result,'$.feedback.annoyance.noul') annoyance,json_extract(l.result,'$.feedback.frustration.noul') frustration,
       json_extract(l.result,'$.feedback.dissatisfactionIntensity.score') dissatisfaction,
       json_extract(l.result,'$.feedback.dissatisfactionIntensity.confidence') confidence
-    FROM latest l JOIN session_person sp ON sp.session_id=l.session_id WHERE l.rn=1 AND (? IS NULL OR sp.person_id=?)`);
+    FROM latest l JOIN scoped_person sp ON sp.session_id=l.session_id AND sp.human_key=json_extract(l.result,'$.human.key')
+      WHERE l.rn=1 AND nullif(json_extract(l.result,'$.human.accountScope'),'') IS NOT NULL
+        AND (json_extract(l.result,'$.human.personId') IS NULL OR json_extract(l.result,'$.human.personId')=sp.person_id)
+        AND (? IS NULL OR sp.person_id=?)`);
   const number = (value: SQLOutputValue) => typeof value === "number" && Number.isFinite(value) ? value : null;
   for (const row of audit.iterate(options.responseCohort ?? null, options.responseCohort ?? null, options.now, person, person)) {
     const base = { personId: String(row.person_id), at: Number(row.at) };

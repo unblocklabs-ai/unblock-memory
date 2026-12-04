@@ -11,7 +11,7 @@ import { detachString, record } from "./guards.js";
 import { readTableColumns } from "./memory-database.js";
 import { createWorkerTracker, openWorkerReader, resolveWorkerSpec } from "./worker-threads.js";
 // Loaded by `response-episodes-worker` under plain Node: keep this module's import graph free of `openclaw`.
-export const RESPONSE_EXTRACTOR_VERSION = 7;
+export const RESPONSE_EXTRACTOR_VERSION = 8;
 const DISCOVERY_PAGE_SIZE = 101;
 function isApprovedSender(senderIds, senderId) {
     return senderId.trim().length > 0 && (senderIds.includes("*") || senderIds.includes(senderId));
@@ -37,7 +37,7 @@ function classifyEvent(e, session, config) {
         return FILTERED;
     if (e?.type !== "message") {
         // Compaction/context rewrites cannot silently join unrelated transcript segments.
-        return e?.type === "compaction" ? BOUNDARY : IGNORE;
+        return e?.type === "compaction" || e?.type === "reset" ? BOUNDARY : IGNORE;
     }
     const m = record(e.message), meta = record(m?.__openclaw);
     if (!m)

@@ -74,6 +74,21 @@ function auditPayload(outcome: "success" | "correction") {
   });
 }
 
+for (const [offset, runId] of [[30, "b"], [0, "b"], [0, undefined], [30, undefined], [0, "a"]] as const)
+test(`observed turns bound outcome attribution (offset=${offset}, run=${runId ?? "unknown"})`, async t => {
+  const { dbPath, db, run } = fixture(t);
+  writeRecallBatch(dbPath, [
+    query("a", base, [hit("qmd://memory/guide.md")]),
+    { kind: "turn", record: { agentId, eventKey: "observed-turn", sessionId: "session", runId, createdAtMs: base + offset,
+      turnSource: "interactive", whispererState: "skipped" } },
+  ]);
+  new ResponseAuditStore(dbPath).close();
+  db.prepare(`INSERT INTO response_results (cohort,id,session_id,input_hash,episode_at,active,status,assessed_at,result)
+    VALUES ('current','b-answer','session','hash',?,1,'ok',?,?)`).run(base + 40, base + 50, auditPayload("correction"));
+  assert.equal((await run(base + 200, { responseCohort: "current" })).status, "ok");
+  assert.equal(db.prepare("SELECT verdict FROM memory_outcomes WHERE evidence_turn_id='query:a'").get()?.verdict, runId === "a" ? "hurt" : "ignored");
+});
+
 test("plain Node loads the ledger without OpenClaw, registers v1 and supports borrowed connections", () => {
   // Compiled dist/ under plain Node (no tsx), with the OpenClaw SDK unresolvable, on a fresh in-memory database.
   runPlainNode(`

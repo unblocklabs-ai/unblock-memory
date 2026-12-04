@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { ExpectationsStore } from "../src/expectations-store.js";
 import {
   resolveExpectationsFromCaptainsLog, type CaptainsLogDecide, type CaptainsLogDecisionState, type CaptainsLogResolveEntry,
   type ExpectationsPassOptions, type ResolveFromCaptainsLogOptions,
@@ -11,12 +12,15 @@ import {
 import type { WorkStore } from "../src/work-store.js";
 import { fixture, INTERVAL, MINUTE, START } from "./helpers/steward-expectations.js";
 
+const LOG_AUDIENCE = "channel:slack:workspace:native-public";
+const logKey = (topic: string) => `captains_log_topic:${JSON.stringify([LOG_AUDIENCE, topic])}`;
+
 function addCaptainsLogBlocker(db: DatabaseSync, id: string) {
   db.exec(`CREATE TABLE IF NOT EXISTS captains_log_entries (
     id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, day TEXT NOT NULL, captured_at_ms INTEGER NOT NULL, section_hash TEXT NOT NULL,
     ordinal INTEGER NOT NULL, topic TEXT NOT NULL, summary TEXT NOT NULL, blocked INTEGER NOT NULL CHECK(blocked IN (0, 1)),
     resolved_at_ms INTEGER, resolution_note TEXT, channels_json TEXT NOT NULL CHECK(json_valid(channels_json)),
-    session_refs_json TEXT NOT NULL CHECK(json_valid(session_refs_json))) STRICT;
+    session_refs_json TEXT NOT NULL CHECK(json_valid(session_refs_json)), audience_key TEXT NOT NULL DEFAULT 'workspace') STRICT;
     CREATE TABLE IF NOT EXISTS people_todos (
     id TEXT PRIMARY KEY, deduplication_key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, context_json TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('open', 'resolved', 'overflow')),
@@ -24,11 +28,116 @@ function addCaptainsLogBlocker(db: DatabaseSync, id: string) {
     resolved_at TEXT, resolution_note TEXT) STRICT;
     CREATE TABLE IF NOT EXISTS people (id TEXT PRIMARY KEY, status TEXT NOT NULL, injection_enabled INTEGER NOT NULL) STRICT;
     INSERT OR IGNORE INTO people VALUES ('person-1', 'active', 1);`);
-  db.prepare("INSERT INTO captains_log_entries VALUES (?, 'main', '2026-11-27', ?, 'h', 0, 'Shopify quota', 'Acme sync blocked', 1, NULL, NULL, ?, '[]')")
-    .run(id, START - MINUTE, JSON.stringify(["#acme-ops"]));
+  db.prepare("INSERT INTO captains_log_entries VALUES (?, 'main', '2026-11-27', ?, 'h', 0, 'Shopify quota', 'Acme sync blocked', 1, NULL, NULL, ?, '[]', ?)")
+    .run(id, START - MINUTE, JSON.stringify(["#acme-ops"]), LOG_AUDIENCE);
   db.prepare("INSERT INTO people_todos VALUES ('todo-1', 'k1', 'missing_dossier', ?, 'open', 1, 'x', 'x', NULL, NULL)")
     .run(JSON.stringify({ personId: "person-1" }));
 }
+
+test("a failed Expectations audience retries without replaying successful extraction or sweeps", async t => {
+  let failing = true;
+  const f = fixture(t, {
+    extract: prompt => {
+      if (failing && JSON.stringify(prompt).includes("PRIVATE_B")) return new Response("bad", { status: 400 });
+      return { expectations: [{ kind: "commitment", summary: "Send the weekly update", expectedState: "Update sent",
+        sessionRefs: [prompt.sessions[0]!.ref] }] };
+    },
+    sweep: prompt => {
+      assert.ok(!failing || !JSON.stringify(prompt).includes("PRIVATE_B"), "failed extraction must never reach the sweep");
+      return { judgments: [] };
+    },
+  });
+  f.seed("a", "PRIVATE_A We will send the weekly update.");
+  f.seed("b", "PRIVATE_B We will send the weekly update.");
+  f.expect({ dedupKey: "a-open", summary: "A earlier item", audienceKey: "channel:slack:workspace:native-a", chatType: "channel" });
+  f.expect({ dedupKey: "b-open", summary: "B earlier item", audienceKey: "channel:slack:workspace:native-b", chatType: "channel" });
+  const first = await f.run();
+  assert.equal(first.status, "failed");
+  assert.equal(first.extracted, 1, "the healthy audience commits despite the failed one");
+  assert.ok(!f.prompts.some(p => p.kind === "sweep" && JSON.stringify(p).includes("PRIVATE_B")));
+  const afterFirst = f.prompts.length;
+  failing = false;
+  f.advance(INTERVAL);
+  assert.equal((await f.run()).status, "completed");
+  const retry = f.prompts.slice(afterFirst);
+  assert.deepEqual(retry.map(({ kind }) => kind), ["extract", "sweep"]);
+  assert.match(JSON.stringify(retry), /PRIVATE_B/u);
+  assert.doesNotMatch(JSON.stringify(retry), /PRIVATE_A/u);
+  assert.equal(f.rows().filter(item => item.summary === "Send the weekly update").length, 2);
+});
+
+test("a kept commitment reopens only when a cited message grounds a newer occurrence", async t => {
+  const f = fixture(t, {
+    extract: prompt => ({ expectations: [{ kind: "commitment", summary: "Send the weekly update", expectedState: "Update sent", sessionRefs: ["s1"],
+      evidenceTimestamp: prompt.sessions[0]!.messages.find(message => message.text.startsWith("New week"))?.at }] }),
+  });
+  f.seed("ops", "I will send the weekly update.");
+  await f.run({ sweep: false });
+  const store = new ExpectationsStore(f.workStore.db);
+  const first = f.rows()[0]!;
+  assert.ok(store.resolveExpectation({ id: first.id, agentId: "main", status: "kept", resolvedAtMs: START + MINUTE }));
+  f.seed("ops", "Unrelated chatter.", "channel", START + 5 * MINUTE, 2);
+  f.advance(INTERVAL);
+  await f.run({ sweep: false });
+  assert.equal(f.rows()[0]?.status, "kept", "the newest session message is not itself evidence of recurrence");
+  f.seed("ops", "New week: I will send the weekly update.", "channel", START + INTERVAL + 5 * MINUTE, 3);
+  f.advance(INTERVAL);
+  await f.run({ sweep: false });
+  const reopened = f.rows()[0]!;
+  assert.equal(reopened.status, "open");
+  assert.equal(reopened.resolvedAtMs, null);
+  assert.equal(reopened.createdAtMs, START + INTERVAL + 5 * MINUTE);
+});
+
+test("a pooled DM window is never attributed to its primary peer and missing identity holds the earliest unread time", async t => {
+  const f = fixture(t);
+  f.seed("mixed", "Alice's confidential commitment.", "direct", START - 3 * MINUTE);
+  f.seed("mixed", "Bob's distinct commitment.", "direct", START - MINUTE, 2);
+  f.database().exec(`UPDATE session_windows SET session_key='agent:main:main' WHERE session_id='mixed';
+    CREATE TABLE session_conversations(session_id TEXT, conversation_id TEXT, role TEXT);
+    INSERT INTO session_conversations VALUES ('mixed', 'conversation-mixed', 'primary'), ('mixed', 'conversation-bob', 'participant')`);
+  f.seed("waiting", "This evidence needs an identity.", "direct", START - 8 * MINUTE);
+  f.database().exec("UPDATE conversations SET native_direct_user_id=NULL, peer_id=NULL WHERE conversation_id='conversation-waiting'");
+
+  await f.run({ excludeChatTypes: [], lookbackMinutes: 10, sweep: false });
+  assert.equal(f.prompts.length, 0, "neither message can be attributed to Alice just because she is primary");
+  assert.equal(JSON.parse(f.item()!.artifactJson!).resumeAtMs, START - 8 * MINUTE);
+  f.database().exec("UPDATE conversations SET native_direct_user_id='known-peer' WHERE conversation_id='conversation-waiting'");
+  f.advance(INTERVAL);
+  await f.run({ excludeChatTypes: [], lookbackMinutes: 10, sweep: false });
+  assert.match(f.promptText(), /This evidence needs an identity/u, "an identity arriving after lookback still gets its unread evidence");
+  assert.doesNotMatch(f.promptText(), /confidential commitment|distinct commitment/u);
+});
+
+test("re-extracting unchanged evidence does not invalidate the same pass's sweep", async t => {
+  const f = fixture(t, {
+    extract: () => ({ expectations: [{ kind: "commitment", summary: "Send the weekly update", expectedState: "Update sent", sessionRefs: ["s1"] }] }),
+    sweep: prompt => ({ judgments: prompt.expectations.map(item => ({ ref: item.ref, verdict: "kept", surpriseScore: 0,
+      resolutionNote: "Sent", sessionRefs: ["s1"], evidenceTimestamp: prompt.sessions[0]!.messages[0]!.at })) }),
+  });
+  f.seed("ops", "I will send the weekly update.");
+  await f.run({ sweep: false });
+  f.seed("ops", "The weekly update was sent.", "channel", START + MINUTE, 2);
+  f.advance(INTERVAL);
+  assert.equal((await f.run()).resolved, 1);
+  assert.equal(f.rows()[0]?.status, "kept");
+});
+
+test("a sweep cannot resolve a row changed and reopened during inference, even in the same millisecond", async t => {
+  const f = fixture(t, { sweep: prompt => {
+    const store = new ExpectationsStore(f.workStore.db);
+    const item = f.rows()[0]!;
+    store.resolveExpectation({ id: item.id, agentId: "main", status: "broken", resolvedAtMs: item.updatedAtMs });
+    store.upsertExpectation({ ...item, reopen: true, nowMs: item.updatedAtMs });
+    return { judgments: prompt.expectations.map(expectation => ({ ref: expectation.ref, verdict: "kept", surpriseScore: 0,
+      resolutionNote: "Done", sessionRefs: ["s1"] })) };
+  } });
+  f.expect({ summary: "The weekly update is sent" });
+  f.seed("ops", "The weekly update went out.");
+  const verdict = await f.run({ extract: false });
+  assert.equal(verdict.resolved, 0);
+  assert.equal(f.rows()[0]?.status, "open", "a resolve/reopen during inference invalidates the verdict even when the status is open again");
+});
 
 test("deterministic-only pass runs with no runner, no model cost, and survives a model outage", async t => {
   const f = fixture(t, { extract: () => new Response("boom", { status: 400 }) });
@@ -38,7 +147,7 @@ test("deterministic-only pass runs with no runner, no model cost, and survives a
   assert.equal(result.nextDueAt, START + INTERVAL);
   assert.equal(result.deterministic?.captainsLog.upserted, 1);
   assert.equal(result.deterministic?.peopleTodos.upserted, 1);
-  assert.deepEqual(f.rows().map(row => row.dedupKey).sort(), ["captains_log_topic:shopify quota", "people_todo:todo-1"]);
+  assert.deepEqual(f.rows().map(row => row.dedupKey).sort(), [logKey("shopify quota"), "people_todo:todo-1"]);
   assert.equal(f.prompts.length, 0);
   assert.equal((await f.run({ runner: undefined })).status, "not_due");
 
@@ -48,9 +157,9 @@ test("deterministic-only pass runs with no runner, no model cost, and survives a
   const failed = await f.run();
   assert.equal(failed.status, "failed");
   assert.equal(failed.deterministic?.captainsLog.resolved, 1, "deterministic writes commit before the model call");
-  assert.equal(f.rows().find(row => row.dedupKey === "captains_log_topic:shopify quota")?.status, "kept");
+  assert.equal(f.rows().find(row => row.dedupKey === logKey("shopify quota"))?.status, "kept");
   assert.equal(f.item()?.strikes, 0);
-  assert.equal(f.item()?.artifactJson, null, "the session watermark does not move on failure");
+  assert.equal(JSON.parse(f.item()?.artifactJson ?? "{}").lastCapturedAtMs, 0, "capture time does not advance on failure");
 
   f.advance(INTERVAL);
   assert.equal((await f.run({ databasePath: undefined })).status, "deterministic_only", "a runner without a database is deterministic-only");
@@ -223,7 +332,7 @@ test("a lost fence during inference never writes extracted rows, resolutions or 
   assert.equal(result.resolved, 0);
   assert.ok(!f.rows().some(row => row.sourceKind === "session_steward"));
   assert.equal(f.rows().find(row => row.id === aging.id)?.status, "open");
-  assert.ok(f.rows().some(row => row.dedupKey === "captains_log_topic:shopify quota"), "the fenced deterministic step had already committed");
+  assert.ok(f.rows().some(row => row.dedupKey === logKey("shopify quota")), "the fenced deterministic step had already committed");
   assert.equal(f.item()?.artifactJson, null);
   assert.equal(f.item()?.status, "pending");
 });
@@ -382,7 +491,7 @@ test("a swept Captain's Log blocker writes back to its ledger entries; group evi
     ({ ref: e.ref, verdict: "kept" as const, surpriseScore: 0.1, resolutionNote: "Shopify raised the Acme quota.", sessionRefs: ["s1"] })) }) });
   addCaptainsLogBlocker(f.workStore.db, "blocker-1");
   f.workStore.db.prepare(`INSERT INTO captains_log_entries VALUES ('blocker-2', 'main', '2026-11-27', ?, 'h2', 0, 'Shopify quota!',
-    'Still blocked', 1, NULL, NULL, '[]', '[]')`).run(START);
+    'Still blocked', 1, NULL, NULL, '[]', '[]', ?)`).run(START, LOG_AUDIENCE);
   assert.equal((await f.run({ runner: undefined })).status, "deterministic_only");
   assert.equal(f.rows().filter(row => row.sourceKind === "captains_log").length, 1, "recurring captures share one row");
 
@@ -444,23 +553,23 @@ function decider(pick: (summary: string, state: CaptainsLogDecisionState) => [Ve
 }
 
 function insertEntry(db: DatabaseSync, entry: { id: string; topic: string; summary: string; blocked: boolean; at: number; channels?: string[] }) {
-  db.prepare("INSERT INTO captains_log_entries VALUES (?, 'main', '2026-11-27', ?, ?, 0, ?, ?, ?, NULL, NULL, ?, '[]')")
-    .run(entry.id, entry.at, `h-${entry.id}`, entry.topic, entry.summary, Number(entry.blocked), JSON.stringify(entry.channels ?? []));
+  db.prepare("INSERT INTO captains_log_entries VALUES (?, 'main', '2026-11-27', ?, ?, 0, ?, ?, ?, NULL, NULL, ?, '[]', ?)")
+    .run(entry.id, entry.at, `h-${entry.id}`, entry.topic, entry.summary, Number(entry.blocked), JSON.stringify(entry.channels ?? []), LOG_AUDIENCE);
 }
 
-/** Greg must approve Fred's order: a [BLOCKED] Captain's Log entry from #fipl-customer-alerts, mirrored as a workspace blocker. */
+/** Greg must approve Fred's order: a conversation-scoped [BLOCKED] Captain's Log entry. */
 async function fredBlocker(f: ReturnType<typeof fixture>) {
   addCaptainsLogBlocker(f.workStore.db, "shopify-1");
   insertEntry(f.workStore.db, { id: "fred-1", topic: "Fred order approval", summary: "Fred's FIPL order is waiting on Greg's approval",
     blocked: true, at: START - 30 * MINUTE, channels: ["#fipl-customer-alerts"] });
   assert.equal((await f.run({ runner: undefined })).status, "deterministic_only");
-  const blocker = f.rows().find(row => row.dedupKey === "captains_log_topic:fred order approval")!;
+  const blocker = f.rows().find(row => row.dedupKey === logKey("fred order approval"))!;
   assert.equal(blocker.status, "open");
   return blocker;
 }
 
 const APPROVED: CaptainsLogResolveEntry = { id: "cl-approved", topic: "Fred order approved", summary: "Greg approved Fred's FIPL order in #fipl-customer-alerts; it ships today.",
-  blocked: false, channels: ["#fipl-customer-alerts"], capturedAtMs: START + 3 * INTERVAL };
+  blocked: false, audienceKey: LOG_AUDIENCE, channels: ["#fipl-customer-alerts"], capturedAtMs: START + 3 * INTERVAL };
 
 function resolveWith(f: ReturnType<typeof fixture>, decide: CaptainsLogDecide, overrides: Partial<ResolveFromCaptainsLogOptions> = {}) {
   return resolveExpectationsFromCaptainsLog({ db: f.workStore.db, agentId: "main", newEntries: [APPROVED], decisionModel: DECISION_MODEL,
@@ -471,7 +580,7 @@ test("d1.2 Captain's Log check closes the #fipl-customer-alerts blocker on Greg'
   const f = fixture(t);
   const blocker = await fredBlocker(f);
   const prediction = f.expect({ dedupKey: "prediction", kind: "prediction", summary: "Acme renews before Friday", expectedState: "Acme signs the renewal",
-    audienceKey: "channel:slack:workspace:native-acme", chatType: "channel", channel: "#acme" });
+    channel: "#acme" });
   const { decide, calls } = decider(summary => summary === "Fred order approval" ? ["resolved", 0.93]
     : summary === "Acme renews before Friday" ? ["broken", 0.9] : undefined);
 
@@ -491,7 +600,7 @@ test("d1.2 Captain's Log check closes the #fipl-customer-alerts blocker on Greg'
   assert.deepEqual(closed.resolutionEvidence, { source: "captains_log_decision", verdict: "resolved", probability: 0.93,
     captainsLogEntryIds: ["cl-approved"] });
   assert.deepEqual([byId.get(prediction.id)?.status, byId.get(prediction.id)?.surpriseScore], ["wrong", 0.85], "predictions map to right/wrong");
-  assert.equal(f.rows().find(row => row.dedupKey === "captains_log_topic:shopify quota")?.status, "open", "still_open answers change nothing");
+  assert.equal(f.rows().find(row => row.dedupKey === logKey("shopify quota"))?.status, "open", "still_open answers change nothing");
   const ledger = f.workStore.db.prepare("SELECT resolved_at_ms, resolution_note FROM captains_log_entries WHERE id='fred-1'").get();
   assert.deepEqual({ ...ledger }, { resolved_at_ms: START + 3 * INTERVAL, resolution_note: "d1.2 Captain's Log check: resolved (p=0.93)" });
 
@@ -503,6 +612,10 @@ test("d1.2 Captain's Log check closes the #fipl-customer-alerts blocker on Greg'
   f.advance(5 * INTERVAL);
   await f.run({ runner: undefined });
   assert.equal(f.rows().find(row => row.id === blocker.id)?.status, "open", "a d1.2 resolution is reopenable by a fresh capture");
+  const onlyFred = decider(summary => summary === blocker.summary ? ["resolved", 1] : undefined);
+  const delayed = await resolveWith(f, onlyFred.decide, { nowMs: START + 7 * INTERVAL });
+  assert.equal(delayed.resolved, 0);
+  assert.equal(f.rows().find(row => row.id === blocker.id)?.status, "open", "a delayed receipt predating reopening cannot close the new incarnation");
 });
 
 test("a low-confidence d1.2 choice (< minConfidence) leaves the expectation open", async t => {
@@ -532,14 +645,19 @@ test("private group (MPDM) and direct (DM) expectations are excluded by default 
 
   const channel = f.expect({ dedupKey: "channel", summary: "Greg approves Fred's order", audienceKey: "channel:slack:workspace:native-fipl",
     chatType: "channel", channel: "#fipl-customer-alerts" });
-  assert.deepEqual(await resolveWith(f, everything.decide), { checked: 1, resolved: 1 });
+  assert.deepEqual(await resolveWith(f, everything.decide, { newEntries: [{ ...APPROVED, audienceKey: channel.audienceKey }] }),
+    { checked: 1, resolved: 1 });
   assert.ok(!/GROUP_MARKER|DM_MARKER/u.test(JSON.stringify(everything.calls)), "private expectations stay excluded by default");
   let byId = new Map(f.rows().map(row => [row.id, row.status]));
   assert.deepEqual([byId.get(group.id), byId.get(dm.id), byId.get(channel.id)], ["open", "open", "kept"]);
 
-  // Explicit opt-in via chatTypes resolves group and direct expectations too.
-  assert.deepEqual(await resolveWith(f, everything.decide, { chatTypes: ["workspace", "channel", "group", "direct"] }),
-    { checked: 2, resolved: 2 });
+  // Explicit opt-in only applies to entries from that same audience.
+  for (const item of [group, dm]) {
+    assert.deepEqual(await resolveWith(f, everything.decide, { newEntries: [{ ...APPROVED, audienceKey: item.audienceKey }] }),
+      { checked: 0, resolved: 0 });
+    assert.deepEqual(await resolveWith(f, everything.decide, { newEntries: [{ ...APPROVED, audienceKey: item.audienceKey }],
+      chatTypes: ["workspace", "channel", "group", "direct"] }), { checked: 1, resolved: 1 });
+  }
   byId = new Map(f.rows().map(row => [row.id, row.status]));
   assert.deepEqual([byId.get(group.id), byId.get(dm.id), byId.get(channel.id)], ["kept", "kept", "kept"]);
 });
@@ -550,7 +668,7 @@ test("a re-captured [BLOCKED] entry, the entries' own blockers and later items a
   const all = decider(() => ["resolved", 0.99]);
   // Same topic, still blocked in this very capture (case, punctuation and the [BLOCKED] prefix are ignored).
   const recaptured: CaptainsLogResolveEntry = { id: "fred-recapture", topic: "[BLOCKED] Fred order approval!", summary: "Still waiting on Greg",
-    blocked: true, channels: [], capturedAtMs: START + INTERVAL };
+    blocked: true, audienceKey: LOG_AUDIENCE, channels: [], capturedAtMs: START + INTERVAL };
   // An expectation opened after the newest capture cannot be settled by it.
   const later = f.expect({ dedupKey: "later", summary: "Opened after the capture", nowMs: START + 2 * INTERVAL });
   const result = await resolveWith(f, all.decide, { newEntries: [recaptured] });

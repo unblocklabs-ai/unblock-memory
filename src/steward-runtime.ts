@@ -19,8 +19,8 @@ import {
 } from "./fleet-organism.js";
 import type { SkillCatalogEntry } from "./manager.js";
 import { CRYSTAL_TIERS, listCrystals, MemoryCrystalsStore, summarizeCrystals } from "./memory-crystals.js";
-import { MEMORY_DATABASE } from "./memory-database.js";
-import { runOutcomeLedgerPass, summarizeOutcomeMetrics, type OutcomeLedgerPassResult } from "./outcome-ledger.js";
+import { hasMemoryTable, immediateTransaction, MEMORY_DATABASE, tableExists } from "./memory-database.js";
+import { OUTCOME_LEDGER_KIND, runOutcomeLedgerPass, summarizeOutcomeMetrics, type OutcomeLedgerPassResult } from "./outcome-ledger.js";
 import { responseCohort } from "./response-audit.js";
 import { resolveTimezone } from "./session-projector.js";
 import {
@@ -28,11 +28,12 @@ import {
   summarizeSkillProposals, type SkillSource,
 } from "./skill-proposals-store.js";
 import { resolveSources } from "./sources.js";
-import { listOpenBlockers, runCaptainsLogPass, type CaptainsLogPassOptions, type CaptainsLogPassResult } from "./steward-captains-log.js";
+import { CAPTAINS_LOG_KIND, listOpenBlockers, pendingCaptainsLogFollowUp, runCaptainsLogPass,
+  type CaptainsLogPassOptions, type CaptainsLogPassResult } from "./steward-captains-log.js";
 import type { StewardConfig } from "./steward-config.js";
 import { CRYSTAL_WORTHINESS_QUESTION, CRYSTALS_KIND, runCrystalsPass, type CrystalsAnalysis, type CrystalsPassOptions, type CrystalsPassResult } from "./steward-crystals.js";
 import {
-  resolveExpectationsFromCaptainsLog, runExpectationsPass, type CaptainsLogDecide, type ExpectationsPassOptions, type ExpectationsPassResult,
+  EXPECTATIONS_KIND, resolveExpectationsFromCaptainsLog, runExpectationsPass, type CaptainsLogDecide, type ExpectationsPassOptions, type ExpectationsPassResult,
   type ResolveFromCaptainsLogResult,
 } from "./steward-expectations.js";
 import {
@@ -58,7 +59,7 @@ import { afterStartupJitter } from "./startup-jitter.js";
 /* ═════════════════════════ Background semaphore ═════════════════════════ */
 
 const BACKGROUND_SLOTS = Symbol.for("unblock-memory.steward.backgroundSlots");
-type SlotState = { active: number };
+type SlotState = { active: number; waiters?: Set<() => void> };
 
 function slots(): SlotState {
   const global = globalThis as typeof globalThis & { [BACKGROUND_SLOTS]?: SlotState };
@@ -69,13 +70,16 @@ function slots(): SlotState {
 /** Process-wide (all agents, all plugin instances) background Steward slot; returns a one-shot release or undefined at capacity. */
 export function tryAcquireBackgroundSlot(maxActive: number): (() => void) | undefined {
   const state = slots();
-  if (state.active >= Math.max(1, maxActive)) return undefined;
+  if (maxActive > 0 && state.active >= maxActive) return undefined;
   state.active += 1;
   let released = false;
   return () => {
     if (released) return;
     released = true;
     state.active = Math.max(0, state.active - 1);
+    const waiting = [...state.waiters ?? []];
+    state.waiters?.clear();
+    for (const wake of waiting) queueMicrotask(wake);
   };
 }
 
@@ -136,43 +140,73 @@ type StewardRuntimeOptions = {
   memory?(): StewardMemoryAccess | undefined;
 };
 
-type CaptainsLogFollowUp = { resolution?: ResolveFromCaptainsLogResult };
+const MAX_FOLLOW_UP_ATTEMPTS = 3;
 
 /**
- * After a Captain's Log append: close the workspace/channel expectations its new entries settle (one d1.2 call), then
- * mirror the new blockers. Judging first means fresh blockers are never evaluated against their own capture. Each step
- * is isolated, so a d1.2 hiccup never fails Captain's Log.
+ * Drain capture receipts even when the capture isn't due. Model and mirror processing are independent: a model
+ * outage never blocks deterministic mirroring, and an unacknowledged operation survives restart.
  */
-async function afterCaptainsLogAppend(options: StewardRuntimeOptions, params: {
-  store: WorkStore; agentId: string; result: CaptainsLogPassResult; signal?: AbortSignal; warn(message: string): void;
-}): Promise<CaptainsLogFollowUp | undefined> {
-  const { store, agentId, result, signal, warn } = params;
+async function drainCaptainsLogFollowUp(options: StewardRuntimeOptions, params: {
+  store: WorkStore; agentId: string; signal?: AbortSignal; warn(message: string): void;
+}): Promise<ResolveFromCaptainsLogResult | undefined> {
+  const { store, agentId, signal, warn } = params;
   const expectations = options.config.expectations;
-  if (!expectations.enabled || (result.status !== "appended" && !result.recoveredEntryIds?.length)) return undefined;
-  const followUp: CaptainsLogFollowUp = {};
+  if (signal?.aborted) return;
+  const pending = pendingCaptainsLogFollowUp(store.db, agentId, expectations.enabled, expectations.blockerAutoExpireMinutes);
+  if (!pending.length) return;
   const decisionModel = options.pluginConfig?.decisionModel;
-  if (result.status === "appended" && expectations.captainsLogDecisionResolve && decisionModel?.enabled && !signal?.aborted) {
+  // Positive pending values are the current attempt number (legacy pending=1 is the first attempt).
+  const settle = (phase: "mirror_pending" | "follow_up_pending", ids: readonly string[], retry = false) => {
+    store.db.prepare(`UPDATE captains_log_entries SET ${phase}=CASE WHEN ? AND ${phase}<? THEN ${phase}+1 ELSE 0 END
+      WHERE agent_id=? AND ${phase}>0 AND id IN (SELECT value FROM json_each(?))`)
+      .run(Number(retry), MAX_FOLLOW_UP_ATTEMPTS, agentId, JSON.stringify(ids));
+  };
+  let total: ResolveFromCaptainsLogResult | undefined;
+  // Never judge a newer expectation with an older capture just because both were waiting at startup.
+  const byCapture = new Map<string, typeof pending>();
+  for (const entry of pending) {
+    const key = JSON.stringify([entry.audienceKey, entry.capturedAtMs]);
+    const entries = byCapture.get(key);
+    if (entries) entries.push(entry); else byCapture.set(key, [entry]);
+  }
+  for (const entries of byCapture.values()) {
+    if (signal?.aborted) break;
+    const decisions = entries.filter(entry => entry.decisionPending);
+    if (decisions.length) {
+      const ids = decisions.map(entry => entry.id);
+      try {
+        const result = expectations.captainsLogDecisionResolve && decisionModel?.enabled
+          ? await resolveExpectationsFromCaptainsLog({
+            db: store.db, agentId, decisionModel, newEntries: decisions,
+            chatTypes: expectations.captainsLogResolveChatTypes,
+            workspaceSweepChatTypes: expectations.workspaceSweepChatTypes,
+            minConfidence: expectations.captainsLogResolveMinConfidence, timeoutMs: expectations.captainsLogResolveTimeoutMs,
+            signal, decide: options.captainsLogDecide,
+          }) : undefined;
+        signal?.throwIfAborted();
+        if (result) total = total ? { checked: total.checked + result.checked, resolved: total.resolved + result.resolved } : result;
+        settle("follow_up_pending", ids, result?.skipped === "no_credential");
+      } catch (error) {
+        if (!signal?.aborted) {
+          warn(`unblock-memory steward captains-log expectations check (${agentId}): ${String(error)}`);
+          settle("follow_up_pending", ids, true);
+        }
+      }
+    }
+    if (signal?.aborted) break;
+    const ids = entries.filter(entry => entry.mirrorPending).map(entry => entry.id);
+    if (!ids.length) continue;
     try {
-      followUp.resolution = await resolveExpectationsFromCaptainsLog({
-        db: store.db, agentId, decisionModel,
-        newEntries: result.entries.map(entry => ({ ...entry, capturedAtMs: result.capturedAtMs })),
-        chatTypes: expectations.captainsLogResolveChatTypes,
-        minConfidence: expectations.captainsLogResolveMinConfidence,
-        timeoutMs: expectations.captainsLogResolveTimeoutMs,
-        ...(signal ? { signal } : {}),
-        ...(options.captainsLogDecide ? { decide: options.captainsLogDecide } : {}),
+      immediateTransaction(store.db, () => {
+        mirrorCaptainsLogAppend(store.db, agentId, ids);
+        settle("mirror_pending", ids);
       });
     } catch (error) {
-      if (!signal?.aborted) warn(`unblock-memory steward captains-log expectations check (${agentId}): ${String(error)}`);
+      warn(`unblock-memory steward captains-log expectations sync (${agentId}): ${String(error)}`);
+      settle("mirror_pending", ids, true);
     }
   }
-  try {
-    mirrorCaptainsLogAppend(store.db, agentId, [...result.recoveredEntryIds ?? [],
-      ...(result.status === "appended" ? result.entries.map(entry => entry.id) : [])]);
-  } catch (error) {
-    warn(`unblock-memory steward captains-log expectations sync (${agentId}): ${String(error)}`);
-  }
-  return followUp;
+  return total;
 }
 
 /** A non-negative integer millisecond CLI flag. */
@@ -436,7 +470,6 @@ export function registerStewardRuntime(api: OpenClawPluginApi, options: StewardR
   let lifetime = new AbortController();
   let timer: NodeJS.Timeout | undefined;
   let cancelStart = () => {};
-  let running: Promise<void> | undefined;
   const lastResults = new Map<string, PeopleShadowPassResult>();
   const lastCaptainsLogResults = new Map<string, CaptainsLogPassResult>();
   const lastOutcomeLedgerResults = new Map<string, OutcomeLedgerPassResult>();
@@ -457,180 +490,257 @@ export function registerStewardRuntime(api: OpenClawPluginApi, options: StewardR
     ? responseCohort(options.pluginConfig.responseAudit, options.pluginConfig.decisionModel.model, options.pluginConfig.decisionModel.endpoint)
     : undefined;
 
-  const tick = (): Promise<void> => {
-    if (running) return running;
+  const passes = [
+    { name: OUTCOME_LEDGER_KIND, enabled: outcomeLedger.enabled, interval: outcomeLedger.intervalMinutes, durable: true },
+    { name: EXPECTATIONS_KIND, enabled: expectations.enabled, interval: expectations.intervalMinutes, durable: true },
+    { name: PEOPLE_SHADOW_KIND, enabled: options.config.peopleShadow.enabled, interval: options.config.peopleShadow.intervalMinutes, durable: false },
+    // Even with capture and expectations disabled, a running Steward clears any old follow-ups.
+    { name: CAPTAINS_LOG_KIND, enabled: options.config.enabled,
+      interval: options.config.captainsLog.enabled ? options.config.captainsLog.intervalMinutes : expectations.intervalMinutes, durable: true },
+    { name: CRYSTALS_KIND, enabled: crystals.enabled, interval: crystals.intervalMinutes, durable: true },
+    { name: OVERNIGHT_KIND, enabled: overnight.enabled, interval: overnight.intervalMinutes, durable: true },
+    { name: SKILLS_WORK_KIND, enabled: skills.enabled && skillsCorpusReady, interval: skills.intervalMinutes, durable: true },
+  ] as const;
+
+  const runPass = async (name: typeof passes[number]["name"], agentId: string, store: WorkStore, dbPath: string,
+    runner: Pick<StewardRunner, "complete"> | undefined, signal: AbortSignal) => {
+    const timezone = resolveTimezone(api.config?.agents?.defaults?.userTimezone?.trim());
+    const syntheticInput = options.pluginConfig?.syntheticInput;
+    const common = { agentId, workStore: store, owner, signal };
+    switch (name) {
+      case OUTCOME_LEDGER_KIND:
+        lastOutcomeLedgerResults.set(agentId, await runOutcomeLedgerPass({
+          ...common, intervalMinutes: outcomeLedger.intervalMinutes, lookbackMs: outcomeLedger.lookbackMs,
+          maxRowsPerPass: outcomeLedger.maxRowsPerPass, publicationChunkSize: outcomeLedger.publicationChunkSize,
+          matchWindowMs: outcomeLedger.matchWindowMs, retentionDays: outcomeLedger.retentionDays,
+          ...(outcomeLedger.lateEvidenceRescanMs === undefined ? {} : { lateEvidenceRescanMs: outcomeLedger.lateEvidenceRescanMs }),
+          ...(options.pluginConfig ? { baselineMinInteractions: options.pluginConfig.insideOut.baselineMinInteractions } : {}),
+          ...(outcomeCohort ? { responseCohort: outcomeCohort } : {}),
+        }));
+        break;
+      case EXPECTATIONS_KIND:
+        lastExpectationsResults.set(agentId, await runExpectationsPass(expectationsPassOptions(
+          expectations, { ...common, timezone, syntheticInput }, runner, () => transcriptDbForAgent(api.config, agentId),
+        )));
+        break;
+      case PEOPLE_SHADOW_KIND:
+        if (!runner) break;
+        lastResults.set(agentId, await runPeopleShadowPass({
+          ...common, dbPath, runner, mode: options.config.peopleShadow.mode,
+          ...(options.pluginConfig ? { inventoryContext: { cfg: api.config, config: options.pluginConfig } satisfies PeopleInventoryContext } : {}),
+          minConfidence: options.config.peopleShadow.minConfidence, maxHandles: options.config.peopleShadow.maxHandles,
+          maxExcerptChars: options.config.peopleShadow.maxExcerptChars, maxExportBytes: options.config.peopleShadow.maxExportBytes,
+          ...(options.config.peopleShadow.includeInteractionLearning === undefined ? {}
+            : { includeInteractionLearning: options.config.peopleShadow.includeInteractionLearning }),
+          maxNewClaimsPerPerson: options.config.peopleShadow.maxNewClaimsPerPerson,
+          maxInteractionHandles: options.config.peopleShadow.maxInteractionHandles,
+          includeResponseAudit: options.config.peopleShadow.includeResponseAudit, maxItems: options.config.peopleShadow.maxItemsPerRun,
+          timeoutMs: options.config.peopleShadow.timeoutMs, maxStrikes: options.config.work.maxStrikes,
+        }));
+        break;
+      case CAPTAINS_LOG_KIND: {
+        try {
+          if (options.config.captainsLog.enabled && runner) {
+            const result = await runCaptainsLogPass(captainsLogPassOptions(options.config.captainsLog, {
+              ...common, syntheticInput, databasePath: transcriptDbForAgent(api.config, agentId),
+              workspaceDir: workspaceDirForAgent(api.config, agentId), runner, timezone,
+            }, options.pluginConfig));
+            lastCaptainsLogResults.set(agentId, result);
+            if (result.distillationError) api.logger.warn(`unblock-memory steward captains_log (${agentId}): ${result.distillationError}`);
+          }
+        } finally {
+          const resolution = await drainCaptainsLogFollowUp(options, { store, agentId, signal,
+            warn: message => api.logger.warn(message) });
+          if (resolution) lastCaptainsLogResolutions.set(agentId, resolution);
+        }
+        break;
+      }
+      case CRYSTALS_KIND: {
+        const memory = options.memory?.();
+        if (!memory) break;
+        if (!workDue(store, CRYSTALS_KIND, agentId)) {
+          lastCrystalsResults.set(agentId, crystalsNotDue(store, agentId));
+          break;
+        }
+        const { manager, error } = await memory.getMemorySearchManager({ cfg: api.config, agentId });
+        if (!manager) throw new Error(error ?? "memory manager unavailable");
+        lastCrystalsResults.set(agentId, await runCrystalsPass(crystalsPassOptions(crystals, common,
+          runner, manager, memory.analysisExecutable === true, options.pluginConfig)));
+        break;
+      }
+      case OVERNIGHT_KIND: {
+        if (!runner) break;
+        const memory = options.memory?.();
+        let manager: StewardMemoryManager | null = null;
+        const quiet = withinQuietHours(overnightLocalParts(Date.now(), timezone).hour, overnight.quietHoursStartHour, overnight.quietHoursEndHour);
+        if (memory?.deepThought && (overnight.voltaireEnabled || overnight.preAnswerEnabled) && quiet &&
+            workDue(store, OVERNIGHT_KIND, agentId)) {
+          try { manager = (await memory.getMemorySearchManager({ cfg: api.config, agentId })).manager; }
+          catch { manager = null; } // Post-mortems still run without the index.
+        }
+        const deepThought = manager ? memory?.deepThought?.(agentId, api.config) : undefined;
+        lastOvernightResults.set(agentId, await runOvernightThinkingPass(overnightPassOptions(overnight,
+          { ...common, timezone, syntheticInput }, runner,
+          manager ? { manager, cfg: api.config, ...(deepThought ? { deepThought } : {}) } : undefined,
+          () => workspaceDirForAgent(api.config, agentId))));
+        break;
+      }
+      case SKILLS_WORK_KIND: {
+        const memory = options.memory?.();
+        if (!runner || !memory?.skillCatalog) break;
+        if (!workDue(store, SKILLS_WORK_KIND, agentId)) {
+          lastSkillsResults.set(agentId, skillsNotDue(store, agentId));
+          break;
+        }
+        const catalog = await memory.skillCatalog({ cfg: api.config, agentId });
+        const decision = await skillReplayDecision(options.pluginConfig);
+        const sources = skillSources(options.pluginConfig, workspaceDirForAgent(api.config, agentId));
+        lastSkillsResults.set(agentId, await runStewardSkillsPass(skillsPassOptions(skills, common, runner, catalog, decision, sources)));
+        break;
+      }
+    }
+  };
+
+  // Independent clocks; a busy lane never owns the scheduler. The semaphore controls only executing work.
+  const dueTimes = new Map<string, number>();
+  const durableClocks = new Map<string, string>();
+  const workClocks = (db: DatabaseSync, agentId: string) => db.prepare(`SELECT kind, attempt, status,
+    CASE WHEN status='running' THEN lease_until ELSE due_at END AS due FROM work_items WHERE scope=?`).all(agentId);
+  const clockVersion = (row: { attempt?: unknown; status?: unknown; due?: unknown } | undefined) =>
+    row ? `${row.attempt}:${row.status}:${row.due}` : "";
+  type Task = { key: string; due: number; run(): Promise<void>; done(): void; promise: Promise<void> };
+  const queued = new Map<string, Task>();
+  const active = new Map<string, Task>();
+  let dueTimer: NodeJS.Timeout | undefined;
+  const armDueTimer = () => {
+    clearTimeout(dueTimer);
+    if (!timer || lifetime.signal.aborted) return;
+    let earliest = Infinity;
+    for (const [key, due] of dueTimes) {
+      if (!queued.has(key) && !active.has(key)) earliest = Math.min(earliest, due);
+    }
+    if (!Number.isFinite(earliest)) return;
+    dueTimer = setTimeout(() => { void enqueue(false); }, Math.min(MAX_WAKE_INTERVAL_MS, Math.max(1, earliest - Date.now())));
+    dueTimer.unref();
+  };
+  const pump = () => {
+    slots().waiters?.delete(pump);
+    const pending = [...queued.values()].sort((a, b) => a.due - b.due);
+    for (const task of pending) {
+      if (lifetime.signal.aborted) break;
+      const release = tryAcquireBackgroundSlot(options.config.maxActiveBackground);
+      if (!release) {
+        (slots().waiters ??= new Set()).add(pump);
+        break;
+      }
+      queued.delete(task.key);
+      active.set(task.key, task);
+      void task.run().finally(() => {
+        active.delete(task.key);
+        release();
+        task.done();
+        pump();
+        armDueTimer();
+      });
+    }
+  };
+  const enqueue = (manual: boolean, discovery = false): Promise<void> => {
     const { signal } = lifetime;
     if (signal.aborted) return Promise.resolve();
-    const release = tryAcquireBackgroundSlot(options.config.maxActiveBackground);
-    if (!release) return Promise.resolve(); // Another agent/instance holds the gateway's background slot.
-    running = (async () => {
-      let agents: string[];
-      let runner: Pick<StewardRunner, "complete"> | undefined;
-      try {
-        runner = options.createRunner();
-      } catch (error) {
-        // The Outcome Ledger and Expectations ingestion need no model; keep closing the loop without a runner.
-        if (!signal.aborted) api.logger.warn(`unblock-memory steward: ${String(error)}`);
-      }
-      try {
-        agents = runner || outcomeLedger.enabled || expectations.enabled || (crystals.enabled && options.memory?.())
-          ? listAgents(api.config) : [];
-      } catch (error) {
-        // `void tick()` must never surface an unhandled rejection.
-        if (!signal.aborted) api.logger.warn(`unblock-memory steward: ${String(error)}`);
-        return;
-      }
-      const inventoryContext: PeopleInventoryContext | undefined = options.pluginConfig
-        ? { cfg: api.config, config: options.pluginConfig }
-        : undefined;
-      const timezone = resolveTimezone(api.config?.agents?.defaults?.userTimezone?.trim());
-      for (const agentId of agents) {
-        if (signal.aborted) break;
-        let store: WorkStore | undefined;
+    let agents: string[], runner: Pick<StewardRunner, "complete"> | undefined;
+    try { runner = options.createRunner(); }
+    catch (error) { api.logger.warn(`unblock-memory steward: ${String(error)}`); }
+    try { agents = listAgents(api.config); }
+    catch (error) { api.logger.warn(`unblock-memory steward: ${String(error)}`); return Promise.resolve(); }
+    const requested: Promise<void>[] = [], live = new Set<string>();
+    const now = Date.now();
+    const clocks = new Map<string, ReturnType<typeof workClocks>>();
+    const discover = (agentId: string) => {
+      if (!clocks.has(agentId)) {
+        clocks.set(agentId, []);
         try {
-          const dbPath = dbPathForAgent(agentId);
-          store = openWorkStore(dbPath);
-          openStores.add(store);
-          if (outcomeLedger.enabled) {
-            try {
-              lastOutcomeLedgerResults.set(agentId, await runOutcomeLedgerPass({
-                agentId, owner, workStore: store, signal,
-                intervalMinutes: outcomeLedger.intervalMinutes,
-                lookbackMs: outcomeLedger.lookbackMs,
-                maxRowsPerPass: outcomeLedger.maxRowsPerPass,
-                publicationChunkSize: outcomeLedger.publicationChunkSize,
-                matchWindowMs: outcomeLedger.matchWindowMs,
-                retentionDays: outcomeLedger.retentionDays,
-                ...(outcomeLedger.lateEvidenceRescanMs === undefined ? {} : { lateEvidenceRescanMs: outcomeLedger.lateEvidenceRescanMs }),
-                ...(options.pluginConfig ? { baselineMinInteractions: options.pluginConfig.insideOut.baselineMinInteractions } : {}),
-                ...(outcomeCohort ? { responseCohort: outcomeCohort } : {}),
-              }));
-            } catch (error) {
-              // Isolated: a ledger fault must not skip this agent's model-backed passes.
-              if (!signal.aborted) api.logger.warn(`unblock-memory steward outcome ledger (${agentId}): ${String(error)}`);
-            }
+          const path = dbPathForAgent(agentId);
+          if (existsSync(path)) {
+            using db = new DatabaseSync(path, { readOnly: true });
+            if (tableExists(db, "work_items")) clocks.set(agentId, workClocks(db, agentId));
           }
-          if (expectations.enabled && !signal.aborted) {
-            try {
-              // Runs without a runner too: Captain's Log blockers + people todos are mirrored at zero model cost.
-              lastExpectationsResults.set(agentId, await runExpectationsPass(expectationsPassOptions(
-                expectations, { agentId, workStore: store, owner, timezone, signal, syntheticInput: options.pluginConfig?.syntheticInput }, runner,
-                () => transcriptDbForAgent(api.config, agentId),
-              )));
-            } catch (error) {
-              // Isolated: an Expectations fault must not skip this agent's People / Captain's Log passes.
-              if (!signal.aborted) api.logger.warn(`unblock-memory steward expectations (${agentId}): ${String(error)}`);
-            }
-          }
-          if (options.config.peopleShadow.enabled && runner && !signal.aborted) {
-            lastResults.set(agentId, await runPeopleShadowPass({
-              mode: options.config.peopleShadow.mode,
-              ...(inventoryContext ? { inventoryContext } : {}),
-              minConfidence: options.config.peopleShadow.minConfidence,
-              maxHandles: options.config.peopleShadow.maxHandles,
-              maxExcerptChars: options.config.peopleShadow.maxExcerptChars,
-              maxExportBytes: options.config.peopleShadow.maxExportBytes,
-              ...(options.config.peopleShadow.includeInteractionLearning === undefined ? {}
-                : { includeInteractionLearning: options.config.peopleShadow.includeInteractionLearning }),
-              maxNewClaimsPerPerson: options.config.peopleShadow.maxNewClaimsPerPerson,
-              maxInteractionHandles: options.config.peopleShadow.maxInteractionHandles,
-              includeResponseAudit: options.config.peopleShadow.includeResponseAudit,
-              dbPath, agentId, workStore: store, runner, owner, signal,
-              maxItems: options.config.peopleShadow.maxItemsPerRun, timeoutMs: options.config.peopleShadow.timeoutMs,
-              maxStrikes: options.config.work.maxStrikes,
-            }));
-          }
-          if (options.config.captainsLog.enabled && runner && !signal.aborted) {
-            const captainsLog = await runCaptainsLogPass(captainsLogPassOptions(options.config.captainsLog, {
-              agentId,
-              syntheticInput: options.pluginConfig?.syntheticInput,
-              databasePath: transcriptDbForAgent(api.config, agentId),
-              workspaceDir: workspaceDirForAgent(api.config, agentId),
-              workStore: store,
-              runner,
-              owner,
-              timezone,
-              signal,
-            }, options.pluginConfig));
-            lastCaptainsLogResults.set(agentId, captainsLog);
-            const followUp = await afterCaptainsLogAppend(options, { store, agentId, result: captainsLog, signal,
-              warn: message => api.logger.warn(message) });
-            if (followUp?.resolution) lastCaptainsLogResolutions.set(agentId, followUp.resolution);
-          }
-          const memory = crystals.enabled || overnight.enabled || skills.enabled ? options.memory?.() : undefined;
-          if (crystals.enabled && memory && !signal.aborted) {
-            try {
-              // Never cold-start the agent's QMD manager on a tick where the pass is not due.
-              if (!workDue(store, CRYSTALS_KIND, agentId)) {
-                lastCrystalsResults.set(agentId, crystalsNotDue(store, agentId));
-              } else {
-                // Decay and LTM promotion need no model; synthesis needs the runner.
-                const { manager, error } = await memory.getMemorySearchManager({ cfg: api.config, agentId });
-                if (!manager) throw new Error(error ?? "memory manager unavailable");
-                lastCrystalsResults.set(agentId, await runCrystalsPass(crystalsPassOptions(crystals, { agentId, workStore: store, owner, signal },
-                  runner, manager, memory.analysisExecutable === true, options.pluginConfig)));
-              }
-            } catch (error) {
-              // Isolated: a Crystals fault must not skip this agent's Overnight pass.
-              if (!signal.aborted) api.logger.warn(`unblock-memory steward crystals (${agentId}): ${String(error)}`);
-            }
-          }
-          if (overnight.enabled && runner && !signal.aborted) {
-            try {
-              let manager: StewardMemoryManager | null = null;
-              // The index is only needed for investigations: never start a manager just for post-mortems, nor on a
-              // tick where the pass is not due or falls outside its quiet hours (the pass then reports that itself).
-              const quiet = withinQuietHours(overnightLocalParts(Date.now(), timezone).hour, overnight.quietHoursStartHour,
-                overnight.quietHoursEndHour);
-              if (memory?.deepThought && (overnight.voltaireEnabled || overnight.preAnswerEnabled) && quiet &&
-                  workDue(store, OVERNIGHT_KIND, agentId)) {
-                try { manager = (await memory.getMemorySearchManager({ cfg: api.config, agentId })).manager; }
-                catch { manager = null; } // Post-mortems still run; Voltaire/pre-answering need the index.
-              }
-              const deepThought = manager ? memory?.deepThought?.(agentId, api.config) : undefined;
-              lastOvernightResults.set(agentId, await runOvernightThinkingPass(overnightPassOptions(overnight,
-                { agentId, workStore: store, owner, timezone, signal, syntheticInput: options.pluginConfig?.syntheticInput }, runner,
-                manager ? { manager, cfg: api.config, ...(deepThought ? { deepThought } : {}) } : undefined,
-                () => workspaceDirForAgent(api.config, agentId))));
-            } catch (error) {
-              if (!signal.aborted) api.logger.warn(`unblock-memory steward overnight (${agentId}): ${String(error)}`);
-            }
-          }
-          if (skills.enabled && skillsCorpusReady && runner && memory?.skillCatalog && !signal.aborted) {
-            try {
-              // Review-only: drafts `pending` skill_proposals, never a live SKILL.md. Not due = never list the catalog.
-              if (!workDue(store, SKILLS_WORK_KIND, agentId)) {
-                lastSkillsResults.set(agentId, skillsNotDue(store, agentId));
-              } else {
-                const catalog = await memory.skillCatalog({ cfg: api.config, agentId });
-                const decision = await skillReplayDecision(options.pluginConfig);
-                const sources = skillSources(options.pluginConfig, workspaceDirForAgent(api.config, agentId));
-                lastSkillsResults.set(agentId, await runStewardSkillsPass(skillsPassOptions(skills,
-                  { agentId, workStore: store, owner, signal }, runner, catalog, decision, sources)));
-              }
-            } catch (error) {
-              if (!signal.aborted) api.logger.warn(`unblock-memory steward skills (${agentId}): ${String(error)}`);
-            }
-          }
-        } catch (error) {
-          if (!signal.aborted) api.logger.warn(`unblock-memory steward (${agentId}): ${String(error)}`);
-        } finally {
-          if (store) { openStores.delete(store); try { store.close(); } catch {} }
-        }
+        } catch { /* Discovery is advisory; the next pass still claims against the durable clock. */ }
       }
-    })().finally(() => { release(); running = undefined; });
-    return running;
+      return clocks.get(agentId)!;
+    };
+    for (const pass of passes) {
+      if (!pass.enabled) continue;
+      for (const agentId of agents) {
+        const key = JSON.stringify([pass.name, agentId]);
+        live.add(key);
+        const existing = active.get(key) ?? queued.get(key);
+        if (existing) { requested.push(existing.promise); continue; }
+        let due = dueTimes.get(key) ?? now;
+        if (discovery && pass.durable && due > now) {
+          const row = discover(agentId).find(row => row.kind === pass.name);
+          const version = clockVersion(row);
+          if (row && durableClocks.get(key) !== version) {
+            durableClocks.set(key, version);
+            dueTimes.set(key, due = Number(row.due));
+          }
+        }
+        if (due > now && (!manual || pass.name === PEOPLE_SHADOW_KIND)) continue;
+        let done!: () => void;
+        const promise = new Promise<void>(resolve => { done = resolve; });
+        queued.set(key, { key, due, done, promise, async run() {
+          const startedAt = Date.now();
+          const interval = pass.interval * 60_000;
+          let next = startedAt + Math.min(interval, MAX_WAKE_INTERVAL_MS);
+          let store: WorkStore | undefined;
+          try {
+            const dbPath = dbPathForAgent(agentId);
+            if (!runner && (pass.name === PEOPLE_SHADOW_KIND || pass.name === OVERNIGHT_KIND || pass.name === SKILLS_WORK_KIND)) return;
+            if (pass.name === CRYSTALS_KIND && !options.memory?.()) return;
+            if (pass.name === CAPTAINS_LOG_KIND && (!runner || !options.config.captainsLog.enabled) &&
+              !hasMemoryTable(dbPath, "captains_log_entries")) return;
+            store = openWorkStore(dbPath);
+            openStores.add(store);
+            await runPass(pass.name, agentId, store, dbPath, runner, signal);
+            if (!pass.durable) next = startedAt + interval;
+            else {
+              const row = store.get(pass.name, agentId);
+              const due = row?.status === "running" ? row.leaseUntil : row?.dueAt;
+              durableClocks.set(key, clockVersion(row && { ...row, due }));
+              if (due !== undefined && due > startedAt) next = due;
+            }
+          } catch (error) {
+            if (!signal.aborted) api.logger.warn(`unblock-memory steward ${pass.name} (${agentId}): ${String(error)}`);
+          } finally {
+            if (store) { openStores.delete(store); try { store.close(); } catch {} }
+            if (!signal.aborted) dueTimes.set(key, next);
+          }
+        } });
+        requested.push(promise);
+      }
+    }
+    for (const key of dueTimes.keys()) if (!live.has(key)) { dueTimes.delete(key); durableClocks.delete(key); }
+    pump();
+    armDueTimer();
+    return Promise.all(requested).then(() => undefined);
   };
+  const tick = () => enqueue(true);
 
   const stop = async () => {
     cancelStart();
     if (timer) { clearInterval(timer); timer = undefined; }
+    clearTimeout(dueTimer);
+    dueTimer = undefined;
     // Abort in-flight work and release leases in one synchronous step, so a graceful stop adds 0 strikes even if
     // the process exits mid-await. interruptOwner waits at most 200ms on a held lock (the lease then expires).
     lifetime.abort(new StewardShutdownError());
+    slots().waiters?.delete(pump);
+    for (const task of queued.values()) task.done();
+    queued.clear();
+    dueTimes.clear();
+    durableClocks.clear();
     for (const store of openStores) { try { store.interruptOwner(owner); } catch {} }
-    const pending = running;
-    if (pending) {
+    if (active.size) {
+      const pending = Promise.all([...active.values()].map(task => task.promise));
       let graceTimer: NodeJS.Timeout | undefined;
       await Promise.race([
         pending.catch(() => undefined),
@@ -661,9 +771,9 @@ export function registerStewardRuntime(api: OpenClawPluginApi, options: StewardR
       const intervalMs = Math.min(MAX_WAKE_INTERVAL_MS, Math.max(1, Math.min(...intervals)) * 60_000);
       // Staggered against the other schedulers so a gateway boot doesn't stampede SQLite.
       cancelStart = afterStartupJitter("steward", () => {
-        timer = setInterval(() => { void tick(); }, intervalMs);
+        timer = setInterval(() => { void enqueue(false, true); }, intervalMs);
         timer.unref();
-        void tick();
+        void enqueue(false);
       }, options.startupJitterMaxMs);
     });
     api.on("gateway_stop", stop);
@@ -773,9 +883,9 @@ function registerStewardCli(
             dryRun: Boolean(opts.dryRun),
           }, options.pluginConfig));
           // A dry run never appends, so it never resolves or mirrors anything either.
-          const followUp = await afterCaptainsLogAppend(options, { store, agentId: opts.agent, result,
+          const resolution = opts.dryRun ? undefined : await drainCaptainsLogFollowUp(options, { store, agentId: opts.agent,
             warn: message => console.warn(message) });
-          console.log(JSON.stringify(followUp?.resolution ? { ...result, expectationsResolution: followUp.resolution } : result, null, 2));
+          console.log(JSON.stringify(resolution ? { ...result, expectationsResolution: resolution } : result, null, 2));
         } finally { store.close(); }
       });
     root.command("outcomes").description("Outcome Ledger KPIs: whisper use, skill opens, shortfalls, by recipe (read-only)")

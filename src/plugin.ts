@@ -859,20 +859,18 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
     cancelTokenizerWarmup = scheduleO200kWarmup();
   });
   api.on("gateway_stop", () => cancelTokenizerWarmup());
-  // These consumers compare against a numeric cap; normalize the public zero sentinel at registration.
-  const extraction = config.extraction.maxBatches === 0 ? { ...config.extraction, maxBatches: Infinity } : config.extraction;
   const runtime = new QmdMemoryRuntime(config.corpora.map(corpus => corpus.kind === "sessions" && corpus.maxExpandedTokens === 0
     ? { ...corpus, maxExpandedTokens: Infinity } : corpus), {
     analysisExecutable: config.analysis.executable,
     keepEmbeddingModelWarm: config.keepEmbeddingModelWarm,
-    extraction,
+    extraction: config.extraction,
     fleetCommons: config.fleetCommons,
     syntheticInput: config.syntheticInput,
     recallLedgerEnabled: config.recallLedger.enabled,
     candidatesPerLane: config.retrieval.candidatesPerLane,
   });
   responseTranscriptWorkers = runtime.responseTranscriptWorkers;
-  registerExtraction(api, { ...config, extraction }, runtime);
+  registerExtraction(api, config, runtime);
   const capability = {
     deterministicRecallToolName: "memory_search",
     supportsPrivateTranscriptRecall: false,

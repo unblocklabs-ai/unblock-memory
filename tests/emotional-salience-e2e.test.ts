@@ -67,12 +67,10 @@ test("joy and grief with intensity flow from Inside Out through Captain's Log, O
   const runner = createStewardRunner({ config, resolveApiKey: async () => "test-credential", fetch: async (_url, init) => {
     const prompt: Prompt = JSON.parse(JSON.parse(String(init?.body)).input[0].content);
     prompts.push(prompt);
-    const ref = (text: string) => prompt.sessions.flatMap(session => session.messages).find(message => message.text.includes(text))!.ref!;
-    const completion: Completion = { shouldAppend: true, entries: [
-      { topic: "Lint", summary: "Bumped the lint config.", sessionRefs: ["s3"] },
-      { topic: "Atlas launch", summary: "Shipped Atlas to every customer.", messageRefs: [ref("Atlas launch")] },
-      { topic: "Bereavement leave", summary: "Dana is offline this week after a death in the family.", messageRefs: [ref("passed away")] },
-    ] };
+    const completion: Completion = { shouldAppend: true, entries: prompt.sessions.flatMap(session => session.messages.map(message =>
+      message.text.includes("Atlas launch") ? { topic: "Atlas launch", summary: "Shipped Atlas to every customer.", messageRefs: [message.ref!] }
+        : message.text.includes("passed away") ? { topic: "Bereavement leave", summary: "Dana is offline this week after a death in the family.",
+          messageRefs: [message.ref!] } : { topic: "Lint", summary: "Bumped the lint config.", sessionRefs: [session.ref] })) };
     return Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(completion) }] }] });
   } });
   const cl = config.captainsLog;
@@ -83,7 +81,9 @@ test("joy and grief with intensity flow from Inside Out through Captain's Log, O
     minAbsoluteIntensity: cl.minAbsoluteIntensity, minRelativeIntensity: cl.minRelativeIntensity, baselineMinInteractions: 3,
   });
   assert.equal(captured.status, "appended");
-  const cues = Object.fromEntries(prompts[0]!.sessions.flatMap(session => session.messages).map(message => [message.text, message.salience]));
+  assert.ok(prompts.every(prompt => prompt.sessions.length === 1), "different conversations are distilled independently");
+  const cues = Object.fromEntries(prompts.flatMap(prompt => prompt.sessions.flatMap(session => session.messages))
+    .map(message => [message.text, message.salience]));
   assert.equal(cues["We shipped the Atlas launch to every customer today!"], "high — joy/milestone");
   assert.equal(cues["My father passed away last night. I'll be offline this week."], "high — sadness/setback");
   assert.equal(cues["Bumped the lint config."], undefined, "a routine grade carries no cue");

@@ -883,8 +883,9 @@ test("integration: a Captain's Log [BLOCKED] entry is ingested by the Expectatio
       id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, day TEXT NOT NULL, captured_at_ms INTEGER NOT NULL, section_hash TEXT NOT NULL,
       ordinal INTEGER NOT NULL, topic TEXT NOT NULL, summary TEXT NOT NULL, blocked INTEGER NOT NULL CHECK(blocked IN (0, 1)),
       resolved_at_ms INTEGER, resolution_note TEXT, channels_json TEXT NOT NULL CHECK(json_valid(channels_json)),
-      session_refs_json TEXT NOT NULL CHECK(json_valid(session_refs_json))) STRICT`);
-    store.db.prepare("INSERT INTO captains_log_entries VALUES ('cl-1', 'bill', '2026-11-27', ?, 'h', 0, 'Shopify API quota', ?, 1, NULL, NULL, ?, '[]')")
+      session_refs_json TEXT NOT NULL CHECK(json_valid(session_refs_json)), audience_key TEXT NOT NULL) STRICT`);
+    store.db.prepare(`INSERT INTO captains_log_entries VALUES ('cl-1', 'bill', '2026-11-27', ?, 'h', 0, 'Shopify API quota', ?, 1,
+      NULL, NULL, ?, '[]', 'channel:slack:workspace:c0launch')`)
       .run(Date.now() - 60_000, "Acme catalog sync is blocked on the Shopify API quota", JSON.stringify(["#c0launch"]));
 
     const turn = { prompt: "Any update on the Acme sync?", messages: [] };
@@ -904,10 +905,10 @@ test("integration: a Captain's Log [BLOCKED] entry is ingested by the Expectatio
   assert.equal(hint!.summary, "Shopify API quota");
   assert.equal(hint!.expectedState, "Acme catalog sync is blocked on the Shopify API quota");
   assert.deepEqual(hint!.matchedBy, ["channel_match", "active_blocker"]);
-  // Workspace blockers are shared by design: a DM turn sees them too, but only as an active blocker (no channel match).
+  // A scoped Captain's Log blocker must never become a workspace-wide whisper.
   const dm = await plugin.prompt(turn, { trigger: "user", agentId: "bill", sessionKey: "agent:bill:slack:direct:u-bob",
     sessionId: "s-dm", runId: "dm-1", messageProvider: "slack", accountId: "workspace", senderId: "U-bob" });
-  assert.match(dm?.appendContext ?? "", /"matchedBy":\["active_blocker"\]/u);
+  assert.equal(dm, undefined);
 
   const listed = await plugin.cli("expectations", "--agent", "bill");
   assert.equal((listed.summary as { byStatus: { open: number } }).byStatus.open, 1);

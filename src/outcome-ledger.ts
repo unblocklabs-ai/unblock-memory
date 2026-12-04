@@ -190,14 +190,22 @@ function evidenceReader(db: DatabaseSync, options: OutcomeLedgerPassOptions, win
   const queries = tableExists(db, "recall_queries");
   const reads = tableExists(db, "recall_reads");
   const opens = tableExists(db, "skill_open_events");
-  const clocks = [
+  const turns = tableExists(db, "recall_turns");
+  const observed = turns ? ["SELECT run_id,session_id,created_at_ms at FROM recall_turns WHERE agent_id=:agent AND created_at_ms BETWEEN :from AND :through"] : [];
+  const inferred = [
     ...(routes ? ["SELECT run_id,session_id,created_at_ms at FROM skill_routing_events WHERE agent_id=:agent AND created_at_ms BETWEEN :from AND :through"] : []),
     ...(queries ? ["SELECT run_id,session_id,created_at_ms at FROM recall_queries WHERE agent_id=:agent AND created_at_ms BETWEEN :from AND :through AND source='whisperer'"] : []),
   ];
-  const nextTurn = clocks.length ? db.prepare(`SELECT min(at) at FROM (${clocks.join(" UNION ALL ")})
-    WHERE session_id=:session AND nullif(run_id,'') IS NOT NULL AND run_id IS NOT :run`) : undefined;
+  // Only an observed turn is authoritative at the same millisecond or without a run ID. Routing/query evidence
+  // can have a different or missing run binding, so retain the stricter, later-only inference for those clocks.
+  const boundaries = [
+    ...observed.map(clock => `SELECT at FROM (${clock}) WHERE session_id=:session AND (run_id IS NULL OR run_id IS NOT :run)`),
+    ...inferred.map(clock => `SELECT at FROM (${clock}) WHERE session_id=:session AND at>:from
+      AND :run IS NOT NULL AND nullif(run_id,'') IS NOT NULL AND run_id IS NOT :run`),
+  ];
+  const nextTurn = boundaries.length ? db.prepare(`SELECT min(at) at FROM (${boundaries.join(" UNION ALL ")})`) : undefined;
   const runSessions = [
-    ...clocks,
+    ...observed, ...inferred,
     ...(queries ? ["SELECT run_id,session_id,created_at_ms at FROM recall_queries WHERE agent_id=:agent AND created_at_ms BETWEEN :from AND :through AND source='tool'"] : []),
     ...(reads ? ["SELECT run_id,session_id,read_at_ms at FROM recall_reads WHERE agent_id=:agent AND read_at_ms BETWEEN :from AND :through"] : []),
     ...(opens ? ["SELECT run_id,session_id,created_at_ms at FROM skill_open_events WHERE agent_id=:agent AND created_at_ms BETWEEN :from AND :through"] : []),
@@ -260,8 +268,8 @@ function evidenceReader(db: DatabaseSync, options: OutcomeLedgerPassOptions, win
     const session = exposure.session ?? (run ? stringOrNull(resolveSession?.get({
       agent: agentId, run, from: at - windowMs, through,
     })?.session) : null);
-    const following = session && run && through > at ? nextTurn?.get({
-      agent: agentId, session, run, from: at + 1, through,
+    const following = session && through >= at ? nextTurn?.get({
+      agent: agentId, session, run, from: at, through,
     })?.at : null;
     const stop = typeof following === "number" ? following - 1 : through;
     const match = { agent: agentId, session, run, from: at, through: stop, path: subject };

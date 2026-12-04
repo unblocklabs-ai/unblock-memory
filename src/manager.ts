@@ -91,6 +91,7 @@ const DEFAULT_WATCH_RETRIES = DEFAULTS.manager.watchRetries;
 /** Default exact-duplicate review groups per cluster page (`manager.maxDuplicateGroups`, bundled `10`; `0` = unlimited). */
 const DEFAULT_MAX_DUPLICATE_GROUPS = DEFAULTS.manager.maxDuplicateGroups;
 const MANAGER_CLOSED_ERROR = "QmdMemoryManager is closed";
+const SKILL_EMBED_RETRY_MS = 60_000;
 
 type MemoryReadParams = {
   relPath: string;
@@ -120,6 +121,8 @@ export type ManagerSessionConfig = {
   agentName: string;
   chatTypes: readonly ChatType[];
   maxExpandedTokens: number;
+  includeAutomation?: boolean;
+  maxAgeDays?: number;
   collection: string;
   databasePath: string;
   /** `unblock-memory.sqlite`: holds the session manifest (QMD holds the projected documents). */
@@ -549,6 +552,8 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   #sessionState?: SessionSyncState;
   #skillCatalog?: { entries: SkillCatalogEntry[]; aliases: Map<string, string[]> };
   #skillIndex?: Promise<SkillIndexEntry[]>;
+  #skillEmbeddings = new Map<string, SkillIndexEntry>();
+  #skillRetryAfter = new Map<string, number>();
   #qualityAuditRunning = false;
   #reviewLifetime = new AbortController();
   #structuralChunksOmitted = 0;
@@ -708,6 +713,8 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   #invalidateSkills(): void {
     this.#skillCatalog = undefined;
     this.#skillIndex = undefined;
+    this.#skillEmbeddings = new Map();
+    this.#skillRetryAfter = new Map();
   }
 
   #scheduleWatchSync(attempt = 0): void {
@@ -1167,6 +1174,8 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         agentName: sessions.agentName,
         timezone: sessions.timezone,
         chatTypes: sessions.chatTypes,
+        includeAutomation: sessions.includeAutomation,
+        maxAgeDays: sessions.maxAgeDays,
         syntheticInput: sessions.syntheticInput,
         ...(sessions.transcriptLimits ? { limits: sessions.transcriptLimits } : {}),
         force,
@@ -1295,14 +1304,17 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
    * Concurrent reclusters still run one at a time (`#reclusterInFlight`), and `close()` waits for a running worker.
    * Input that changed while the worker ran (a sync marked analysis stale) leaves the new run marked stale too.
    */
-  recluster(options?: MemoryReclusterOptions, signal?: AbortSignal): Promise<MemoryAnalysisSummary> {
+  recluster(options?: MemoryReclusterOptions, callerSignal?: AbortSignal): Promise<MemoryAnalysisSummary> {
     if (this.#closed) return Promise.reject(new Error(MANAGER_CLOSED_ERROR));
+    const lifetime = this.#reviewLifetime.signal;
+    const signal = callerSignal ? AbortSignal.any([callerSignal, lifetime]) : lifetime;
     const run = () => this.#runFenced(async () => {
+      signal.throwIfAborted();
       const prepared = await this.#enqueue(async () => {
         if (!this.#analysisExecutable) {
           throw new Error("Memory analysis is unavailable: configure analysis.executable with an absolute worker path");
         }
-        signal?.throwIfAborted();
+        signal.throwIfAborted();
         const store = await this.#getAnalysisStore();
         const status = await store.getStatus();
         if (status.needsEmbedding > 0) {
@@ -1317,6 +1329,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
           epoch: this.#analysisInputEpoch,
         };
       });
+      signal.throwIfAborted();
       await this.#analysisRunner({
         executable: prepared.executable,
         dbPath: this.#dbPath,
@@ -1338,7 +1351,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     });
     const result = (this.#reclusterInFlight ?? Promise.resolve()).then(run, run);
     this.#reclusterInFlight = result.then(() => undefined, () => undefined);
-    return result;
+    return abortable(result, signal);
   }
 
   #clusterSummaryInPolicy(db: AnalysisStore["internal"]["db"], summary: MemoryClusterList["clusters"][number]): MemoryClusterList["clusters"][number] {
@@ -1992,20 +2005,32 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         this.#assertOpen();
         signal?.throwIfAborted();
         let skillIndex = this.#skillIndex;
-        if (!skillIndex) {
+        const indexed = this.#skillEmbeddings, retryAfter = this.#skillRetryAfter;
+        const missing = skillIndex ? [] : this.#getSkillCatalog().filter(skill =>
+          !indexed.has(skill.name) && (retryAfter.get(skill.name) ?? 0) <= Date.now());
+        if (missing.length) {
           const pending = (async () => {
-            const skills = this.#getSkillCatalog();
-            const embeddings = await llm.embedBatch(
-              skills.map((candidate) => formatDocForEmbedding(candidate.description, candidate.name, llm.embedModelName)),
-            );
-            return skills.flatMap((candidate, index) => {
-              const embedding = embeddings[index]?.embedding;
-              return embedding ? [{ ...candidate, score: 0, embedding }] : [];
-            });
+            try {
+              const embeddings = await llm.embedBatch(
+                missing.map(candidate => formatDocForEmbedding(candidate.description, candidate.name, llm.embedModelName)),
+              );
+              missing.forEach((candidate, index) => {
+                const embedding = embeddings[index]?.embedding;
+                if (embedding?.length) {
+                  indexed.set(candidate.name, { ...candidate, score: 0, embedding });
+                  retryAfter.delete(candidate.name);
+                }
+              });
+            } catch (error) {
+              if (!indexed.size) throw error;
+            } finally {
+              const retryAt = Date.now() + SKILL_EMBED_RETRY_MS;
+              for (const candidate of missing) if (!indexed.has(candidate.name)) retryAfter.set(candidate.name, retryAt);
+            }
+            return [...indexed.values()];
           })();
-          skillIndex = pending.catch(error => {
+          skillIndex = pending.finally(() => {
             if (this.#skillIndex === skillIndex) this.#skillIndex = undefined;
-            throw error;
           });
           this.#skillIndex = skillIndex;
           // The query/caller may leave before the shared catalog batch settles.
@@ -2013,11 +2038,13 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
           this.#skillBatches.add(settled);
           void settled.then(() => this.#skillBatches.delete(settled));
         }
+        if (!skillIndex && !indexed.size) throw new Error("Skill Whisperer embedding unavailable");
+        // The caller can detach, but the store must stay in use until its query embedding settles.
         const queryEmbedding = await llm.embed(formatQueryForEmbedding(query, llm.embedModelName), { isQuery: true });
         signal?.throwIfAborted();
-        if (!queryEmbedding) return [];
-        const candidates = await abortable(skillIndex, signal);
+        const candidates = skillIndex ? await abortable(skillIndex, signal) : [...indexed.values()];
         signal?.throwIfAborted();
+        if (!candidates.length || !queryEmbedding?.embedding.length) throw new Error("Skill Whisperer embedding unavailable");
         return candidates
           .map(({ embedding, ...candidate }) => ({
             ...candidate,
@@ -2138,29 +2165,34 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   }
 
   async #close(): Promise<void> {
+    const errors: unknown[] = [];
+    const cleanup = async (step: () => unknown) => {
+      try { await step(); } catch (error) { errors.push(error); }
+    };
     if (this.#watchTimer) clearTimeout(this.#watchTimer);
     this.#watchTimer = undefined;
     this.#watchCollections.clear();
-    await this.#watcher?.close();
+    await cleanup(() => this.#watcher?.close());
     this.#watcher = undefined;
     this.#watchReady = undefined;
     await this.#operationChain?.catch(() => undefined);
-    await this.#indexWriteChain;
+    await cleanup(() => this.#indexWriteChain);
     while (this.#inFlight.size > 0) {
       await Promise.all([...this.#inFlight]);
     }
     await this.#storePromise?.catch(() => undefined);
     await Promise.all(this.#skillBatches);
-    await this.#retireSkillStore();
-    await this.#store?.close();
+    await cleanup(() => this.#retireSkillStore());
+    await cleanup(() => this.#store?.close());
     this.#store = undefined;
     this.#storePromise = undefined;
-    this.#curation?.close();
+    await cleanup(() => this.#curation?.close());
     this.#curation = undefined;
-    this.#sessionStateDb?.close();
+    await cleanup(() => this.#sessionStateDb?.close());
     this.#sessionStateDb = undefined;
     this.#sessionState = undefined;
-    this.#fleetReader?.close();
+    await cleanup(() => this.#fleetReader?.close());
     this.#fleetReader = undefined;
+    if (errors.length) throw new AggregateError(errors, "Memory manager cleanup failed");
   }
 }

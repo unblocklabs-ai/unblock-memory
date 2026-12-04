@@ -7,6 +7,7 @@ import { SKILL_WHISPERER_TIMEOUT_MS } from "./skill-whisperer.js";
 import { abortable } from "./abortable.js";
 import { nonBlank, record } from "./guards.js";
 import { hasWhispererTrigger, trustedWhispererOrigin } from "./whisperer-prompt.js";
+import { admissionKey, matchesEndedSession } from "./whisperer-admission.js";
 const { stateMaxTokens: MAX_STATE_TOKENS } = DEFAULTS.safetyWhisperer;
 // Tracker sizes; `0` = unlimited.
 const MAX_SESSIONS = DEFAULTS.safetyWhisperer.maxTrackedSessions || Number.POSITIVE_INFINITY;
@@ -162,7 +163,7 @@ export function registerSafetyWhisperer(api, plugin, diagnostics) {
         const turn = trustedWhispererOrigin(context);
         let scenarios = [];
         const timer = setTimeout(() => controller.abort(new DOMException("Safety deadline", "TimeoutError")), config.timeoutMs);
-        activeControllers.set(controller, { sessionId: nonBlank(context.sessionId), sessionKey: nonBlank(context.sessionKey) });
+        activeControllers.set(controller, { agentId, sessionId: nonBlank(context.sessionId), sessionKey: nonBlank(context.sessionKey) });
         try {
             if (!turn.provider || !turn.accountId || !turn.senderId) {
                 // Some runtimes omit sender identity: nobody can be approved and per-channel exclusions may not apply.
@@ -242,18 +243,21 @@ export function registerSafetyWhisperer(api, plugin, diagnostics) {
         const agentId = nonBlank(context.agentId), runId = nonBlank(context.runId);
         if (!hasWhispererTrigger(context.trigger, surface) || !agentId)
             return;
-        const scope = nonBlank(context.sessionId) ?? nonBlank(context.sessionKey);
-        const runs = scope ? sessions.get(scope) : undefined;
+        const sessionId = nonBlank(context.sessionId), sessionKey = nonBlank(context.sessionKey);
+        const scope = sessionId ?? sessionKey;
+        const key = scope ? admissionKey(agentId, scope) : undefined;
+        const cached = key ? sessions.get(key) : undefined;
+        const runs = cached?.runs;
         const previous = runId ? runs?.get(runId) : undefined;
-        if (previous && scope && runs) {
-            sessions.delete(scope);
-            sessions.set(scope, runs);
+        if (previous && key && cached) {
+            sessions.delete(key);
+            sessions.set(key, cached);
             return previous.result;
         }
         const controller = new AbortController();
         const result = check(event, context, agentId, controller, credential ?? (() => resolveDecisionCredential(decisionModel)));
         // Every new human turn is checked; without a run identity the result is not reused.
-        if (scope && runId) {
+        if (key && runId) {
             const entry = runs ?? new Map();
             entry.set(runId, { controller, result });
             if (entry.size > RUNS_PER_SESSION) {
@@ -261,11 +265,11 @@ export function registerSafetyWhisperer(api, plugin, diagnostics) {
                 entry.get(oldestRunId)?.controller.abort();
                 entry.delete(oldestRunId);
             }
-            sessions.delete(scope);
-            sessions.set(scope, entry);
+            sessions.delete(key);
+            sessions.set(key, { agentId, sessionId, sessionKey, runs: entry });
             if (sessions.size > MAX_SESSIONS) {
                 const oldestScope = sessions.keys().next().value;
-                for (const run of sessions.get(oldestScope)?.values() ?? [])
+                for (const run of sessions.get(oldestScope)?.runs.values() ?? [])
                     run.controller.abort();
                 sessions.delete(oldestScope);
             }
@@ -273,22 +277,24 @@ export function registerSafetyWhisperer(api, plugin, diagnostics) {
         return result;
     };
     api.on("session_end", (event, context) => {
-        const scopes = new Set([event.sessionId, event.sessionKey, context.sessionKey].filter((scope) => Boolean(scope)));
-        for (const scope of scopes) {
-            for (const run of sessions.get(scope)?.values() ?? [])
+        const matches = (identity) => (!context.agentId || identity.agentId === context.agentId) &&
+            matchesEndedSession(identity, event, context);
+        for (const [key, entry] of sessions) {
+            if (!matches(entry))
+                continue;
+            for (const run of entry.runs.values())
                 run.controller.abort();
-            sessions.delete(scope);
+            sessions.delete(key);
         }
         for (const [controller, identity] of activeControllers) {
-            if ((identity.sessionId && scopes.has(identity.sessionId)) || (identity.sessionKey && scopes.has(identity.sessionKey))) {
+            if (matches(identity))
                 controller.abort();
-            }
         }
     });
     api.on("gateway_stop", () => {
         for (const controller of activeControllers.keys())
             controller.abort();
-        for (const runs of sessions.values())
+        for (const { runs } of sessions.values())
             for (const run of runs.values())
                 run.controller.abort();
         sessions.clear();

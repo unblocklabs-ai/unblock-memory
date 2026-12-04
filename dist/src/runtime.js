@@ -715,6 +715,7 @@ export class QmdMemoryRuntime {
         return {
             agentId, agentName: resolveAgentIdentity(cfg, agentId)?.name?.trim() || agentId,
             chatTypes: corpus.chatTypes, maxExpandedTokens: corpus.maxExpandedTokens,
+            includeAutomation: corpus.includeAutomation, maxAgeDays: corpus.maxAgeDays,
             collection: this.#sessionSource(agentId, corpus.chatTypes).collection,
             databasePath: agentTranscriptDatabase(cfg, agentId),
             statePath: curationDatabasePath(stateDir),

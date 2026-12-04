@@ -56,7 +56,7 @@ import { isIncognitoSessionKey } from "openclaw/plugin-sdk/routing";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets, redactStructured } from "./expectations-store.js";
 import { detachString, nonBlank, record } from "./guards.js";
-import { chatTypeFromSessionKey } from "./session-chat-type.js";
+import { chatTypeFromSessionKey, isStandaloneAutomationSession } from "./session-chat-type.js";
 const defaults = DEFAULTS.eventsTools;
 const MAX = Number.MAX_SAFE_INTEGER;
 const limitSql = (limit) => limit || -1;
@@ -102,9 +102,8 @@ function snapshot(input, read) {
             db.function("event_chat_type", { deterministic: true }, effectiveType);
             db.function("event_interactive", { deterministic: true }, (key, hook, createdVia, heartbeatBase) => {
                 const sessionKey = typeof key === "string" ? key : "";
-                return Number(hook === null && !trimmed(heartbeatBase) && createdVia !== "cron" && createdVia !== "spawn"
-                    && !(createdVia === "internal" && /:heartbeat$/iu.test(sessionKey))
-                    && !/^agent:[^:]+:(?:(?:cron|subagent|heartbeat|hooks?|acp|acp-bridge|node):|node-|heartbeat$)/iu.test(sessionKey));
+                return Number(hook === null && !isStandaloneAutomationSession(sessionKey, createdVia, heartbeatBase)
+                    && !/^agent:[^:]+:(?:(?:hooks?|acp|acp-bridge|node):|node-)/iu.test(sessionKey));
             });
             db.function("event_incognito", { deterministic: true }, key => Number(isIncognitoSessionKey(typeof key === "string" ? key : undefined)));
             db.function("event_contains", { deterministic: true }, (value, needle) => Number(typeof value === "string" && typeof needle === "string" && redactText(value).toLowerCase().includes(needle.toLowerCase())));

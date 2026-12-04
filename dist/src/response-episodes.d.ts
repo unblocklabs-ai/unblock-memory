@@ -1,6 +1,6 @@
 import { type ResponseAuditConfig } from "./response-config.js";
 import { type WorkerTracker } from "./worker-threads.js";
-export declare const RESPONSE_EXTRACTOR_VERSION = 7;
+export declare const RESPONSE_EXTRACTOR_VERSION = 8;
 type Row = {
     seq: number;
     eventJson: string;

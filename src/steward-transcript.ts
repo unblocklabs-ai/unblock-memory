@@ -7,6 +7,7 @@ import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
 import { detachString, record } from "./guards.js";
 import { liveTranscriptMessageId } from "./inside-out-sources.js";
+import { readTableColumns } from "./memory-database.js";
 import { classifySyntheticInput, isSyntheticEvidence, syntheticFamilyEnabled, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { resolveWorkerSpec, spawnWorker } from "./worker-threads.js";
 
@@ -16,6 +17,7 @@ import { resolveWorkerSpec, spawnWorker } from "./worker-threads.js";
  */
 
 export type TranscriptRole = "user" | "assistant";
+export const UNSEEN_SEQUENCE = -1;
 type ClassifiedInput = ReturnType<typeof classifySyntheticInput>;
 
 /**
@@ -26,7 +28,7 @@ type ClassifiedInput = ReturnType<typeof classifySyntheticInput>;
 export type ActiveSessionWindow = {
   sessionId: string; sessionKey: string; chatType: ChatType; conversationKind: ChatType | null;
   conversationLabel: string | null; latestSeq: number; latestAt: number; earliestAt: number; nativeChannelId: unknown;
-  provider?: unknown; accountId?: unknown; senderId?: unknown;
+  provider?: unknown; accountId?: unknown; senderId?: unknown; pooled?: number;
 };
 
 /** Each listed session's transcript rewrite generation (`transcript_rewrite_watermarks.generation`, `""` when unset). */
@@ -123,9 +125,19 @@ export function readActiveSessionWindows<T>(options: {
     db.exec(`PRAGMA query_only = ON; PRAGMA busy_timeout = ${DEFAULTS.sqlite.mainBusyTimeoutMs}; BEGIN`);
     const reader = new AgentTranscriptReader(db, options.agentId);
     const placeholders = chatTypes.map(() => "?").join(",");
+    const hasScope = options.identity && readTableColumns(db, "session_windows").has("session_scope");
+    const links = options.identity && readTableColumns(db, "session_conversations");
+    const pooled = [
+      ...(hasScope ? ["w.session_scope IS 'shared-main'"] : []),
+      ...(links && ["session_id", "conversation_id", "role"].every(col => links.has(col)) ? [
+        `EXISTS (SELECT 1 FROM session_conversations sc WHERE sc.session_id=w.session_id
+          AND sc.role IN ('primary','participant') AND sc.conversation_id IS NOT w.primary_conversation_id)`,
+      ] : []),
+    ];
     const identity = options.identity ? `,
         COALESCE(w.channel, c.channel) AS provider,
-        COALESCE(w.account_id, c.account_id) AS accountId, COALESCE(c.native_direct_user_id, c.peer_id) AS senderId` : "";
+        COALESCE(w.account_id, c.account_id) AS accountId, COALESCE(c.native_direct_user_id, c.peer_id) AS senderId,
+        (${pooled.join(" OR ") || "0"}) AS pooled` : "";
     const rewrites = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'transcript_rewrite_watermarks'").get();
     const sessions = db.prepare(`SELECT w.session_id AS sessionId, w.session_key AS sessionKey, w.chat_type AS chatType,
         c.label AS conversationLabel, c.kind AS conversationKind, c.native_channel_id AS nativeChannelId${identity},
@@ -143,7 +155,7 @@ export function readActiveSessionWindows<T>(options: {
       const sessionId = String(session.sessionId);
       generations.set(sessionId, String(rewriteGeneration));
       const cursorSeq = cursor.get(sessionId);
-      const seen = typeof cursorSeq === "number" && Number.isFinite(cursorSeq) ? cursorSeq : 0;
+      const seen = typeof cursorSeq === "number" && Number.isFinite(cursorSeq) ? cursorSeq : UNSEEN_SEQUENCE;
       const activity = owed(sessionId, seen, options.from, options.to);
       if (activity) windows.push({ ...session, ...activity } as unknown as ActiveSessionWindow);
     }
@@ -206,7 +218,7 @@ export function verifySweepSnapshotUnchanged(options: {
       const first = options.generations.get(id);
       if (first !== undefined && first !== String(rewriteGeneration)) { changed.add(id); continue; }
       if (options.skip(String(sessionKey))) continue;
-      const seen = Object.hasOwn(options.consumed, id) ? options.consumed[id]! : 0;
+      const seen = Object.hasOwn(options.consumed, id) ? options.consumed[id]! : UNSEEN_SEQUENCE;
       if (owed(id, seen, options.from, options.to)) changed.add(id);
     }
     for (const id of options.generations.keys()) if (!listed.has(id)) changed.add(id);

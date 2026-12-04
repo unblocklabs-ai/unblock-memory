@@ -235,6 +235,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         defaultMaxTurnContexts: number;
     };
     steward: {
+        maxActiveBackground: number;
         outcomePublicationChunkSize: number;
         leaseMs: number;
         shutdownGraceMs: number;
@@ -265,6 +266,8 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         maxAliasLength: number;
     };
     sessionSync: {
+        includeAutomation: boolean;
+        maxAgeDays: number;
         leaseMs: number;
         heartbeatMs: number;
         maxConcurrentWorkers: number;

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { setTimeout as waitTimeout } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtempDisposable, readFile, realpath, symlink, unlink, writeFile } from "node:fs/promises";
@@ -829,7 +830,7 @@ test("lists YAML skill metadata in source order and refreshes it without opening
   }
 });
 
-test("keeps skills out of QMD while direct skill search watches frontmatter", async t => {
+test("keeps skills out of QMD while direct skill search watches frontmatter and retries transient null embeddings", async t => {
   const workspace = await tempDir(t, "unblock-memory-search-skills-");
   const dbPath = join(workspace, "index.sqlite");
   await mkdir(join(workspace, "skills", "deploy"), { recursive: true });
@@ -852,15 +853,19 @@ test("keeps skills out of QMD while direct skill search watches frontmatter", as
   }]);
   const backing = await createStore({ dbPath, config: { collections: {} } });
   const embedded: string[] = [];
+  let embeddingsReady = false;
+  let catalogAttempts = 0;
   const qmdUpdates: Array<readonly string[]> = [];
   const qmdEmbeds: Array<string | undefined> = [];
   backing.internal.llm = {
     embedModelName: "embeddinggemma-300M",
     async embed(text: string) {
-      embedded.push(text);
+      if (embeddingsReady) embedded.push(text);
       return { embedding: [1, 0], model: "test" };
     },
     async embedBatch(texts: string[]) {
+      catalogAttempts++;
+      if (!embeddingsReady) return texts.map(() => null);
       embedded.push(...texts);
       return texts.map(() => ({ embedding: [1, 0], model: "test" }));
     },
@@ -888,6 +893,13 @@ test("keeps skills out of QMD while direct skill search watches frontmatter", as
     assert.deepEqual(await manager.search("deploy"), []);
     assert.deepEqual(await manager.search("deploy", { corpora: ["all"] }), []);
     await assert.rejects(manager.search("deploy", { corpora: ["skills"] }), /unknown corpus: skills/);
+    const now = Date.now();
+    t.mock.timers.enable({ apis: ["Date"], now });
+    await assert.rejects(manager.searchSkills("deploy", 0.6, 10), /embedding unavailable/u);
+    await assert.rejects(manager.searchSkills("deploy", 0.6, 10), /embedding unavailable/u);
+    assert.equal(catalogAttempts, 1, "a failed skill does not retry on every turn");
+    t.mock.timers.setTime(now + 61_000);
+    embeddingsReady = true;
     const found = await manager.searchSkills("deploy", 0.6, 10);
     assert.deepEqual(found.map(({ canonicalPath: _canonical, catalogRevision: _revision, ...rest }) => rest), [
       {
@@ -1104,6 +1116,37 @@ test("closing after a cancelled skill search drains its orphaned catalog batch b
     releaseCatalog.resolve();
     await manager.close();
   }
+});
+
+test("skill search keeps good vectors while a failing skill backs off and retries on its own", async t => {
+  const workspace = await tempDir(t, "unblock-skill-index-partial-");
+  for (const name of ["good", "retry"]) {
+    await mkdir(join(workspace, "skills", name), { recursive: true });
+    await writeFile(join(workspace, "skills", name, "SKILL.md"), `---\nname: ${name}\ndescription: Deploy.\n---\n`);
+  }
+  const index = await createStore({ dbPath: ":memory:" });
+  const vector = { embedding: [1, 0], model: "test" };
+  let healthy = false;
+  const attempts: string[][] = [];
+  t.mock.method(index.internal.llm!, "embed", async () => vector);
+  t.mock.method(index.internal.llm!, "embedBatch", async (texts: string[]) => {
+    attempts.push(texts);
+    return texts.map(text => healthy || !text.includes("retry") ? vector : null);
+  });
+  const manager = new QmdMemoryManager({ dbPath: join(workspace, "index.sqlite"), workspaceDir: workspace,
+    sources: resolveSources(workspace, [{ name: "skills", kind: "skills", paths: ["skills/**/SKILL.md"] }]), storeFactory: async () => index });
+  t.after(() => manager.close());
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const names = async () => (await manager.searchSkills("deploy", 0.6, 0)).map(skill => skill.name).sort();
+  assert.deepEqual(await names(), ["good"]);
+  assert.deepEqual(await names(), ["good"]);
+  assert.equal(attempts.length, 1);
+  healthy = true;
+  t.mock.timers.setTime(now + 61_000);
+  assert.deepEqual(await names(), ["good", "retry"]);
+  assert.equal(attempts[1]?.length, 1, "the successful vector was not re-embedded");
+  assert.match(attempts[1]![0]!, /retry/u);
 });
 
 test("a persistent index open retires the temporary skill model before admitting more skill embeddings", async t => {
@@ -1678,6 +1721,27 @@ test("the analysis worker waits for in-flight QMD writes before it starts", asyn
   }
 });
 
+test("closing the manager aborts an active recluster before closing its QMD store", { timeout: 3_000 }, async t => {
+  const root = await tempDir(t, "unblock-memory-recluster-close-");
+  const backing = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
+  const started = deferred<void>();
+  let storeClosed = false;
+  const manager = new QmdMemoryManager({
+    dbPath: backing.dbPath, workspaceDir: root, sources: [], analysisExecutable: "/worker",
+    storeFactory: async () => createManagerStore({ internal: backing.internal, async close() { await backing.close(); storeClosed = true; } }),
+    analysisRunner: async ({ signal }) => {
+      started.resolve();
+      await waitTimeout(1_000, undefined, { signal });
+    },
+  });
+  t.after(() => manager.close());
+  const rejected = assert.rejects(manager.recluster(), { name: "AbortError" });
+  await started.promise;
+  await manager.close();
+  await rejected;
+  assert.ok(storeClosed);
+});
+
 test("a running recluster worker never blocks foreground search; reclusters serialize with each other", async t => {
   const root = await tempDir(t, "unblock-memory-recluster-nonblocking-");
   const backing = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
@@ -1720,8 +1784,12 @@ test("a running recluster worker never blocks foreground search; reclusters seri
   const parked = async () => { while (gates.length === 0) await delay(1); };
   try {
     const first = manager.recluster();
+    const cancel = new AbortController();
+    const cancelled = assert.rejects(manager.recluster(undefined, cancel.signal), /queued caller left/u);
     const second = manager.recluster();
     await parked();
+    cancel.abort(new Error("queued caller left"));
+    assert.equal(await Promise.race([cancelled.then(() => "detached"), new Promise(resolve => setImmediate(resolve))]), "detached");
     // The worker is parked mid-run: foreground recall must still answer promptly.
     const started = performance.now();
     const results = await Promise.race([

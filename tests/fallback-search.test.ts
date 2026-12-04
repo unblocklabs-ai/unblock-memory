@@ -72,7 +72,7 @@ test("a turn joins later tool calls by run, then session key, then session id, a
   instance.recordToolCall(call({ eventKey: "k2", runId: undefined })); // falls back to the session key
   instance.recordToolCall(call({ eventKey: "k3", runId: undefined, sessionKey: undefined })); // falls back to the session id
   for (const search of searches) {
-    assert.equal(search.turnEventKey, turns[0]!.eventKey, search.eventKey);
+    assert.equal(search.turnEventKey, search.runId ? turns[0]!.eventKey : undefined, search.eventKey);
     assert.equal(search.whispererState, "injected", search.eventKey);
     assert.deepEqual(search.whispererPaths, ["qmd://memory/alpha.md"]);
     assert.equal(search.recipeHash, "brightness:outcome_v1");
@@ -139,13 +139,15 @@ test("a session-level join never crosses runs: an unobserved run in a shared ses
   // A conflicting run id alone (same session id) or a conflicting session id alone (no run id) also never joins.
   instance.recordToolCall(call({ agentId: "main", runId: "run-c", sessionKey: "agent:main:main", sessionId: "sess-a", eventKey: "c1" }));
   instance.recordToolCall(call({ agentId: "main", runId: undefined, sessionKey: "agent:main:main", sessionId: "sess-z", eventKey: "z1" }));
+  instance.recordToolCall(call({ agentId: "main", runId: "run-a", sessionKey: "agent:main:main", sessionId: "sess-b", eventKey: "reused-run" }));
   for (const search of searches) {
     assert.deepEqual([search.turnSource, search.whispererState, search.whispererPaths], ["interactive", "not_run", []], search.eventKey);
+    assert.equal(search.turnEventKey, undefined);
   }
   assert.equal(instance.lookup({ agentId: "main", runId: "run-b", sessionKey: "agent:main:main", sessionId: "sess-b" }), undefined);
   // Compatible callers still join: the same run, or a session-scoped call carrying no conflicting run / session id.
   for (const identity of [
-    { runId: "run-a", sessionKey: "agent:main:main", sessionId: "sess-b" },
+    { runId: "run-a", sessionKey: "agent:main:main", sessionId: "sess-a" },
     { sessionKey: "agent:main:main" },
     { sessionKey: "agent:main:main", sessionId: "sess-a" },
     { sessionId: "sess-a" },
@@ -180,6 +182,8 @@ test("a tool call missing part of its sender is completed from its own run's tur
   instance.recordToolCall(call({ ...shared, runId: "run-r", eventKey: "conflict", senderId: "UB" }));
   // A session-level join (no run id) never lends a sender, even with no conflict.
   instance.recordToolCall(call({ ...shared, runId: undefined, eventKey: "session-join", senderId: "UA" }));
+  assert.equal(searches.find(search => search.eventKey === "session-join")?.turnEventKey, undefined);
+  assert.equal(searches.find(search => search.eventKey === "bare")?.turnEventKey, "turn:main:run-r");
   const attribution = Object.fromEntries(searches.map(({ eventKey, provider, accountId, senderId }) =>
     [eventKey, { ...provider ? { provider } : {}, ...accountId ? { accountId } : {}, ...senderId ? { senderId } : {} }]));
   assert.deepEqual(attribution, {

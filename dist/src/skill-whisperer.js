@@ -11,6 +11,7 @@ import { abortable } from "./abortable.js";
 import { redactSecrets } from "./expectations-store.js";
 import { isRecord, nonBlank } from "./guards.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
+import { matchesEndedSession } from "./whisperer-admission.js";
 import { trustedWhispererOrigin, whispererSurface } from "./whisperer-prompt.js";
 const settings = DEFAULTS.skillWhisperer;
 // Tracker sizes; `0` = unlimited.
@@ -202,7 +203,7 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
         }
         return entry.store;
     };
-    const stateFor = (key, agentId, scope) => {
+    const stateFor = (key, agentId, scope, identity) => {
         let state = sessions.get(key);
         if (state)
             sessions.delete(key);
@@ -215,6 +216,8 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
             state = { agentId, scope, turn: 0, seenRuns: ended.get(key) ?? new Set(), lifetime: new AbortController() };
             ended.delete(key);
         }
+        state.sessionId ??= identity.sessionId;
+        state.sessionKey ??= identity.sessionKey;
         sessions.set(key, state);
         return state;
     };
@@ -289,7 +292,7 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
         const key = sessionKey(agentId, scope, ephemeral);
         if (ended.get(key)?.has(runId))
             return;
-        const state = stateFor(key, agentId, scope);
+        const state = stateFor(key, agentId, scope, context);
         if (state.lastRunId === runId) {
             const result = await state.result;
             if (!result || state.lastRunId !== runId || state.lifetime.signal.aborted || hostSignal?.aborted)
@@ -544,7 +547,7 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
             if (isRead && !canonicalPath)
                 return;
             // Observing an unpinned cron read must not create a session (or evict a live user session).
-            const state = runLocal ? ephemeral : stateFor(key, agentId, scope);
+            const state = runLocal ? ephemeral : stateFor(key, agentId, scope, context);
             if (!state)
                 return;
             const store = runLocal ? undefined : storeFor(agentId);
@@ -600,16 +603,27 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
             return;
         const compacted = event.reason === "compaction";
         const successor = compacted && event.nextSessionId !== event.sessionId ? event.nextSessionId : undefined;
-        const scopes = [...new Set([event.sessionId, event.sessionKey, context.sessionId, context.sessionKey]
-                .filter((scope) => !!scope && scope !== successor))];
+        const id = event.sessionId;
+        const fallbackKey = event.sessionKey || context.sessionKey;
+        const matches = (state) => state.scope !== successor && matchesEndedSession(state, event, context);
         const agents = context.agentId ? [context.agentId] : new Set([...sessions.values()]
-            .filter(state => scopes.includes(state.scope)).map(state => state.agentId));
+            .filter(matches).map(state => state.agentId));
         for (const agentId of agents) {
+            // An unhydrated legacy bucket stored only under a session key still needs teardown.
+            const keyOnlyScope = fallbackKey && ![false, true].some(ephemeral => {
+                const state = sessions.get(sessionKey(agentId, fallbackKey, ephemeral));
+                return state && !matches(state);
+            }) ? fallbackKey : undefined;
+            const scopes = [...new Set([id, keyOnlyScope, ...[...sessions.values()]
+                        .filter(state => state.agentId === agentId && matches(state)).map(state => state.scope)]
+                    .filter((scope) => !!scope && scope !== successor))];
             const previous = new Map();
             for (const scope of scopes) {
                 for (const ephemeral of [false, true]) {
                     const key = sessionKey(agentId, scope, ephemeral);
                     const state = sessions.get(key);
+                    if (state && !matches(state))
+                        continue;
                     if (ephemeral && !state)
                         continue;
                     if (state)
@@ -640,7 +654,7 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
                 const inherited = inActivationOrder(scopes.flatMap(scope => store?.list(scope) ?? [...previous.get(scope)?.skills?.values() ?? []]));
                 if (!inherited.length)
                     continue;
-                const next = stateFor(sessionKey(agentId, successor), agentId, successor);
+                const next = stateFor(sessionKey(agentId, successor), agentId, successor, { sessionId: successor, sessionKey: fallbackKey });
                 const skills = hydrate(next, store);
                 const entries = mergeCompactedSkills(inherited, skills.values());
                 store?.rebindSession(scopes, successor, entries);

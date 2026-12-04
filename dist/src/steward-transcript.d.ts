@@ -6,6 +6,7 @@ import { classifySyntheticInput, type SyntheticInputFilterConfig } from "./synth
  * and malformed-event errors, session caps and message projection stay with each pass.
  */
 export type TranscriptRole = "user" | "assistant";
+export declare const UNSEEN_SEQUENCE = -1;
 type ClassifiedInput = ReturnType<typeof classifySyntheticInput>;
 /**
  * One session of the active-window query. `provider` / `accountId` / `senderId` are selected only with `identity`.
@@ -25,6 +26,7 @@ export type ActiveSessionWindow = {
     provider?: unknown;
     accountId?: unknown;
     senderId?: unknown;
+    pooled?: number;
 };
 /** Each listed session's transcript rewrite generation (`transcript_rewrite_watermarks.generation`, `""` when unset). */
 type SessionGenerations = ReadonlyMap<string, string>;

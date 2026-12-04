@@ -1,7 +1,7 @@
 import { listField, noul } from "@unblocklabs/decisions";
 import { abortable } from "./abortable.js";
 import { DEFAULTS } from "./defaults.js";
-import { decideWithModel, extractWithModel } from "./decision-client.js";
+import { requestDecision, extractWithModel } from "./decision-client.js";
 import { fallbackQueries } from "./query-generator.js";
 import { codePointSpanToUtf16, sliceHeadSafe } from "./text-span.js";
 export { sliceHeadSafe } from "./text-span.js";
@@ -187,7 +187,8 @@ function boundedTopics(anchors, currentRequest, max) {
     return { topics, anchors: kept };
 }
 function gateScoreOf(answer) {
-    const value = answer && typeof answer === "object" ? answer.noul : undefined;
+    const candidate = answer && typeof answer === "object" ? answer : undefined;
+    const value = candidate?.type === "noul" ? candidate.noul : undefined;
     if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
         throw new Error("Malformed recall gate answer");
     }
@@ -212,15 +213,16 @@ export async function recallGate(params) {
     const timeoutMs = boundedTimeout(params.gateTimeoutMs ?? MW.gateTimeoutMs, params.timeoutMs);
     try {
         const callSignal = stageSignal(signal, timeoutMs, params.deadline);
-        const { answers } = await abortable(decideWithModel({ apiKey: params.apiKey, endpoint: params.endpoint, model: params.model, timeoutMs, signal: callSignal }, state, questions, { validateModel: false }), callSignal);
+        const response = await abortable(requestDecision({ apiKey: params.apiKey, endpoint: params.endpoint, model: params.model, timeoutMs, signal: callSignal }, state, questions), callSignal);
         signal.throwIfAborted();
-        // Every answer read stays inside the try: a partial or malformed response fails open, never out of the turn.
-        const gateScore = gateScoreOf(answers.need_recall);
+        // Validate the gate independently: missing router answers cannot invalidate a decision to skip.
+        const answers = response?.answers;
+        const gateScore = gateScoreOf(answers?.need_recall);
         if (gateScore < minGate)
             return { shouldRecall: false, corpora: [], gateScore };
         if (!routed)
             return { shouldRecall: true, corpora: [...corpora], gateScore };
-        const corpusScores = Object.fromEntries(corpora.map((name, index) => [name, gateScoreOf(answers[ids[index]])]));
+        const corpusScores = Object.fromEntries(corpora.map((name, index) => [name, gateScoreOf(answers?.[ids[index]])]));
         const winners = corpora.filter(name => corpusScores[name] >= minCorpus);
         // Never starve a turn that needs recall: no clear winner means search everything that was approved.
         return { shouldRecall: true, corpora: winners.length ? winners : [...corpora], gateScore, corpusScores };

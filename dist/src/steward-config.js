@@ -16,7 +16,7 @@ const expectationChatTypes = ["workspace", "channel", "group", "direct"];
 const skillReplayChatTypes = ["workspace", "channel", "group", "direct", "unknown"];
 const DEFAULT_STEWARD_CONFIG = {
     enabled: true, model: "gpt-6.2-sol", reasoning: "medium", endpoint: "https://codex.unblocklabs.ai/v1/responses",
-    maxActiveBackground: 1,
+    maxActiveBackground: DEFAULTS.steward.maxActiveBackground,
     shutdownGraceMs: DEFAULTS.steward.shutdownGraceMs,
     work: DEFAULTS.steward.work,
     provider: DEFAULTS.steward.provider,
@@ -252,7 +252,7 @@ export function resolveStewardConfig(value) {
         throw new Error("steward.apiKey must not contain whitespace");
     return { enabled: enabled(c.enabled, "steward"), model: text(c.model, "model"), reasoning, endpoint: endpoint(c.endpoint),
         ...(apiKey ? { apiKey } : {}), ...(c.apiKeyFile === undefined ? {} : { apiKeyFile: absolutePath(c.apiKeyFile) }),
-        maxActiveBackground: integer(c.maxActiveBackground, 1, "maxActiveBackground"),
+        maxActiveBackground: integer(c.maxActiveBackground, 0, "maxActiveBackground"),
         shutdownGraceMs: integer(c.shutdownGraceMs, 0, "shutdownGraceMs", 2_147_483_647),
         work: { maxStrikes: integer(w.maxStrikes, 0, "work.maxStrikes") },
         provider: {

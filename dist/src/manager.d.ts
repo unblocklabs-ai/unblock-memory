@@ -28,6 +28,8 @@ export type ManagerSessionConfig = {
     agentName: string;
     chatTypes: readonly ChatType[];
     maxExpandedTokens: number;
+    includeAutomation?: boolean;
+    maxAgeDays?: number;
     collection: string;
     databasePath: string;
     /** `unblock-memory.sqlite`: holds the session manifest (QMD holds the projected documents). */
@@ -201,7 +203,7 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
      * Concurrent reclusters still run one at a time (`#reclusterInFlight`), and `close()` waits for a running worker.
      * Input that changed while the worker ran (a sync marked analysis stale) leaves the new run marked stale too.
      */
-    recluster(options?: MemoryReclusterOptions, signal?: AbortSignal): Promise<MemoryAnalysisSummary>;
+    recluster(options?: MemoryReclusterOptions, callerSignal?: AbortSignal): Promise<MemoryAnalysisSummary>;
     listClusters(limit?: number, offset?: number): Promise<MemoryClusterList>;
     reviewClaim(params: Omit<Parameters<typeof reviewIndexedClaim>[0], "db" | "sources" | "read"> & {
         corpora: readonly string[];

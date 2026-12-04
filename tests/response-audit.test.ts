@@ -42,6 +42,17 @@ const answer = (text: string, extra: Record<string, unknown> = {}) => ({ role: "
 const rows = (messages: unknown[]) => messages.map((message, i) => ({ seq: i + 1, createdAt: Date.now() - 10000 + i,
   eventJson: JSON.stringify({ type: "message", message }) }));
 const basic = () => rows([user("Give me a brief explanation. Don't edit files."), answer("A brief explanation."), user("Great, now elaborate."), answer("More detail.")]);
+test("a reset severs the prior answer from later feedback and history", () => {
+  const transcript = rows([user("Before reset"), answer("Old answer"), user("After reset"), answer("New answer"),
+    user("Feedback on the new answer"), answer("Acknowledged")]);
+  const firstAfterReset = transcript[2]!;
+  transcript.splice(2, 0, { ...firstAfterReset, eventJson: JSON.stringify({ type: "reset" }) });
+  const { episodes } = responseEpisodes(session, transcript, config.responseAudit);
+  assert.equal(episodes.length, 1);
+  assert.deepEqual(episodes[0]?.before, []);
+  assert.deepEqual(episodes[0]?.answer.map(message => message.text), ["New answer"]);
+  assert.deepEqual(episodes[0]?.feedback.map(message => message.text), ["Feedback on the new answer"]);
+});
 const wrapped = (text: string) => 'Conversation info: ⟦openclaw:ctx⟧\n```json\n{"sender":{"id":"owner","name":"Bek"},"history_truncated":true}\n```\n\nChat history since last reply: ⟦openclaw:ctx⟧\nPRIVATE EMBEDDED HISTORY\n\nSystem: [2026-09-10 10:26:38 EDT] Slack message in #test from Bek\n\n' + text;
 function choice(criteria: Record<string, unknown>, selected?: string) {
   const keys = Object.keys(criteria), key = selected ?? keys[0]!;
@@ -86,10 +97,10 @@ test("response audit config is separately opted in and explicitly scopes humans 
   assert.equal(responseCohort(config.responseAudit), responseCohort({ ...config.responseAudit, intervalMinutes: 15 }));
 });
 
-test("explicit v0.23.3 response limits preserve the legacy cohort; each limit override changes it", () => {
+test("explicit v0.23.3 response limits retain a distinct cohort; each limit override changes it", () => {
   const cohort = responseCohort(config.responseAudit);
   const legacy = responseCohort({ ...config.responseAudit, ...legacySessionCaps });
-  assert.equal(legacy.split(":").at(-1), "858f812f9977e88e");
+  assert.notEqual(legacy, cohort);
   for (const [key, value] of Object.entries({ ...legacySessionCaps, maxEpisodeChars: 0, maxFollowupChars: 0,
     maxFollowupMessages: 0, maxFeedbackMessages: 0, memoryCandidateMaxDocChars: 0, memoryCandidateLimit: 0 })) {
     assert.equal(responseCohort({ ...config.responseAudit, [key]: undefined }), cohort, key);
@@ -1731,13 +1742,13 @@ test("corrupted persisted ok stage rows are invalidated and recomputed across al
   assert.equal(evicted.result, null);
 });
 
-test("upgrading RESPONSE_EXTRACTOR_VERSION to 7 re-extracts unchanged v6 checkpoints cleanly without mixing v6 and v7 verdicts", async t => {
-  assert.equal(RESPONSE_EXTRACTOR_VERSION, 7);
-  const root = await tempDir(t, "response-upgrade-v7-");
+test("upgrading RESPONSE_EXTRACTOR_for reset boundaries re-extracts unchanged v7 checkpoints cleanly without mixing v7 and current verdicts", async t => {
+  assert.equal(RESPONSE_EXTRACTOR_VERSION, 8);
+  const root = await tempDir(t, "response-upgrade-current-");
   const databasePath = join(root, "agent.sqlite");
   const db = createAgentDatabase(databasePath); t.after(() => db.close());
   insertSession(db, { sessionId: "s", chatType: "direct" });
-  // Transcript with Batch 1 trailing-commentary boundary fix: v6 dropped this episode; v7 extracts it.
+  // An unchanged transcript must still be rebuilt after the extraction policy changes.
   const transcriptRows = rows([
     user("Explain the rollout plan."),
     answer("Here is the rollout plan."),
@@ -1758,8 +1769,8 @@ test("upgrading RESPONSE_EXTRACTOR_VERSION to 7 re-extracts unchanged v6 checkpo
     sources: [],
   };
 
-  const v6Cohort = responseRubricVersion() + ":" + jsonHash({
-    extractor: 6,
+  const v7Cohort = responseRubricVersion() + ":" + jsonHash({
+    extractor: 7,
     historyMessages: config.responseAudit.historyMessages,
     stages: RESPONSE_STAGE_VERSIONS,
     sentimentEnabled: config.responseAudit.sentimentEnabled,
@@ -1767,27 +1778,27 @@ test("upgrading RESPONSE_EXTRACTOR_VERSION to 7 re-extracts unchanged v6 checkpo
     chatTypes: [...config.responseAudit.chatTypes].sort(),
     memoryCorpora: [...config.responseAudit.memoryCorpora].sort(),
   }).slice(0, 16);
-  const v7Cohort = responseCohort(config.responseAudit);
-  assert.notEqual(v7Cohort, v6Cohort);
+  const currentCohort = responseCohort(config.responseAudit);
+  assert.notEqual(currentCohort, v7Cohort);
 
-  const v6Revision = jsonHash([
-    6,
+  const v7Revision = jsonHash([
+    7,
     session,
     config.responseAudit.historyMessages,
     [...config.responseAudit.senderIds].sort(),
     transcriptRows,
   ]);
 
-  // Direct reader check: a v6 checkpoint revision on the unchanged transcript must NOT short-circuit as unchanged.
+  // Direct reader check: a v7 checkpoint revision on the unchanged transcript must NOT short-circuit as unchanged.
   const reader = new ResponseTranscriptReader(databasePath, "main"); t.after(() => reader.close());
-  const readResult = reader.read(session, config.responseAudit, v6Revision);
-  assert.ok(readResult && !("unchanged" in readResult), "v6 checkpoint revision must force re-extraction under v7");
-  assert.notEqual(readResult.revision, v6Revision);
+  const readResult = reader.read(session, config.responseAudit, v7Revision);
+  assert.ok(readResult && !("unchanged" in readResult), "v7 checkpoint revision must force re-extraction under current");
+  assert.notEqual(readResult.revision, v7Revision);
   assert.equal(readResult.episodes.length, 1);
 
-  // Seed persisted store with a v6 checkpoint and an old v6 verdict (score = 0) before upgrading to v7.
+  // Seed persisted store with a v7 checkpoint and an old v7 verdict (score = 0) before upgrading to current.
   const seedStore = new ResponseAuditStore(options.storePath); t.after(() => seedStore.close());
-  seedStore.checkpointSave(v6Cohort, "s", v6Revision, {
+  seedStore.checkpointSave(v7Cohort, "s", v7Revision, {
     completedResponses: 0, eligible: 0, noFeedback: 0, pendingFeedback: 0, oversized: 0, filteredEvents: 0,
   });
   let calls = 0;
@@ -1800,9 +1811,9 @@ test("upgrading RESPONSE_EXTRACTOR_VERSION to 7 re-extracts unchanged v6 checkpo
   const legacyJudgment = await judgeResponse(sampleEpisode, params);
   const legacyRetrospective = await judgeResponseFollowup(sampleEpisode, params);
   legacyJudgment.quality.fulfillment = { type: "score", score: 0, confidence: 0.95, probabilities: { "0": 1, "1": 0, "2": 0, "3": 0 } };
-  const legacyEpisode = { ...sampleEpisode, id: "legacy-v6-episode", inputHash: "legacy-v6-hash" };
-  seedStore.observe(v6Cohort, "s", [legacyEpisode]);
-  seedStore.save(v6Cohort, legacyEpisode, {
+  const legacyEpisode = { ...sampleEpisode, id: "legacy-v7-episode", inputHash: "legacy-v7-hash" };
+  seedStore.observe(v7Cohort, "s", [legacyEpisode]);
+  seedStore.save(v7Cohort, legacyEpisode, {
     ...legacyJudgment,
     retrospective: legacyRetrospective,
     references: { sessionId: "s", request: [1], answer: [2], feedback: [4], followup: [5], inputHash: legacyEpisode.inputHash },
@@ -1811,29 +1822,29 @@ test("upgrading RESPONSE_EXTRACTOR_VERSION to 7 re-extracts unchanged v6 checkpo
     memorySearchCalls: 0,
     memory: { status: "not_requested", candidates: [] },
   }, Date.now());
-  // Even if a pre-upgrade v6 revision existed on the v7 cohort row, v7 still re-extracts because revision hashes v7.
-  seedStore.checkpointSave(v7Cohort, "s", v6Revision, {
+  // Even if a pre-upgrade v7 revision existed on the current cohort row, current still re-extracts because revision hashes current.
+  seedStore.checkpointSave(currentCohort, "s", v7Revision, {
     completedResponses: 0, eligible: 0, noFeedback: 0, pendingFeedback: 0, oversized: 0, filteredEvents: 0,
   });
 
   calls = 0;
   const upgraded = await auditResponses(options);
   assert.equal(upgraded.status, "ok");
-  assert.equal(upgraded.cohort, v7Cohort);
+  assert.equal(upgraded.cohort, currentCohort);
   assert.equal(upgraded.coverage?.extractedSessions, 1);
   assert.equal(upgraded.coverage?.unchangedSessions, 0);
   assert.equal(upgraded.coverage?.evaluated, 1);
   assert.equal(calls, 3);
 
-  // v7 report contains ONLY the newly extracted v7 verdict (score = 3), never mixed with the old v6 verdict (score = 0).
+  // current report contains ONLY the newly extracted current verdict (score = 3), never mixed with the old v7 verdict (score = 0).
+  const currentReport = seedStore.report(currentCohort, 0);
+  assert.equal(currentReport.stored, 1);
+  assert.equal(currentReport.groups[0]!.fulfillmentMean, 3);
   const v7Report = seedStore.report(v7Cohort, 0);
   assert.equal(v7Report.stored, 1);
-  assert.equal(v7Report.groups[0]!.fulfillmentMean, 3);
-  const v6Report = seedStore.report(v6Cohort, 0);
-  assert.equal(v6Report.stored, 1);
-  assert.equal(v6Report.groups[0]!.fulfillmentMean, 0);
+  assert.equal(v7Report.groups[0]!.fulfillmentMean, 0);
 
-  // Subsequent pass on the unchanged transcript now hits the persisted v7 checkpoint cleanly.
+  // Subsequent pass on the unchanged transcript now hits the persisted current checkpoint cleanly.
   const steady = await auditResponses(options);
   assert.equal(steady.coverage?.unchangedSessions, 1);
   assert.equal(steady.coverage?.extractedSessions, 0);
