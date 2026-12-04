@@ -995,6 +995,18 @@ test("manifest revision is a scalar lookup: receipt-only rows read 0, each manif
     state.writeManifest(manifest);
     assert.equal(state.revision(), 2);
     assert.equal(new SessionSyncState(db, "other").revision(), 0);
+    // The scalar revision check must stay index-only so multi-MB manifest_json overflow pages are never walked.
+    const query = "EXPLAIN QUERY PLAN SELECT revision FROM session_sync_state INDEXED BY idx_session_sync_state_revision WHERE agent_id=?";
+    const plan = db.prepare(query)
+      .all("main").map(row => String((row as { detail?: unknown }).detail ?? "")).join(" | ");
+    assert.match(plan, /USING COVERING INDEX idx_session_sync_state_revision/);
+    // Additive upgrade on an existing v1 table without the index creates it while keeping schema version 1.
+    db.exec("DROP INDEX idx_session_sync_state_revision");
+    assert.equal(new SessionSyncState(db, "main").revision(), 2);
+    assert.equal(db.prepare("SELECT version FROM memory_schema WHERE component='session_sync'").get()?.version, 1);
+    const upgradedPlan = db.prepare(query)
+      .all("main").map(row => String((row as { detail?: unknown }).detail ?? "")).join(" | ");
+    assert.match(upgradedPlan, /USING COVERING INDEX idx_session_sync_state_revision/);
   } finally { db.close(); }
 });
 

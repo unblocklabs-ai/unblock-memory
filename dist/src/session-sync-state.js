@@ -4,13 +4,16 @@ import { DatabaseSync } from "node:sqlite";
 import { immediateTransaction } from "./memory-database.js";
 // Session sync bookkeeping lives in `unblock-memory.sqlite`, next to the WorkStore row that fences it.
 // Keep this module free of `openclaw`: offline tools and tests open it directly.
+const REVISION_INDEX = "idx_session_sync_state_revision";
 const SCHEMA = `CREATE TABLE IF NOT EXISTS session_sync_state (
   agent_id TEXT PRIMARY KEY,
   manifest_json TEXT CHECK(manifest_json IS NULL OR json_valid(manifest_json)),
   receipt_json TEXT CHECK(receipt_json IS NULL OR json_valid(receipt_json)),
   revision INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
-) STRICT;`;
+) STRICT;
+CREATE INDEX IF NOT EXISTS ${REVISION_INDEX}
+  ON session_sync_state (agent_id, revision);`;
 const SCHEMA_VERSION = 1;
 const MANIFEST_VERSION = 1;
 const SESSION_SYNC_INTERRUPTED = "session sync interrupted by Gateway restart";
@@ -94,7 +97,8 @@ function ensureSchema(db) {
         if (version !== undefined && version !== SCHEMA_VERSION)
             throw new Error("Unsupported session sync state schema version");
         return version === SCHEMA_VERSION &&
-            Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_sync_state'").get());
+            Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_sync_state'").get()) &&
+            Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?").get(REVISION_INDEX));
     };
     if (ready(read()))
         return;
@@ -121,9 +125,9 @@ export class SessionSyncState {
     }
     /** Bumps on every manifest write; 0 before the first manifest exists. */
     revision() {
-        // Scalar only: never pull the (multi-MB) manifest into JS just to read its revision.
-        const row = this.#db.prepare("SELECT revision FROM session_sync_state WHERE agent_id=? AND manifest_json IS NOT NULL")
-            .get(this.#agentId);
+        // Index-only lookup: `revision` sits after multi-MB `manifest_json` in the table row, so a PK table fetch
+        // would walk thousands of SQLite overflow pages on every turn. Receipt-only rows keep `revision = 0`.
+        const row = this.#db.prepare(`SELECT revision FROM session_sync_state INDEXED BY ${REVISION_INDEX} WHERE agent_id=?`).get(this.#agentId);
         return row === undefined ? 0 : Number(row.revision);
     }
     readManifest() {
