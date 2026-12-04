@@ -361,6 +361,19 @@ test("zero limits preserve all hints; positive budgets count the escaped block a
   assert.equal(await disabled(event, shared), undefined);
 });
 
+test("same-run replay drops dismissed expectations and those whose person can no longer be injected", async t => {
+  const { db, whisper } = fixture(t, "file");
+  db.exec(`CREATE TABLE people (id TEXT PRIMARY KEY, status TEXT, injection_enabled INTEGER);
+    INSERT INTO people VALUES ('p1','active',1)`);
+  seed(db, { id: "dismissed", kind: "blocker" }, { id: "person-disabled", kind: "blocker", personId: "p1" },
+    { id: "still-open", kind: "blocker" });
+  const hook = whisper();
+  assert.deepEqual(hints(await hook(event, shared)).map(item => item.id), ["dismissed", "person-disabled", "still-open"]);
+  db.exec(`UPDATE expectations SET status='dismissed' WHERE id='dismissed';
+    UPDATE people SET injection_enabled=0 WHERE id='p1'`);
+  assert.deepEqual(hints(await hook(event, shared)).map(item => item.id), ["still-open"]);
+});
+
 test("no resolved status can fire even when every row is overdue", t => {
   const { db } = fixture(t);
   seed(db, ...["open", "kept", "broken", "right", "wrong", "expired", "dismissed"].map(status => ({

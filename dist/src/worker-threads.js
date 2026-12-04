@@ -81,30 +81,34 @@ export function spawnQuietWorker(spec, options) {
         return new Worker(spec.file, options);
     }
 }
+let warnedMissingHostSdk = false;
 /**
  * Worker threads do not inherit OpenClaw's plugin-loader SDK aliases. Resolve explicitly from the running host
  * when available (an installed plugin need not have an OpenClaw peer beside it); checkout tests use their local SDK.
  */
 function spawnReader(spec, options, sdkImports) {
-    if (!sdkImports?.length || !process.argv[1])
+    if (!sdkImports?.length)
         return spawnQuietWorker(spec, options);
     let host;
     try {
-        host = createRequire(realpathSync(process.argv[1]));
+        if (process.argv[1])
+            host = createRequire(realpathSync(process.argv[1]));
     }
-    catch {
-        return spawnQuietWorker(spec, options);
-    }
+    catch { /* no usable host entry */ }
     const local = createRequire(spec.file);
     const aliases = {};
+    let resolvedHostSdk = false;
     for (const key of sdkImports) {
         let target;
         try {
+            if (!host)
+                break;
             target = host.resolve(key);
         }
         catch {
             continue;
         }
+        resolvedHostSdk = true;
         let own;
         try {
             own = local.resolve(key);
@@ -112,6 +116,10 @@ function spawnReader(spec, options, sdkImports) {
         catch { /* installed outside the host's node_modules */ }
         if (target !== own)
             aliases[key] = pathToFileURL(target).href;
+    }
+    if (!resolvedHostSdk && !warnedMissingHostSdk) {
+        warnedMissingHostSdk = true;
+        process.emitWarning("unblock-memory: no host OpenClaw SDK aliases resolved; reader workers will use local resolution.");
     }
     if (!Object.keys(aliases).length)
         return spawnQuietWorker(spec, options);

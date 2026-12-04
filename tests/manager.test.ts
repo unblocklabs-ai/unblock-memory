@@ -2343,8 +2343,8 @@ test("syncSessions writes projected sessions straight into QMD: memory_get reads
   t.mock.method(backing, "update", async () => ({
     collections: 1, indexed: 0, updated: 0, unchanged: 0, removed: 0, skipped: 0, needsEmbedding: 0,
   }));
-  const embedded: unknown[] = [];
-  t.mock.method(backing, "embed", async (options: unknown) => {
+  const embedded: Parameters<ManagerStore["embed"]>[0][] = [];
+  t.mock.method(backing, "embed", async (options: Parameters<ManagerStore["embed"]>[0]) => {
     embedded.push(options);
     return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 };
   });
@@ -2368,7 +2368,8 @@ test("syncSessions writes projected sessions straight into QMD: memory_get reads
     await manager.start();
     const result = await manager.syncSessions();
     assert.equal(result.updated, 1);
-    assert.ok(embedded.some(options => JSON.stringify(options) === JSON.stringify({ collection: source.collection, chunkStrategy: "semantic" })));
+    assert.ok(embedded.some(options => options?.collection === source.collection &&
+      options.chunkStrategy === "semantic" && options.signal instanceof AbortSignal));
     const manifest = readSessionManifest(statePath);
     const documentPath = manifest.sessions.projected!.documentPath;
     assert.equal(manifest.generation, await backing.getCollectionGeneration(source.collection));

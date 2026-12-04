@@ -1,4 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
+import { abortable } from "./abortable.js";
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { MEMORY_DATABASE } from "./memory-database.js";
@@ -457,7 +458,8 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
         : undefined;
       if (!result) {
         abort.signal.throwIfAborted();
-        const { manager, error } = await this.getMemorySearchManager(params);
+        // A first-use embed may still be running. Shutdown drains this sync before it closes that manager.
+        const { manager, error } = await abortable(this.getMemorySearchManager(params), abort.signal);
         if (!manager) throw new Error(error ?? "memory unavailable");
         result = await manager.syncSessions(force, writePhase, {
           signal: abort.signal,
@@ -615,20 +617,9 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
         }
       }
       if (entry) {
-        let startupFailed = false;
-        try {
-          await entry.ready;
-        } catch {
-          // Failed startup already cleaned up its own manager inside #startManager.
-          startupFailed = true;
-        }
-        if (!startupFailed) {
-          try {
-            await entry.manager.close();
-          } catch (error) {
-            closeError ??= error;
-          }
-        }
+        // close() signals cancellation synchronously; readiness can itself be waiting on an embed.
+        const [closed] = await Promise.allSettled([entry.manager.close(), entry.ready]);
+        if (closed.status === "rejected") closeError ??= closed.reason;
       }
       if (closeError !== undefined) throw closeError;
     })();

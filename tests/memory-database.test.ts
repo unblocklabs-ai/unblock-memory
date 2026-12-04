@@ -143,10 +143,13 @@ test("hasMemoryTable never creates, consolidates or initializes a database", asy
   const db = new DatabaseSync(path);
   t.after(() => db.close());
   db.exec("CREATE TABLE standalone (id INTEGER PRIMARY KEY)");
+  assert.equal(hasMemoryTable(path, "response_results", legacyResponse), true, "the shared file is unmarked");
   db.exec("BEGIN IMMEDIATE");
   assert.equal(hasMemoryTable(path, "standalone"), true, "reader does not contend for the held writer lock");
   db.exec("ROLLBACK");
   assert.deepEqual(tableNames(db), ["standalone"]);
+  db.exec("CREATE TABLE memory_schema(component TEXT PRIMARY KEY,version INTEGER); INSERT INTO memory_schema VALUES ('storage',1)");
+  assert.equal(hasMemoryTable(path, "response_results", legacyResponse), false, "completed consolidation is authoritative");
 });
 
 test("failed import rolls back every copied table and retries without duplication", async t => {

@@ -65,7 +65,7 @@ import { EXPECTATION_STATUSES, ExpectationsStore, mirrorCaptainsLogAppend } from
 import { readFleetCommonsEntries, summarizeFleetCommons } from "./fleet-commons.js";
 import { buildNodeBriefSnapshot, buildNodeTelemetrySnapshot, formatPrometheusMetrics, pushNodeSnapshot, renderFleetMorningBrief, } from "./fleet-organism.js";
 import { CRYSTAL_TIERS, listCrystals, MemoryCrystalsStore, summarizeCrystals } from "./memory-crystals.js";
-import { hasMemoryTable, immediateTransaction, MEMORY_DATABASE, tableExists } from "./memory-database.js";
+import { hasMemoryTable, MEMORY_DATABASE, tableExists } from "./memory-database.js";
 import { OUTCOME_LEDGER_KIND, runOutcomeLedgerPass, summarizeOutcomeMetrics } from "./outcome-ledger.js";
 import { responseCohort } from "./response-audit.js";
 import { resolveTimezone } from "./session-projector.js";
@@ -76,9 +76,10 @@ import { CRYSTAL_WORTHINESS_QUESTION, CRYSTALS_KIND, runCrystalsPass } from "./s
 import { EXPECTATIONS_KIND, resolveExpectationsFromCaptainsLog, runExpectationsPass, } from "./steward-expectations.js";
 import { buildPeopleShadowReport, runPeopleShadowPass, PEOPLE_SHADOW_KIND, } from "./steward-people-shadow.js";
 import { listShortfallPostmortems, listVoltaireShifts, OVERNIGHT_KIND, overnightLocalParts, runOvernightThinkingPass, summarizeOvernightThinking, withinQuietHours, } from "./steward-overnight.js";
+import { createStewardFence } from "./steward-pass.js";
 import { drainTranscriptWorkers } from "./steward-transcript.js";
 import { runStewardSkillsPass, SKILLS_WORK_KIND, } from "./steward-skills.js";
-import { WorkStore } from "./work-store.js";
+import { WorkFenceLostError, WorkStore } from "./work-store.js";
 import { afterStartupJitter } from "./startup-jitter.js";
 /* ═════════════════════════ Background semaphore ═════════════════════════ */
 const BACKGROUND_SLOTS = Symbol.for("unblock-memory.steward.backgroundSlots");
@@ -114,75 +115,110 @@ const MAX_FOLLOW_UP_ATTEMPTS = 3;
  * outage never blocks deterministic mirroring, and an unacknowledged operation survives restart.
  */
 async function drainCaptainsLogFollowUp(options, params) {
-    const { store, agentId, signal, warn } = params;
-    const expectations = options.config.expectations;
-    if (signal?.aborted)
+    const { store, agentId, owner, warn } = params;
+    if (params.signal?.aborted || !tableExists(store.db, "captains_log_entries"))
         return;
-    const pending = pendingCaptainsLogFollowUp(store.db, agentId, expectations.enabled, expectations.blockerAutoExpireMinutes);
-    if (!pending.length)
+    // One drainer per agent across processes, independent of the capture lease.
+    const key = { kind: "captains_log_follow_up", scope: agentId, mode: "run" };
+    const leaseMs = DEFAULTS.steward.leaseMs;
+    store.enqueue(key);
+    const claim = store.claim({ ...key, leaseMs, owner });
+    if (!claim)
         return;
-    const decisionModel = options.pluginConfig?.decisionModel;
-    // Positive pending values are the current attempt number (legacy pending=1 is the first attempt).
-    const settle = (phase, ids, retry = false) => {
-        store.db.prepare(`UPDATE captains_log_entries SET ${phase}=CASE WHEN ? AND ${phase}<? THEN ${phase}+1 ELSE 0 END
-      WHERE agent_id=? AND ${phase}>0 AND id IN (SELECT value FROM json_each(?))`)
-            .run(Number(retry), MAX_FOLLOW_UP_ATTEMPTS, agentId, JSON.stringify(ids));
-    };
-    let total;
-    // Never judge a newer expectation with an older capture just because both were waiting at startup.
-    const byCapture = new Map();
-    for (const entry of pending) {
-        const key = JSON.stringify([entry.audienceKey, entry.capturedAtMs]);
-        const entries = byCapture.get(key);
-        if (entries)
-            entries.push(entry);
-        else
-            byCapture.set(key, [entry]);
+    const fence = createStewardFence(store, { signal: params.signal, leaseMs, now: Date.now });
+    const { signal } = fence;
+    const withFence = (write) => store.withFence(claim, () => {
+        signal.throwIfAborted();
+        return write();
+    });
+    fence.startHeartbeat(claim);
+    try {
+        return await processCaptainsLogFollowUp();
     }
-    for (const entries of byCapture.values()) {
-        if (signal?.aborted)
-            break;
-        const decisions = entries.filter(entry => entry.decisionPending);
-        if (decisions.length) {
-            const ids = decisions.map(entry => entry.id);
-            try {
-                const result = expectations.captainsLogDecisionResolve && decisionModel?.enabled
-                    ? await resolveExpectationsFromCaptainsLog({
-                        db: store.db, agentId, decisionModel, newEntries: decisions,
-                        chatTypes: expectations.captainsLogResolveChatTypes,
-                        workspaceSweepChatTypes: expectations.workspaceSweepChatTypes,
-                        minConfidence: expectations.captainsLogResolveMinConfidence, timeoutMs: expectations.captainsLogResolveTimeoutMs,
-                        signal, decide: options.captainsLogDecide,
-                    }) : undefined;
-                signal?.throwIfAborted();
-                if (result)
-                    total = total ? { checked: total.checked + result.checked, resolved: total.resolved + result.resolved } : result;
-                settle("follow_up_pending", ids, result?.skipped === "no_credential");
-            }
-            catch (error) {
-                if (!signal?.aborted) {
-                    warn(`unblock-memory steward captains-log expectations check (${agentId}): ${String(error)}`);
-                    settle("follow_up_pending", ids, true);
-                }
-            }
-        }
-        if (signal?.aborted)
-            break;
-        const ids = entries.filter(entry => entry.mirrorPending).map(entry => entry.id);
-        if (!ids.length)
-            continue;
+    catch (error) {
+        if (!signal.aborted && !fence.lost(error))
+            throw error;
+    }
+    finally {
+        fence.stopHeartbeat();
         try {
-            immediateTransaction(store.db, () => {
-                mirrorCaptainsLogAppend(store.db, agentId, ids);
-                settle("mirror_pending", ids);
-            });
+            store.commitWithDomain(claim, { nextDueAt: 0 }, () => { });
         }
         catch (error) {
-            warn(`unblock-memory steward captains-log expectations sync (${agentId}): ${String(error)}`);
-            settle("mirror_pending", ids, true);
+            if (!(error instanceof WorkFenceLostError))
+                throw error;
         }
     }
-    return total;
+    async function processCaptainsLogFollowUp() {
+        const expectations = options.config.expectations;
+        const pending = withFence(() => pendingCaptainsLogFollowUp(store.db, agentId, expectations.enabled, expectations.blockerAutoExpireMinutes));
+        if (!pending.length)
+            return;
+        const decisionModel = options.pluginConfig?.decisionModel;
+        // Positive pending values are the current attempt number (legacy pending=1 is the first attempt).
+        const settle = (phase, ids, retry = false) => {
+            store.db.prepare(`UPDATE captains_log_entries SET ${phase}=CASE WHEN ? AND ${phase}<? THEN ${phase}+1 ELSE 0 END
+        WHERE agent_id=? AND ${phase}>0 AND id IN (SELECT value FROM json_each(?))`)
+                .run(Number(retry), MAX_FOLLOW_UP_ATTEMPTS, agentId, JSON.stringify(ids));
+        };
+        let total;
+        // Never judge a newer expectation with an older capture just because both were waiting at startup.
+        const byCapture = new Map();
+        for (const entry of pending) {
+            const key = JSON.stringify([entry.audienceKey, entry.capturedAtMs]);
+            const entries = byCapture.get(key);
+            if (entries)
+                entries.push(entry);
+            else
+                byCapture.set(key, [entry]);
+        }
+        for (const entries of byCapture.values()) {
+            if (signal?.aborted)
+                break;
+            const decisions = entries.filter(entry => entry.decisionPending);
+            if (decisions.length) {
+                const ids = decisions.map(entry => entry.id);
+                try {
+                    const result = expectations.captainsLogDecisionResolve && decisionModel?.enabled
+                        ? await resolveExpectationsFromCaptainsLog({
+                            db: store.db, agentId, decisionModel, newEntries: decisions,
+                            chatTypes: expectations.captainsLogResolveChatTypes,
+                            workspaceSweepChatTypes: expectations.workspaceSweepChatTypes,
+                            minConfidence: expectations.captainsLogResolveMinConfidence, timeoutMs: expectations.captainsLogResolveTimeoutMs,
+                            signal, decide: options.captainsLogDecide, withFence,
+                        }) : undefined;
+                    signal?.throwIfAborted();
+                    if (result)
+                        total = total ? { checked: total.checked + result.checked, resolved: total.resolved + result.resolved } : result;
+                    withFence(() => settle("follow_up_pending", ids, result?.skipped === "no_credential"));
+                }
+                catch (error) {
+                    if (!signal.aborted && !fence.lost(error)) {
+                        warn(`unblock-memory steward captains-log expectations check (${agentId}): ${String(error)}`);
+                        withFence(() => settle("follow_up_pending", ids, true));
+                    }
+                }
+            }
+            if (signal?.aborted)
+                break;
+            const ids = entries.filter(entry => entry.mirrorPending).map(entry => entry.id);
+            if (!ids.length)
+                continue;
+            try {
+                withFence(() => {
+                    mirrorCaptainsLogAppend(store.db, agentId, ids);
+                    settle("mirror_pending", ids);
+                });
+            }
+            catch (error) {
+                if (signal.aborted || fence.lost(error))
+                    break;
+                warn(`unblock-memory steward captains-log expectations sync (${agentId}): ${String(error)}`);
+                withFence(() => settle("mirror_pending", ids, true));
+            }
+        }
+        return total;
+    }
 }
 /** A non-negative integer millisecond CLI flag. */
 function msOption(value, flag) {
@@ -478,7 +514,7 @@ export function registerStewardRuntime(api, options) {
                     }
                 }
                 finally {
-                    const resolution = await drainCaptainsLogFollowUp(options, { store, agentId, signal,
+                    const resolution = await drainCaptainsLogFollowUp(options, { store, agentId, owner, signal,
                         warn: message => api.logger.warn(message) });
                     if (resolution)
                         lastCaptainsLogResolutions.set(agentId, resolution);
@@ -871,6 +907,7 @@ function registerStewardCli(api, options, dbPathForAgent, openWorkStore, transcr
                 return;
             }
             const store = openWorkStore(dbPath);
+            const owner = `steward-cli:${process.pid}:${randomUUID()}`;
             try {
                 const result = await runCaptainsLogPass(captainsLogPassOptions(options.config.captainsLog, {
                     agentId: opts.agent,
@@ -879,12 +916,12 @@ function registerStewardCli(api, options, dbPathForAgent, openWorkStore, transcr
                     workspaceDir: workspaceDirForAgent(cfg, opts.agent),
                     workStore: store,
                     runner,
-                    owner: `steward-cli:${process.pid}:${randomUUID()}`,
+                    owner,
                     timezone: resolveTimezone(cfg.agents?.defaults?.userTimezone?.trim()),
                     dryRun: Boolean(opts.dryRun),
                 }, options.pluginConfig));
                 // A dry run never appends, so it never resolves or mirrors anything either.
-                const resolution = opts.dryRun ? undefined : await drainCaptainsLogFollowUp(options, { store, agentId: opts.agent,
+                const resolution = opts.dryRun ? undefined : await drainCaptainsLogFollowUp(options, { store, agentId: opts.agent, owner,
                     warn: message => console.warn(message) });
                 console.log(JSON.stringify(resolution ? { ...result, expectationsResolution: resolution } : result, null, 2));
             }

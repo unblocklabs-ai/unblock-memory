@@ -116,11 +116,17 @@ export function readExtractedKeys(path, options = {}) {
         .map(r => ({ id: String(r.id), revision: Number(r.revision), metadata: JSON.parse(String(r.metadata)) })));
 }
 /** Constant-size identity of the active publication input, changed atomically with the facts. */
-export function readExtractedRevision(path) {
-    return withReadOnly(path, undefined, undefined, db => tableExists(db, "extraction_fact_set")
-        ? String(db.prepare("SELECT revision FROM extraction_fact_set WHERE id=1").get().revision)
-        : undefined);
+export function readExtractedRevision(source) {
+    const read = (db) => {
+        if (!tableExists(db, "extraction_fact_set"))
+            return;
+        const revision = db.prepare("SELECT revision FROM extraction_fact_set WHERE id=1").get()?.revision;
+        return typeof revision === "string" ? revision : undefined;
+    };
+    return typeof source === "string" ? withReadOnly(source, undefined, undefined, read) : read(source);
 }
+/** A synthetic generation key preserves the full revision without changing the snapshot/storage format. */
+export const extractedRevisionGenerationKey = (revision) => `unblock-extracted#factSet=${revision}`;
 function withReadOnly(path, busyTimeoutMs, empty, read) {
     if (!existsSync(path))
         return empty;

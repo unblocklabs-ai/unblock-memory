@@ -406,6 +406,28 @@ test("a restarted Steward drains the committed Captain's Log outbox without send
   assert.equal(rows.get("Fresh quota")?.audienceKey, "channel:slack:workspace:native-fipl");
 });
 
+test("a CLI drainer cannot dispatch or consume a retry while the Gateway owns the outbox attempt", async t => {
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let calls = 0;
+  const h = closeLoopHarness(t, [APPROVAL], async () => {
+    if (++calls === 1) { entered(); await held; }
+    throw new Error("temporary provider failure");
+  });
+  const tick = h.runtime.tick();
+  try {
+    await started;
+    assert.equal((await h.run("captains-log")).status, "not_due");
+    assert.equal(calls, 1);
+  } finally {
+    release();
+    await tick;
+  }
+  using db = new DatabaseSync(h.dbPath);
+  assert.equal(db.prepare("SELECT follow_up_pending FROM captains_log_entries WHERE topic=?").get(APPROVAL.topic)?.follow_up_pending, 2);
+});
+
 test("the follow-up outbox bounds poison retries, drops stale decisions, and clears disabled follow-ups", async t => {
   let calls = 0;
   const poison: CaptainsLogDecide = async () => { calls++; throw new Error("poison receipt"); };

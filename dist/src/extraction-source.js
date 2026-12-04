@@ -39,7 +39,7 @@ const pageSchema = Type.Object({ kind: Type.Literal("page"), cursor: Type.String
 const resetSchema = Type.Object({ kind: Type.Literal("reset"), cursor: Type.String() });
 const missingSchema = Type.Object({ kind: Type.Union([Type.Literal("missing"), Type.Literal("unavailable")]) });
 const HOST_DELTA_CAP_BYTES = 64 * 1024 * 1024;
-export class ExtractionHostCapacityError extends Error {
+class ExtractionHostCapacityError extends Error {
     constructor(requiredBytes, cause) {
         super(`Transcript entry requires ${requiredBytes} bytes, exceeding the OpenClaw SDK's 64 MiB read capacity`, { cause });
     }

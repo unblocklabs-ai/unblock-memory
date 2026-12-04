@@ -22,7 +22,12 @@ type MemoryReadParams = {
     cursor?: MemoryReadCursor;
     requestContext?: MemoryRequestContext;
 };
-export type ManagerStore = Pick<QMDStore, "update" | "embed" | "getStatus" | "listCollections" | "vsearch" | "get" | "close" | "upsertDocument" | "retractDocument" | "syncProjectedCollection" | "getCollectionGeneration"> & Partial<Pick<QMDStore, "addCollection">>;
+type CancellableEmbedOptions = NonNullable<Parameters<QMDStore["embed"]>[0]> & {
+    signal?: AbortSignal;
+};
+export type ManagerStore = Pick<QMDStore, "update" | "getStatus" | "listCollections" | "vsearch" | "get" | "close" | "upsertDocument" | "retractDocument" | "syncProjectedCollection" | "getCollectionGeneration"> & Partial<Pick<QMDStore, "addCollection">> & {
+    embed(options?: CancellableEmbedOptions): ReturnType<QMDStore["embed"]>;
+};
 export type ManagerSessionConfig = {
     agentId: string;
     agentName: string;

@@ -14,10 +14,10 @@ import { nonBlank } from "./guards.js";
 import { hasWhispererTrigger, trustedWhispererOrigin } from "./whisperer-prompt.js";
 import { WhispererAdmissionTracker } from "./whisperer-admission.js";
 import { planRecall } from "./memory-query-v2.js";
-import { canonicalCorpora, DEFAULT_DERIVED_MATCH_MIN_SHARED_TOKENS, DEFAULT_DERIVED_MATCH_MIN_TOKEN_OVERLAP, deepThoughtAudienceKey, derivedObservationGenerationsFresh, readDerivedObservationCandidates, } from "./deep-thought-store.js";
+import { canonicalCorpora, DEFAULT_DERIVED_MATCH_MIN_SHARED_TOKENS, DEFAULT_DERIVED_MATCH_MIN_TOKEN_OVERLAP, deepThoughtAudienceKey, derivedObservationGenerationsFresh, filterCurrentExtractedSyntheses, readDerivedObservationCandidates, } from "./deep-thought-store.js";
 import { WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { computeBrightnessMap } from "./memory-brightness.js";
-import { createCrystalLookup, recordCrystalHitsAtPath } from "./memory-crystals.js";
+import { activeCrystalMatches, createCrystalLookup, recordCrystalHitsAtPath } from "./memory-crystals.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { filterActiveFleetCitations } from "./fleet-commons.js";
 const MAX_GENERATION_TIMEOUT_MS = DEFAULTS.memoryWhisperer.maxQueryGenMs;
@@ -67,6 +67,14 @@ function derivedAudienceContext(context, agentId, sessionKey) {
         ...(accountId ? { accountId } : {}),
         ...(senderId ? { senderId } : {}),
     };
+}
+function resolveHintAudience(options, identity) {
+    try {
+        return nonBlank((options.audienceKey ?? deepThoughtAudienceKey)(identity));
+    }
+    catch {
+        return undefined;
+    } // An optional audience resolver must not disable ordinary recall.
 }
 function derivedHint(match) {
     const found = match.observation;
@@ -342,11 +350,20 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
         if (input.action === "skip" ||
             ((input.family === "cron_wrapper" || input.family === "heartbeat_control") && surface !== "cron" && surface !== "heartbeat"))
             return;
+        const hostContext = context;
+        const identity = derivedAudienceContext(hostContext, agentId, sessionKey);
+        const origin = trustedWhispererOrigin(hostContext);
+        origin.threadId ??= nonBlank(hostContext.threadId);
+        const chatType = nonBlank(hostContext.chatType)?.toLowerCase() ?? chatTypeFromSessionKey(sessionKey);
+        const derivedAudience = derivedObservations && resolveHintAudience(derivedObservations, identity);
+        const crystalAudience = crystals && resolveHintAudience(crystals, identity);
+        const audience = JSON.stringify([identity, origin, chatType, derivedAudience, crystalAudience]);
         const admission = sessions.lookup({ agentId, scope, runId });
         if (admission.kind === "replay") {
             // A same-run rebuild is its own delivery: it carries the outcome of what IT delivers (it may settle and emit
             // before the original build finalizes), never the original build's render.
-            const result = await admission.result;
+            const replay = await admission.result;
+            const result = replay?.audience === audience ? replay.contribution : undefined;
             if (!result)
                 return skipped();
             return hostSignal instanceof AbortSignal && result.finalize
@@ -383,10 +400,6 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
         const createdAtMs = Date.now();
         const rawMessageId = nonBlank(event.currentUserMessageId);
         const eventKey = `whisperer:${scope}:${rawMessageId ?? runId}`;
-        const hostContext = context;
-        const origin = trustedWhispererOrigin(hostContext);
-        origin.threadId ??= nonBlank(hostContext.threadId);
-        const chatType = nonBlank(hostContext.chatType)?.toLowerCase() ?? chatTypeFromSessionKey(sessionKey);
         let generatedQueries;
         let searchedCorpora = corpora;
         let traces = [];
@@ -426,13 +439,9 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
         // Verify syntheses only after credential and recall admission, in parallel with ordinary retrieval.
         const derivedCooldownTurns = derivedObservations?.cooldownTurns ?? config.cooldownTurns;
         pruneCooldown(syntheses, state.turn, derivedCooldownTurns);
-        const lookupDerived = derivedObservations ? () => {
-            const audience = derivedAudienceContext(hostContext, agentId, sessionKey);
-            const audienceKey = nonBlank((derivedObservations.audienceKey ?? deepThoughtAudienceKey)(audience));
-            if (!audienceKey)
-                return [];
+        const lookupDerived = derivedObservations && derivedAudience ? () => {
             return lookupDerivedObservations({
-                options: derivedObservations, agentId, queryText: currentRequest, audienceKey, allowedCorpora: corpora,
+                options: derivedObservations, agentId, queryText: currentRequest, audienceKey: derivedAudience, allowedCorpora: corpora,
                 allowExpired: runtime.fleetCommonsAllowExpired,
                 isCoolingDown: id => syntheses.has(id),
             });
@@ -441,10 +450,8 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
         let readyManager;
         // Memory Crystals: one local read-only lookup (zero model calls), also off the retrieval critical path.
         const crystalLookup = startOptionalLookup(signal, log, "crystals_unavailable", crystals && crystalReader ? () => {
-            const audience = derivedAudienceContext(hostContext, agentId, sessionKey);
-            const audienceKey = nonBlank((crystals.audienceKey ?? deepThoughtAudienceKey)(audience));
             const matches = crystalReader.find(crystals.dbPathForAgent(agentId), {
-                agentId, queryText: currentRequest, audienceKeys: [WORKSPACE_AUDIENCE, ...(audienceKey ? [audienceKey] : [])], allowedCorpora: corpora,
+                agentId, queryText: currentRequest, audienceKeys: [WORKSPACE_AUDIENCE, ...(crystalAudience ? [crystalAudience] : [])], allowedCorpora: corpora,
                 ...(crystals.minTokenOverlap !== undefined ? { minTokenOverlap: crystals.minTokenOverlap } : {}),
                 ...(crystals.minSharedTokens !== undefined ? { minSharedTokens: crystals.minSharedTokens } : {}),
                 ...(crystals.ltmRankBoost !== undefined ? { ltmRankBoost: crystals.ltmRankBoost } : {}),
@@ -658,7 +665,8 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
                 }
                 return derivedObservationGenerationsFresh(observation.collectionGenerations, snapshots.get(key));
             });
-            return filterActiveFleetCitations(derivedObservations.dbPathForAgent(agentId), fresh, match => match.observation.citations.map(citation => citation.source), runtime.fleetCommonsAllowExpired);
+            const path = derivedObservations.dbPathForAgent(agentId);
+            return filterActiveFleetCitations(path, filterCurrentExtractedSyntheses(path, fresh), match => match.observation.citations.map(citation => citation.source), runtime.fleetCommonsAllowExpired);
         };
         const withOptionalHints = () => {
             if (signal.aborted || !sessions.isCurrent(state))
@@ -691,7 +699,7 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
             return Object.defineProperty(preview.result, "finalize", { value: () => {
                     if (!sessions.isCurrent(state) || (hostSignal instanceof AbortSignal && hostSignal.aborted))
                         return;
-                    const live = pack(activeRaw(preview.raw), activeDerived(preview.derived), preview.crystal);
+                    const live = pack(activeRaw(preview.raw), activeDerived(preview.derived), crystals ? activeCrystalMatches(crystals.dbPathForAgent(agentId), agentId, preview.crystal) : []);
                     if (!live.result) {
                         if (rawEmitted.length)
                             recordLedger("rejected", recallRanking, recallSelection);
@@ -796,10 +804,11 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
                 // Stop sibling provider/worker work after an error or an empty early result too.
                 state.controller.abort();
             }
-        })();
+        })().then(contribution => ({ audience, contribution }));
         // The admitted build's telemetry rides on its own contribution and is read at the combined prompt's delivery: a
         // contribution whose only hit was retired before then is `skipped` with no paths, never `injected` with it.
-        return state.result.then(result => {
+        return state.result.then(replay => {
+            const result = replay?.contribution;
             if (!result || !sessions.isCurrent(state))
                 return skipped();
             return result;

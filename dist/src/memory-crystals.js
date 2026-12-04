@@ -644,6 +644,22 @@ export function createCrystalLookup() {
         },
     };
 }
+/** Delivery may happen after another writer retired, replaced, or expired a selected crystal. */
+export function activeCrystalMatches(path, agentId, matches) {
+    if (!matches.length)
+        return [];
+    try {
+        return withReadOnlyMemoryCrystals(path, [], db => {
+            const active = db.prepare(`SELECT 1 FROM memory_crystals WHERE agent_id=? AND id=? AND revision=?
+        AND status='active' AND (stale_after_ms IS NULL OR stale_after_ms>?)`);
+            const now = Date.now();
+            return matches.filter(({ crystal }) => active.get(agentId, crystal.id, crystal.revision, now));
+        });
+    }
+    catch {
+        return [];
+    }
+}
 /**
  * Deterministic, zero-LLM crystal lookup for the Memory Whisperer. Never writes; a path is opened read-only and a
  * missing database/table returns `[]` without creating anything.

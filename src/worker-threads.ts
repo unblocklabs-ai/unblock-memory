@@ -90,23 +90,30 @@ export function spawnQuietWorker(spec: WorkerSpec, options: Omit<WorkerOptions, 
 }
 
 type Reply<T> = { ok: true; value: T } | { ok: false; error: unknown };
+let warnedMissingHostSdk = false;
 
 /**
  * Worker threads do not inherit OpenClaw's plugin-loader SDK aliases. Resolve explicitly from the running host
  * when available (an installed plugin need not have an OpenClaw peer beside it); checkout tests use their local SDK.
  */
 function spawnReader(spec: WorkerSpec, options: Omit<WorkerOptions, "execArgv">, sdkImports?: readonly string[]): Worker {
-  if (!sdkImports?.length || !process.argv[1]) return spawnQuietWorker(spec, options);
-  let host: NodeJS.Require;
-  try { host = createRequire(realpathSync(process.argv[1])); } catch { return spawnQuietWorker(spec, options); }
+  if (!sdkImports?.length) return spawnQuietWorker(spec, options);
+  let host: NodeJS.Require | undefined;
+  try { if (process.argv[1]) host = createRequire(realpathSync(process.argv[1])); } catch { /* no usable host entry */ }
   const local = createRequire(spec.file);
   const aliases: Record<string, string> = {};
+  let resolvedHostSdk = false;
   for (const key of sdkImports) {
     let target: string;
-    try { target = host.resolve(key); } catch { continue; }
+    try { if (!host) break; target = host.resolve(key); } catch { continue; }
+    resolvedHostSdk = true;
     let own: string | undefined;
     try { own = local.resolve(key); } catch { /* installed outside the host's node_modules */ }
     if (target !== own) aliases[key] = pathToFileURL(target).href;
+  }
+  if (!resolvedHostSdk && !warnedMissingHostSdk) {
+    warnedMissingHostSdk = true;
+    process.emitWarning("unblock-memory: no host OpenClaw SDK aliases resolved; reader workers will use local resolution.");
   }
   if (!Object.keys(aliases).length) return spawnQuietWorker(spec, options);
   return new Worker(`

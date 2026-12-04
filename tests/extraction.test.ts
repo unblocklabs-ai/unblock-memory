@@ -283,6 +283,26 @@ test("missing decision model key and disabled extraction do not open storage or 
   }
 });
 
+test("a removed host session withdraws its active facts without a decision credential", async t => {
+  const f = await fixture(t);
+  const databasePath = join(f.dir, "openclaw-agent.sqlite");
+  using host = createAgentDatabase(databasePath);
+  host.exec("ALTER TABLE session_windows ADD COLUMN updated_at INTEGER; ALTER TABLE session_windows ADD COLUMN transcript_updated_at INTEGER");
+  insertSession(host, { sessionId: session.sessionId, chatType: session.chatType });
+  const facts = new ExtractionStore(f.storePath);
+  t.after(() => facts.close());
+  const owner = facts.claim(false, 0)!;
+  facts.checkpoint(session, owner);
+  facts.commit({ session, expected: null, cursor: "c1", context: [], accepted: [{ proposal, observedAt: 1000, judgment: {} }], owner, version: "test" });
+  facts.release(owner);
+  assert.equal(facts.records().length, 1);
+  host.prepare("DELETE FROM session_windows WHERE session_id=?").run(session.sessionId);
+  const run = await runExtraction({ databasePath, storePath: f.storePath, agentId: "main", agentName: "Bill", signal: signal(),
+    config: config({ decisionModel: { enabled: false } }), extract: async () => assert.fail("unexpected extraction model call") });
+  assert.equal(run.status, "unavailable");
+  assert.deepEqual(facts.records(), []);
+});
+
 test("scheduled cadence survives reopening the store, while manual runs remain possible", async t => {
   const f = await fixture(t), first = new ExtractionStore(f.storePath);
   const owner = first.claim(true, 3_600_000)!; assert.ok(owner); first.release(owner); first.close();
@@ -507,6 +527,17 @@ test("an acknowledged extraction revision skips replacement, but pending embeddi
     assert.ok((await qmd.getStatus()).needsEmbedding > 0);
     await manager.syncExtracted();
     assert.equal(replace.mock.callCount(), 3, "a receipt cannot suppress embedding repair");
+    const db = qmd.internal.db;
+    const { hash } = db.prepare("SELECT hash FROM documents WHERE collection=? AND active=1").get<{ hash: string }>(EXTRACTED_COLLECTION)!;
+    const model = qmd.internal.llm!.embedModelName;
+    db.prepare(`INSERT INTO content_vectors (hash,seq,pos,model,embed_fingerprint,total_chunks,embedded_at)
+      VALUES (?,0,0,?,'obsolete',1,'2000-01-01')`).run(hash, model);
+    await manager.syncExtracted();
+    assert.equal(replace.mock.callCount(), 4, "a complete obsolete vector fingerprint still needs repair");
+    db.prepare("DELETE FROM content_vectors WHERE hash=?").run(hash);
+    db.prepare("INSERT INTO content_embedding_empty VALUES (?,?,'obsolete')").run(hash, model);
+    await manager.syncExtracted();
+    assert.equal(replace.mock.callCount(), 5, "an obsolete empty receipt still needs repair");
 
     store.reset(session.sessionId, null, owner);
     fail = true;
@@ -520,7 +551,7 @@ test("an acknowledged extraction revision skips replacement, but pending embeddi
     await manager.syncExtracted();
     assert.equal(readPurgeDebt(qmd.internal.db), undefined, "same revision still settles unresolved debt");
     await manager.syncExtracted();
-    assert.equal(replace.mock.callCount(), 6);
+    assert.equal(replace.mock.callCount(), 8);
   } finally { store.close(); await manager.close(); }
 });
 
@@ -581,12 +612,20 @@ test("disabling publication prunes the collection and re-enabling restores the s
 });
 
 test("an extraction run without credentials still retries a previously failed withdrawal", async t => {
-  const f = await fixture(t), facts = new ExtractionStore(f.storePath), owner = facts.claim(false, 0)!;
+  const f = await fixture(t);
+  const oldStateDir = process.env.OPENCLAW_STATE_DIR;
+  process.env.OPENCLAW_STATE_DIR = f.dir;
+  t.after(() => { if (oldStateDir === undefined) delete process.env.OPENCLAW_STATE_DIR; else process.env.OPENCLAW_STATE_DIR = oldStateDir; });
+  const storePath = join(f.dir, "agents", "main", "unblock-memory", "unblock-memory.sqlite");
+  const facts = new ExtractionStore(storePath), owner = facts.claim(false, 0)!;
+  const host = createAgentDatabase(join(f.dir, "openclaw-agent.sqlite"));
+  host.exec("ALTER TABLE session_windows ADD COLUMN updated_at INTEGER; ALTER TABLE session_windows ADD COLUMN transcript_updated_at INTEGER");
+  host.close();
   const cfg = config({ decisionModel: { apiKeyFile: join(f.dir, "missing.env") },
     extraction: { enabled: true, chatTypes: ["channel"], publish: true, intervalMinutes: 0 } });
   const index = await createStore({ dbPath: join(f.dir, "index.sqlite"),
     config: { collections: { [EXTRACTED_COLLECTION]: { projected: true } } } });
-  const manager = new QmdMemoryManager({ dbPath: index.dbPath, curationPath: f.storePath,
+  const manager = new QmdMemoryManager({ dbPath: index.dbPath, curationPath: storePath,
     workspaceDir: f.dir, sources: [], extraction: cfg.extraction, storeFactory: async () => index });
   t.after(async () => { facts.close(); await manager.close(); });
   const sync = index.syncProjectedCollection.bind(index);
@@ -599,6 +638,7 @@ test("an extraction run without credentials still retries a previously failed wi
   facts.commit({ session, expected: null, cursor: "c1", context: [], accepted: [{ proposal, observedAt: 1000, judgment: {} }], owner, version: "test" });
   await manager.syncExtracted();
   facts.reset(session.sessionId, null, owner);
+  facts.release(owner);
   fail = true;
   await assert.rejects(manager.syncExtracted(), /publication interrupted/);
   assert.ok(readPurgeDebt(index.internal.db));
@@ -609,7 +649,7 @@ test("an extraction run without credentials still retries a previously failed wi
   const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected model request"); });
   type Rpc = (req: { params: unknown; respond: (ok: boolean, data?: unknown) => void }) => Promise<void>;
   let rpc: Rpc | undefined;
-  registerExtraction({ config: { agents: { entries: { main: { workspace: f.dir } } } },
+  registerExtraction({ config: { agents: { entries: { main: { workspace: f.dir, agentDir: f.dir } } } },
     registerCli() {}, on() {}, registerGatewayMethod(_name: string, handler: Rpc) { rpc = handler; },
   } as unknown as OpenClawPluginApi, cfg, runtime);
   assert.ok(rpc);

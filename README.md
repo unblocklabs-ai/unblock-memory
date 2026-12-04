@@ -8,7 +8,7 @@ keyword or vector similarity.
 
 ## Quick start
 
-**Requirements:** Node.js 22+ and OpenClaw 2026.8.1-beta.3 or later.
+**Requirements:** Node.js 22.15+ and OpenClaw 2026.8.1-beta.3 or later.
 Use the Node version required by your OpenClaw release.
 A decision-model API key enables usefulness ranking. The default endpoint is
 `https://codex.unblocklabs.ai/v1/decisions` (Codex LB → OpenRouter `liquid/d1.2-ultra`).

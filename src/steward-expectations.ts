@@ -876,6 +876,8 @@ export type ResolveFromCaptainsLogOptions = {
   signal?: AbortSignal;
   nowMs?: number;
   decide?: CaptainsLogDecide;
+  /** Fence paid dispatch and publication when processing a claimed outbox. */
+  withFence?: (write: () => void) => void;
 };
 export type ResolveFromCaptainsLogResult = { checked: number; resolved: number; skipped?: "disabled" | "no_credential" };
 
@@ -971,6 +973,7 @@ export async function resolveExpectationsFromCaptainsLog(options: ResolveFromCap
         summary: item.summary, expectedState: item.expectedState }])),
     };
     const questions: CaptainsLogQuestions = Object.fromEntries(refs.map(({ ref }) => [ref, captainsLogQuestion(ref)]));
+    options.withFence?.(() => {});
     const { answers } = await abortable(decide(state, questions, { timeoutMs: requestTimeoutMs, ...(signal ? { signal } : {}) }), signal);
     for (const { ref, item } of refs) {
       const answer = answers[ref];
@@ -999,6 +1002,7 @@ export async function resolveExpectationsFromCaptainsLog(options: ResolveFromCap
       }
     }
   };
-  if (db.isTransaction) commit(); else immediateTransaction(db, commit);
+  if (options.withFence) options.withFence(commit);
+  else if (db.isTransaction) commit(); else immediateTransaction(db, commit);
   return { checked: candidates.length, resolved };
 }

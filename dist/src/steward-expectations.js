@@ -847,6 +847,7 @@ export async function resolveExpectationsFromCaptainsLog(options) {
                     summary: item.summary, expectedState: item.expectedState }])),
         };
         const questions = Object.fromEntries(refs.map(({ ref }) => [ref, captainsLogQuestion(ref)]));
+        options.withFence?.(() => { });
         const { answers } = await abortable(decide(state, questions, { timeoutMs: requestTimeoutMs, ...(signal ? { signal } : {}) }), signal);
         for (const { ref, item } of refs) {
             const answer = answers[ref];
@@ -879,7 +880,9 @@ export async function resolveExpectationsFromCaptainsLog(options) {
             }
         }
     };
-    if (db.isTransaction)
+    if (options.withFence)
+        options.withFence(commit);
+    else if (db.isTransaction)
         commit();
     else
         immediateTransaction(db, commit);

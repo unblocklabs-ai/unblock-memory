@@ -1,4 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
+import { existsSync } from "node:fs";
 import { MessageChannel } from "node:worker_threads";
 import { abortable } from "./abortable.js";
 import { extractionProposalLimits, LEGACY_EXTRACTION_PROPOSAL_LIMITS } from "./extraction-config.js";
@@ -195,10 +196,14 @@ export async function runExtraction(params) {
     if (!config.enabled)
         return { status: "disabled" };
     params.signal.throwIfAborted();
-    const apiKey = await abortable(resolveDecisionCredential(params.config.decisionModel), params.signal);
+    const missingCredential = "Decision model API key not configured";
+    const credential = (signal) => abortable(resolveDecisionCredential(params.config.decisionModel), signal);
+    // Without a previous store there is nothing to withdraw. Don't initialize one just to report missing credentials.
+    const existing = existsSync(params.storePath);
+    const initialKey = existing ? undefined : await credential(params.signal);
     params.signal.throwIfAborted();
-    if (!apiKey)
-        return { status: "unavailable", reason: "Decision model API key not configured" };
+    if (!existing && !initialKey)
+        return { status: "unavailable", reason: missingCredential };
     const store = new ExtractionStore(params.storePath);
     const owner = store.claim(params.scheduled ?? false, config.intervalMinutes * 60_000);
     if (!owner) {
@@ -242,12 +247,16 @@ export async function runExtraction(params) {
             ? undefined : [params.databasePath, params.agentId, config.chatTypes];
         const sessions = args ? await background.request({ op: "catalog", args }) : params.sessions?.() ?? [];
         const visible = new Set(sessions.map(s => s.sessionId));
-        if (params.sessionId && !visible.has(params.sessionId))
-            throw new Error("Unknown or unapproved extraction session");
         for (const { session_id } of store.db.prepare("SELECT DISTINCT session_id FROM extracted_memories WHERE status='active'").all()) {
             if (!visible.has(String(session_id)))
                 store.reset(String(session_id), null, owner);
         }
+        if (params.sessionId && !visible.has(params.sessionId))
+            throw new Error("Unknown or unapproved extraction session");
+        const apiKey = initialKey ?? await credential(signal);
+        signal.throwIfAborted();
+        if (!apiKey)
+            return { status: "unavailable", reason: missingCredential };
         // Oldest last-checked first: bounded runs must not starve later sessions.
         const checked = new Map(store.db.prepare("SELECT session_id,updated_at FROM extraction_sessions").all()
             .map(r => [String(r.session_id), Number(r.updated_at)]));

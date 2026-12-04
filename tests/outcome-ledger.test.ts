@@ -381,6 +381,27 @@ test("zero lookback includes older exposures even after a bounded pass advanced 
   assert.equal(db.prepare("SELECT subject_id FROM memory_outcomes").get()?.subject_id, "qmd://memory/old.md");
 });
 
+test("publication chunk two cannot restore recall evidence erased after chunk one", async t => {
+  const { dbPath, db, workStore, run } = fixture(t);
+  const retained = "qmd://memory/keep.md", removed = "qmd://memory/erase.md";
+  writeRecallBatch(dbPath, [query("keep", base, [hit(retained)]), query("erase", base + 1, [hit(removed)])]);
+  using eraser = new DatabaseSync(dbPath, { enableForeignKeyConstraints: true });
+  const withFence = workStore.withFence.bind(workStore);
+  let published = 0;
+  t.mock.method(workStore, "withFence", (claim: Parameters<WorkStore["withFence"]>[0], write: (db: DatabaseSync) => unknown) => {
+    const result = withFence(claim, write);
+    if (++published === 1) {
+      assert.equal(db.prepare("SELECT subject_id FROM memory_outcomes").get()?.subject_id, retained);
+      assert.equal(eraser.prepare("DELETE FROM recall_queries WHERE event_key='erase'").run().changes, 1);
+      assert.equal(eraser.prepare("SELECT 1 FROM recall_hits WHERE source_path=?").get(removed), undefined);
+    }
+    return result;
+  });
+  assert.partialDeepStrictEqual(await run(base + 1_000, { publicationChunkSize: 1 }), { status: "ok", measured: 1 });
+  assert.deepEqual(db.prepare("SELECT subject_id, evidence_turn_id FROM memory_outcomes").all().map(row =>
+    [row.subject_id, row.evidence_turn_id]), [[retained, "query:keep"]]);
+});
+
 test("a sharp valence drop without a Response Audit shortfall is not hurt; a reported shortfall still is", async t => {
   const { dbPath, db, run } = fixture(t);
   const memory = "qmd://memory/guide.md";

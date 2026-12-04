@@ -3,9 +3,6 @@ import type { ExtractionSession } from "./extraction-store.js";
 import type { ExtractionMessage } from "./extraction-model.js";
 import { type SessionProjectionInput } from "./session-projector.js";
 export declare function extractionSessions(databasePath: string, agentId: string, chatTypes: ChatType[]): ExtractionSession[];
-export declare class ExtractionHostCapacityError extends Error {
-    constructor(requiredBytes: number, cause: unknown);
-}
 type VisibleDeltaRequest = {
     agentId: string;
     sessionId: string;

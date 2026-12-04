@@ -387,6 +387,11 @@ export async function runOutcomeLedgerPass(options) {
       WHERE (verdict,confidence,session_id,signals_json) IS NOT
         (excluded.verdict,excluded.confidence,excluded.session_id,excluded.signals_json)`);
         const drop = db.prepare("DELETE FROM memory_outcomes WHERE id=? AND subject_kind='memory_hit'");
+        const recallSource = page.some(row => row.kind === "memory_hit") ? db.prepare(`
+      SELECT 1 FROM recall_queries q JOIN recall_hits h ON h.query_id=q.id
+      WHERE q.id=? AND q.agent_id=? AND 'query:'||q.event_key=? AND h.source_path=?
+        AND h.disposition IN ('emitted','returned') LIMIT 1
+    `) : undefined;
         const writes = [];
         let generation;
         const erasureRevision = () => {
@@ -430,8 +435,13 @@ export async function runOutcomeLedgerPass(options) {
             if (evidence) {
                 const { verdict, confidence, session, signals, emotion, gradeCurrent } = evidence;
                 const json = JSON.stringify({ ...signals, ...emotion });
-                writes.push(erasuresUnchanged => put.run(id, agentId, exposure.kind, exposure.subject, recipe, verdict, confidence, exposure.evidence, session, gradeCurrent && (!erasuresUnchanged || !gradeCurrent()) ? JSON.stringify(signals) : json, exposure.at));
-                measured++;
+                writes.push(erasuresUnchanged => {
+                    // The page can outlive a recall-person erase between publication chunks.
+                    if (exposure.kind === "memory_hit" && !recallSource?.get(exposure.sourceId, agentId, exposure.evidence, exposure.subject))
+                        return;
+                    put.run(id, agentId, exposure.kind, exposure.subject, recipe, verdict, confidence, exposure.evidence, session, gradeCurrent && (!erasuresUnchanged || !gradeCurrent()) ? JSON.stringify(signals) : json, exposure.at);
+                    measured++;
+                });
             }
             else
                 writes.push(() => drop.run(id));

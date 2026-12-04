@@ -13,6 +13,8 @@ import type {
   OpenClawPluginToolContext,
 } from "openclaw/plugin-sdk/plugin-entry";
 import { deepThoughtAudienceKey, DeepThoughtStore } from "../src/deep-thought-store.js";
+import { EXTRACTED_COLLECTION, extractedPath } from "../src/extraction-index.js";
+import { ExtractionStore } from "../src/extraction-store.js";
 import { MemoryCrystalsStore } from "../src/memory-crystals.js";
 import { OutcomeLedgerStore, runOutcomeLedgerPass } from "../src/outcome-ledger.js";
 import { purgeRecallPerson } from "../src/recall-ledger.js";
@@ -1259,48 +1261,61 @@ test("integration: published \"extracted\" in memoryWhisperer.corpora whispers e
     expectationsWhisperer: { enabled: false },
   });
   const searched: (readonly string[] | undefined)[] = [];
-  let publishedGeneration = 0;
+  const factText = "Mira owns the Acme launch checklist.";
+  const extraction = new ExtractionStore(plugin.dbPath);
+  const sourceSession = { sessionId: "s-source", sessionKey: CHANNEL_SESSION, chatType: "channel" as const, startedAt: 1000 };
+  const owner = extraction.claim(false, 0)!;
+  let path: string;
+  try {
+    extraction.checkpoint(sourceSession, owner);
+    extraction.commit({ session: sourceSession, expected: null, cursor: "c1", context: [], owner, version: "test",
+      accepted: [{ proposal: { text: factText, replaces: null, evidence: [{ messageId: "m", quote: factText }] },
+        observedAt: 2000, judgment: {} }] });
+    path = extractedPath(extraction.records()[0]!);
+  } finally { extraction.release(owner); extraction.close(); }
+  const uri = `qmd://${EXTRACTED_COLLECTION}/${path}`;
+  const index = await createStore({ dbPath: join(dirname(plugin.dbPath), "index.sqlite"),
+    config: { collections: { [EXTRACTED_COLLECTION]: { projected: true } } } });
+  try { await index.upsertDocument(EXTRACTED_COLLECTION, path, factText); }
+  finally { await index.close(); }
+  const collectionGenerations = await plugin.runtime.committedCollectionGenerations(
+    { cfg: { agents: { entries: { bill: {} } } }, agentId: "bill" }, ["extracted"]);
+  assert.ok(collectionGenerations);
   Object.defineProperty(plugin.runtime, "getMemorySearchManager", {
     value: async () => ({ manager: {
-      currentCollectionGenerations: () => ({ "unblock-extracted": publishedGeneration }),
+      currentCollectionGenerations: () => collectionGenerations,
       async searchCandidates(_queries: unknown, options: { corpora?: readonly string[] }) {
         searched.push(options.corpora);
-        return [{ path: "qmd://unblock-extracted/facts/acme.md", startLine: 1, endLine: 1, score: 0.4,
+        return [{ path: uri, startLine: 1, endLine: 1, score: 0.4,
           snippet: "Extracted fact: Mira signs off the Acme launch checklist.", source: "memory", corpus: "extracted",
-          citation: "extracted/facts/acme.md#L1-L1" }];
+          citation: `${uri}#L1-L1` }];
       },
     } }),
   });
   const toolIdentity = { agentId: "bill", sessionKey: CHANNEL_SESSION, provider: "slack", accountId: "workspace", senderId: "U-alice" };
   const store = new DeepThoughtStore(plugin.dbPath);
-  const index = await createStore({ dbPath: join(dirname(plugin.dbPath), "index.sqlite"),
-    config: { collections: { "unblock-extracted": { projected: true } } } });
-  const { generation } = await index.upsertDocument("unblock-extracted", "facts/acme.md", "Mira owns the checklist.");
-  publishedGeneration = generation;
-  await index.close();
   const saved = store.saveDerivedObservation({ agentId: "bill", question: "Who owns the Acme launch checklist?",
-    audienceKey: deepThoughtAudienceKey(toolIdentity)!, corpora: ["extracted"], collectionGenerations: { "unblock-extracted": generation },
-    answer: "Mira owns the Acme launch checklist.", confidence: "high",
-    citations: [{ source: "qmd://unblock-extracted/facts/acme.md", quote: "Mira" }] });
+    audienceKey: deepThoughtAudienceKey(toolIdentity)!, corpora: ["extracted"], collectionGenerations,
+    answer: factText, confidence: "high", citations: [{ source: uri, quote: "Mira" }] });
   store.close();
   const crystals = new MemoryCrystalsStore(plugin.dbPath);
   try {
     crystals.upsertCrystal({ id: "c-extracted", agentId: "bill", audienceKey: "workspace", corpora: ["extracted"], inputDigest: "d-x",
       tier: "stm", title: "Acme launch checklist owner", summary: "Mira owns the Acme launch checklist and signs off QA.",
-      members: [{ corpus: "extracted", sourcePath: "qmd://unblock-extracted/facts/acme.md", docHash: "doc-x", chunkPos: 0, chunkLen: 40,
+      members: [{ corpus: "extracted", sourcePath: uri, docHash: "doc-x", chunkPos: 0, chunkLen: 40,
         quoteSha256: "a".repeat(64) }] });
   } finally { crystals.close(); }
 
   const entries = memoryEntries(await plugin.prompt({ prompt: "Who owns the Acme launch checklist?", messages: [] }, channelTurn("x-1")));
   assert.deepEqual(entries.map(entry => entry.source), [
-    `derived_observation:${saved.id}`, "memory_crystal:c-extracted", "qmd://unblock-extracted/facts/acme.md",
+    `derived_observation:${saved.id}`, "memory_crystal:c-extracted", uri,
   ], "a synthesis, a crystal and a raw fact all grounded in the published extracted corpus");
   assert.ok(searched.length > 0 && searched.every(corpora => corpora?.includes("extracted")), JSON.stringify(searched));
   // The same matching synthesis can never hold a ready crystal or raw fact at the delivery boundary.
   const stalled = t.mock.method(plugin.runtime, "committedCollectionGenerations", () => new Promise(() => {}));
   const ready = memoryEntries(await plugin.prompt({ prompt: "Who owns the Acme launch checklist?", messages: [] },
     { ...channelTurn("x-2"), sessionId: "new-build" }));
-  assert.deepEqual(ready.map(entry => entry.source), ["memory_crystal:c-extracted", "qmd://unblock-extracted/facts/acme.md"]);
+  assert.deepEqual(ready.map(entry => entry.source), ["memory_crystal:c-extracted", uri]);
   assert.equal(stalled.mock.callCount(), 1);
 });
 

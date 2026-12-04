@@ -56,8 +56,6 @@ export declare function blurbSentenceSpans(blurb: string): {
 export declare function dossierAssertions(personId: string, dossier: PersonDossier): ReviewAssertion[];
 /** Atomically publishes a flushed 0o600 private JSON artifact; never accepts a truncated partial file. */
 export declare function privateJson(root: string, name: string, value: unknown, onCreate?: (file: string) => void): string;
-/** Publishes a review manifest's private artifact under its content revision. */
-export declare function publishPeopleManifest(root: string, manifest: ReviewManifest, onCreate?: (file: string) => void): string;
 /** Serialize immutable publication and rollback, not the shared database's writers. */
 export declare function lockPeopleArtifacts(root: string, signal?: AbortSignal): Promise<() => void>;
 /** Keep the publication lock through rollback, including restored files from older committed inventories. */

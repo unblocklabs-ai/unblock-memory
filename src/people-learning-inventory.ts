@@ -170,7 +170,7 @@ export function privateJson(root: string, name: string, value: unknown, onCreate
 }
 
 /** Publishes a review manifest's private artifact under its content revision. */
-export function publishPeopleManifest(root: string, manifest: ReviewManifest, onCreate?: (file: string) => void): string {
+function publishPeopleManifest(root: string, manifest: ReviewManifest, onCreate?: (file: string) => void): string {
   return privateJson(root, `${manifestRevision(manifest)}.manifest.json`, manifest, onCreate);
 }
 

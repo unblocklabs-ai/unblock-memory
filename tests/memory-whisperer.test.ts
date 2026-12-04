@@ -1364,6 +1364,19 @@ function derivedEntries(result: { appendContext: string } | void) {
 const turnCtx = (n: number, extra: Context & { senderId?: string } = {}) =>
   ({ ...context, senderId: "U-me", runId: `derived-run-${n}`, ...extra });
 
+test("a same-run shared-main rebuild cannot replay the previous sender's synthesis", async t => {
+  const fx = derivedFixture(t);
+  const alice = turnCtx(1, { sessionKey: "agent:bill:main", senderId: "ALICE" });
+  fx.store.saveDerivedObservation({ ...LAUNCH_OBS, audienceKey: deepThoughtAudienceKey(alice)! });
+  const h = harness([], { whisperer: { derivedObservations: fx.derivedObservations } });
+  t.after(h.stop);
+  const prompt = { prompt: LAUNCH_OBS.question, messages: [] };
+  assert.match((await h.before(prompt, alice))?.appendContext ?? "", /launch moved to Friday/u);
+  const bob = { ...alice, senderId: "BOB" };
+  assert.equal(await h.before(prompt, bob), undefined);
+  assert.match((await h.before(prompt, alice))?.appendContext ?? "", /launch moved to Friday/u);
+});
+
 test("crystal whispers see cross-process WAL retirement, deletion, and gateway stop/start", async t => {
   t.mock.method(globalThis, "fetch", async () => response(0.95));
   const path = join(await tempDir(t, "crystal-whisperer-restart-"), "unblock-memory.sqlite");
@@ -1585,6 +1598,8 @@ function deliveryHarness(options: {
   searchCandidates: () => Promise<CorpusMemorySearchResult[]>;
   activeFleetHits?: <T extends { path: string }>(hits: readonly T[]) => T[];
   activeMemoryHits?: MemoryCandidateManager["activeMemoryHits"];
+  currentCollectionGenerations?: MemoryCandidateManager["currentCollectionGenerations"];
+  whisperer?: MemoryWhispererOptions;
   corpora?: string[];
   judgeTimeoutMs?: number;
   skill: (runId: string | undefined) => Promise<{ appendContext: string }>;
@@ -1604,10 +1619,11 @@ function deliveryHarness(options: {
     return { manager: {
       searchCandidates: options.searchCandidates,
       activeMemoryHits: options.activeMemoryHits,
+      currentCollectionGenerations: options.currentCollectionGenerations,
       ...(options.activeFleetHits ? { activeFleetHits: options.activeFleetHits } : {}),
     } };
   } }, { ...config, corpora: options.corpora ?? config.corpora },
-    { ...decisionModel, timeoutMs: options.judgeTimeoutMs ?? decisionModel.timeoutMs }, undefined, undefined, {});
+    { ...decisionModel, timeoutMs: options.judgeTimeoutMs ?? decisionModel.timeoutMs }, undefined, undefined, options.whisperer);
   assert.ok(whisper);
   let memoryDone = deferred<void>();
   registerWhispererPrompt(api, {
@@ -1628,6 +1644,34 @@ function deliveryHarness(options: {
       tracker.recordToolCall({ agentId: "bill", ...ids, tool: "memory_get", eventKey, createdAtMs: Date.now(), resultCount: 1, resultPaths: [path] }),
   };
 }
+
+test("a crystal retired while a sibling is pending is dropped at final delivery and replay", async t => {
+  const path = join(await tempDir(t, "crystal-whisperer-delivery-"), "unblock-memory.sqlite");
+  const writer = new MemoryCrystalsStore(path);
+  t.after(() => writer.close());
+  writer.upsertCrystal({ id: "deploy", agentId: "bill", title: "Deploy this release", summary: "Deploy this release after approval.",
+    audienceKey: "workspace", corpora: ["memory"], inputDigest: "r1",
+    members: ["a", "b"].map(docHash => ({ corpus: "memory", sourcePath: `memory/${docHash}.md`, docHash,
+      chunkPos: 0, chunkLen: 30, quoteSha256: "0".repeat(64), observedMs: Date.now() })) });
+  const sibling = deferred<void>();
+  t.after(() => sibling.resolve());
+  const h = deliveryHarness({
+    searchCandidates: async () => [],
+    whisperer: { crystals: { dbPathForAgent: () => path, minSharedTokens: 1, recordHits() {} } },
+    skill: async run => { if (run === "held-crystal") await sibling.promise; return { appendContext: "<skills/>" }; },
+  });
+  const live = { runId: "live-crystal", sessionId: "live-crystal" };
+  assert.match((await h.ask(live))?.appendContext ?? "", /memory_crystal:deploy/u);
+  const settled = h.memorySettled();
+  const pending = h.ask({ runId: "held-crystal", sessionId: "held-crystal" });
+  await settled;
+  writer.retireCrystal("deploy", "bill");
+  sibling.resolve();
+  for (const result of await Promise.all([pending, h.ask(live)])) {
+    assert.match(result?.appendContext ?? "", /<skills\/>/u);
+    assert.doesNotMatch(result?.appendContext ?? "", /memory_crystal:deploy/u);
+  }
+});
 
 test("session retractions and extracted withdrawals cannot leak through judging, a held sibling, or replay", async t => {
   const root = await tempDir(t, "unblock-whisperer-withdrawn-");
@@ -1662,16 +1706,29 @@ test("session retractions and extracted withdrawals cannot leak through judging,
     return response(0.95);
   });
   const corpora = ["sessions", "extracted"];
+  const syntheses = new DeepThoughtStore(statePath);
+  t.after(() => syntheses.close());
   const h = deliveryHarness({ corpora, judgeTimeoutMs: 3000,
     searchCandidates: () => manager.searchCandidates({ lex: "gullwing", vec: "gullwing" }, { corpora }),
     activeMemoryHits: hits => manager.activeMemoryHits(hits),
+    currentCollectionGenerations: corpora => manager.currentCollectionGenerations(corpora),
+    whisperer: { derivedObservations: {
+      dbPathForAgent: () => statePath, getCollectionGenerations: (_agent, corpora) => manager.getCollectionGenerations(corpora),
+      audienceKey: () => "test-audience",
+    } },
     skill: async run => { if (run === "sibling") await sibling.promise; return { appendContext: "<skill/>" }; },
   });
   const ids = (runId: string) => ({ runId, sessionId: runId, sessionKey: `agent:bill:${runId}` });
   try {
     await manager.syncSessions();
     await manager.syncExtracted();
-    assert.match((await h.ask(ids("live")))?.appendContext ?? "", /Friday.*Rin approves|Rin approves.*Friday/su);
+    const collectionGenerations = await manager.getCollectionGenerations(["extracted"]);
+    const synthesis = { ...LAUNCH_OBS, question: event.prompt, audienceKey: "test-audience", corpora: ["extracted"], collectionGenerations,
+      answer: "Rin gave Gullwing production approval.", citations: [{ source: `qmd://${EXTRACTED_COLLECTION}/${facts.records()[0]!.id}/1`, quote: "Rin approves" }] };
+    syntheses.saveDerivedObservation(synthesis);
+    const original = (await h.ask(ids("live")))?.appendContext ?? "";
+    assert.match(original, /Friday.*Rin approves|Rin approves.*Friday/su);
+    assert.match(original, /Rin gave Gullwing production approval/u);
     const settled = h.memorySettled(), pending = h.ask(ids("sibling"));
     await settled;
     holdJudge = true;
@@ -1680,6 +1737,9 @@ test("session retractions and extracted withdrawals cannot leak through judging,
     const change = new DatabaseSync(databasePath);
     try { change.exec("DELETE FROM session_windows WHERE session_id='s'"); } finally { change.close(); }
     facts.reset(session.sessionId, null, owner);
+    assert.equal(await index.getCollectionGeneration(EXTRACTED_COLLECTION), collectionGenerations[EXTRACTED_COLLECTION]);
+    assert.doesNotMatch((await h.ask(ids("live")))?.appendContext ?? "", /Rin gave Gullwing production approval/u);
+    assert.equal(syntheses.findFreshDerivedObservation({ ...synthesis, currentGenerations: collectionGenerations }), undefined);
     await manager.syncSessions();
     await manager.syncExtracted();
     assert.deepEqual(index.internal.getActiveDocumentPaths(source.collection), []);
@@ -1687,7 +1747,7 @@ test("session retractions and extracted withdrawals cannot leak through judging,
     sibling.resolve();
     judge.resolve();
     for (const result of await Promise.all([pending, judged, h.ask(ids("live"))])) {
-      assert.doesNotMatch(result?.appendContext ?? "", /<memory>|Friday|Rin approves/u);
+      assert.doesNotMatch(result?.appendContext ?? "", /<memory>|Friday|Rin approves|Rin gave Gullwing production approval/u);
     }
   } finally { sibling.resolve(); judge.resolve(); facts.close(); await manager.close(); }
 });

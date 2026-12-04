@@ -308,18 +308,27 @@ export function readSnapshot(params: SnapshotRequest, consume: (window: Snapshot
     const transcripts = new AgentTranscriptReader(db, params.agentId, undefined, columns);
     const [includeAutomation, maxAgeDays] = retentionPolicy(params);
     const nodeColumns = columns("session_nodes"), windowColumns = columns("session_windows");
-    const joinNodes = (!includeAutomation || maxAgeDays > 0) && nodeColumns.has("session_key") &&
-      nodeColumns.has("current_session_id");
-    const createdVia = joinNodes && nodeColumns.has("created_via") ? "n.created_via" : "NULL";
-    const nodeSpawner = joinNodes && nodeColumns.has("spawned_by") ? "n.spawned_by" : "NULL";
-    const spawnedBy = windowColumns.has("spawned_by") ? `COALESCE(NULLIF(TRIM(w.spawned_by),''),${nodeSpawner})` : nodeSpawner;
-    const heartbeatBase = joinNodes && nodeColumns.has("entry_json") ? `CASE WHEN json_valid(n.entry_json)
-      THEN json_extract(n.entry_json,'$.heartbeatIsolatedBaseSessionKey') END` : "NULL";
+    const joinNodes = (!includeAutomation || maxAgeDays > 0) && nodeColumns.has("session_key");
+    const currentNode = joinNodes && nodeColumns.has("current_session_id") ? "n.current_session_id=w.session_id" : "0";
+    // Explicit heartbeat/spawn lineage belongs to the node, not just to its current window.
+    // A newer window's cron label or activity clock, on the other hand, does not describe an older window.
+    const nodeVia = joinNodes && nodeColumns.has("created_via")
+      ? `CASE WHEN ${currentNode} THEN n.created_via END` : "NULL";
+    const provenance = (column: string, fallback: string) => {
+      const sources = [windowColumns.has(column) ? `NULLIF(TRIM(w.${column}),'')` : "NULL",
+        joinNodes && nodeColumns.has(column) ? `NULLIF(TRIM(n.${column}),'')` : "NULL", fallback];
+      return `COALESCE(${sources.join(",")})`;
+    };
+    const createdVia = windowColumns.has("created_via") ? `COALESCE(NULLIF(TRIM(w.created_via),''),${nodeVia})` : nodeVia;
+    const spawnedBy = provenance("spawned_by", "NULL");
+    const heartbeatBase = provenance("heartbeat_base_session_key", joinNodes && nodeColumns.has("entry_json")
+      ? `CASE WHEN json_valid(n.entry_json) THEN json_extract(n.entry_json,'$.heartbeatIsolatedBaseSessionKey') END` : "NULL");
     if (!includeAutomation) db.function("standalone_automation", { deterministic: true },
       (key, via, base, spawn) => Number(isStandaloneAutomationSession(key, via, base, spawn)));
     const clocks = ["w.started_at", "w.ended_at", "(SELECT MAX(e.created_at) FROM transcript_events e WHERE e.session_id=w.session_id)",
       ...["updated_at", "transcript_updated_at"].filter(col => windowColumns.has(col)).map(col => `w.${col}`),
-      ...["last_activity_at", "last_interaction_at"].filter(col => joinNodes && nodeColumns.has(col)).map(col => `n.${col}`)];
+      ...["last_activity_at", "last_interaction_at"].filter(col => joinNodes && nodeColumns.has(col))
+        .map(col => `CASE WHEN ${currentNode} THEN n.${col} END`)];
     const activity = `MAX(w.created_at,${clocks.map(clock => `COALESCE(${clock},w.created_at)`).join(",")})`;
     const placeholders = params.chatTypes.map(() => "?").join(", ");
     const windows = db.prepare(`
@@ -336,13 +345,15 @@ export function readSnapshot(params: SnapshotRequest, consume: (window: Snapshot
         COUNT(active.event_seq) AS activeEventCount,
         ${transcripts.coldMarkerSql("w.session_id")} AS cold
       ${hostSessionCatalog.from}
-      ${joinNodes ? `LEFT JOIN session_nodes n ON n.session_key=w.session_key AND n.current_session_id=w.session_id
+      ${joinNodes ? `LEFT JOIN session_nodes n ON n.session_key=w.session_key
         AND (SELECT COUNT(*) FROM session_nodes node WHERE node.session_key=w.session_key)=1` : ""}
       LEFT JOIN transcript_rewrite_watermarks AS rewrite
         ON rewrite.session_id = w.session_id
       LEFT JOIN session_transcript_active_events AS active
         ON active.session_id = w.session_id
       WHERE w.chat_type IN (${placeholders})
+      AND (c.kind IS NULL OR c.kind=w.chat_type)
+      ${windowColumns.has("session_scope") ? "AND (w.session_scope IS NOT 'shared-main' OR w.chat_type='direct')" : ""}
       ${includeAutomation ? "" : `AND NOT standalone_automation(w.session_key,${createdVia},${heartbeatBase},${spawnedBy})`}
       ${maxAgeDays ? `AND ${activity} >= ?` : ""}
       GROUP BY w.session_id

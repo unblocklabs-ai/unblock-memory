@@ -838,6 +838,7 @@ export class RecallLedgerWriter {
     #errors = 0;
     #closed = false;
     #aborted = false;
+    #retryAbort = new AbortController();
     constructor(options = {}) {
         this.#retentionDays = options.retentionDays ?? DEFAULTS.recallLedger.defaultRetentionDays;
         const maxQueueSize = options.maxQueueSize ?? DEFAULTS.recallLedger.maxQueueSize;
@@ -997,9 +998,16 @@ export class RecallLedgerWriter {
             const response = await this.#rpc(request);
             if (response.ok)
                 return response;
-            if (!response.busy || attempt >= 8 || this.#aborted)
+            if (!response.busy || attempt >= 40 || this.#aborted)
                 throw new Error(response.error);
-            await retryDelay(Math.min(10 * 2 ** attempt, 100));
+            const signal = this.#retryAbort.signal;
+            try {
+                await retryDelay(Math.min(10 * 2 ** attempt, 150), undefined, { signal });
+            }
+            catch (error) {
+                signal.throwIfAborted();
+                throw error;
+            }
         }
     }
     async #drainLoop(queue) {
@@ -1086,6 +1094,7 @@ export class RecallLedgerWriter {
                         timer = setTimeout(() => {
                             this.#aborted = true;
                             const timeoutError = new Error(`Recall ledger shutdown timed out after ${timeoutMs}ms`);
+                            this.#retryAbort.abort(timeoutError);
                             this.#discardPendingQueue(timeoutError);
                             const handle = this.#handle;
                             if (handle && !handle.terminated) {

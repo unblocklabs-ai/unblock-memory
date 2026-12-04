@@ -428,6 +428,7 @@ test("SQLITE_BUSY preserves batch and purge order without blocking another agent
     writer.enqueue(path, { kind: "query", record: sampleQuery({ eventKey: "later", senderId: "U-KEEP" }) });
     const purge = writer.purgePerson(path, { provider: "slack", accountId: "default", senderId: "U-ERASE" });
     await agentB("b-during-batch");
+    await new Promise(resolve => setTimeout(resolve, 1_150));
     db.exec("ROLLBACK");
     assert.equal((await purge).queries, 1, "the first write must not be lost or moved behind erasure");
     await writer.flush();
@@ -438,6 +439,7 @@ test("SQLITE_BUSY preserves batch and purge order without blocking another agent
     void busyPurge.catch(() => {});
     writer.enqueue(path, { kind: "query", record: sampleQuery({ eventKey: "after-purge", senderId: "U-KEEP" }) });
     await agentB("b-during-purge");
+    await new Promise(resolve => setTimeout(resolve, 1_150));
     db.exec("ROLLBACK");
     assert.equal((await busyPurge).queries, 1, "the purge itself retries SQLITE_BUSY");
     await writer.flush();

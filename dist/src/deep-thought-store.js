@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { extractedRevisionGenerationKey, readExtractedRevision } from "./extraction-store.js";
 import { fleetCitationsActive } from "./fleet-commons.js";
 import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase } from "./memory-database.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
@@ -104,6 +105,21 @@ function generationsMatch(recorded, current) {
  */
 export function derivedObservationGenerationsFresh(recorded, current) {
     return current !== undefined && Object.keys(current).length > 0 && generationsMatch(recorded, current);
+}
+/** The fact set can advance before QMD's collection generation does. Legacy syntheses have no matching stamp. */
+export function filterCurrentExtractedSyntheses(dbPath, matches) {
+    if (!matches.some(({ observation }) => observation.corpora.includes("extracted")))
+        return [...matches];
+    let revision;
+    try {
+        revision = readExtractedRevision(dbPath);
+    }
+    catch { /* only extracted syntheses fail closed */ }
+    return matches.filter(({ observation }) => extractionRevisionMatches(observation, revision));
+}
+function extractionRevisionMatches(observation, revision) {
+    return !observation.corpora.includes("extracted") ||
+        (revision !== undefined && observation.collectionGenerations[extractedRevisionGenerationKey(revision)] === 0);
 }
 /**
  * Shared group/channel conversation per the plugin-wide `chatTypeFromSessionKey` parser (provider- and account-scoped
@@ -228,6 +244,7 @@ function scoreCandidates(db, query, nowMs, stale) {
     const rows = db.prepare(`SELECT * FROM derived_observations WHERE agent_id=? AND audience_key=? AND status='fresh'
     ORDER BY created_at DESC, id`).all(query.agentId, query.audienceKey);
     const matches = [];
+    const revision = allowed.has("extracted") ? readExtractedRevision(db) : undefined;
     for (const row of rows) {
         let found;
         try {
@@ -240,7 +257,7 @@ function scoreCandidates(db, query, nowMs, stale) {
             continue;
         if (!Array.isArray(found.corpora) || !found.corpora.length || !found.corpora.every(corpus => allowed.has(corpus)))
             continue;
-        if (!citedFleetActive(db, found, nowMs)) {
+        if (!extractionRevisionMatches(found, revision) || !citedFleetActive(db, found, nowMs)) {
             stale?.push(found.id);
             continue;
         }
@@ -522,7 +539,9 @@ export class DeepThoughtStore {
             if (!row)
                 return undefined;
             const found = observation(row);
-            if (!generationsMatch(found.collectionGenerations, input.currentGenerations) || !citedFleetActive(this.db, found, now, input.allowExpired)) {
+            if (!generationsMatch(found.collectionGenerations, input.currentGenerations) ||
+                (found.corpora.includes("extracted") && !extractionRevisionMatches(found, readExtractedRevision(this.db))) ||
+                !citedFleetActive(this.db, found, now, input.allowExpired)) {
                 this.db.prepare("UPDATE derived_observations SET status='stale', invalidated_at=? WHERE id=? AND status='fresh'").run(now, found.id);
                 return undefined;
             }

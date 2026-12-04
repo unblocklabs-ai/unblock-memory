@@ -128,7 +128,7 @@ export function privateJson(root, name, value, onCreate) {
     }
 }
 /** Publishes a review manifest's private artifact under its content revision. */
-export function publishPeopleManifest(root, manifest, onCreate) {
+function publishPeopleManifest(root, manifest, onCreate) {
     return privateJson(root, `${manifestRevision(manifest)}.manifest.json`, manifest, onCreate);
 }
 function artifactLockPath(root) {

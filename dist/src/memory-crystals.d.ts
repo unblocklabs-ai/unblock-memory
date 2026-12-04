@@ -286,6 +286,8 @@ export declare function createCrystalLookup(): {
     stop: () => void;
     find(path: string, query: CrystalMatchQuery): CrystalMatch[];
 };
+/** Delivery may happen after another writer retired, replaced, or expired a selected crystal. */
+export declare function activeCrystalMatches(path: string, agentId: string, matches: readonly CrystalMatch[]): CrystalMatch[];
 /**
  * Deterministic, zero-LLM crystal lookup for the Memory Whisperer. Never writes; a path is opened read-only and a
  * missing database/table returns `[]` without creating anything.

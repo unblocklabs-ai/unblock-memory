@@ -11,7 +11,7 @@ import { DatabaseSync } from "node:sqlite";
  *   read-only consumers (whisperers, diagnostics) can share them.
  */
 export declare const EXPECTATIONS_COMPONENT = "expectations";
-export declare const EXPECTATIONS_SCHEMA_VERSION = 2;
+export declare const EXPECTATIONS_SCHEMA_VERSION = 1;
 export declare const EXPECTATION_KINDS: readonly ["commitment", "prediction", "blocker", "decision_outcome", "todo"];
 export declare const EXPECTATION_SOURCE_KINDS: readonly ["captains_log", "people_todo", "session_steward", "manual"];
 export declare const EXPECTATION_CHAT_TYPES: readonly ["channel", "group", "direct", "workspace"];

@@ -16,7 +16,7 @@ import { immediateTransaction, openMemoryDatabase, tableExists } from "./memory-
  *   read-only consumers (whisperers, diagnostics) can share them.
  */
 export const EXPECTATIONS_COMPONENT = "expectations";
-export const EXPECTATIONS_SCHEMA_VERSION = 2;
+export const EXPECTATIONS_SCHEMA_VERSION = 1;
 const TABLE = "expectations";
 export const EXPECTATION_KINDS = ["commitment", "prediction", "blocker", "decision_outcome", "todo"];
 export const EXPECTATION_SOURCE_KINDS = ["captains_log", "people_todo", "session_steward", "manual"];
@@ -309,9 +309,9 @@ export function ensureExpectationsSchema(db) {
     db.exec("CREATE TABLE IF NOT EXISTS memory_schema (component TEXT PRIMARY KEY, version INTEGER NOT NULL) STRICT");
     const ready = () => {
         const version = db.prepare("SELECT version FROM memory_schema WHERE component=?").get(EXPECTATIONS_COMPONENT)?.version;
-        if (version !== undefined && version !== 1 && version !== EXPECTATIONS_SCHEMA_VERSION)
+        if (version !== undefined && version !== EXPECTATIONS_SCHEMA_VERSION)
             throw new Error("Unsupported expectations schema version");
-        return version === EXPECTATIONS_SCHEMA_VERSION && tableExists(db, TABLE);
+        return version === EXPECTATIONS_SCHEMA_VERSION && columnExists(db, TABLE, "revision");
     };
     if (ready())
         return;

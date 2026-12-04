@@ -4,6 +4,12 @@ import { syncProjectedOwingPurge } from "./qmd-purge-debt.js";
 import { type ExtractedKey, type ExtractedRecord } from "./extraction-store.js";
 export declare const EXTRACTED_COLLECTION = "unblock-extracted";
 export declare const EXTRACTED_PREFIX = "qmd://unblock-extracted/";
+export declare function loadQmdEmbedding(): Promise<{
+    generateEmbeddings(store: QMDStore["internal"], options: NonNullable<Parameters<QMDStore["embed"]>[0]> & {
+        signal?: AbortSignal;
+    }): ReturnType<QMDStore["embed"]>;
+    getHashesNeedingEmbedding(db: QMDStore["internal"]["db"], collection: string, model?: string): number;
+}>;
 export declare function clearExtractedPublication(db: QMDStore["internal"]["db"]): void;
 export declare function extractedPath(record: Pick<ExtractedRecord, "id" | "revision">): string;
 export declare function extractedUri(record: ExtractedRecord): string;

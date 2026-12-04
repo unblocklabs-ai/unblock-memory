@@ -7,6 +7,16 @@ export const EXTRACTED_COLLECTION = "unblock-extracted";
 export const EXTRACTED_PREFIX = `qmd://${EXTRACTED_COLLECTION}/`;
 const PUBLICATION_TABLE = "unblock_memory_extracted_publication";
 
+// QMD 3.3.1 exposes neither a collection-scoped readiness check nor a signal-aware
+// embed wrapper at its package root. Use the implementation shipped with that same pin.
+export function loadQmdEmbedding(): Promise<{
+  generateEmbeddings(store: QMDStore["internal"], options: NonNullable<Parameters<QMDStore["embed"]>[0]> & { signal?: AbortSignal }):
+    ReturnType<QMDStore["embed"]>;
+  getHashesNeedingEmbedding(db: QMDStore["internal"]["db"], collection: string, model?: string): number;
+}> {
+  return import(new URL("./store.js", import.meta.resolve("@unblocklabs/qmd")).href);
+}
+
 export function clearExtractedPublication(db: QMDStore["internal"]["db"]): void {
   if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(PUBLICATION_TABLE)) {
     db.exec(`DELETE FROM ${PUBLICATION_TABLE}`);
@@ -57,26 +67,14 @@ export async function publishExtractedIndex(
     { revision: string; generation: number } | undefined;
   if (revision !== undefined && receipt?.revision === revision &&
       receipt.generation === await store.getCollectionGeneration(EXTRACTED_COLLECTION) &&
-      !readPurgeDebt(db) && !hasUnembeddedExtractions(store.internal)) return false;
+      !readPurgeDebt(db)) {
+    const { getHashesNeedingEmbedding } = await loadQmdEmbedding();
+    if (!getHashesNeedingEmbedding(db, EXTRACTED_COLLECTION, store.internal.llm?.embedModelName)) return false;
+  }
   signal?.throwIfAborted();
   const result = await syncExtractedIndex(store, records(), signal);
   if (revision !== undefined) {
     db.prepare(`INSERT OR REPLACE INTO ${PUBLICATION_TABLE} VALUES(1, ?, ?)`).run(revision, result.generation);
   }
   return true;
-}
-
-/** Vectors are hash-addressed across collections; inspect completeness only for extracted hashes. */
-function hasUnembeddedExtractions({ db, llm }: QMDStore["internal"]): boolean {
-  const model = llm?.embedModelName ?? null;
-  return !!db.prepare(`
-    SELECT 1 FROM documents d
-    WHERE d.active = 1 AND d.collection = ?
-      AND NOT EXISTS (SELECT 1 FROM content_embedding_empty e
-        WHERE e.hash = d.hash AND e.model = coalesce(?, e.model))
-      AND NOT EXISTS (SELECT 1 FROM content_vectors v
-        WHERE v.hash = d.hash AND v.model = coalesce(?, v.model)
-        GROUP BY v.model, v.embed_fingerprint HAVING count(*) >= max(v.total_chunks))
-    LIMIT 1
-  `).get(EXTRACTED_COLLECTION, model, model);
 }

@@ -51,7 +51,9 @@ export declare function readExtractedKeys(path: string, options?: {
     busyTimeoutMs?: number;
 }): ExtractedKey[];
 /** Constant-size identity of the active publication input, changed atomically with the facts. */
-export declare function readExtractedRevision(path: string): string | undefined;
+export declare function readExtractedRevision(source: string | DatabaseSync): string | undefined;
+/** A synthetic generation key preserves the full revision without changing the snapshot/storage format. */
+export declare const extractedRevisionGenerationKey: (revision: string) => string;
 export declare class ExtractionStore {
     readonly db: DatabaseSync;
     constructor(path: string);

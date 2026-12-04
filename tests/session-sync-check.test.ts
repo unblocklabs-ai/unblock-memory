@@ -156,6 +156,31 @@ test("retention preserves human heartbeat keys and reads recent clocks only from
   assert.equal(JSON.parse(duplicate.sourceFingerprint!).activeEventCount, 1);
 });
 
+test("a channel-only projection withdraws a window whose primary conversation is direct", async t => {
+  const f = await fixture(t);
+  const run = () => f.run({ chatTypes: ["channel"] });
+  assert.ok((await run()).manifest.sessions.conversation);
+  using db = new DatabaseSync(f.params.databasePath);
+  db.exec("UPDATE conversations SET kind='direct' WHERE conversation_id='conversation-conversation'");
+  assert.equal((await run()).result.removed, 1);
+  assert.equal(f.fake.documents.size, 0);
+});
+
+test("rotating a custom isolated heartbeat does not make its historical window projectable", async t => {
+  const f = await fixture(t);
+  using db = new DatabaseSync(f.params.databasePath);
+  db.exec(`CREATE TABLE session_nodes(session_key TEXT PRIMARY KEY,current_session_id TEXT,created_via TEXT,entry_json TEXT);
+    INSERT INTO session_nodes VALUES ('agent:main:custom-pulse','conversation','internal','{"heartbeatIsolatedBaseSessionKey":"agent:main:main"}');
+    UPDATE session_windows SET session_key='agent:main:custom-pulse' WHERE session_id='conversation'`);
+  assert.deepEqual(Object.keys((await f.run()).manifest.sessions), []);
+  insertSession(db, { sessionId: "rotated-heartbeat", chatType: "channel",
+    message: { type: "message", message: { role: "user", content: "New isolated heartbeat window." } } });
+  db.exec(`UPDATE session_windows SET session_key='agent:main:custom-pulse' WHERE session_id='rotated-heartbeat';
+    UPDATE session_nodes SET current_session_id='rotated-heartbeat'`);
+  assert.deepEqual(Object.keys((await f.run()).manifest.sessions), []);
+  assert.equal(f.fake.documents.size, 0);
+});
+
 test("assistant-only additions index; filtered events only advance the source checkpoint", async (t) => {
   const f = await fixture(t);
   const first = await f.run();

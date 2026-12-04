@@ -197,6 +197,13 @@ export function hasMemoryTable(path: string, table: string, legacyPath?: string)
   const stat = (file: string) => lstatSync(file, { throwIfNoEntry: false, bigint: true });
   const file = stat(path);
   const missing = () => legacyPath ? hasMemoryTable(legacyPath, table) : false;
+  const probe = (db: DatabaseSync) => {
+    if (tableExists(db, table)) return true;
+    // A shared file can exist before the consolidation transaction has committed.
+    if (legacyPath && (!tableExists(db, "memory_schema") ||
+        db.prepare("SELECT version FROM memory_schema WHERE component='storage'").get()?.version !== 1)) return undefined;
+    return false;
+  };
   if (!file) {
     // Probe the old store without opening the shared store's migration/write path.
     return missing();
@@ -212,8 +219,8 @@ export function hasMemoryTable(path: string, table: string, legacyPath?: string)
     // without them only while its identity and contents stayed stable and no journal appeared.
     try {
       using db = new DatabaseSync(`${pathToFileURL(path).href}?immutable=1`, { readOnly: true });
-      const present = tableExists(db, table);
-      if (unchanged()) return present;
+      const present = probe(db);
+      if (unchanged()) return present ?? missing();
     } catch (error) { if (unchanged()) throw error; }
     if (!stat(path)) return missing();
     requireRegularFile(path);
@@ -224,7 +231,7 @@ export function hasMemoryTable(path: string, table: string, legacyPath?: string)
     if (!stat(path)) return missing();
     throw error;
   }
-  try { return tableExists(db, table); }
+  try { return probe(db) ?? missing(); }
   finally { db.close(); }
 }
 

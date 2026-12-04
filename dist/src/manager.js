@@ -3,8 +3,8 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { basename, dirname, relative, resolve, sep } from "node:path";
-import { EXTRACTED_COLLECTION, EXTRACTED_PREFIX, clearExtractedPublication, extractedKeys, extractedRecords, extractedPath, extractedHit, extractedUri, publishExtractedIndex } from "./extraction-index.js";
-import { readExtractedRevision } from "./extraction-store.js";
+import { EXTRACTED_COLLECTION, EXTRACTED_PREFIX, clearExtractedPublication, extractedKeys, extractedRecords, extractedPath, extractedHit, extractedUri, loadQmdEmbedding, publishExtractedIndex } from "./extraction-index.js";
+import { extractedRevisionGenerationKey, readExtractedRevision } from "./extraction-store.js";
 import { FLEET_COMMONS_COLLECTION, FLEET_COMMONS_PREFIX, FleetCommonsReader, feedOrigin, fleetCommonsDocument, fleetCommonsHit, fleetCommonsPath, fleetCommonsUri, syncFleetCommons, } from "./fleet-commons.js";
 import chokidar from "chokidar";
 import picomatch from "picomatch";
@@ -38,6 +38,10 @@ const DEFAULT_WATCH_RETRIES = DEFAULTS.manager.watchRetries;
 const DEFAULT_MAX_DUPLICATE_GROUPS = DEFAULTS.manager.maxDuplicateGroups;
 const MANAGER_CLOSED_ERROR = "QmdMemoryManager is closed";
 const SKILL_EMBED_RETRY_MS = 60_000;
+async function embedNative(store, options) {
+    const { generateEmbeddings } = await loadQmdEmbedding();
+    return generateEmbeddings(store.internal, options);
+}
 /** Stable catalog fingerprint: sorted canonical paths with their descriptions (first entry per path wins). */
 export function skillCatalogRevision(entries) {
     const byPath = new Map();
@@ -177,11 +181,11 @@ function completedEmbeddingCount(result) {
     }
     return result.chunksEmbedded;
 }
-async function ensureSemanticChunking(store) {
+async function ensureSemanticChunking(store, signal) {
     const configured = store.internal.db.prepare("SELECT value FROM store_config WHERE key = 'embedding_chunk_strategy'").get();
     if (configured?.value === "semantic")
         return;
-    completedEmbeddingCount(await store.embed({ chunkStrategy: "semantic" }));
+    completedEmbeddingCount(await embedNative(store, { chunkStrategy: "semantic", signal }));
 }
 export function enableSecureDelete(store) {
     store.internal.db.exec("PRAGMA secure_delete = ON");
@@ -619,7 +623,7 @@ export class QmdMemoryManager {
             }
             if (opened.kind === "native") {
                 await this.#pruneUnconfiguredCollections(opened.store);
-                await ensureSemanticChunking(opened.store);
+                await ensureSemanticChunking(opened.store, this.#reviewLifetime.signal);
                 this.#assertOpen();
             }
         }
@@ -737,6 +741,12 @@ export class QmdMemoryManager {
         const sessions = this.#sessions;
         if (sessions && collections.includes(sessions.collection)) {
             generations[`${sessions.collection}#chatTypes=${[...sessions.chatTypes].sort().join(",")}`] = 0;
+        }
+        if (this.#publishedExtraction && collections.includes(EXTRACTED_COLLECTION)) {
+            generations[`${EXTRACTED_COLLECTION}#chatTypes=${[...this.#publishedExtraction.chatTypes].sort().join(",")}`] = 0;
+            const revision = readExtractedRevision(this.#curationPath);
+            if (revision !== undefined)
+                generations[extractedRevisionGenerationKey(revision)] = 0;
         }
         return generations;
     }
@@ -951,7 +961,7 @@ export class QmdMemoryManager {
         for (const collection of collections?.length ? collections : [undefined]) {
             // The awaited purge may have outlived a close(): never embed into a store that is being torn down.
             this.#assertOpen();
-            const embed = await store.embed({ ...(collection ? { collection } : {}), force, chunkStrategy: "semantic" });
+            const embed = await this.#embed(store, { ...(collection ? { collection } : {}), force, chunkStrategy: "semantic" });
             this.#recordEmbedding(embed);
             const count = completedEmbeddingCount(embed);
             chunksEmbedded += count;
@@ -959,6 +969,13 @@ export class QmdMemoryManager {
                 this.#markAnalysisStale(analysisStore.internal.db);
         }
         return chunksEmbedded;
+    }
+    #embed(store, options) {
+        const lifetime = this.#reviewLifetime.signal;
+        const signal = options.signal ? AbortSignal.any([options.signal, lifetime]) : lifetime;
+        signal.throwIfAborted();
+        const cancellable = { ...options, signal };
+        return this.#storeFactory ? store.embed(cancellable) : embedNative(store, cancellable);
     }
     async #refreshIndexStatus(store) {
         const status = await store.getStatus();
@@ -1127,8 +1144,7 @@ export class QmdMemoryManager {
                 options.fence?.();
                 options.signal?.throwIfAborted();
                 this.#assertOpen();
-                const embedOptions = { collection, chunkStrategy: "semantic", signal: options.signal };
-                const result = await store.embed(embedOptions);
+                const result = await this.#embed(store, { collection, chunkStrategy: "semantic", signal: options.signal });
                 this.#recordEmbedding(result);
                 return changed(completedEmbeddingCount(result));
             },

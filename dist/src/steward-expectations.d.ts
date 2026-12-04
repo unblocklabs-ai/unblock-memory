@@ -238,6 +238,8 @@ export type ResolveFromCaptainsLogOptions = {
     signal?: AbortSignal;
     nowMs?: number;
     decide?: CaptainsLogDecide;
+    /** Fence paid dispatch and publication when processing a claimed outbox. */
+    withFence?: (write: () => void) => void;
 };
 export type ResolveFromCaptainsLogResult = {
     checked: number;

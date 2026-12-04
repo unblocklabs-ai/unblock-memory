@@ -405,10 +405,8 @@ test("a rewriting session is searchable only in its new conversation while embed
     storeFactory: async () => index });
   const gate = deferred<void>(), entered = deferred<void>();
   let hold = false;
-  const signal = new AbortController();
-  t.mock.method(index, "embed", async (options: { signal?: AbortSignal }) => {
+  t.mock.method(index, "embed", async () => {
     if (hold) {
-      assert.equal(options.signal, signal.signal);
       entered.resolve();
       await gate.promise;
     }
@@ -439,7 +437,7 @@ test("a rewriting session is searchable only in its new conversation while embed
       host.prepare("UPDATE transcript_rewrite_watermarks SET generation='rewritten' WHERE session_id='s0'").run();
     } finally { host.close(); }
     hold = true;
-    writing = manager.syncSessions(false, undefined, { signal: signal.signal });
+    writing = manager.syncSessions();
     await Promise.race([entered.promise, writing]);
     assert.equal(await check("gullwing", "new-conversation", "native-s0"), before, "the same citation kept its new body and scope together");
     assert.deepEqual(await search("Decision", "new-conversation"), []);

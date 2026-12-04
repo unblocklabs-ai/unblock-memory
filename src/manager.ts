@@ -4,8 +4,8 @@ import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import type { DatabaseSync } from "node:sqlite";
 import { basename, dirname, relative, resolve, sep } from "node:path";
-import { EXTRACTED_COLLECTION, EXTRACTED_PREFIX, clearExtractedPublication, extractedKeys, extractedRecords, extractedPath, extractedHit, extractedUri, publishExtractedIndex } from "./extraction-index.js";
-import { readExtractedRevision } from "./extraction-store.js";
+import { EXTRACTED_COLLECTION, EXTRACTED_PREFIX, clearExtractedPublication, extractedKeys, extractedRecords, extractedPath, extractedHit, extractedUri, loadQmdEmbedding, publishExtractedIndex } from "./extraction-index.js";
+import { extractedRevisionGenerationKey, readExtractedRevision } from "./extraction-store.js";
 import type { ExtractionConfig } from "./extraction-config.js";
 import {
   FLEET_COMMONS_COLLECTION, FLEET_COMMONS_PREFIX, FleetCommonsReader, feedOrigin, fleetCommonsDocument, fleetCommonsHit,
@@ -101,10 +101,11 @@ type MemoryReadParams = {
   requestContext?: MemoryRequestContext;
 };
 
+type CancellableEmbedOptions = NonNullable<Parameters<QMDStore["embed"]>[0]> & { signal?: AbortSignal };
+
 export type ManagerStore = Pick<
   QMDStore,
   | "update"
-  | "embed"
   | "getStatus"
   | "listCollections"
   | "vsearch"
@@ -114,7 +115,14 @@ export type ManagerStore = Pick<
   | "retractDocument"
   | "syncProjectedCollection"
   | "getCollectionGeneration"
-> & Partial<Pick<QMDStore, "addCollection">>;
+> & Partial<Pick<QMDStore, "addCollection">> & {
+  embed(options?: CancellableEmbedOptions): ReturnType<QMDStore["embed"]>;
+};
+
+async function embedNative(store: Pick<QMDStore, "internal">, options: CancellableEmbedOptions) {
+  const { generateEmbeddings } = await loadQmdEmbedding();
+  return generateEmbeddings(store.internal, options);
+}
 
 export type ManagerSessionConfig = {
   agentId: string;
@@ -309,12 +317,12 @@ function completedEmbeddingCount(
   return result.chunksEmbedded;
 }
 
-async function ensureSemanticChunking(store: QMDStore): Promise<void> {
+async function ensureSemanticChunking(store: QMDStore, signal: AbortSignal): Promise<void> {
   const configured = store.internal.db.prepare(
     "SELECT value FROM store_config WHERE key = 'embedding_chunk_strategy'",
   ).get() as { value?: unknown } | undefined;
   if (configured?.value === "semantic") return;
-  completedEmbeddingCount(await store.embed({ chunkStrategy: "semantic" }));
+  completedEmbeddingCount(await embedNative(store, { chunkStrategy: "semantic", signal }));
 }
 
 export function enableSecureDelete(store: QMDStore): void {
@@ -804,7 +812,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       }
       if (opened.kind === "native") {
         await this.#pruneUnconfiguredCollections(opened.store);
-        await ensureSemanticChunking(opened.store);
+        await ensureSemanticChunking(opened.store, this.#reviewLifetime.signal);
         this.#assertOpen();
       }
     } catch (error) {
@@ -912,6 +920,11 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     const sessions = this.#sessions;
     if (sessions && collections.includes(sessions.collection)) {
       generations[`${sessions.collection}#chatTypes=${[...sessions.chatTypes].sort().join(",")}`] = 0;
+    }
+    if (this.#publishedExtraction && collections.includes(EXTRACTED_COLLECTION)) {
+      generations[`${EXTRACTED_COLLECTION}#chatTypes=${[...this.#publishedExtraction.chatTypes].sort().join(",")}`] = 0;
+      const revision = readExtractedRevision(this.#curationPath);
+      if (revision !== undefined) generations[extractedRevisionGenerationKey(revision)] = 0;
     }
     return generations;
   }
@@ -1115,13 +1128,21 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     for (const collection of collections?.length ? collections : [undefined]) {
       // The awaited purge may have outlived a close(): never embed into a store that is being torn down.
       this.#assertOpen();
-      const embed = await store.embed({ ...(collection ? { collection } : {}), force, chunkStrategy: "semantic" });
+      const embed = await this.#embed(store, { ...(collection ? { collection } : {}), force, chunkStrategy: "semantic" });
       this.#recordEmbedding(embed);
       const count = completedEmbeddingCount(embed);
       chunksEmbedded += count;
       if (count > 0 && analysisStore.internal) this.#markAnalysisStale(analysisStore.internal.db);
     }
     return chunksEmbedded;
+  }
+
+  #embed(store: ManagerStore, options: CancellableEmbedOptions) {
+    const lifetime = this.#reviewLifetime.signal;
+    const signal = options.signal ? AbortSignal.any([options.signal, lifetime]) : lifetime;
+    signal.throwIfAborted();
+    const cancellable = { ...options, signal };
+    return this.#storeFactory ? store.embed(cancellable) : embedNative(store as AnalysisStore, cancellable);
   }
 
   async #refreshIndexStatus(store: ManagerStore): Promise<void> {
@@ -1281,8 +1302,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         options.fence?.();
         options.signal?.throwIfAborted();
         this.#assertOpen();
-        const embedOptions = { collection, chunkStrategy: "semantic" as const, signal: options.signal };
-        const result = await store.embed(embedOptions);
+        const result = await this.#embed(store, { collection, chunkStrategy: "semantic", signal: options.signal });
         this.#recordEmbedding(result);
         return changed(completedEmbeddingCount(result));
       },

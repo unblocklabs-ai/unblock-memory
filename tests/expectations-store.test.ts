@@ -79,7 +79,10 @@ test("plain Node loads the store without OpenClaw and registers schema v1 with t
     new ExpectationsStore(db).close(); // Idempotent re-open on a borrowed connection.
     store.close();
     assert.equal(db.isOpen, true, "borrowed connections stay open");
-    assert.equal(db.prepare("SELECT version FROM memory_schema WHERE component=?").get(EXPECTATIONS_COMPONENT)?.version, 2);
+    assert.equal(db.prepare("SELECT version FROM memory_schema WHERE component=?").get(EXPECTATIONS_COMPONENT)?.version, 1);
+    db.exec("ALTER TABLE expectations DROP COLUMN revision");
+    new ExpectationsStore(db).close(); // Upgrade a stamp-1 store without making it unreadable to the old binary.
+    assert.equal(db.prepare("SELECT version FROM memory_schema WHERE component=?").get(EXPECTATIONS_COMPONENT)?.version, 1);
     assert.equal(db.prepare("SELECT strict FROM pragma_table_list WHERE name='expectations'").get()?.strict, 1);
     const indexes = db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name='expectations' AND name LIKE 'idx_%' ORDER BY name")
       .all().map(row => row.name);
