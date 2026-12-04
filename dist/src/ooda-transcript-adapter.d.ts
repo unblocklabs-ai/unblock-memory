@@ -1,4 +1,4 @@
-import type { CanonicalEvent, ChatType, OodaTranscriptReader } from "@unblocklabs/ooda-sdk";
+import type { CanonicalEvent, ChatType, OodaTranscriptReader, SessionRecord } from "@unblocklabs/ooda-sdk";
 export interface OodaSession {
     sessionId: string;
     sessionKey: string;
@@ -39,19 +39,16 @@ export declare function projectOodaSession(session: OodaSession, entries: readon
     title: string;
     content: string;
 }[];
-/** Borrows a host reader or owns a dedicated read-only SQLite handle. Never mutates the event log. */
-export declare class OodaSqliteTranscriptAdapter {
-    #private;
+/** Adapts the host's canonical reader without taking ownership of it. */
+export declare class OodaTranscriptAdapter {
     private readonly source;
-    constructor(source: string | OodaTranscriptReader);
-    listSessions(): OodaSession[];
+    constructor(source: OodaTranscriptReader);
+    listSessions(): readonly SessionRecord[];
     /** A same-generation append leaves the indexed prefix valid. */
     isCurrent(snapshot: OodaSessionSnapshot): boolean;
     readActiveBranch(sessionId: string): {
         session: OodaSessionSnapshot;
         entries: OodaTranscriptEntry[];
     } | null;
-    /** maxBytes bounds UTF-8 text bytes. An indivisible oversized message can be retried with a larger budget. */
-    readVisibleDelta({ sessionId, cursor, maxMessages, maxBytes }: Parameters<OodaTranscriptReader["readVisibleDelta"]>[0]): OodaVisibleDelta;
-    close(): void;
+    readVisibleDelta(options: Parameters<OodaTranscriptReader["readVisibleDelta"]>[0]): OodaVisibleDelta;
 }

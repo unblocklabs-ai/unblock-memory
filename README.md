@@ -11,11 +11,24 @@ keyword or vector similarity.
 Load `@unblocklabs/unblock-memory/ooda` (SDK v1) or use the packaged
 `ooda.plugin.json` manifest. The service indexes `MEMORY.md`, `memory/**/*.md`,
 `knowledge/**/*.md`, and visible messages from the host's committed active
-branches. Notes are workspace-wide; transcript recall stays in the caller's
-conversation. Search returns a `qmd://` path and, for messages, a
+branches. Notes are workspace-wide. Transcript recall defaults to the caller's
+DM peer or shared channel/group, falling back to the current thread when no
+audience can be identified. Search returns a `qmd://` path and, for messages, a
 `session_id:seq` citation accepted by `memory_get`.
 
-OODA plugin options: `lanes` (default: user, cron, heartbeat, subagent),
+OODA owns `<host.stateDir>/unblock-memory/qmd.sqlite` by default (`stateDir` and
+`indexFile` override it). To copy selected collections once, set
+`legacyImport: { indexPath: "/path/to/index.sqlite", collections: ["notes"] }`.
+The source is read-only. Imported `legacy-*` collections are searchable only
+while allowlisted and under unfiltered `all` recall; legacy documents have no
+audience metadata.
+
+Set `sessionRecall.scope` to `audience`, `thread`, or `all`. Use
+`scopeByChatType` to override the scope for `direct`, `channel`, `group`, or
+`internal`, and `chatTypes` to filter the source conversations in `all` scope.
+Use `all` only for callers allowed to see other audiences' messages.
+
+Other OODA plugin options: `lanes` (default: user, cron, heartbeat),
 `syncIntervalMs` (60 seconds), `embeddings: false` (BM25 only),
 `decisionModel: { enabled, endpoint, apiKey, apiKeyFile }`, and
 `people: { enabled: true }` (trusted-operator PeopleSQL tools). A configured
