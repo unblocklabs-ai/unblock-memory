@@ -139,10 +139,12 @@ function spawnReader(spec, options, sdkImports) {
 export class ReaderWorkerFailure extends Error {
 }
 /** A scoped, serial reader. Abort and close retire the thread even while a synchronous read is running. */
-export function openWorkerReader(spec, { signal, tracker, closeOnFence, sdkImports, ...options } = {}) {
+export function openWorkerReader(spec, { signal, tracker, closeOnFence, sdkImports, unrefWhenIdle, ...options } = {}) {
     signal?.throwIfAborted();
     tracker?.admit();
     const worker = spawnReader(spec, options, sdkImports);
+    if (unrefWhenIdle)
+        worker.unref();
     let pending;
     let failure;
     const exited = new Promise(resolve => worker.once("exit", code => {
@@ -154,6 +156,8 @@ export function openWorkerReader(spec, { signal, tracker, closeOnFence, sdkImpor
         failure ??= { error };
         const job = pending;
         pending = undefined;
+        if (unrefWhenIdle)
+            worker.unref();
         job?.reject(failure.error);
     }
     const close = (reason = new Error("Reader worker closed")) => {
@@ -171,6 +175,8 @@ export function openWorkerReader(spec, { signal, tracker, closeOnFence, sdkImpor
     worker.on("message", (reply) => {
         const job = pending;
         pending = undefined;
+        if (unrefWhenIdle)
+            worker.unref();
         if (job) {
             if (reply.ok)
                 job.resolve(reply.value);
@@ -186,6 +192,8 @@ export function openWorkerReader(spec, { signal, tracker, closeOnFence, sdkImpor
                 return Promise.reject(new Error("Concurrent reader request"));
             return new Promise((resolve, reject) => {
                 pending = { resolve, reject };
+                if (unrefWhenIdle)
+                    worker.ref();
                 try {
                     worker.postMessage(request);
                 }

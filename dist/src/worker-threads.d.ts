@@ -47,11 +47,12 @@ export declare function spawnQuietWorker(spec: WorkerSpec, options: Omit<WorkerO
 export declare class ReaderWorkerFailure extends Error {
 }
 /** A scoped, serial reader. Abort and close retire the thread even while a synchronous read is running. */
-export declare function openWorkerReader<Request, Result>(spec: WorkerSpec, { signal, tracker, closeOnFence, sdkImports, ...options }?: Omit<WorkerOptions, "execArgv"> & {
+export declare function openWorkerReader<Request, Result>(spec: WorkerSpec, { signal, tracker, closeOnFence, sdkImports, unrefWhenIdle, ...options }?: Omit<WorkerOptions, "execArgv"> & {
     signal?: AbortSignal;
     tracker?: WorkerTracker;
     closeOnFence?: boolean;
     sdkImports?: readonly string[];
+    unrefWhenIdle?: boolean;
 }): {
     request(request: Request): Promise<Result>;
     close: (reason?: unknown) => Promise<void>;

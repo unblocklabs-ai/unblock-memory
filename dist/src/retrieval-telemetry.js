@@ -1,6 +1,6 @@
 import { timingFields } from "./retrieval-timing.js";
 const fields = ["elapsedMs", "retrievalMs", "judgeMs", "generationMs", ...timingFields,
-    "metadataReloads", "vectorScanAttempts", "candidates", "eligible", "results", "contextChars",
+    "metadataReloads", "vectorScanAttempts", "topicsPlanned", "topicsCompleted", "candidates", "eligible", "results", "contextChars",
     "requestsSucceeded", "requestsFailed", "fallbackKeyUnavailable", "fallbackAllJudgmentsFailed"];
 const recentLimit = 256;
 const outcomes = ["ok", "partial", "empty", "failed", "cancelled", "timed_out", "skipped", "degraded"];

@@ -154,11 +154,12 @@ function attempt(timeoutMs, caller) {
     function receipt() {
         return reportedCosts && reportedCosts === usage.requests ? { ...usage, costUsd: totalCost } : { ...usage };
     }
-    function failure(error) {
+    function failure(error, token) {
         const fault = signal.aborted || (bounded && performance.now() >= deadline)
             ? (abortedByTimeout(signal) || !signal.aborted ? new Fault("timeout", "Steward deadline elapsed") : new Fault("aborted", "Steward aborted"))
-            : error instanceof Fault ? error : new Fault("provider_error", "Steward request failed");
-        return { ok: false, code: fault.code, error: fault.message, retryable: ["lifecycle_reload", "timeout", "transient_provider"].includes(fault.code),
+            : error instanceof Fault ? error : new Fault("provider_error", providerExceptionDetail(error));
+        const detail = redactSecrets(token ? fault.message.replaceAll(token, "[redacted]") : fault.message).split(/[\r\n]/u, 1)[0];
+        return { ok: false, code: fault.code, error: detail, retryable: ["lifecycle_reload", "timeout", "transient_provider"].includes(fault.code),
             usage: receipt() };
     }
     return { signal, deadline, check, usage, account, receipt, failure, close: () => timer?.clear() };
@@ -204,11 +205,27 @@ function retryAfter(header) {
     const n = Number(header);
     return Math.max(0, Number.isFinite(n) ? n * 1000 : Date.parse(header) - Date.now()) || 0;
 }
+/** Exceptions can carry an SDK status/code (fetch often puts the transport code on cause). Never persist raw response bodies. */
+export function providerExceptionDetail(error) {
+    const fields = record(error);
+    const code = fields?.code ?? record(fields?.cause)?.code;
+    const status = fields?.status ?? fields?.statusCode;
+    const name = error instanceof Error && error.name && /^[\w.-]+$/u.test(error.name) ? error.name : undefined;
+    const parts = [
+        typeof status === "number" && `http=${status}`,
+        typeof code === "string" && /^[\w.-]+$/u.test(code) && `code=${code}`,
+        name && `type=${name}`,
+    ].filter(Boolean);
+    return parts.length ? parts.join(", ") : "Steward request failed";
+}
 function providerFault(response, body) {
     const err = record(body?.error) ?? body;
     // Inspect classification only; upstream bodies may contain prompts or credentials.
     const detail = [err?.code, err?.type, err?.message, body?.error, record(body?.incomplete_details)?.reason]
         .filter(x => typeof x === "string").join(" ");
+    // Persist status and a machine-readable code only; response text can echo the request.
+    const code = err?.code ?? err?.type;
+    const diagnostic = `http=${response.status}` + (typeof code === "string" && /^[\w.-]+$/u.test(code) ? `, code=${code}` : "");
     if (/context[_ -](?:length[_ -]exceeded|overflow|window)|exceeds? (?:the )?(?:maximum )?context/i.test(detail)) {
         return new Fault("context_overflow", "Provider context window exceeded");
     }
@@ -216,10 +233,10 @@ function providerFault(response, body) {
         return new Fault("auth_denied", `Provider denied the credential (HTTP ${response.status})`);
     if (response.status !== 400 && ([408, 429, 500, 502, 503, 504].includes(response.status) ||
         /stream_incomplete|upstream.*clos(?:ed|ing)|stream.*closed/i.test(detail))) {
-        return new Fault("transient_provider", "Temporary provider failure", retryAfter(response.headers.get("retry-after")));
+        return new Fault("transient_provider", diagnostic, retryAfter(response.headers.get("retry-after")));
     }
     if (!response.ok || body?.error || body?.status === "failed")
-        return new Fault("provider_error", `Provider failure (HTTP ${response.status})`);
+        return new Fault("provider_error", diagnostic);
     if (body?.status !== undefined && body.status !== "completed")
         return invalid("Provider response did not complete");
 }
@@ -253,7 +270,7 @@ async function post(deps, a, token, body, beforeSend) {
         catch (error) {
             a.check();
             const fault = error instanceof Fault ? error : (response && providerFault(response)) ??
-                new Fault("transient_provider", "Provider connection failed");
+                new Fault("transient_provider", providerExceptionDetail(error));
             if (fault.code !== "transient_provider" || retry >= maxTransientRetries)
                 throw fault;
             const backoff = retryBaseMs ? (1 + Math.random()) * retryBaseMs * 2 ** retry : 0;
@@ -291,10 +308,11 @@ export function createStewardRunner(deps) {
     return {
         async complete(req) {
             const a = attempt(req.timeoutMs ?? deps.config.deepThought.timeoutMs, req.signal);
+            const host = deps.useHostLlm ? deps.hostLlmComplete : undefined;
+            let token;
             try {
                 a.check();
-                const host = deps.useHostLlm ? deps.hostLlmComplete : undefined;
-                const token = host ? undefined : await credential(deps, a);
+                token = host ? undefined : await credential(deps, a);
                 const wireSchema = toStrictJsonSchema(req.schema);
                 const prompt = redactRunnerText(req.userPrompt, token);
                 const maxSchemaRetries = req.maxRetries ?? deps.config.provider.maxSchemaRetries;
@@ -324,8 +342,9 @@ export function createStewardRunner(deps) {
                             throw error;
                         }
                         a.account({ ...reply.usage, cachedInputTokens: reply.usage?.cacheReadTokens });
-                        if (reply.stopReason === "error")
-                            throw new Fault("provider_error", "Host completion failed");
+                        if (reply.stopReason === "error") {
+                            throw new Fault("provider_error", reply.provider ? `provider=${reply.provider}, stopReason=error` : "stopReason=error");
+                        }
                         if (reply.stopReason === "aborted")
                             throw new Fault("aborted", "Host completion aborted");
                         if (reply.stopReason && reply.stopReason !== "stop")
@@ -351,7 +370,7 @@ export function createStewardRunner(deps) {
                 }
             }
             catch (error) {
-                return a.failure(error);
+                return { ...a.failure(error, token), backend: host ? "host_llm" : "responses_api" };
             }
             finally {
                 a.close();
@@ -378,6 +397,7 @@ function submissionSchema(input) {
 async function run(deps, req) {
     const a = attempt(req.wallTimeoutMs, req.signal);
     let turns = 0, toolCalls = 0;
+    let activeToken;
     try {
         a.check();
         const maxInput = req.maxInputTokens ?? deps.config.deepThought.maxInputTokens;
@@ -398,7 +418,7 @@ async function run(deps, req) {
         const submitTool = { type: "function", name: SUBMIT, description: req.submitDescription ?? "Submit the final structured result.",
             parameters: toStrictJsonSchema(submit), strict: true };
         const tools = [...req.tools.map(({ name, description, parameters }) => ({ type: "function", name, description, parameters: toStrictJsonSchema(parameters), strict: true })), submitTool];
-        const token = await credential(deps, a);
+        const token = activeToken = await credential(deps, a);
         const input = [{ role: "user", content: redactRunnerText(req.userPrompt, token) }];
         const seen = new Set();
         let model;
@@ -545,7 +565,7 @@ async function run(deps, req) {
         throw budget(exhausted);
     }
     catch (error) {
-        return { ...a.failure(error), turns, toolCalls };
+        return { ...a.failure(error, activeToken), turns, toolCalls };
     }
     finally {
         a.close();

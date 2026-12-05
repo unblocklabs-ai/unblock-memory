@@ -1,4 +1,6 @@
 import type { QMDStore } from "@unblocklabs/qmd";
+import type { ChatType } from "./config.js";
+import { type TemporalAnnotation } from "./curation.js";
 type AnalysisDatabase = QMDStore["internal"]["db"];
 /** Display alias caps (`0` = unlimited). Aliases are display-only; never use them for access control. */
 export type AliasDisplayOptions = {
@@ -111,6 +113,7 @@ export type MemoryClusterDetail = AnalysisReadMetadata & {
     page?: AnalysisPage;
 };
 export declare function ensureMemoryAnalysisSchema(db: AnalysisDatabase): void;
+export declare function ensureTemporalTable(db: AnalysisDatabase): void;
 export declare function markMemoryAnalysisStale(db: AnalysisDatabase): void;
 export declare function clusterReference(runId: string, clusterId: number): string;
 export declare function runAnalysisWorker(params: {
@@ -127,4 +130,36 @@ export declare function readAnalysisSummary(db: AnalysisDatabase): MemoryAnalysi
 export declare const MEMBER_HYDRATION_SQL: string;
 export declare function readClusters(db: AnalysisDatabase, requestedLimit?: number, requestedOffset?: number, display?: AliasDisplayOptions): MemoryClusterList;
 export declare function readCluster(db: AnalysisDatabase, clusterReferenceId: string, requestedLimit?: number, requestedOffset?: number, sort?: MemoryClusterSort, temporal?: TemporalReadOptions): MemoryClusterDetail;
+export type ClusterSessionPolicy = {
+    collection: string;
+    chatTypes: readonly ChatType[];
+    /** Manifest types take precedence over the projected path. Most paths need no override. */
+    pathOverrides: ReadonlyMap<string, ChatType>;
+};
+export declare function sessionPathAllowed(sessions: ClusterSessionPolicy, path: string): boolean;
+export declare function sessionUriAllowed(sessions: ClusterSessionPolicy, uri: string): boolean;
+export type ClusterRead = {
+    clusterId: string;
+    topK?: number;
+    offset?: number;
+    sort?: MemoryClusterSort;
+    sessions?: ClusterSessionPolicy;
+    sessionCollections: readonly string[];
+    maxDuplicateGroups: number;
+};
+/** Resolve annotations, uncapped policy holders, page and duplicate groups against one QMD snapshot. */
+export declare function inspectCluster(db: AnalysisDatabase, request: ClusterRead, annotations: TemporalAnnotation[]): {
+    detail: MemoryClusterDetail;
+    duplicates: {
+        collection: string;
+        path: string;
+        content_fingerprint: string;
+        occurrence_count: number;
+    }[];
+    locations: {
+        annotation: TemporalAnnotation;
+        qmdHash: string | null;
+        qmdSeq: number | null;
+    }[];
+};
 export {};

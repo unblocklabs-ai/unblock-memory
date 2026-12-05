@@ -6,6 +6,7 @@ import { mkdir, mkdtempDisposable, readFile, realpath, symlink, unlink, writeFil
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { Worker } from "node:worker_threads";
 import test from "node:test";
 import { createStore, type QMDStore } from "@unblocklabs/qmd";
 import chokidar, { type FSWatcher } from "chokidar";
@@ -783,6 +784,28 @@ test("searchCandidateTopics runs all topics in one queued job and settles a fail
     controller.abort();
     await assert.rejects(manager.searchCandidateTopics([{ lex: "a", vec: "a" }], { corpora: ["memory"], signal: controller.signal }));
   } finally { await manager.close(); }
+});
+
+test("a queued search attributes its wait to sync, but an idle queue has no holder", async t => {
+  const f = await reviewFixture(t); t.after(f.close);
+  const started = deferred<void>(), release = deferred<void>();
+  const manager = new QmdMemoryManager({ dbPath: ":memory:", workspaceDir: f.source.root, sources: [f.source],
+    storeFactory: async () => createManagerStore({ internal: f.store.internal,
+      async update() { started.resolve(); await release.promise;
+        return { collections: 1, indexed: 0, updated: 0, unchanged: 1, removed: 0, skipped: 0, needsEmbedding: 0 }; },
+    }) });
+  t.after(() => manager.close());
+  const mutation = manager.sync();
+  await started.promise;
+  const queued: { queueWaitMs?: number; queueHolder?: string } = {};
+  const search = manager.searchCandidateTopics([], { timings: queued });
+  await delay(15);
+  release.resolve(); await mutation; await search;
+  assert.ok(queued.queueWaitMs! >= 5);
+  assert.equal(queued.queueHolder, "sync");
+  const idle = {};
+  await manager.searchCandidateTopics([], { timings: idle });
+  assert.ok(!Object.hasOwn(idle, "queueHolder"));
 });
 
 test("lists YAML skill metadata in source order and refreshes it without opening QMD", async () => {
@@ -1594,6 +1617,9 @@ test("filters session paths without restricting file corpora", async t => {
     }), []);
     assert.deepEqual(receivedFilters[1], { [sessions.collection]: [] });
 
+    await manager.search("again", { corpora: ["sessions"], sessionFilter: { provider: "teams" } });
+    assert.equal(receivedFilters.pop(), receivedFilters[1], "reuse the compiled scope while the revision is unchanged");
+
     manifest.sessions.first.provider = "teams";
     writeSessionManifest(statePath, manifest);
     await manager.search("decision", {
@@ -1602,6 +1628,11 @@ test("filters session paths without restricting file corpora", async t => {
     });
     assert.deepEqual(receivedFilters[2], { [sessions.collection]: [firstPath] });
 
+    for (const conversationId of ["C123", "C124"]) {
+      await manager.search("decision", { corpora: ["sessions"], sessionFilter: { accountId: "workspace", conversationId } });
+      assert.deepEqual(receivedFilters.at(-1), { [sessions.collection]: conversationId === "C123" ? [firstPath] : [] },
+        "changing only the audience must not reuse another conversation's paths");
+    }
     await assert.rejects(manager.search("decision", {
       sessionFilter: {
         startedFrom: "2026-08-26T00:00:00Z",
@@ -1902,6 +1933,60 @@ test("queues ambiguous chronology once and applies a durable agent annotation", 
   } finally {
     await manager.close();
   }
+});
+
+test("file-backed cluster reads use a drained worker and match inline policy, curation and chronology", async t => {
+  const f = await reviewFixture(t); t.after(f.close);
+  const sessions = resolveSessionSource(join(f.source.root, "sessions"), ["channel"]);
+  const config = { dbPath: f.store.dbPath, workspaceDir: f.source.root, sources: [f.source, sessions],
+    sessions: { agentId: "main", agentName: "Agent", chatTypes: ["channel"] as const, maxExpandedTokens: 500,
+      collection: sessions.collection, databasePath: join(f.source.root, "agent.sqlite"),
+      statePath: join(f.source.root, MEMORY_DATABASE), timezone: "UTC" } };
+  f.db.prepare("INSERT OR REPLACE INTO store_config(key,value) VALUES('embedding_chunk_strategy','semantic')").run();
+  const manager = new QmdMemoryManager({ ...config, curationPath: f.curationPath });
+  const inline = new QmdMemoryManager({ ...config, curationPath: join(f.source.root, "inline.sqlite"),
+    storeFactory: async () => createManagerStore({ internal: f.store.internal }) });
+  t.after(() => manager.close()); t.after(() => inline.close());
+  await manager.probeEmbeddingAvailability(); await inline.probeEmbeddingAvailability();
+  const note = await f.insert("staging decision"), duplicate = await f.insert("another document");
+  const secret = await f.insert("private conversation", sessions.collection);
+  const documentPath = "slack/channel/private.md";
+  f.db.prepare("UPDATE documents SET path=? WHERE hash=?").run(documentPath, secret.hash);
+  const setSecretScope = (chatType: "channel" | "direct") => writeSessionManifest(config.sessions.statePath, {
+    version: 1, sessions: { secret: { sessionId: "secret", documentPath, startedAt: 1, chatType } },
+  });
+  setSecretScope("direct"); // Manifest authority overrides the channel-shaped path.
+  const clusterId = f.cluster([note.hash, secret.hash]);
+  f.db.prepare("INSERT INTO memory_analysis_duplicate_occurrences VALUES ('run','repeat',?,0,?,0)").run(note.hash, duplicate.hash);
+  const params = { clusterId, sort: "date_asc" as const };
+  const expected = await inline.fetchCluster(params);
+  const live = new Set<Worker>();
+  let spawned = 0;
+  const onWorker = (worker: Worker) => { spawned++; live.add(worker); worker.once("exit", () => live.delete(worker)); };
+  process.on("worker", onWorker); t.after(() => { process.off("worker", onWorker); });
+  const detail = await manager.fetchCluster(params);
+  assert.deepEqual(detail, expected);
+  assert.deepEqual(detail.members?.map(m => m.hash), [note.hash]);
+  assert.ok(spawned > 0, "file-backed reads must leave the gateway thread");
+  const tasks = await manager.listMaintenanceTasks();
+  assert.deepEqual(tasks.map(task => [task.type, task.path]).sort(), [
+    ["ambiguous_event_time", note.path], ["exact_duplicate", duplicate.path],
+  ]);
+  manager.updateMaintenanceTask({ id: tasks.find(task => task.type === "ambiguous_event_time")!.id, status: "resolved",
+    annotation: { scope: "chunk", eventTime: "2026-07-15T00:00:00.000Z", basis: "agent_verified", evidence: "deployment log" } });
+  assert.equal((await manager.fetchCluster(params)).members?.[0]?.eventTime, "2026-07-15T00:00:00.000Z");
+  assert.equal(f.curation.annotations()[0]?.qmdHash, note.hash);
+  setSecretScope("channel");
+  process.once("worker", () => setSecretScope("direct"));
+  assert.deepEqual((await manager.fetchCluster(params)).members?.map(member => member.hash), [note.hash],
+    "a revocation during a worker read must win before delivery");
+  await assert.rejects(manager.fetchCluster({ ...params, topK: NaN }), /datatype mismatch/i);
+  assert.equal(live.size, 0, "a failed query also releases its reader");
+  const spawnedWhileReading = once(process, "worker");
+  const interrupted = assert.rejects(manager.fetchCluster(params), /closed/i);
+  await spawnedWhileReading;
+  await manager.close(); await interrupted;
+  assert.equal(live.size, 0, "close waits for actual worker exit");
 });
 
 test("queues duplicate proposals only for the fetched page and excludes sessions", async t => {

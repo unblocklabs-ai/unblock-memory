@@ -22,7 +22,11 @@ import {
   latestAnalysisRunId,
   markMemoryAnalysisStale,
   readAnalysisSummary,
-  readCluster,
+  inspectCluster,
+  sessionPathAllowed,
+  sessionUriAllowed,
+  type ClusterRead,
+  type ClusterSessionPolicy,
   readClusters,
   runAnalysisWorker,
   type AnalysisRunner,
@@ -48,7 +52,6 @@ import type {
 import type { ChatType } from "./config.js";
 import {
   CurationStore,
-  chunkFingerprint,
   type MaintenanceStatus,
   type MaintenanceTask,
   type TemporalBasis,
@@ -77,10 +80,12 @@ import { discoverLaneCandidates } from "./memory-candidates.js";
 import { expandSessionSearchHit, indexPassageLines, renderMemoryPassage } from "./memory-passage.js";
 import { indexMeetingPassages } from "./loggie-projection.js";
 import type { QueryPair } from "./query-contract.js";
-import { startTiming, timeStage, vectorTrace, vectorParts, unaccounted } from "./retrieval-timing.js";
+import { startTiming, timeStage, vectorTrace, vectorParts, unaccounted, type RetrievalTimings } from "./retrieval-timing.js";
 import { parseDailyFilenameDateMs, type RecallHitLocator } from "./recall-ledger.js";
 import { memoryPassageId, SESSION_HIT_HASH, type SessionHashHit } from "./memory-search.js";
 import type { QmdPurgeMode } from "./qmd-purge-worker.js";
+import type { ClusterReadRequest } from "./cluster-read-worker.js";
+import { createWorkerTracker, openWorkerReader, resolveWorkerSpec } from "./worker-threads.js";
 import { ensureMaintenanceTable, mutateOwingPurge, purgeWithDebt, recordPurgeDebt, updateOwingPurge, type MaintenanceStore } from "./qmd-purge-debt.js";
 export { expandSessionSearchHit } from "./memory-passage.js";
 
@@ -425,8 +430,8 @@ export function buildReadResult({ content, path, from: start, lines, cursor }: {
   };
 }
 
-/** Validates `filter` eagerly (even when nothing will be matched) and compiles it into a metadata predicate. */
-function sessionFilterPredicate(filter: SessionSearchFilter): (metadata: SessionMetadata) => boolean {
+/** The same validated terms drive the session predicate and its cache identity. */
+function sessionFilterTerms(filter: SessionSearchFilter) {
   const startedFrom = filter.startedFrom === undefined ? undefined : Date.parse(filter.startedFrom);
   const startedTo = filter.startedTo === undefined ? undefined : Date.parse(filter.startedTo);
   if (startedFrom !== undefined && !Number.isFinite(startedFrom)) {
@@ -438,14 +443,17 @@ function sessionFilterPredicate(filter: SessionSearchFilter): (metadata: Session
   if (startedFrom !== undefined && startedTo !== undefined && startedFrom > startedTo) {
     throw new Error("memory_search sessionFilter.startedFrom must not be after startedTo");
   }
-  const provider = filter.provider?.trim().toLowerCase();
-  const accountId = filter.accountId?.trim();
-  const conversationId = filter.conversationId?.trim();
+  return { startedFrom, startedTo, provider: filter.provider?.trim().toLowerCase(), chatType: filter.chatType,
+    accountId: filter.accountId?.trim(), conversationId: filter.conversationId?.trim() };
+}
+
+function sessionFilterPredicate({ startedFrom, startedTo, provider, chatType, accountId, conversationId }:
+  ReturnType<typeof sessionFilterTerms>): (metadata: SessionMetadata) => boolean {
   return (metadata) =>
     (startedFrom === undefined || metadata.startedAt >= startedFrom) &&
     (startedTo === undefined || metadata.startedAt <= startedTo) &&
     (provider === undefined || metadata.provider?.trim().toLowerCase() === provider) &&
-    (filter.chatType === undefined || metadata.chatType === filter.chatType) &&
+    (chatType === undefined || metadata.chatType === chatType) &&
     (accountId === undefined || metadata.accountId?.trim() === accountId) &&
     (conversationId === undefined || metadata.conversationId?.trim() === conversationId);
 }
@@ -453,12 +461,15 @@ function sessionFilterPredicate(filter: SessionSearchFilter): (metadata: Session
 function sessionAllowedPaths(
   metadataByPath: ReadonlyMap<string, SessionMetadata>,
   collection: string,
-  filter: SessionSearchFilter,
+  filter: ReturnType<typeof sessionFilterTerms>,
   chatTypes: readonly ChatType[],
 ): AllowedDocumentPaths {
   const matches = sessionFilterPredicate(filter);
-  return { [collection]: [...metadataByPath].flatMap(([path, metadata]) =>
-    chatTypes.includes(metadata.chatType) && matches(metadata) ? [path] : []) };
+  const paths: string[] = [];
+  for (const [path, metadata] of metadataByPath) {
+    if (chatTypes.includes(metadata.chatType) && matches(metadata)) paths.push(path);
+  }
+  return Object.freeze({ [collection]: Object.freeze(paths) });
 }
 
 type RecallLocatorBase = Pick<RecallHitLocator, "docHash" | "qmdSeq" | "chunkPos" | "chunkLen">;
@@ -536,6 +547,9 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   readonly #watchRetries: number;
   readonly #maxDuplicateGroups: number;
   #operationChain?: Promise<void>;
+  #queueHolder?: string;
+  #queueTail?: string;
+  readonly #clusterWorkers = createWorkerTracker();
   /** Index mutations may not overlap session maintenance, but discovery doesn't wait on that maintenance. */
   #indexWriteChain?: Promise<void>;
   /** Serializes reclusters with each other only; the worker process itself never holds `#operationChain`. */
@@ -554,6 +568,8 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   #files = 0;
   #dirty = true;
   #sessionMetadata = new Map<string, SessionMetadata>();
+  #sessionPathOverrides = new Map<string, ChatType>();
+  #sessionPathsCache?: { key: string; allowed?: AllowedDocumentPaths };
   #sessionManifest?: SessionManifest;
   #sessionManifestRevision?: number;
   #sessionStateDb?: DatabaseSync;
@@ -673,6 +689,11 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
    */
   #adoptSessionSnapshot(manifest: SessionManifest, revision: () => number): void {
     this.#sessionMetadata = sessionMetadataByPath(manifest);
+    this.#sessionPathOverrides = new Map();
+    for (const [path, metadata] of this.#sessionMetadata) {
+      if (path.split("/")[1] !== metadata.chatType) this.#sessionPathOverrides.set(path, metadata.chatType);
+    }
+    this.#sessionPathsCache = undefined;
     this.#sessionManifest = manifest;
     this.#sessionManifestRevision = revision();
   }
@@ -941,7 +962,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         revision === undefined ? undefined : JSON.stringify([revision, [...extraction.chatTypes].sort()]),
         () => this.#currentExtracted(), signal);
       if (changed) await this.#refreshIndexStatus(store);
-    }, signal), signal);
+    }, "sync_extracted", signal), signal);
   }
 
   /**
@@ -964,7 +985,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
           const result = await apply(store as AnalysisStore);
           if (result.status !== "disabled" && result.changed) await this.#refreshIndexStatus(store);
           return result;
-        }, signal), signal),
+        }, "sync_fleet_commons", signal), signal),
       });
     });
   }
@@ -1040,7 +1061,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     if (!extraction) return [];
     const published = records.filter(r => extraction.chatTypes.includes(r.metadata.chatType));
     if (!filter) return published;
-    const matches = sessionFilterPredicate(filter);
+    const matches = sessionFilterPredicate(sessionFilterTerms(filter));
     return published.filter(r => matches(r.metadata));
   }
 
@@ -1049,17 +1070,13 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
    * surfacing immediately, even before a resync physically retracts its already-indexed documents.
    */
   #sessionChatTypeAllowed(relativePath: string): boolean {
-    const sessions = this.#sessions;
-    if (!sessions) return false;
-    // Projected paths are `<provider>/<chatType>/...`; the manifest is authoritative when it knows the document.
-    const chatType = this.#sessionMetadata.get(relativePath)?.chatType ?? relativePath.split("/")[1];
-    return (sessions.chatTypes as readonly string[]).includes(chatType ?? "");
+    const policy = this.#clusterSessionPolicy();
+    return !!policy && sessionPathAllowed(policy, relativePath);
   }
 
-  /** `qmd://<collection>/<path>` is readable unless it is a session transcript outside the current chat-type policy. */
-  #sessionUriAllowed(uri: string): boolean {
-    const match = /^qmd:\/\/([^/]+)\/(.+)$/u.exec(uri.trim());
-    return !match || !this.#sessions || match[1] !== this.#sessions.collection || this.#sessionChatTypeAllowed(match[2]!);
+  #clusterSessionPolicy(): ClusterSessionPolicy | undefined {
+    const sessions = this.#sessions;
+    return sessions && { collection: sessions.collection, chatTypes: sessions.chatTypes, pathOverrides: this.#sessionPathOverrides };
   }
 
   /** Review sources under the current chat-type policy: a removed chat type's projected paths stop resolving. */
@@ -1069,30 +1086,22 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       ? [source] : chatTypes.length ? [{ ...source, pattern: `*/@(${chatTypes.join("|")})/**/*.md` }] : []);
   }
 
-  /** Drops cluster members held only by out-of-policy session transcripts, and their out-of-policy aliases. */
-  #clusterInPolicy(db: AnalysisStore["internal"]["db"], detail: MemoryClusterDetail): MemoryClusterDetail {
-    const sessions = this.#sessions;
-    if (!sessions || !detail.members) return detail;
-    const holders = db.prepare("SELECT collection, path FROM documents WHERE hash = ? AND active = 1");
-    const members = detail.members.flatMap(member => {
-      const readable = holders.all<{ collection: string; path: string }>(member.hash)
-        .some(row => row.collection !== sessions.collection || this.#sessionChatTypeAllowed(row.path));
-      if (!readable) return [];
-      const sourcePaths = member.sourcePaths.filter(path => this.#sessionUriAllowed(path));
-      const eventTimeSource = this.#sessionUriAllowed(member.eventTimeSource) ? member.eventTimeSource : sourcePaths[0] ?? "";
-      return [{ ...member, sourcePaths, eventTimeSource }];
-    });
-    return { ...detail, members, ...(detail.page ? { page: { ...detail.page, returned: members.length } } : {}) };
+  /** One-entry cache for the session slice only. Never retain publication, withdrawal or expiry decisions. */
+  #allowedSessionPaths(sessions: ManagerSessionConfig, filter?: SessionSearchFilter) {
+    const terms = filter && sessionFilterTerms(filter);
+    const key = JSON.stringify([sessions.collection, sessions.chatTypes, terms]);
+    if (this.#sessionPathsCache?.key === key) return this.#sessionPathsCache.allowed;
+    const scoped = terms || [...this.#sessionMetadata.values()].some(m => !sessions.chatTypes.includes(m.chatType));
+    const allowed = scoped ? sessionAllowedPaths(this.#sessionMetadata, sessions.collection,
+      terms ?? sessionFilterTerms({}), sessions.chatTypes) : undefined;
+    this.#sessionPathsCache = { key, allowed };
+    return allowed;
   }
 
   /** Search scope: session-filtered transcripts plus currently published extracted memories and Fleet Commons entries. */
   #allowedPaths(collections: readonly string[], filter?: SessionSearchFilter): AllowedDocumentPaths | undefined {
     const sessions = this.#sessions;
-    const sessionScoped = sessions !== undefined && collections.includes(sessions.collection);
-    // Only pay for a full allowlist when a filter asks for one or indexed documents fall outside the chat-type policy.
-    const outOfPolicy = sessionScoped && [...this.#sessionMetadata.values()].some(m => !sessions.chatTypes.includes(m.chatType));
-    const allowed = sessionScoped && (filter || outOfPolicy)
-      ? sessionAllowedPaths(this.#sessionMetadata, sessions.collection, filter ?? {}, sessions.chatTypes) : undefined;
+    const allowed = sessions && collections.includes(sessions.collection) ? this.#allowedSessionPaths(sessions, filter) : undefined;
     // Narrow read-only lookup: `id`/`revision` plus the metadata the scope needs, not full records.
     const extracted = collections.includes(EXTRACTED_COLLECTION)
       ? { [EXTRACTED_COLLECTION]: this.#publishedExtraction
@@ -1171,7 +1180,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         if (!this.#closed) for (const collection of watched) this.#watchCollections.add(collection);
         throw error;
       }
-    }));
+    }, "sync"));
   }
 
   syncSessions(
@@ -1229,7 +1238,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     };
     return {
       path: this.#dbPath,
-      commit: apply => this.#enqueue(apply, signal),
+      commit: apply => this.#enqueue(apply, "session_sync", signal),
       writeBatch: apply => this.#serializeIndexWrites(async () => {
         purged = false;
         attemptedWrite = false;
@@ -1348,7 +1357,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
           previousRunId: latestAnalysisRunId(store.internal.db),
           epoch: this.#analysisInputEpoch,
         };
-      });
+      }, "analysis");
       signal.throwIfAborted();
       await this.#analysisRunner({
         executable: prepared.executable,
@@ -1367,7 +1376,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         // The index moved under the worker: keep the run, but never present it as current.
         markMemoryAnalysisStale(db);
         return readAnalysisSummary(db) ?? summary;
-      });
+      }, "analysis");
     });
     const result = (this.#reclusterInFlight ?? Promise.resolve()).then(run, run);
     this.#reclusterInFlight = result.then(() => undefined, () => undefined);
@@ -1375,16 +1384,16 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   }
 
   #clusterSummaryInPolicy(db: AnalysisStore["internal"]["db"], summary: MemoryClusterList["clusters"][number]): MemoryClusterList["clusters"][number] {
-    const sessions = this.#sessions;
+    const sessions = this.#clusterSessionPolicy();
     if (!sessions || !summary.preview) return summary;
     const holders = db.prepare("SELECT collection, path FROM documents WHERE hash = ? AND active = 1");
     const readable = holders.all<{ collection: string; path: string }>(summary.preview.hash)
-      .some(row => row.collection !== sessions.collection || this.#sessionChatTypeAllowed(row.path));
+      .some(row => row.collection !== sessions.collection || sessionPathAllowed(sessions, row.path));
     if (!readable) {
       const { preview: _omitted, ...rest } = summary;
       return rest;
     }
-    const sourcePaths = summary.preview.sourcePaths.filter(path => this.#sessionUriAllowed(path));
+    const sourcePaths = summary.preview.sourcePaths.filter(path => sessionUriAllowed(sessions, path));
     return { ...summary, preview: { ...summary.preview, sourcePaths } };
   }
 
@@ -1398,7 +1407,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         clusters: list.clusters.map(cluster => this.#clusterSummaryInPolicy(db, cluster)),
         ...(list.noise ? { noise: this.#clusterSummaryInPolicy(db, list.noise) } : {}),
       };
-    });
+    }, "list_clusters");
   }
 
   reviewClaim(params: Omit<Parameters<typeof reviewIndexedClaim>[0], "db" | "sources" | "read"> & { corpora: readonly string[] }) {
@@ -1417,13 +1426,13 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       const store = await this.#getAnalysisStore();
       signal.throwIfAborted();
       return store;
-    }), signal);
+    }, "review"), signal);
     const read = <R>(work: () => R) => {
       signal.throwIfAborted();
       return abortable(this.#enqueue(async () => {
         signal.throwIfAborted();
         return work();
-      }), signal);
+      }, "review"), signal);
     };
     // Only the synchronous evidence snapshot and freshness check enter the queue.
     // Closing aborts inference and prevents any late response from touching the DB.
@@ -1437,38 +1446,87 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     offset?: number;
     sort?: MemoryClusterSort;
   }): Promise<MemoryClusterDetail> {
-    return this.#enqueue(async () => {
+    const inline = () => this.#enqueue(async () => {
       const db = (await this.#getAnalysisStore()).internal.db;
-      this.#loadTemporalAnnotations(db);
-      const detail = this.#clusterInPolicy(db, readCluster(
-        db,
-        params.clusterId,
-        params.topK,
-        params.offset,
-        params.sort,
-        { sessionCollection: this.#sessions?.collection },
-      ));
-      if (params.sort === "date_asc" || params.sort === "date_desc") {
-        for (const member of detail.members ?? []) {
-          if (member.eventTime !== null) continue;
-          const safe = parseSafeVirtualPath(member.eventTimeSource, this.#sources);
-          if (!safe) continue;
-          this.#getCuration().addTask({
-            type: "ambiguous_event_time",
-            corpus: safe.source.corpus,
-            collection: safe.source.collection,
-            path: safe.relativePath,
-            reason: "cluster chronology has no reliable event time",
-            contentFingerprint: member.contentFingerprint,
-            detail: "Inspect the document and relevant evidence; annotate a date only when one can be supported.",
-          });
+      this.#refreshSessionMetadata();
+      const sessions = this.#clusterSessionPolicy();
+      const request: ClusterRead = {
+        ...params,
+        sessionCollections: this.#indexSources.filter(source => source.kind === "sessions").map(source => source.collection),
+        maxDuplicateGroups: this.#maxDuplicateGroups,
+        ...(sessions ? { sessions: { ...sessions, chatTypes: [...sessions.chatTypes] } } : {}),
+      };
+      return this.#applyClusterInspection(params, inspectCluster(db, request, this.#getCuration().annotations()));
+    }, "fetch_cluster");
+
+    if (this.#storeFactory || this.#dbPath === ":memory:") return inline();
+
+    return this.#runFenced(async () => {
+      // Wait for prior index/analysis commits without blocking subsequent live searches in #operationChain.
+      await this.#operationChain;
+      this.#assertOpen();
+      await this.#getAnalysisStore();
+      this.#refreshSessionMetadata();
+      const request: ClusterRead = {
+        ...params,
+        sessionCollections: this.#indexSources.filter(source => source.kind === "sessions").map(source => source.collection),
+        maxDuplicateGroups: this.#maxDuplicateGroups,
+      };
+      const maxWorkerAttempts = 3;
+      let inspected: ReturnType<typeof inspectCluster> | undefined;
+      for (let attempt = 0; attempt < maxWorkerAttempts; attempt++) {
+        const sessions = this.#clusterSessionPolicy();
+        request.sessions = sessions && { ...sessions, chatTypes: [...sessions.chatTypes] };
+        const candidate = await this.#readClusterOnWorker(request);
+        this.#assertOpen();
+        if (!request.sessions) { inspected = candidate; break; }
+        // A manifest write or policy change during the worker read invalidates both its page and its task proposals.
+        this.#refreshSessionMetadata();
+        if (request.sessions.pathOverrides === this.#sessionPathOverrides && request.sessions.collection === this.#sessions?.collection &&
+          JSON.stringify(request.sessions.chatTypes) === JSON.stringify(this.#sessions.chatTypes)) {
+          inspected = candidate;
+          break;
         }
       }
-      if (detail.runId && detail.members) {
-        this.#addDuplicateTasks(db, detail.runId, detail.members);
-      }
-      return detail;
+      if (!inspected) return inline();
+      return this.#applyClusterInspection(params, inspected);
     });
+  }
+
+  #applyClusterInspection(
+    params: { sort?: MemoryClusterSort },
+    inspected: ReturnType<typeof inspectCluster>,
+  ): MemoryClusterDetail {
+    const { detail, duplicates, locations } = inspected;
+    for (const location of locations) this.#getCuration().updateAnnotationLocation(location);
+    if (params.sort === "date_asc" || params.sort === "date_desc") {
+      for (const member of detail.members ?? []) {
+        if (member.eventTime !== null) continue;
+        const safe = parseSafeVirtualPath(member.eventTimeSource, this.#sources);
+        if (!safe) continue;
+        this.#getCuration().addTask({
+          type: "ambiguous_event_time",
+          corpus: safe.source.corpus,
+          collection: safe.source.collection,
+          path: safe.relativePath,
+          reason: "cluster chronology has no reliable event time",
+          contentFingerprint: member.contentFingerprint,
+          detail: "Inspect the document and relevant evidence; annotate a date only when one can be supported.",
+        });
+      }
+    }
+    this.#addDuplicateTasks(duplicates);
+    return detail;
+  }
+
+  async #readClusterOnWorker(request: ClusterRead) {
+    // Always snapshot annotations via node:sqlite here; never open unblock-memory.sqlite with better-sqlite3 in the worker.
+    const annotations = this.#getCuration().annotations();
+    const reader = openWorkerReader<ClusterReadRequest, ReturnType<typeof inspectCluster>>(
+      resolveWorkerSpec(new URL("./cluster-read-worker.ts", import.meta.url)),
+      { workerData: { dbPath: this.#dbPath }, tracker: this.#clusterWorkers, closeOnFence: true });
+    try { return await reader.request({ ...request, annotations }); }
+    finally { await reader.close(); }
   }
 
   async listMaintenanceTasks(params: { status?: MaintenanceStatus; limit?: number; offset?: number } = {}): Promise<(MaintenanceTask & {
@@ -1527,112 +1585,11 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     return this.#curation;
   }
 
-  #loadTemporalAnnotations(db: AnalysisStore["internal"]["db"]): void {
-    db.exec("DELETE FROM memory_temporal_annotations");
-    const findChunks = db.prepare(`
-      SELECT d.hash, vectors.seq, vectors.pos, vectors.chunk_len, content.doc
-      FROM documents d
-      JOIN content ON content.hash = d.hash
-      JOIN content_vectors vectors ON vectors.hash = d.hash
-      WHERE d.collection = ? AND d.path = ? AND d.active = 1
-      ORDER BY vectors.seq
-    `);
-    const insert = db.prepare(`
-      INSERT OR REPLACE INTO memory_temporal_annotations
-        (collection, path, qmd_hash, qmd_seq, event_time, basis, document_wide)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-    const curation = this.#getCuration();
-    const fingerprints = new Map<string, Map<string, { hash: string; seq: number }>>();
-    for (const annotation of curation.annotations()) {
-      if (!annotation.contentFingerprint) {
-        insert.run(
-          annotation.collection,
-          annotation.path,
-          null,
-          null,
-          annotation.eventTime,
-          annotation.basis,
-          1,
-        );
-        continue;
-      }
-      const key = JSON.stringify([annotation.collection, annotation.path]);
-      let chunks = fingerprints.get(key);
-      if (!chunks) {
-        chunks = new Map();
-        const rows = findChunks.all<{ hash: string; seq: number; pos: number; chunk_len: number; doc: string }>(annotation.collection, annotation.path);
-        for (const row of rows) {
-          const fingerprint = chunkFingerprint(row.doc.slice(row.pos, row.pos + row.chunk_len));
-          if (!chunks.has(fingerprint)) chunks.set(fingerprint, row);
-        }
-        fingerprints.set(key, chunks);
-      }
-      const matched = chunks.get(annotation.contentFingerprint);
-      if (annotation.qmdHash !== (matched?.hash ?? null) || annotation.qmdSeq !== (matched?.seq ?? null)) {
-        curation.updateAnnotationLocation({ annotation, qmdHash: matched?.hash ?? null, qmdSeq: matched?.seq ?? null });
-      }
-      if (matched) {
-        insert.run(
-          annotation.collection,
-          annotation.path,
-          matched.hash,
-          matched.seq,
-          annotation.eventTime,
-          annotation.basis,
-          0,
-        );
-      }
-    }
-  }
-
-  #addDuplicateTasks(
-    db: AnalysisStore["internal"]["db"],
-    runId: string,
-    members: readonly { hash: string; seq: number }[],
-  ): void {
-    if (members.length === 0) return;
-    const pageMatch = members.map(() =>
-      "(duplicates.canonical_hash = ? AND duplicates.canonical_seq = ?) OR " +
-      "(duplicates.duplicate_hash = ? AND duplicates.duplicate_seq = ?)").join(" OR ");
-    const pageParams = members.flatMap((member) => [member.hash, member.seq, member.hash, member.seq]);
-    const sessionCollections = [...this.#sources.values()]
-      .filter((source) => source.kind === "sessions")
-      .map((source) => source.collection);
-    const excludeSessions = sessionCollections.length > 0
-      ? `duplicate_document.collection NOT IN (${sessionCollections.map(() => "?").join(", ")})`
-      : "1 = 1";
-    const rows = db.prepare(`
-      SELECT
-        duplicate_document.collection,
-        duplicate_document.path,
-        duplicates.content_fingerprint,
-        COUNT(*) AS occurrence_count
-      FROM memory_analysis_duplicate_occurrences duplicates
-      JOIN (SELECT DISTINCT hash FROM documents WHERE active = 1) canonical_document
-        ON canonical_document.hash = duplicates.canonical_hash
-      JOIN documents duplicate_document
-        ON duplicate_document.hash = duplicates.duplicate_hash
-       AND duplicate_document.active = 1
-      WHERE duplicates.run_id = ?
-        AND (${pageMatch})
-        AND ${excludeSessions}
-      GROUP BY duplicate_document.collection, duplicate_document.path,
-               duplicates.content_fingerprint
-      ORDER BY duplicate_document.collection, duplicate_document.path,
-               duplicates.content_fingerprint
-      ${this.#maxDuplicateGroups > 0 ? `LIMIT ${Math.floor(this.#maxDuplicateGroups)}` : ""}
-    `).all<{
-      collection: string;
-      path: string;
-      content_fingerprint: string;
-      occurrence_count: number;
-    }>(runId, ...pageParams, ...sessionCollections);
-    const curation = this.#getCuration();
+  #addDuplicateTasks(rows: ReturnType<typeof inspectCluster>["duplicates"]): void {
     for (const row of rows) {
       const source = this.#sources.get(row.collection);
       if (!source || source.kind === "sessions") continue;
-      curation.addTask({
+      this.#getCuration().addTask({
         type: "exact_duplicate",
         corpus: source.corpus,
         collection: row.collection,
@@ -1656,16 +1613,22 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     markMemoryAnalysisStale(db);
   }
 
-  #enqueue<T>(run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  #enqueue<T>(run: () => Promise<T>, opName = "operation", signal?: AbortSignal, timings?: RetrievalTimings): Promise<T> {
     if (this.#closed) return Promise.reject(new Error(MANAGER_CLOSED_ERROR));
     if (signal?.aborted) return Promise.reject(signal.reason);
-    const guardedRun = () => {
+    const predecessor = this.#queueHolder ?? this.#queueTail;
+    if (timings && predecessor) timings.queueHolder = predecessor;
+    this.#queueTail = opName;
+    const guardedRun = async () => {
+      if (this.#operationChain === settled) this.#queueTail = undefined;
       this.#assertOpen();
       signal?.throwIfAborted();
-      return run();
+      this.#queueHolder = opName;
+      try { return await run(); } finally { this.#queueHolder = undefined; }
     };
     const result = (this.#operationChain ?? Promise.resolve()).then(guardedRun, guardedRun);
-    this.#operationChain = result.then(() => undefined, () => undefined);
+    const settled = result.then(() => undefined, () => undefined);
+    this.#operationChain = settled;
     return result;
   }
 
@@ -1745,16 +1708,23 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       result.status === "fulfilled" ? { status: "fulfilled", value: this.#freshFleetHits(result.value) } : result);
   }
 
-  async #searchCandidateJob(topics: readonly QueryPair[], opts: CorpusSearchOptions, rethrow: boolean):
+  async #searchCandidateJob(topics: readonly QueryPair[], opts: import("./memory-search.js").CandidateSearchOptions, rethrow: boolean):
     Promise<PromiseSettledResult<CorpusMemorySearchResult[]>[]> {
     const { timings, signal } = opts;
+    if (timings) {
+      timings.topicsPlanned = topics.length;
+      timings.topicsCompleted = 0;
+    }
     const endQueueWait = startTiming("queueWaitMs", timings, signal);
     try {
       return await this.#enqueue(async () => {
         endQueueWait();
         opts.signal?.throwIfAborted();
         const collections = this.#collectionNames(opts.corpora);
-        if (!collections.length) return topics.map(() => ({ status: "fulfilled" as const, value: [] }));
+        if (!collections.length) {
+          if (timings) timings.topicsCompleted = topics.length;
+          return topics.map(() => ({ status: "fulfilled" as const, value: [] }));
+        }
         const allowedPaths = await timeStage("metadataMs", timings, signal, async () => {
           if (this.#sessions && collections.includes(this.#sessions.collection)) {
             const reloaded = this.#refreshSessionMetadata();
@@ -1765,17 +1735,26 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         const store = await timeStage("storeSetupMs", timings, signal, () => this.#getAnalysisStore()) as QMDStore;
         const settled: PromiseSettledResult<CorpusMemorySearchResult[]>[] = [];
         const documents = new Map<string, PassageDocument>();
-        for (const queries of topics) {
+        for (const [index, queries] of topics.entries()) {
           opts.signal?.throwIfAborted();
+          if (index > 0 && (opts.judgmentSignal?.aborted ||
+            (opts.turnDeadlineAt !== undefined && performance.now() >= opts.turnDeadlineAt))) break;
+          if (timings) timings.activeTopicIndex = index;
           try {
             settled.push({ status: "fulfilled", value: await this.#discoverCandidates(store, queries, collections, allowedPaths, opts, documents) });
           } catch (reason) {
-            if (rethrow || opts.signal?.aborted) throw reason;
+            if (rethrow || signal?.aborted) throw reason;
             settled.push({ status: "rejected", reason });
+          } finally {
+            if (timings && !signal?.aborted) {
+              timings.topicsCompleted = index + 1;
+              delete timings.activeTopicIndex;
+            }
           }
+          signal?.throwIfAborted();
         }
         return settled;
-      }, signal);
+      }, "search", signal, timings);
     } finally { endQueueWait(); }
   }
 
@@ -1789,6 +1768,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     for (const lane of ["lex", "vec"] as const) {
       opts.signal?.throwIfAborted();
       let candidates;
+      if (timings) timings.activeLane = lane;
       try {
         candidates = await timeStage(lane === "lex" ? "bm25Ms" : "vectorMs", timings, signal,
           () => discoverLaneCandidates(store, queries[lane], collections, lane, {
@@ -1796,6 +1776,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
             ...(this.#candidatesPerLane !== undefined ? { candidatesPerLane: this.#candidatesPerLane } : {}),
           }));
       } finally {
+        if (timings && !signal?.aborted) delete timings.activeLane;
         if (lane === "vec" && timings?.vectorMs !== undefined) {
           timings.vectorOtherMs = unaccounted(timings.vectorMs, timings, vectorParts);
         }
@@ -1842,7 +1823,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     const current = new Map(this.#currentExtracted(hits.map(hit => hit.file), opts?.sessionFilter).map(r => [extractedUri(r), r]));
     const fleet = new Map(hits.some(hit => hit.file.startsWith(FLEET_COMMONS_PREFIX))
       ? this.#currentFleet().map(entry => [fleetCommonsUri(entry), entry]) : []);
-    const matchesSession = opts?.sessionFilter && sessionFilterPredicate(opts.sessionFilter);
+    const matchesSession = opts?.sessionFilter && sessionFilterPredicate(sessionFilterTerms(opts.sessionFilter));
     for (const hit of hits) {
       opts?.signal?.throwIfAborted();
       // Proactive hints must retain the entire matched chunk, even when expanded
@@ -2177,6 +2158,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
 
   close(): Promise<void> {
     this.#closed = true;
+    this.#clusterWorkers.fence(MANAGER_CLOSED_ERROR);
     this.#reviewLifetime.abort();
     if (!this.#closePromise) {
       this.#closePromise = this.#close();
@@ -2196,6 +2178,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     this.#watcher = undefined;
     this.#watchReady = undefined;
     await this.#operationChain?.catch(() => undefined);
+    await this.#clusterWorkers.drain();
     await cleanup(() => this.#indexWriteChain);
     while (this.#inFlight.size > 0) {
       await Promise.all([...this.#inFlight]);
@@ -2211,6 +2194,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     await cleanup(() => this.#sessionStateDb?.close());
     this.#sessionStateDb = undefined;
     this.#sessionState = undefined;
+    this.#sessionPathsCache = undefined;
     await cleanup(() => this.#fleetReader?.close());
     this.#fleetReader = undefined;
     if (errors.length) throw new AggregateError(errors, "Memory manager cleanup failed");

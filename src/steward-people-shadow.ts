@@ -1341,6 +1341,10 @@ export async function runPeopleShadowPass(options: PeopleShadowPassOptions): Pro
   const tasks: Task[] = [];
   const learnTasks: LearnTask[] = [];
   const manifestsById = new Map<string, ReviewManifest>();
+  const skipPaused = (scope: string) => {
+    result.skipped += 1;
+    result.items.push({ scope, outcome: "skipped", detail: "paused" });
+  };
   try {
     for (const run of readRuns(db, options.agentId, manifestIds)) {
       manifestsById.set(run.manifest.id, run.manifest);
@@ -1351,8 +1355,14 @@ export async function runPeopleShadowPass(options: PeopleShadowPassOptions): Pro
         return !cronDisposition || cronDisposition === "unresolved";
       });
       result.manifests.push({ manifestId: run.manifest.id, manifestRevision: run.revision, assertions: assertions.length });
+      const assertionOwners = new Set(assertions.map(a => a.personId));
+      const activeOwners = new Set(run.manifest.roster.filter(p => assertionOwners.has(p.personId) &&
+        p.status === "active" && p.injectionEnabled && personIsActive(db, p.personId)).map(p => p.personId));
       for (const assertion of assertions) {
-        tasks.push({ scope: `${run.manifest.id}:${assertion.personId}:${assertion.id}`, manifest: run.manifest, revision: run.revision, assertion });
+        const scope = `${run.manifest.id}:${assertion.personId}:${assertion.id}`;
+        // This list drives both enqueue and scoped claims: old pending rows stay untouched while paused.
+        if (!activeOwners.has(assertion.personId)) { skipPaused(scope); continue; }
+        tasks.push({ scope, manifest: run.manifest, revision: run.revision, assertion });
       }
       if (!interactionLearning || run.manifest.kind !== "nightly") continue;
       // A people review this revision's receipt already resolved (cron or Steward) is never re-learned.
@@ -1468,14 +1478,18 @@ export async function runPeopleShadowPass(options: PeopleShadowPassOptions): Pro
       const resumable = existing.status === "staged" && existing.stage === PROPOSAL_STAGE &&
         artifactRevision(existing.artifactJson) === task.revision;
       if (!resumable && result.attempted >= maxItems) break;
+      if (!personIsActive(options.workStore.db, task.assertion.personId)) { skipPaused(task.scope); continue; }
       const claimed = claimItem(PEOPLE_SHADOW_KIND, task.scope, task.revision, recipe);
       if (!claimed) continue;
       const { claim, priorUsage } = claimed;
-      // Same live pause/opt-out gate as interaction learning: release without a strike and never dispatch or publish.
       if (!livePersonActive(options.dbPath, task.assertion.personId)) {
-        tryFail(options.workStore, claim, "Person is paused or inactive: assertion review is review-only", false, maxStrikes);
-        result.skipped += 1;
-        result.items.push({ scope: task.scope, outcome: "skipped", detail: "paused" });
+        // Park without a runnable recipe. Active admission restores the recipe and due time via ordinary enqueue,
+        // even on this same manifest. The fence prevents parking a newer owner's work.
+        try {
+          options.workStore.withFence(claim, () => options.workStore.enqueue({ kind: claim.kind, scope: claim.scope,
+            mode: claim.mode, inputRevision: claim.inputRevision, recipeHash: null, dueAt: Number.MAX_SAFE_INTEGER, now: now() }));
+        } catch (error) { if (!(error instanceof WorkFenceLostError)) throw error; }
+        skipPaused(task.scope);
         continue;
       }
       if (claim.stage === PROPOSAL_STAGE && artifactRevision(claim.artifactJson) === task.revision) {

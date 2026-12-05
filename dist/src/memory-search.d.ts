@@ -4,13 +4,19 @@ import { selectJudgeConversation } from "./judge-context.js";
 import { type BrightnessRecipe, type BrightnessScore } from "./memory-brightness.js";
 import { type RetrievalTimings } from "./retrieval-timing.js";
 import { type RecallBrightnessTrace, type RecallHitDisposition, type RecallHitLocator } from "./recall-ledger.js";
+export type CandidateSearchOptions = CorpusSearchOptions & {
+    /** Stop admitting work, but let the current topic finish under the hard signal. */
+    judgmentSignal?: AbortSignal;
+    /** Absolute performance.now() deadline, including time spent blocking the timer callback. */
+    turnDeadlineAt?: number;
+};
 export type MemoryCandidateManager = {
-    searchCandidates(queries: QueryPair, options: CorpusSearchOptions): Promise<CorpusMemorySearchResult[]>;
+    searchCandidates(queries: QueryPair, options: CandidateSearchOptions): Promise<CorpusMemorySearchResult[]>;
     /**
      * Optional: run every topic inside one serialized job (one queue slot, one metadata/store setup) instead of
      * queueing each topic separately behind background indexing. Settles per topic, in topic order.
      */
-    searchCandidateTopics?(topics: readonly QueryPair[], options: CorpusSearchOptions): Promise<PromiseSettledResult<CorpusMemorySearchResult[]>[]>;
+    searchCandidateTopics?(topics: readonly QueryPair[], options: CandidateSearchOptions): Promise<PromiseSettledResult<CorpusMemorySearchResult[]>[]>;
     /**
      * Optional: `hits` minus any Fleet Commons hit no longer servable from the live cache under the running `allowExpired`
      * policy (retired, superseded or expired since retrieval). Non-Fleet hits always pass through unchanged.
@@ -55,11 +61,12 @@ export type RecallCandidateTrace = RecallBrightnessTrace & {
     finalRank?: number;
 };
 type SearchBrightnessEvidence = Pick<BrightnessScore, "normalized" | "samples" | "emotionSalience" | "emotionBonus">;
+type BrightnessEvidenceMap = Map<string, SearchBrightnessEvidence> | undefined;
 type SearchBrightness = {
     recipe: BrightnessRecipe;
     weight?: number;
     maxBoost?: number;
-    lookup?: (subjects: readonly string[]) => Map<string, SearchBrightnessEvidence> | undefined;
+    lookup?: (subjects: readonly string[]) => BrightnessEvidenceMap | Promise<BrightnessEvidenceMap>;
 };
 /**
  * Both entry points use the same complete passages and independent usefulness judgments.
@@ -68,7 +75,7 @@ type SearchBrightness = {
  */
 /** Default judgments in flight per search: an unlimited candidate pool must not open thousands of requests at once. */
 export declare const DEFAULT_MAX_CONCURRENT_JUDGMENTS = 8;
-export declare function searchMemory(manager: MemoryCandidateManager, queries: QueryPair | readonly QueryPair[], options: CorpusSearchOptions & {
+export declare function searchMemory(manager: MemoryCandidateManager, queries: QueryPair | readonly QueryPair[], options: CandidateSearchOptions & {
     apiKey?: string;
     endpoint?: string;
     model?: string;
@@ -81,8 +88,6 @@ export declare function searchMemory(manager: MemoryCandidateManager, queries: Q
     maxJudgeCandidates?: number;
     /** Judgments in flight at once (default 8; `0` = unlimited). Every judged candidate is still judged. */
     maxConcurrentJudgments?: number;
-    /** Earlier than turn cancellation: stop judging, keep only already validated answers. */
-    judgmentSignal?: AbortSignal;
     minUsefulness?: number;
     excludedPassages?: ReadonlyMap<string, number>;
     /** Adjust finalist order only, after usefulness gating. Returned scores remain unadjusted. */

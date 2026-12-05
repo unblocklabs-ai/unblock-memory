@@ -115,6 +115,8 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
                         passageMs?: number | undefined;
                         candidatePrepMs?: number | undefined;
                         retrievalOtherMs?: number | undefined;
+                        redundancyMs?: number | undefined;
+                        renderMs?: number | undefined;
                         otherMs?: number | undefined;
                         retrievalMs?: number | undefined;
                         judgeMs?: number | undefined;
@@ -122,6 +124,8 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
                         metadataReloads?: number | undefined;
                         vectorScanAttempts?: number | undefined;
                         elapsedMs?: number | undefined;
+                        topicsPlanned?: number | undefined;
+                        topicsCompleted?: number | undefined;
                         candidates?: number | undefined;
                         eligible?: number | undefined;
                         results?: number | undefined;

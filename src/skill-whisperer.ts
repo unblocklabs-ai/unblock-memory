@@ -66,6 +66,22 @@ function redactedTail(text: string, max: number): string {
   return redactSecrets(text).slice(-max);
 }
 
+function safeIdentifier(value: unknown): string | undefined {
+  return typeof value === "string" && /^[\w.-]{1,64}$/u.test(value) ? value : undefined;
+}
+
+function routingErrorSummary(error: unknown): string {
+  if (error instanceof DecisionRequestError) return error.status === undefined ? error.code : `${error.code} (HTTP ${error.status})`;
+  // Log structured error class and machine-readable cause code only; raw exception messages can echo model output or prompt text.
+  const fields = error && typeof error === "object" ? error as Record<string, unknown> : undefined;
+  const cause = fields?.cause && typeof fields.cause === "object" ? fields.cause as Record<string, unknown> : undefined;
+  const name = error instanceof Error ? safeIdentifier(error.name) : undefined;
+  const code = safeIdentifier(fields?.code) ?? safeIdentifier(cause?.code);
+  const status = typeof fields?.status === "number" ? fields.status : typeof fields?.statusCode === "number" ? fields.statusCode : undefined;
+  const parts = [name, code && `code=${code}`, status !== undefined && `HTTP ${status}`].filter(Boolean);
+  return parts.length ? parts.join(" ") : "unknown error";
+}
+
 /** What the live skill router sees: the redacted current request plus as much redacted visible history as fits. */
 function decisionConversation(prompt: string, messages: ReturnType<typeof recentSkillMessages>) {
   const currentRequest = redactedTail(prompt.trim(), MAX_SKILL_QUERY_CHARS);
@@ -505,14 +521,14 @@ export function registerSkillWhisperer(
         const outcome = timedOut ? "timed_out" : "failed";
         if (route) route.outcome = outcome;
         diagnose(outcome);
-        if (!timedOut) api.logger.warn("unblock-memory skill whisperer could not route new skills");
+        if (!timedOut) api.logger.warn(`unblock-memory skill whisperer could not route new skills: ${routingErrorSummary(error)}`);
         let entries: ActiveSkillEntry[] | undefined;
         try {
           // A deadline can stop routing, but never retire an existing skill. Cancellation does neither.
           entries = activeSkills(state, params, catalog);
           return finish(entries);
-        } catch {
-          api.logger.warn("unblock-memory skill whisperer could not refresh active skills");
+        } catch (refreshError) {
+          api.logger.warn(`unblock-memory skill whisperer could not refresh active skills: ${routingErrorSummary(refreshError)}`);
           return entries && emit(entries);
         }
       } finally {

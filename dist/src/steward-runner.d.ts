@@ -32,19 +32,21 @@ export type StewardCompleteRequest<T> = Prompt & {
     maxRetries?: number;
 };
 type StewardErrorCode = "aborted" | "timeout" | "lifecycle_reload" | "missing_credentials" | "auth_denied" | "context_overflow" | "transient_provider" | "invalid_output" | "budget_exhausted" | "provider_error";
+type Backend = "host_llm" | "responses_api";
 type Failure = {
     ok: false;
     code: StewardErrorCode;
     error: string;
     retryable: boolean;
     usage: StewardUsage;
+    backend?: Backend;
 };
 export type StewardCompleteResult<T> = Failure | {
     ok: true;
     data: T;
     usage: StewardUsage;
     model?: string;
-    backend: "host_llm" | "responses_api";
+    backend: Backend;
 };
 export type StewardRunRequest<T> = Prompt & {
     tools: readonly StewardToolDef[];
@@ -105,5 +107,7 @@ type Deps = {
 export declare function toStrictJsonSchema(schema: Schema): JsonObject;
 /** Remove the `null`s strict mode forces onto originally optional keys (unless the original accepts null). */
 export declare function stripOptionalNulls(value: unknown, schema: Schema): unknown;
+/** Exceptions can carry an SDK status/code (fetch often puts the transport code on cause). Never persist raw response bodies. */
+export declare function providerExceptionDetail(error: unknown): string;
 export declare function createStewardRunner(deps: Deps): StewardRunner;
 export {};

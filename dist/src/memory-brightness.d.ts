@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { type WorkerTracker } from "./worker-threads.js";
 export declare const BRIGHTNESS_RECIPES: readonly ["off", "actr_v1", "outcome_v1", "emotion_v1"];
 export type BrightnessRecipe = typeof BRIGHTNESS_RECIPES[number];
 export type BrightnessConfig = {
@@ -32,3 +33,21 @@ export declare function computeBrightnessMap(dbOrPath: DatabaseSync | string, op
     /** Lock wait when opening by path (hot path: fail fast to neutral). */
     busyTimeoutMs?: number;
 }): Map<string, BrightnessScore>;
+export type BrightnessOptions = Parameters<typeof computeBrightnessMap>[1];
+export type BrightnessRequest = {
+    dbPath: string;
+    options: BrightnessOptions;
+};
+type Scores = Map<string, BrightnessScore>;
+/** One lazy, serial worker per ledger. Only the thread stays warm; each lookup opens and closes its own read-only DB. */
+export declare function createBrightnessWorkerPool(tracker?: WorkerTracker): {
+    lookup: (dbPath: string, options: BrightnessOptions, signal?: AbortSignal) => Promise<Scores>;
+    start(): void;
+    close(): Promise<void>;
+};
+/** Standalone callers own one lookup. The reply path should keep a pool instead. */
+export declare function computeBrightnessMapAsync(dbPath: string, options: BrightnessOptions, runtime?: {
+    signal?: AbortSignal;
+    tracker?: WorkerTracker;
+}): Promise<Scores>;
+export {};

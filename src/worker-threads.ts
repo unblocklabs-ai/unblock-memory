@@ -134,11 +134,12 @@ export class ReaderWorkerFailure extends Error {}
 
 /** A scoped, serial reader. Abort and close retire the thread even while a synchronous read is running. */
 export function openWorkerReader<Request, Result>(spec: WorkerSpec,
-  { signal, tracker, closeOnFence, sdkImports, ...options }: Omit<WorkerOptions, "execArgv"> &
-    { signal?: AbortSignal; tracker?: WorkerTracker; closeOnFence?: boolean; sdkImports?: readonly string[] } = {}) {
+  { signal, tracker, closeOnFence, sdkImports, unrefWhenIdle, ...options }: Omit<WorkerOptions, "execArgv"> &
+    { signal?: AbortSignal; tracker?: WorkerTracker; closeOnFence?: boolean; sdkImports?: readonly string[]; unrefWhenIdle?: boolean } = {}) {
   signal?.throwIfAborted();
   tracker?.admit();
   const worker = spawnReader(spec, options, sdkImports);
+  if (unrefWhenIdle) worker.unref();
   let pending: { resolve: (value: Result) => void; reject: (error: unknown) => void } | undefined;
   let failure: { error: unknown } | undefined;
   const exited = new Promise<void>(resolve => worker.once("exit", code => {
@@ -150,6 +151,7 @@ export function openWorkerReader<Request, Result>(spec: WorkerSpec,
     failure ??= { error };
     const job = pending;
     pending = undefined;
+    if (unrefWhenIdle) worker.unref();
     job?.reject(failure.error);
   }
   const close = (reason: unknown = new Error("Reader worker closed")) => {
@@ -167,6 +169,7 @@ export function openWorkerReader<Request, Result>(spec: WorkerSpec,
   worker.on("message", (reply: Reply<Result>) => {
     const job = pending;
     pending = undefined;
+    if (unrefWhenIdle) worker.unref();
     if (job) {
       if (reply.ok) job.resolve(reply.value);
       else job.reject(reply.error);
@@ -178,6 +181,7 @@ export function openWorkerReader<Request, Result>(spec: WorkerSpec,
       if (pending) return Promise.reject(new Error("Concurrent reader request"));
       return new Promise((resolve, reject) => {
         pending = { resolve, reject };
+        if (unrefWhenIdle) worker.ref();
         try { worker.postMessage(request); } catch (error) { void close(transportFailure(error)); }
       });
     },

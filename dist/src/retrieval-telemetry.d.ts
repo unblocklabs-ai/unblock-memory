@@ -1,7 +1,7 @@
 import { type RetrievalTimings } from "./retrieval-timing.js";
 type RetrievalOperation = "vector" | "memoryWhisperer" | "memorySearch";
 type RetrievalOutcome = "ok" | "partial" | "empty" | "failed" | "cancelled" | "timed_out" | "skipped" | "degraded";
-declare const fields: readonly ["elapsedMs", "retrievalMs", "judgeMs", "generationMs", "setupMs", "queueWaitMs", "metadataMs", "storeSetupMs", "bm25Ms", "vectorMs", "vectorIndexCheckMs", "vectorScopeMs", "embeddingMs", "vectorScanMs", "hydrationMs", "vectorMappingMs", "vectorOtherMs", "passageMs", "candidatePrepMs", "retrievalOtherMs", "otherMs", "metadataReloads", "vectorScanAttempts", "candidates", "eligible", "results", "contextChars", "requestsSucceeded", "requestsFailed", "fallbackKeyUnavailable", "fallbackAllJudgmentsFailed"];
+declare const fields: readonly ["elapsedMs", "retrievalMs", "judgeMs", "generationMs", "setupMs", "queueWaitMs", "metadataMs", "storeSetupMs", "bm25Ms", "vectorMs", "vectorIndexCheckMs", "vectorScopeMs", "embeddingMs", "vectorScanMs", "hydrationMs", "vectorMappingMs", "vectorOtherMs", "passageMs", "candidatePrepMs", "retrievalOtherMs", "redundancyMs", "renderMs", "otherMs", "metadataReloads", "vectorScanAttempts", "topicsPlanned", "topicsCompleted", "candidates", "eligible", "results", "contextChars", "requestsSucceeded", "requestsFailed", "fallbackKeyUnavailable", "fallbackAllJudgmentsFailed"];
 type Field = typeof fields[number];
 export type RetrievalObservation = {
     outcome: RetrievalOutcome;
@@ -44,6 +44,8 @@ export declare class RetrievalTelemetry {
                     passageMs?: number | undefined;
                     candidatePrepMs?: number | undefined;
                     retrievalOtherMs?: number | undefined;
+                    redundancyMs?: number | undefined;
+                    renderMs?: number | undefined;
                     otherMs?: number | undefined;
                     retrievalMs?: number | undefined;
                     judgeMs?: number | undefined;
@@ -51,6 +53,8 @@ export declare class RetrievalTelemetry {
                     metadataReloads?: number | undefined;
                     vectorScanAttempts?: number | undefined;
                     elapsedMs?: number | undefined;
+                    topicsPlanned?: number | undefined;
+                    topicsCompleted?: number | undefined;
                     candidates?: number | undefined;
                     eligible?: number | undefined;
                     results?: number | undefined;

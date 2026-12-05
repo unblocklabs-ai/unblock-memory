@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { readPathSalience } from "./emotional-salience.js";
 import { HOT_PATH_BUSY_TIMEOUT_MS, readTableColumns } from "./memory-database.js";
+import { createWorkerTracker, openWorkerReader, resolveWorkerSpec, type WorkerTracker } from "./worker-threads.js";
 
 export const BRIGHTNESS_RECIPES = ["off", "actr_v1", "outcome_v1", "emotion_v1"] as const;
 export type BrightnessRecipe = typeof BRIGHTNESS_RECIPES[number];
@@ -181,4 +182,86 @@ export function computeBrightnessMap(dbOrPath: DatabaseSync | string, options: P
       ...emotionContributions.get(subject) });
   }
   return result;
+}
+
+export type BrightnessOptions = Parameters<typeof computeBrightnessMap>[1];
+export type BrightnessRequest = { dbPath: string; options: BrightnessOptions };
+type Scores = Map<string, BrightnessScore>;
+type Reader = ReturnType<typeof openWorkerReader<BrightnessRequest, Scores>>;
+
+/** One lazy, serial worker per ledger. Only the thread stays warm; each lookup opens and closes its own read-only DB. */
+export function createBrightnessWorkerPool(tracker?: WorkerTracker) {
+  const readers = new Map<string, Reader>();
+  const tails = new Map<string, Promise<void>>();
+  let closed = false;
+
+  function readerFor(dbPath: string): Reader {
+    tracker?.admit();
+    const warm = readers.get(dbPath);
+    if (warm) return warm;
+
+    // Observe actual exit (including an idle crash) without draining the caller's other workers.
+    const lifetime = createWorkerTracker();
+    const reader = openWorkerReader<BrightnessRequest, Scores>(
+      resolveWorkerSpec(new URL("./memory-brightness-worker.ts", import.meta.url)), { tracker: lifetime, unrefWhenIdle: true });
+    const exited = lifetime.drain();
+    tracker?.track(exited, reason => { void reader.close(reason); });
+    void exited.then(() => { readers.delete(dbPath); });
+    const tracked = {
+      request: reader.request,
+      close() { void reader.close(); return exited; },
+    };
+    readers.set(dbPath, tracked);
+    return tracked;
+  }
+
+  function lookup(dbPath: string, options: BrightnessOptions, signal?: AbortSignal): Promise<Scores> {
+    if (closed || signal?.aborted || options.recipe === "off" || !options.subjects.length || dbPath === ":memory:") {
+      return Promise.resolve(new Map());
+    }
+    return new Promise(resolve => {
+      let active: Reader | undefined;
+      const abort = () => {
+        // A queued cancellation must not terminate another turn's query.
+        if (active) void active.close();
+        resolve(new Map());
+      };
+      signal?.addEventListener("abort", abort, { once: true });
+      const run = async () => {
+        try {
+          if (closed || signal?.aborted) { resolve(new Map()); return; }
+          active = readerFor(dbPath);
+          resolve(await active.request({ dbPath, options }));
+        } catch {
+          if (active) await active.close();
+          resolve(new Map());
+        } finally {
+          signal?.removeEventListener("abort", abort);
+        }
+      };
+      const previous = tails.get(dbPath);
+      const tail = previous ? previous.then(run) : run();
+      tails.set(dbPath, tail);
+      void tail.then(() => { if (tails.get(dbPath) === tail) tails.delete(dbPath); });
+    });
+  }
+
+  return {
+    lookup,
+    start(): void {
+      closed = false;
+    },
+    async close(): Promise<void> {
+      closed = true;
+      await Promise.all([...Array.from(readers.values(), reader => reader.close()), ...tails.values()]);
+    },
+  };
+}
+
+/** Standalone callers own one lookup. The reply path should keep a pool instead. */
+export async function computeBrightnessMapAsync(dbPath: string, options: BrightnessOptions,
+  runtime?: { signal?: AbortSignal; tracker?: WorkerTracker }): Promise<Scores> {
+  const pool = createBrightnessWorkerPool(runtime?.tracker);
+  try { return await pool.lookup(dbPath, options, runtime?.signal); }
+  finally { await pool.close(); }
 }

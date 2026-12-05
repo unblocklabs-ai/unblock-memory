@@ -7,8 +7,9 @@ import test, { type TestContext } from "node:test";
 import { readCaptainsLogExcerpts } from "../src/steward-captains-log.js";
 import { readExpectationExcerpts } from "../src/steward-expectations.js";
 import {
-  activeTranscriptWorkers, budgetSequencePrefix, drainTranscriptWorkers, partialContentHash, readActiveSessionWindows,
-  readSessionCandidates, runStewardExcerptRead, verifySweepSnapshotUnchanged, visibleTranscriptMessage, type StewardExcerptInput,
+  activeTranscriptWorkers, budgetSequencePrefix, drainTranscriptWorkers, owedActivityProbe, partialContentHash,
+  readActiveSessionWindows, readSessionCandidates, runStewardExcerptRead, verifySweepSnapshotUnchanged,
+  visibleTranscriptMessage, type StewardExcerptInput,
 } from "../src/steward-transcript.js";
 import { liveTranscriptMessageId } from "../src/inside-out-sources.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
@@ -224,7 +225,7 @@ test("6,000 already-consumed sessions are filtered by a keyed cursor in millisec
   assert.ok(elapsed < 1000, `took ${elapsed} ms`);
 });
 
-test("the publication-boundary verifier probes a current index in O(1) per session: 20 × 20,000 consumed rows in < 50 ms", t => {
+test("the publication-boundary verifier probes a current index in O(1) per session: 20 × 20,000 consumed rows in < 50 ms", async t => {
   const { databasePath, db } = agentDatabase(t);
   const SESSIONS = 20, ROWS = 20_000;
   db.exec("CREATE TABLE session_transcript_index_state (session_id TEXT PRIMARY KEY, indexed_seq INTEGER, needs_rebuild INTEGER)");
@@ -244,24 +245,27 @@ test("the publication-boundary verifier probes a current index in O(1) per sessi
     consumed[id] = ROWS;
   }
   db.exec("COMMIT");
-  const verify = () => verifySweepSnapshotUnchanged({ databasePath, from: NOW - 60 * MINUTE, to: NOW, generations: new Map(), consumed,
-    skip: () => false });
-  // Record every statement the verifier prepares, to check its plans below.
+  // Record every statement owedActivityProbe prepares, to verify O(1) plans and speed.
   const prepared = new Set<string>();
   const prepare = DatabaseSync.prototype.prepare;
   DatabaseSync.prototype.prepare = function (this: DatabaseSync, sql: string) { prepared.add(sql); return prepare.call(this, sql); };
   let best = Infinity;
   try {
+    const probe = owedActivityProbe(db);
     for (let run = 0; run < 3; run++) {
       const started = performance.now();
-      const snapshot = verify();
-      try { assert.deepEqual(snapshot?.changed, new Set(), "a fully consumed, current index owes nothing"); }
-      finally { snapshot?.close(); }
+      for (let i = 0; i < SESSIONS; i++) {
+        assert.equal(probe(`s${i}`, ROWS, NOW - 60 * MINUTE, NOW), undefined, "a fully consumed, current index owes nothing");
+      }
       best = Math.min(best, performance.now() - started);
     }
   } finally { DatabaseSync.prototype.prepare = prepare; }
-  t.diagnostic(`verifySweepSnapshotUnchanged, ${SESSIONS} × ${ROWS} consumed rows: ${best.toFixed(1)} ms`);
+  t.diagnostic(`owedActivityProbe, ${SESSIONS} × ${ROWS} consumed rows: ${best.toFixed(1)} ms`);
   assert.ok(best < 50, `took ${best} ms`);
+  const snapshot = await verifySweepSnapshotUnchanged({ databasePath, from: NOW - 60 * MINUTE, to: NOW, generations: new Map(), consumed,
+    automation: /^$/u });
+  try { assert.deepEqual(snapshot?.changed, new Set(), "worker verifier agrees nothing is owed"); }
+  finally { snapshot?.close(); }
   // No statement touching transcript events scans a table, or walks the session's rows under a correlated subquery.
   const probes = [...prepared].filter(sql => /\btranscript_events\b/u.test(sql) && !/^\s*(?:PRAGMA|SELECT 1 FROM (?:sqlite_schema|pragma_))/u.test(sql));
   assert.ok(probes.some(sql => /session_transcript_index_state/u.test(sql)), "the stale-index probe was prepared");
@@ -385,7 +389,7 @@ function coldArchiveDatabase(t: TestContext) {
   return { databasePath, db, window, archive };
 }
 
-test("a months-old session batch-archived today owes nothing: it never holds resumeAtMs or blocks terminal verdicts", t => {
+test("a months-old session batch-archived today owes nothing: it never holds resumeAtMs or blocks terminal verdicts", async t => {
   const { databasePath, db, window, archive } = coldArchiveDatabase(t);
   const august = Date.parse("2026-08-14T12:00:00Z");
   archive("august", { transcriptUpdatedAt: august, updatedAt: august + MINUTE, endedAt: august, createdAt: august - 60 * MINUTE });
@@ -403,13 +407,13 @@ test("a months-old session batch-archived today owes nothing: it never holds res
   assert.equal(expectations.resumeAtMs, undefined, "Expectations capture time advances past the archived sessions");
   assert.deepEqual(expectations.unread ?? [], []);
   // The publication-boundary verifier agrees: no archived session blocks a terminal verdict.
-  const changed = verifySweepSnapshotUnchanged({ databasePath, from, to: NOW, generations: new Map(), consumed: { live: 1 },
-    skip: () => false });
+  const changed = await verifySweepSnapshotUnchanged({ databasePath, from, to: NOW, generations: new Map(), consumed: { live: 1 },
+    automation: /^$/u });
   try { assert.deepEqual([...changed?.changed ?? []], []); }
   finally { changed?.close(); }
 });
 
-test("a genuinely recent session archived today still holds resumeAtMs and blocks terminal verdicts", t => {
+test("a genuinely recent session archived today still holds resumeAtMs and blocks terminal verdicts", async t => {
   const { databasePath, archive } = coldArchiveDatabase(t);
   const from = NOW - 60 * MINUTE;
   archive("recent", { transcriptUpdatedAt: NOW - 20 * MINUTE, updatedAt: Date.parse("2026-08-14T12:00:00Z") });
@@ -426,8 +430,8 @@ test("a genuinely recent session archived today still holds resumeAtMs and block
   assert.equal(expectations.resumeAtMs, from);
   assert.deepEqual(expectations.unread?.map(session => session.audienceKey).sort(),
     ["channel:slack:workspace:native-recent", "channel:slack:workspace:native-unknown"]);
-  const changed = verifySweepSnapshotUnchanged({ databasePath, from, to: NOW, generations: new Map(), consumed: cursor,
-    skip: () => false });
+  const changed = await verifySweepSnapshotUnchanged({ databasePath, from, to: NOW, generations: new Map(), consumed: cursor,
+    automation: /^$/u });
   try { assert.deepEqual([...changed?.changed ?? []].sort(), ["recent", "unknown"]); }
   finally { changed?.close(); }
 });

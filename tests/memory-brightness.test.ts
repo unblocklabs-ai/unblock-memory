@@ -4,10 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
+import type { Worker } from "node:worker_threads";
 import { ExpectationsStore } from "../src/expectations-store.js";
-import { brightnessRecipeHash, computeBrightnessMap } from "../src/memory-brightness.js";
+import { brightnessRecipeHash, computeBrightnessMap, computeBrightnessMapAsync, createBrightnessWorkerPool } from "../src/memory-brightness.js";
 import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
 import { writeRecallBatch, type RecallLedgerEvent } from "../src/recall-ledger.js";
+import { createWorkerTracker } from "../src/worker-threads.js";
 
 const hour = 3_600_000;
 const day = 24 * hour;
@@ -209,4 +211,124 @@ test("recipe tags are stable and distinct for Outcome Ledger cohorts", () => {
   assert.equal(brightnessRecipeHash("actr_v1"), "brightness:actr_v1");
   assert.equal(brightnessRecipeHash("outcome_v1"), "brightness:outcome_v1");
   assert.equal(brightnessRecipeHash("emotion_v1"), "brightness:emotion_v1");
+});
+
+function workerLedger(t: TestContext) {
+  const path = temporaryDatabasePath(t);
+  const subject = pathFor("2026-11-26");
+  const db = new DatabaseSync(path);
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE recall_reads (agent_id TEXT, source_path TEXT, read_at_ms INTEGER, status TEXT);
+    CREATE TABLE core_memories (agent_id TEXT, source_path TEXT);
+    CREATE TABLE captains_log_entries (agent_id TEXT, day TEXT, salience_score REAL);
+    INSERT INTO captains_log_entries VALUES ('main','2026-11-26',0.7)`);
+  db.prepare("INSERT INTO recall_reads VALUES (?,?,?,'ok')").run(agentId, subject, nowMs);
+  db.prepare("INSERT INTO core_memories VALUES (?,?)").run(agentId, subject);
+  return { path, db, subject, options: { agentId, recipe: "emotion_v1" as const, nowMs, subjects: [subject, pathFor("unseen")] } };
+}
+
+test("five overlapping lookups share one worker and preserve all three recipes exactly", async t => {
+  const { path, db, subject, options } = workerLedger(t);
+  const tracker = createWorkerTracker(), pool = createBrightnessWorkerPool(tracker);
+  t.after(() => pool.close());
+  const starts = t.mock.method(tracker, "track");
+  const recipes = ["actr_v1", "outcome_v1", "emotion_v1", "emotion_v1", "actr_v1"] as const;
+  await Promise.all(recipes.map(async recipe => {
+    const input = { ...options, recipe };
+    const expected = computeBrightnessMap(db, input);
+    assert.ok(expected.get(subject)!.score > 0);
+    if (recipe === "emotion_v1") assert.equal(expected.get(subject)?.emotionSalience, 0.7);
+    assert.deepEqual(await pool.lookup(path, input), expected);
+    assert.equal(tracker.size, 1);
+  }));
+  assert.equal(starts.mock.callCount(), 1);
+  await pool.close();
+  assert.equal(tracker.size, 0);
+  assert.deepEqual(await pool.lookup(path, options), new Map());
+  assert.equal(starts.mock.callCount(), 1);
+});
+
+test("off, empty, private and already-aborted lookups never start a worker; a missing DB is never created", async t => {
+  const path = temporaryDatabasePath(t), tracker = createWorkerTracker();
+  const starts = t.mock.method(tracker, "track");
+  const options = { agentId, subjects: ["known"], recipe: "actr_v1" as const };
+  for (const [dbPath, input, signal] of [
+    [path, { ...options, recipe: "off" }], [path, { ...options, subjects: [] }],
+    [":memory:", options], [path, options, AbortSignal.abort()],
+  ] as const) {
+    assert.deepEqual(await computeBrightnessMapAsync(dbPath, input, { signal, tracker }), new Map());
+  }
+  assert.equal(starts.mock.callCount(), 0);
+  assert.deepEqual(await computeBrightnessMapAsync(path, options, { tracker }), new Map());
+  assert.equal(starts.mock.callCount(), 1);
+  assert.equal(tracker.size, 0);
+  assert.equal(existsSync(path), false);
+});
+
+test("aborting a queued turn leaves its peer alone; aborting an active read retires just its worker", async t => {
+  const { path, db, options } = workerLedger(t);
+  const expected = computeBrightnessMap(db, options);
+  const tracker = createWorkerTracker(), pool = createBrightnessWorkerPool(tracker);
+  t.after(() => pool.close());
+  const first = pool.lookup(path, options);
+  const queuedAbort = new AbortController();
+  const queued = pool.lookup(path, options, queuedAbort.signal);
+  queuedAbort.abort();
+  assert.deepEqual(await queued, new Map());
+  assert.deepEqual(await first, expected);
+
+  const activeAbort = new AbortController();
+  db.exec("BEGIN EXCLUSIVE");
+  const active = pool.lookup(path, { ...options, busyTimeoutMs: 500 }, activeAbort.signal);
+  const next = pool.lookup(path, options);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  activeAbort.abort();
+  assert.deepEqual(await active, new Map());
+  db.exec("ROLLBACK");
+  assert.deepEqual(await next, expected);
+  await pool.close();
+  assert.equal(tracker.size, 0);
+});
+
+test("a standalone lookup lets the gateway release its SQLite writer lock and leaves no worker", async t => {
+  const { path, db, options } = workerLedger(t);
+  const expected = computeBrightnessMap(db, options);
+  const tracker = createWorkerTracker();
+  db.exec("BEGIN EXCLUSIVE");
+  const result = computeBrightnessMapAsync(path, { ...options, busyTimeoutMs: 1000 }, { tracker });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  db.exec("ROLLBACK");
+  assert.deepEqual(await result, expected);
+  assert.equal(tracker.size, 0);
+});
+
+test("a terminated worker fails open, is replaced on demand, and a shutdown fence drains the replacement", async t => {
+  const { path, db, options } = workerLedger(t);
+  const tracker = createWorkerTracker(), pool = createBrightnessWorkerPool(tracker);
+  t.after(() => pool.close());
+  const kill = (worker: Worker) => { void worker.terminate(); };
+  process.once("worker", kill);
+  t.after(() => { process.off("worker", kill); });
+  assert.deepEqual(await pool.lookup(path, options), new Map());
+  await tracker.drain();
+  assert.deepEqual(await pool.lookup(path, options), computeBrightnessMap(db, options));
+  tracker.fence("gateway stopping");
+  await tracker.drain();
+  assert.equal(tracker.size, 0);
+  assert.deepEqual(await pool.lookup(path, options), new Map());
+});
+
+test("brightness pool resumes live lookups after close() followed by start()", async t => {
+  const { path, db, options } = workerLedger(t);
+  const expected = computeBrightnessMap(db, options);
+  const tracker = createWorkerTracker(), pool = createBrightnessWorkerPool(tracker);
+  t.after(() => pool.close());
+  assert.deepEqual(await pool.lookup(path, options), expected);
+  await pool.close();
+  assert.equal(tracker.size, 0);
+  assert.deepEqual(await pool.lookup(path, options), new Map());
+  pool.start();
+  assert.deepEqual(await pool.lookup(path, options), expected);
+  await pool.close();
+  assert.equal(tracker.size, 0);
 });

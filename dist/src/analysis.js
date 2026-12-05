@@ -72,6 +72,9 @@ export function ensureMemoryAnalysisSchema(db) {
       WHERE d.hash = m.hash AND d.active = 1
     );
   `);
+    ensureTemporalTable(db);
+}
+export function ensureTemporalTable(db) {
     db.exec(`
     CREATE TEMP TABLE IF NOT EXISTS memory_temporal_annotations (
       collection TEXT NOT NULL,
@@ -650,4 +653,112 @@ function readClusterSnapshot(db, clusterReferenceId, requestedLimit, requestedOf
             ...(hasMore ? { nextOffset } : {}),
         },
     };
+}
+export function sessionPathAllowed(sessions, path) {
+    const chatType = sessions.pathOverrides.get(path) ?? path.split("/")[1];
+    return sessions.chatTypes.includes(chatType ?? "");
+}
+export function sessionUriAllowed(sessions, uri) {
+    const match = /^qmd:\/\/([^/]+)\/(.+)$/u.exec(uri.trim());
+    return !match || match[1] !== sessions.collection || sessionPathAllowed(sessions, match[2]);
+}
+/** Drops cluster members held only by out-of-policy session transcripts, and their out-of-policy aliases. */
+function clusterInPolicy(db, detail, sessions) {
+    if (!sessions || !detail.members)
+        return detail;
+    const holders = db.prepare("SELECT collection, path FROM documents WHERE hash = ? AND active = 1");
+    const members = detail.members.flatMap(member => {
+        const readable = holders.all(member.hash)
+            .some(row => row.collection !== sessions.collection || sessionPathAllowed(sessions, row.path));
+        if (!readable)
+            return [];
+        const sourcePaths = member.sourcePaths.filter(path => sessionUriAllowed(sessions, path));
+        const eventTimeSource = sessionUriAllowed(sessions, member.eventTimeSource) ? member.eventTimeSource : sourcePaths[0] ?? "";
+        return [{ ...member, sourcePaths, eventTimeSource }];
+    });
+    return { ...detail, members, ...(detail.page ? { page: { ...detail.page, returned: members.length } } : {}) };
+}
+function loadTemporalAnnotations(db, annotations) {
+    db.exec("DELETE FROM memory_temporal_annotations");
+    const findChunks = db.prepare(`
+    SELECT d.hash, vectors.seq, vectors.pos, vectors.chunk_len, content.doc
+    FROM documents d
+    JOIN content ON content.hash = d.hash
+    JOIN content_vectors vectors ON vectors.hash = d.hash
+    WHERE d.collection = ? AND d.path = ? AND d.active = 1
+    ORDER BY vectors.seq
+  `);
+    const insert = db.prepare(`
+    INSERT OR REPLACE INTO memory_temporal_annotations
+      (collection, path, qmd_hash, qmd_seq, event_time, basis, document_wide)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `);
+    const locations = [];
+    const fingerprints = new Map();
+    for (const annotation of annotations) {
+        if (!annotation.contentFingerprint) {
+            insert.run(annotation.collection, annotation.path, null, null, annotation.eventTime, annotation.basis, 1);
+            continue;
+        }
+        const key = JSON.stringify([annotation.collection, annotation.path]);
+        let chunks = fingerprints.get(key);
+        if (!chunks) {
+            chunks = new Map();
+            const rows = findChunks.all(annotation.collection, annotation.path);
+            for (const row of rows) {
+                const fingerprint = chunkFingerprint(row.doc.slice(row.pos, row.pos + row.chunk_len));
+                if (!chunks.has(fingerprint))
+                    chunks.set(fingerprint, row);
+            }
+            fingerprints.set(key, chunks);
+        }
+        const matched = chunks.get(annotation.contentFingerprint);
+        if (annotation.qmdHash !== (matched?.hash ?? null) || annotation.qmdSeq !== (matched?.seq ?? null)) {
+            locations.push({ annotation, qmdHash: matched?.hash ?? null, qmdSeq: matched?.seq ?? null });
+        }
+        if (matched) {
+            insert.run(annotation.collection, annotation.path, matched.hash, matched.seq, annotation.eventTime, annotation.basis, 0);
+        }
+    }
+    return locations;
+}
+function duplicateGroups(db, runId, members, sessionCollections, maxDuplicateGroups) {
+    if (members.length === 0)
+        return [];
+    const pageMatch = members.map(() => "(duplicates.canonical_hash = ? AND duplicates.canonical_seq = ?) OR " +
+        "(duplicates.duplicate_hash = ? AND duplicates.duplicate_seq = ?)").join(" OR ");
+    const pageParams = members.flatMap((member) => [member.hash, member.seq, member.hash, member.seq]);
+    const excludeSessions = sessionCollections.length > 0
+        ? `duplicate_document.collection NOT IN (${sessionCollections.map(() => "?").join(", ")})`
+        : "1 = 1";
+    return db.prepare(`
+    SELECT
+      duplicate_document.collection,
+      duplicate_document.path,
+      duplicates.content_fingerprint,
+      COUNT(*) AS occurrence_count
+    FROM memory_analysis_duplicate_occurrences duplicates
+    JOIN (SELECT DISTINCT hash FROM documents WHERE active = 1) canonical_document
+      ON canonical_document.hash = duplicates.canonical_hash
+    JOIN documents duplicate_document
+      ON duplicate_document.hash = duplicates.duplicate_hash
+     AND duplicate_document.active = 1
+    WHERE duplicates.run_id = ?
+      AND (${pageMatch})
+      AND ${excludeSessions}
+    GROUP BY duplicate_document.collection, duplicate_document.path,
+             duplicates.content_fingerprint
+    ORDER BY duplicate_document.collection, duplicate_document.path,
+             duplicates.content_fingerprint
+    ${maxDuplicateGroups > 0 ? `LIMIT ${Math.floor(maxDuplicateGroups)}` : ""}
+  `).all(runId, ...pageParams, ...sessionCollections);
+}
+/** Resolve annotations, uncapped policy holders, page and duplicate groups against one QMD snapshot. */
+export function inspectCluster(db, request, annotations) {
+    return readSnapshot(db, () => {
+        const locations = loadTemporalAnnotations(db, annotations);
+        const detail = clusterInPolicy(db, readCluster(db, request.clusterId, request.topK, request.offset, request.sort, { sessionCollection: request.sessions?.collection }), request.sessions);
+        const duplicates = detail.runId && detail.members ? duplicateGroups(db, detail.runId, detail.members, request.sessionCollections, request.maxDuplicateGroups) : [];
+        return { detail, duplicates, locations };
+    });
 }

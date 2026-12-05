@@ -7,16 +7,17 @@ import { classifySyntheticInput } from "./synthetic-input.js";
 import { selectJudgeConversation } from "./judge-context.js";
 import { prepareQueryConversation, QueryInputBudgetError } from "./query-contract.js";
 import { searchMemory, memoryPassageId } from "./memory-search.js";
-import { startTiming, timeStage } from "./retrieval-timing.js";
+import { startTiming, timeStage, unaccounted } from "./retrieval-timing.js";
 import { abortable, abortedByTimeout } from "./abortable.js";
 import { setImmediate as yieldTurn } from "node:timers/promises";
-import { nonBlank } from "./guards.js";
+import { getSystemErrorMap } from "node:util";
+import { nonBlank, record } from "./guards.js";
 import { hasWhispererTrigger, trustedWhispererOrigin } from "./whisperer-prompt.js";
 import { WhispererAdmissionTracker } from "./whisperer-admission.js";
 import { planRecall } from "./memory-query-v2.js";
 import { canonicalCorpora, DEFAULT_DERIVED_MATCH_MIN_SHARED_TOKENS, DEFAULT_DERIVED_MATCH_MIN_TOKEN_OVERLAP, deepThoughtAudienceKey, derivedObservationGenerationsFresh, filterCurrentExtractedSyntheses, readDerivedObservationCandidates, } from "./deep-thought-store.js";
 import { WORKSPACE_AUDIENCE } from "./expectations-store.js";
-import { computeBrightnessMap } from "./memory-brightness.js";
+import { createBrightnessWorkerPool } from "./memory-brightness.js";
 import { activeCrystalMatches, createCrystalLookup, recordCrystalHitsAtPath } from "./memory-crystals.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { filterActiveFleetCitations } from "./fleet-commons.js";
@@ -119,10 +120,19 @@ function crystalHint({ crystal }) {
         revision: crystal.revision };
 }
 const DEFAULT_CRYSTAL_MAX_HINTS = 2;
+// A bare alphanumeric token can be a credential as easily as an errno. Accept known system
+// codes and structured transport/database identifiers, never arbitrary upstream strings.
+const systemErrorCodes = new Set([...getSystemErrorMap().values()].map(([code]) => code).concat("ENOTFOUND", "ABORT_ERR"));
 function failureFields(error) {
-    return error instanceof DecisionRequestError || error instanceof QueryApiError
-        ? { errorCode: error.code, httpStatus: error.status }
-        : { errorCode: "unexpected" };
+    if (error instanceof DecisionRequestError || error instanceof QueryApiError) {
+        return { errorCode: error.code, httpStatus: error.status };
+    }
+    const fields = record(error);
+    const name = fields?.name;
+    const causeCode = [fields?.code, record(fields?.cause)?.code].find((code) => typeof code === "string" && (systemErrorCodes.has(code) || /^(?:UND_ERR|ERR|SQLITE)_[A-Z][A-Z0-9_]{0,55}$/u.test(code)));
+    return { errorCode: "unexpected",
+        errorName: typeof name === "string" && /^(?:[A-Z][A-Za-z0-9]{0,55})?(?:Error|Exception)$/u.test(name) ? name : undefined,
+        causeCode };
 }
 function pruneCooldown(recent, turn, cooldownTurns) {
     for (const [id, recordedTurn] of recent) {
@@ -235,10 +245,10 @@ async function selectComplementaryHints(params) {
     }
     turn.stage = "redundancy";
     try {
-        const pairs = await abortable(reviewMemoryRedundancy({
+        const pairs = await timeStage("redundancyMs", turn.measurement, signal, () => abortable(reviewMemoryRedundancy({
             apiKey, endpoint: decisionModel.endpoint, model: decisionModel.model, timeoutMs: decisionModel.timeoutMs, signal: stageSignal,
             excerpts: ranked.slice(0, DEFAULTS.review.maxRedundancyCandidates).map(candidate => candidate.excerpt),
-        }), stageSignal);
+        }), stageSignal));
         const { selected, redundant } = complementaryIndices(ranked.length, pairs, config.maxHints);
         return {
             selected: selected.map(index => ranked[index]),
@@ -301,6 +311,11 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
     }
     const brightness = options.brightness && options.brightness.recipe !== "off" && options.brightness.weight > 0
         ? options.brightness : undefined;
+    const brightnessPool = brightness ? createBrightnessWorkerPool() : undefined;
+    if (brightnessPool) {
+        api.on("gateway_start", () => brightnessPool.start());
+        api.on("gateway_stop", () => brightnessPool.close());
+    }
     const recordCrystalHits = crystals?.recordHits ?? ((agentId, ids) => {
         recordCrystalHitsAtPath(crystals.dbPathForAgent(agentId), ids, agentId);
     });
@@ -463,6 +478,7 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
         let rawEmitted = [];
         let recallSelection;
         let recallRanking = "decision";
+        let endRender;
         const withSources = ({ appendContext }, sources) => ({ appendContext, telemetry: { whispererState: "injected", injectedPaths: [...sources] } });
         const rawPaths = (hints) => hints.map(({ hit }) => hit.path);
         const activeRaw = (hints) => {
@@ -536,16 +552,16 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
             readyManager = manager;
             const search = await searchMemory(manager, queries, {
                 corpora: searchedCorpora, signal, apiKey, endpoint: decisionModel.endpoint, model: decisionModel.model, timeoutMs: decisionModel.timeoutMs, conversation: judgeConversation,
-                judgmentSignal: judgment.signal,
+                ...(config.timeoutMs ? { judgmentSignal: judgment.signal, turnDeadlineAt: started + config.timeoutMs } : {}),
                 asOf, timings: turn.measurement, minUsefulness: config.minUsefulness, maxResults: maxFinalists,
                 ...(maxJudgeCandidates !== undefined ? { maxJudgeCandidates } : {}), excludedPassages: passages,
-                ...(brightness ? { brightness: {
+                ...(brightness && brightnessPool ? { brightness: {
                         recipe: brightness.recipe, weight: brightness.weight, maxBoost: brightness.maxBoost,
-                        lookup: (subjects) => computeBrightnessMap(brightness.dbPathForAgent(agentId), {
+                        lookup: (subjects) => brightnessPool.lookup(brightness.dbPathForAgent(agentId), {
                             agentId, recipe: brightness.recipe, subjects, decayRate: brightness.decayRate, lookbackDays: brightness.lookbackDays,
                             emotionDecayStretch: brightness.emotionDecayStretch, emotionMaxBonus: brightness.emotionMaxBonus,
                             ...(brightness.baselineMinInteractions !== undefined ? { baselineMinInteractions: brightness.baselineMinInteractions } : {}),
-                        }),
+                        }, config.timeoutMs ? judgment.signal : signal),
                     } } : {}),
                 onCandidates: observation => {
                     turn.measurement.retrievalMs = observation.retrievalMs;
@@ -575,7 +591,6 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
                 return;
             turn.measurement.judgeMs = search.judgeMs;
             turn.judgmentsDeadline = search.judgmentsDeadline;
-            turn.judgmentsDeadline = search.judgmentsDeadline;
             judgeUsage = {
                 ...(search.inputTokens !== undefined ? { inputTokens: search.inputTokens } : {}),
                 ...(search.outputTokens !== undefined ? { outputTokens: search.outputTokens } : {}),
@@ -583,6 +598,13 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
             if (search.topicsFailed) {
                 diagnostics?.record(agentId, "memory", "topic_search_failed");
                 log("warn", "topic_search_failed", { topicsFailed: search.topicsFailed, topicCount: turn.topicCount });
+            }
+            if (!search.requestsSucceeded && search.judgmentsDeadline !== undefined) {
+                turn.reason = "judgment_deadline";
+                turn.measurement.outcome = "timed_out";
+                diagnostics?.record(agentId, "memory", "timed_out");
+                recordLedger("timed_out", search.rankingMode);
+                return;
             }
             if (!search.eligible && search.topicsFailed) {
                 // A partially failed retrieval with nothing to judge is not a clean empty result.
@@ -598,13 +620,6 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
                 return;
             }
             if (!search.requestsSucceeded) {
-                if (abortedByTimeout(judgment.signal)) {
-                    turn.reason = "judgment_deadline";
-                    turn.measurement.outcome = "timed_out";
-                    diagnostics?.record(agentId, "memory", "timed_out");
-                    recordLedger("timed_out", search.rankingMode);
-                    return;
-                }
                 turn.reason = "all_candidates_failed";
                 turn.measurement.outcome = "failed";
                 diagnostics?.record(agentId, "memory", "failed");
@@ -625,8 +640,9 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
             if (signal.aborted || !sessions.isCurrent(state))
                 return;
             turn.stage = "render";
+            endRender = startTiming("renderMs", turn.measurement, signal);
             const deliverable = activeRaw(selected);
-            const { emitted, encoded } = packHints(deliverable, memoryHint, maxPayloadChars);
+            const { emitted } = packHints(deliverable, memoryHint, maxPayloadChars);
             let selection;
             if (recallLedger) {
                 selection = new Map();
@@ -690,6 +706,7 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
             }
             derivedEmitted = preview.derived.length;
             crystalsEmitted = preview.crystal.length;
+            turn.stage = "render";
             turn.reason = preview.raw.length ? "emitted" : derivedEmitted ? "derived_emitted" : "crystal_emitted";
             turn.measurement.outcome = "ok";
             turn.measurement.results = preview.result.telemetry.injectedPaths.length;
@@ -746,6 +763,9 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
                 if (!rawEmitted.length && !crystalLookup.matches.length && derivedLookup?.pending) {
                     await yieldTurn(undefined, { signal });
                 }
+                if (derivedLookup?.matches.length || crystalLookup.matches.length) {
+                    endRender ??= startTiming("renderMs", turn.measurement, signal);
+                }
                 return withOptionalHints();
             }
             catch (error) {
@@ -768,7 +788,9 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
                 return;
             }
             finally {
+                endRender?.();
                 turn.measurement.elapsedMs = performance.now() - started;
+                turn.measurement.otherMs = unaccounted(turn.measurement.elapsedMs, turn.measurement, ["setupMs", "generationMs", "retrievalMs", "candidatePrepMs", "judgeMs", "redundancyMs", "renderMs"]);
                 const timedOut = abortedByTimeout(signal);
                 if (signal.aborted) {
                     turn.measurement.outcome = timedOut ? "timed_out" : "cancelled";

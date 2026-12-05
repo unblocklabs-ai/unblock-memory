@@ -456,6 +456,16 @@ test("one complementary review covers six directional pairs and keeps contradict
   assert.deepEqual(bodies, [excerpts[0], excerpts[2], excerpts[3]]);
   assert.equal(fetch.mock.callCount(), 5); // Four passage judgments plus one redundancy call.
   assert.equal(h.diagnostics.snapshot("bill").memory.emitted, 1);
+  const summary = JSON.parse(h.logs.at(-1)!.slice(logPrefix.length));
+  assert.equal(summary.stage, "render");
+  assert.equal(summary.outcome, "ok");
+  assert.ok(summary.redundancyMs > 0 && summary.renderMs > 0);
+  const measured = ["setupMs", "generationMs", "retrievalMs", "candidatePrepMs", "judgeMs", "redundancyMs", "renderMs"]
+    .reduce((sum, field) => sum + (summary[field] ?? 0), 0);
+  assert.equal(summary.otherMs, Math.max(0, summary.elapsedMs - measured));
+  const sample = h.diagnostics.snapshot("bill").telemetry.operations.memoryWhisperer!.slowestRecent[0]!;
+  assert.equal(sample.renderMs, summary.renderMs);
+  assert.equal(sample.redundancyMs, summary.redundancyMs);
 });
 
 test("complementary review splits over the serialized byte limit without dropping pairs", async t => {
@@ -821,6 +831,41 @@ test("retrieval deadline returns promptly and late hits cannot trigger decision 
   assert.equal(fetch.mock.callCount(), 0); // Late hits never trigger decision model passage judgments.
   assert.deepEqual(h.diagnostics.snapshot("bill").telemetry.operations.memoryWhisperer!.slowestRecent[0], sample,
     "late work cannot rewrite an already recorded deadline sample");
+});
+
+test("retrieval that blocks the timer past the turn budget never dispatches doomed judgments", async t => {
+  t.mock.method(ApiQueryGenerator.prototype, "generate", async () => ({ lex: "q", vec: "q" }));
+  const fetch = t.mock.method(globalThis, "fetch", async () => response(0.99));
+  const h = harness([], { config: { timeoutMs: 30 }, search: async () => {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);
+    return [hit("too late")];
+  } });
+  t.after(h.stop);
+  assert.equal(await h.before(event, context), undefined);
+  assert.equal(fetch.mock.callCount(), 0);
+  const summary = JSON.parse(h.logs.at(-1)!.slice(logPrefix.length));
+  assert.equal(summary.outcome, "timed_out");
+  assert.equal(summary.stage, "judgment");
+  assert.equal(summary.judgmentsDeadline, 1);
+  assert.equal(summary.requestsFailed, 0);
+});
+
+test("unexpected failures log only the validated error name and direct or nested code", async t => {
+  for (const [error, name, code] of [
+    [Object.assign(new TypeError("private upstream body"), { code: "ECONNRESET" }), "TypeError", "ECONNRESET"],
+    [new Error("private upstream body", { cause: { code: "UND_ERR_CONNECT_TIMEOUT", message: "private token" } }), "Error", "UND_ERR_CONNECT_TIMEOUT"],
+    [Object.assign(new Error("private upstream body"), { name: "private name", code: "Bearer private-token" }), undefined, undefined],
+    [Object.assign(new Error("private upstream body", { cause: { code: "ETIMEDOUT" } }), { code: "AKIAFAKECREDENTIAL123" }), "Error", "ETIMEDOUT"],
+  ] as const) {
+    const h = harness([], { search: async () => { throw error; } });
+    t.after(h.stop);
+    await h.before(event, context);
+    const fields = JSON.parse(h.warnings.find(line => line.includes('"stage_failed"'))!.slice(logPrefix.length));
+    assert.equal(fields.errorCode, "unexpected");
+    assert.equal(fields.errorName, name);
+    assert.equal(fields.causeCode, code);
+    assert.doesNotMatch([...h.warnings, ...h.logs].join(), /private|Bearer|AKIA/u);
+  }
 });
 
 test("pending judgments cannot survive session teardown, shutdown, or superseding turns", async t => {

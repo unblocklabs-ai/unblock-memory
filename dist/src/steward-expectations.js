@@ -11,6 +11,7 @@ import { immediateTransaction } from "./memory-database.js";
 import { resolveTimezone } from "./session-projector.js";
 import { resolveCaptainsLogBlocker } from "./steward-captains-log.js";
 import { claimMissStatus, createStewardFence, mergeCompletionUsage, releaseFencedClaim } from "./steward-pass.js";
+import { providerExceptionDetail } from "./steward-runner.js";
 import { budgetSequencePrefix, earliestOwed, humanChannelLabel, isCronSessionKey, outstandingAt, readActiveSessionWindows, readSessionCandidates, runStewardExcerptRead, UNSEEN_SEQUENCE, verifySweepSnapshotUnchanged, visibleTranscriptMessage, } from "./steward-transcript.js";
 /**
  * Steward Expectations pass: a fenced `WorkStore` run (`kind='expectations'`, `scope=agentId`).
@@ -339,6 +340,7 @@ export async function runExpectationsPass(options) {
     const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs: options.heartbeatMs, now });
     const { signal } = fence;
     let claim;
+    let snapshot;
     let usage, nextDueAt, deterministic;
     const counts = { ...base };
     const result = (outcome) => ({ ...outcome, ...counts,
@@ -402,18 +404,27 @@ export async function runExpectationsPass(options) {
             sweepAfterMs: sweepAfter * 60_000, activeAudiences }) : [];
         const timezone = resolveTimezone(options.timezone?.trim());
         const nowIso = new Date(startedAt).toISOString();
-        const complete = async (schema, systemPrompt, userPrompt) => {
+        const complete = async (phase, userPrompt) => {
+            const extraction = phase === "extraction";
+            const failure = (detail) => ({ failed: `provider_error(${phase}, ${redactSecrets(detail).split(/[\r\n]/u, 1)[0]})` });
             let completion;
             try {
-                completion = await abortable(runner.complete({ schema, purpose: EXPECTATIONS_KIND, systemPrompt, userPrompt,
+                completion = await abortable(runner.complete({ schema: extraction ? EXPECTATION_EXTRACTION_SCHEMA : EXPECTATION_SWEEP_SCHEMA,
+                    systemPrompt: extraction ? EXTRACTION_PROMPT : SWEEP_PROMPT, purpose: EXPECTATIONS_KIND, userPrompt,
                     timeoutMs: options.timeoutMs ?? 0, signal }), signal);
             }
             catch (error) {
-                return signal.aborted ? "aborted" : { failed: redactSecrets(error instanceof Error ? error.message : String(error)) };
+                return signal.aborted ? "aborted" : failure(providerExceptionDetail(error));
             }
             usage = mergeCompletionUsage(usage, completion.usage);
-            if (!completion.ok)
-                return completion.code === "aborted" ? "aborted" : { failed: completion.code };
+            if (!completion.ok) {
+                if (completion.code === "aborted")
+                    return "aborted";
+                if (!["provider_error", "transient_provider", "timeout"].includes(completion.code))
+                    return { failed: completion.code };
+                return failure([completion.backend && `backend=${completion.backend}`, completion.code !== "provider_error" && completion.code,
+                    completion.error].filter(Boolean).join(", "));
+            }
             return completion.data;
         };
         // Each session belongs to one bucket. A successful model call and those session cursors commit atomically.
@@ -424,7 +435,7 @@ export async function runExpectationsPass(options) {
         for (const [audienceKey, bucket] of buckets) {
             const open = listExpectations(workStore.db, { agentId, status: "open", audienceKeys: [audienceKey] })
                 .map(({ kind, summary, dueAtMs }) => ({ kind, summary, ...(dueAtMs !== null ? { dueAt: new Date(dueAtMs).toISOString() } : {}) }));
-            const data = await complete(EXPECTATION_EXTRACTION_SCHEMA, EXTRACTION_PROMPT, JSON.stringify({
+            const data = await complete("extraction", JSON.stringify({
                 nowIso, timezone, audience: bucket[0].chatType, openExpectations: open, sessions: promptSessions(bucket),
             }));
             if (data === "aborted")
@@ -473,8 +484,7 @@ export async function runExpectationsPass(options) {
         //    `workspaceSweepChatTypes` chat type, default channels only), recorded since it opened or was last swept.
         const resolutions = [];
         const swept = { ...watermark.sweptAtMs };
-        /** Prepare the host transcript check before acquiring the memory writer lock. */
-        let checkBoundary;
+        const heldItems = new Set();
         let sweepCalls = 0;
         const workspaceSweepChatTypes = new Set(options.workspaceSweepChatTypes ?? ["channel"]);
         /** Evidence an audience's items may be judged on: its own conversation, or (workspace items) a sweep chat type. */
@@ -577,7 +587,7 @@ export async function runExpectationsPass(options) {
                     if (!bucket.length)
                         continue;
                     sweepCalls++;
-                    const data = await complete(EXPECTATION_SWEEP_SCHEMA, SWEEP_PROMPT, JSON.stringify({
+                    const data = await complete("sweep", JSON.stringify({
                         nowIso, timezone,
                         expectations: items.map((item, i) => {
                             const prior = provisional.get(item.id);
@@ -616,36 +626,37 @@ export async function runExpectationsPass(options) {
                 }
             }
             // The final page's judgment (and every await after it) ran after its read: a rewrite, or a new in-window event past
-            // what was judged, landing meanwhile shows only in one more read at the publication boundary. It runs synchronously
-            // before taking the memory write lock. An audience whose evidence changed
+            // what was judged, landing meanwhile shows only in one more worker snapshot. An audience whose evidence changed
             // commits no verdict and keeps its items' marks; a session the sweep never saw or could not attribute to an audience
             // (or a vanished source) holds every item.
             if (!stalled && due.length > 0) {
                 const firstGenerations = new Map([...generations].map(([sessionId, seen]) => [sessionId, seen.generation]));
-                checkBoundary = () => {
-                    const probe = () => verifySweepSnapshotUnchanged({ databasePath, excludeChatTypes: options.excludeChatTypes, from, to: startedAt,
-                        generations: firstGenerations, consumed: cursor,
-                        skip: sessionKey => AUTOMATION.test(sessionKey) || isCronSessionKey(sessionKey, options.syntheticInput) });
-                    let changed;
-                    for (let attempt = 0; attempt < 2; attempt++) {
-                        const snapshot = probe();
-                        try {
-                            if (snapshot?.stillCurrent()) {
-                                changed = snapshot.changed;
-                                break;
-                            }
-                        }
-                        finally {
-                            snapshot?.close();
-                        }
+                const maxVerifyAttempts = 3;
+                for (let attempt = 0; attempt < maxVerifyAttempts; attempt++) {
+                    const previous = snapshot;
+                    snapshot = undefined;
+                    previous?.close();
+                    snapshot = await verifySweepSnapshotUnchanged({ databasePath, excludeChatTypes: options.excludeChatTypes, from, to: startedAt,
+                        generations: firstGenerations, consumed: cursor, automation: AUTOMATION, syntheticInput: options.syntheticInput }, signal);
+                    if (!snapshot || snapshot.stillCurrent())
+                        break;
+                }
+                // A vanished source or a change without a known audience holds every due item.
+                const changedAudiences = new Set();
+                let unknownAudience = !snapshot;
+                for (const id of snapshot?.changed ?? []) {
+                    const seen = generations.get(id);
+                    if (!seen?.audienceKey || !seen.chatType) {
+                        unknownAudience = true;
+                        break;
                     }
-                    const seen = changed && [...changed].map(sessionId => generations.get(sessionId));
-                    // A changed session the sweep never saw, or one whose audience it could not establish when read (e.g. a channel
-                    // whose native id arrived mid-judgment), may hold evidence for any audience: every due item is held.
-                    const audiences = seen && seen.every(session => session?.audienceKey && session.chatType)
-                        ? seen.map(session => ({ audienceKey: session.audienceKey, chatType: session.chatType })) : undefined;
-                    return !audiences ? new Set(due.map(item => item.id)) : new Set(due.flatMap(item => audiences.some(audience => sessionMatchesSweepAudience(audience, item.audienceKey)) ? [item.id] : []));
-                };
+                    changedAudiences.add(seen.audienceKey);
+                    if (workspaceSweepChatTypes.has(seen.chatType))
+                        changedAudiences.add(WORKSPACE_AUDIENCE);
+                }
+                for (const item of due)
+                    if (unknownAudience || changedAudiences.has(item.audienceKey))
+                        heldItems.add(item.id);
             }
             // Terminal verdicts commit only for items whose audience window was completely drained this pass; a `still_open`
             // winner leaves its item open.
@@ -688,13 +699,15 @@ export async function runExpectationsPass(options) {
                     : !extractOn && watermark.resumeAtMs !== undefined ? { resumeAtMs: watermark.resumeAtMs } : {}),
         };
         const at = now();
-        const heldAudiences = checkBoundary?.() ?? new Set();
+        if (snapshot && !snapshot.stillCurrent())
+            for (const item of due)
+                heldItems.add(item.id);
         const publish = (db) => {
             for (const item of due) {
                 const { id } = item;
-                if (!heldAudiences.has(id) && getExpectation(db, id, agentId)?.revision === item.revision)
+                if (!heldItems.has(id) && getExpectation(db, id, agentId)?.revision === item.revision)
                     continue;
-                heldAudiences.add(id);
+                heldItems.add(id);
                 const previous = watermark.sweptAtMs?.[id];
                 if (previous === undefined)
                     delete captured.sweptAtMs[id];
@@ -702,7 +715,7 @@ export async function runExpectationsPass(options) {
                     captured.sweptAtMs[id] = previous;
             }
             for (const resolution of resolutions) {
-                if (heldAudiences.has(resolution.id))
+                if (heldItems.has(resolution.id))
                     continue;
                 if (!resolveExpectation(db, { id: resolution.id, agentId, status: resolution.status, surpriseScore: resolution.surpriseScore,
                     resolutionNote: resolution.note || null, resolutionEvidence: { source: "steward_sweep", sessionRefs: resolution.sessionRefs },
@@ -737,6 +750,7 @@ export async function runExpectationsPass(options) {
             ? "fence_lost" : redactSecrets(error instanceof Error ? error.message : String(error)));
     }
     finally {
+        snapshot?.close();
         fence.stopHeartbeat();
     }
     function release(status, reason = "aborted") {

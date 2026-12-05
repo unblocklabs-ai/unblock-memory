@@ -55,7 +55,7 @@ type OwedActivity = { latestSeq: number; latestAt: number; earliestAt: number };
  * One primary-key range scan of `transcript_events` past `seen` per session: never a quadratic `json_each` join, and no
  * timestamp shortcut (a higher sequence can carry an earlier timestamp, so only the `[from, to]` predicate decides).
  */
-function owedActivityProbe(db: DatabaseSync): (sessionId: string, seen: number, from: number, to: number) => OwedActivity | undefined {
+export function owedActivityProbe(db: DatabaseSync): (sessionId: string, seen: number, from: number, to: number) => OwedActivity | undefined {
   const activitySql = `SELECT MAX(e.seq) AS latestSeq, MAX(e.created_at) AS latestAt, MIN(e.created_at) AS earliestAt
     FROM transcript_events e
     WHERE e.session_id = ? AND e.seq > ? AND e.created_at BETWEEN ? AND ?`;
@@ -164,77 +164,60 @@ export function readActiveSessionWindows<T>(options: {
   } finally { db.close(); }
 }
 
-/**
- * Read-only re-check of a paged sweep's transcript snapshot before taking the memory write lock. Returns the
- * sessions whose evidence changed since the sweep read them — a watched session whose rewrite generation moved (or that
- * left the window), or any listed, non-`skip` session that still owes activity in `[from, to]` past what the sweep
- * consumed under the page reader's exact rule ({@link owedActivityProbe}: a hot active event, an unindexed event behind a
- * stale active index, or a cold archive that may hold an unseen sequence; one that newly entered the window included) —
- * or `undefined` when the database no longer exists. Indexed probes per session, on a `readOnly` connection: the agent
- * database is never write-locked. Keep the connection open just long enough to validate its cheap revision at commit.
- */
-export function verifySweepSnapshotUnchanged(options: {
-  databasePath: string; excludeChatTypes?: readonly ChatType[]; from: number; to: number;
-  /** Each watched session's rewrite generation as the sweep first read it. */
+export type SweepSnapshotInput = Pick<StewardExcerptInput, "databasePath" | "excludeChatTypes" | "syntheticInput" | "from" | "to"> & {
   generations: ReadonlyMap<string, string>;
-  /** Per session, the sequence the sweep consumed it through. */
   consumed: Readonly<Record<string, number>>;
-  /** Sessions the sweep never reads (automation, cron). */
-  skip: (sessionKey: string) => boolean;
-}): { changed: Set<string>; stillCurrent: () => boolean; close: () => void } | undefined {
-  const excluded = options.excludeChatTypes ?? ["direct"];
-  const chatTypes = (["channel", "group", "direct"] as const).filter(type => !excluded.includes(type));
-  const file = statSync(options.databasePath, { throwIfNoEntry: false });
+  automation: RegExp;
+};
+
+export function isSqliteBusy(error: unknown): boolean {
+  const code = record(error)?.errcode;
+  return typeof code === "number" && (code & 255) === 5;
+}
+
+type FileIdentity = { ino: bigint; dev: bigint };
+export function sameSweepFile(path: string, file: FileIdentity): boolean {
+  const live = statSync(path, { bigint: true, throwIfNoEntry: false });
+  return live?.ino === file.ino && live.dev === file.dev;
+}
+
+/** Pin the observer BEFORE the worker opens its snapshot. data_version is connection-local: never compare across
+ * handles or hold a read transaction on the observer (which would hide WAL commits). The caller owns a successful
+ * guard until publication; all unsuccessful paths close the observer here. */
+export async function verifySweepSnapshotUnchanged(input: SweepSnapshotInput, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const file = statSync(input.databasePath, { bigint: true, throwIfNoEntry: false });
   if (!file) return undefined;
-  const changed = new Set<string>();
-  if (!chatTypes.length) return { changed, stillCurrent: () => true, close: () => {} };
-  let db: DatabaseSync;
-  try { db = new DatabaseSync(options.databasePath, { readOnly: true }); }
-  catch (error) {
-    if (!statSync(options.databasePath, { throwIfNoEntry: false })) return undefined;
-    throw error;
-  }
+  let db: DatabaseSync | undefined;
+  let transferred = false;
   try {
-    // Give a concurrent WAL transition a short chance to finish before deferring the sweep.
-    db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=25");
+    db = new DatabaseSync(input.databasePath, { readOnly: true });
+    db.exec("PRAGMA busy_timeout=0");
     const revision = db.prepare("PRAGMA data_version");
     const expected = revision.get()?.data_version;
-    db.exec("BEGIN");
-    const placeholders = chatTypes.map(() => "?").join(",");
-    const rewrites = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'transcript_rewrite_watermarks'").get();
-    const sessions = db.prepare(`SELECT w.session_id AS sessionId, w.session_key AS sessionKey,
-        ${rewrites ? "COALESCE(r.generation, '')" : "''"} AS rewriteGeneration
-      FROM session_windows w
-      LEFT JOIN conversations c ON c.conversation_id = w.primary_conversation_id
-      ${rewrites ? "LEFT JOIN transcript_rewrite_watermarks r ON r.session_id = w.session_id" : ""}
-      WHERE w.chat_type IN (${placeholders}) AND (c.kind IS NULL OR c.kind IN (${placeholders}))`)
-      .iterate(...chatTypes, ...chatTypes);
-    // The page reader's exact owed-activity rule: hot active rows, a stale index's unindexed rows, or a cold archive.
-    const owed = owedActivityProbe(db);
-    const listed = new Set<string>();
-    for (const { sessionId, sessionKey, rewriteGeneration } of sessions) {
-      const id = String(sessionId);
-      listed.add(id);
-      const first = options.generations.get(id);
-      if (first !== undefined && first !== String(rewriteGeneration)) { changed.add(id); continue; }
-      if (options.skip(String(sessionKey))) continue;
-      const seen = Object.hasOwn(options.consumed, id) ? options.consumed[id]! : UNSEEN_SEQUENCE;
-      if (owed(id, seen, options.from, options.to)) changed.add(id);
-    }
-    for (const id of options.generations.keys()) if (!listed.has(id)) changed.add(id);
-    db.exec("COMMIT");
-    // No host scan, open or long busy wait at publication. Fail closed if its identity/revision moved.
-    return { changed, close: () => db.close(), stillCurrent: () => {
+    if (typeof expected !== "number") return undefined;
+    const changed = await runTranscriptWorker<Set<string> | undefined>({ pass: "sweep-snapshot", input,
+      file: { ino: file.ino, dev: file.dev } }, signal);
+    signal?.throwIfAborted();
+    if (!changed) return undefined;
+    const observer = db;
+    transferred = true;
+    let open = true;
+    return { changed, close: () => {
+      if (!open) return;
+      open = false;
+      observer.close();
+    }, stillCurrent: () => {
+      if (!open) return false;
       try {
-        const live = statSync(options.databasePath, { throwIfNoEntry: false });
-        return live?.ino === file.ino && live.dev === file.dev && revision.get()?.data_version === expected;
+        return revision.get()?.data_version === expected && sameSweepFile(input.databasePath, file);
       } catch { return false; }
     } };
   } catch (error) {
-    db.close();
-    if (error instanceof Error && "errcode" in error && typeof error.errcode === "number" && (error.errcode & 255) === 5) return undefined;
+    signal?.throwIfAborted();
+    if (isSqliteBusy(error) || !statSync(input.databasePath, { throwIfNoEntry: false })) return undefined;
     throw error;
-  }
+  } finally { if (!transferred) db?.close(); }
 }
 
 /** Plain, structured-cloneable inputs of a pass's excerpt read (no runner, store or signal). */
@@ -249,6 +232,8 @@ export type StewardExcerptInput = {
   watchGenerations?: readonly string[];
 };
 export type StewardExcerptPass = "captains-log" | "expectations";
+export type TranscriptWorkerJob = { pass: StewardExcerptPass; input: StewardExcerptInput }
+  | { pass: "sweep-snapshot"; input: SweepSnapshotInput; file: FileIdentity };
 
 /** Every spawned transcript worker until its thread has actually exited (including ones terminated after abort). */
 const liveWorkers = new Set<Promise<void>>();
@@ -274,11 +259,15 @@ export function activeTranscriptWorkers(): number {
  */
 export function runStewardExcerptRead<T>(pass: StewardExcerptPass, input: StewardExcerptInput, signal: AbortSignal | undefined,
   inline: () => T): Promise<T> {
+  return runTranscriptWorker({ pass, input }, signal, inline);
+}
+
+function runTranscriptWorker<T>(job: TranscriptWorkerJob, signal?: AbortSignal, inline?: () => T): Promise<T> {
   if (signal?.aborted) return Promise.reject(signal.reason);
   return new Promise<T>((resolve, reject) => {
     let settled = false, online = false;
     const spec = resolveWorkerSpec(new URL("./steward-transcript-worker.ts", import.meta.url));
-    const worker = spawnWorker(spec, { workerData: { pass, input } });
+    const worker = spawnWorker(spec, { workerData: job });
     const exited = new Promise<void>(done => worker.once("exit", () => done()));
     liveWorkers.add(exited);
     void exited.then(() => liveWorkers.delete(exited));
@@ -295,7 +284,7 @@ export function runStewardExcerptRead<T>(pass: StewardExcerptPass, input: Stewar
     worker.once("message", (message: { ok: true; value: T } | { ok: false; error: string }) =>
       finish(() => message.ok ? resolve(message.value) : reject(new Error(message.error))));
     worker.once("error", error => finish(() => {
-      if (online || spec.compiled) { reject(error); return; }
+      if (!inline || online || spec.compiled) { reject(error); return; }
       try { resolve(inline()); } catch (inlineError) { reject(inlineError); }
     }));
     worker.once("exit", code => finish(() => reject(new Error(`Steward transcript worker exited with code ${code}`))));

@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { AgentTranscriptReader } from "./agent-transcript.js";
 import type { ChatType } from "./config.js";
 import { classifySyntheticInput, type SyntheticInputFilterConfig } from "./synthetic-input.js";
@@ -30,6 +31,31 @@ export type ActiveSessionWindow = {
 };
 /** Each listed session's transcript rewrite generation (`transcript_rewrite_watermarks.generation`, `""` when unset). */
 type SessionGenerations = ReadonlyMap<string, string>;
+/** A session's owed in-window activity past `seen`: what a pass must still judge (or hold capture time for). */
+type OwedActivity = {
+    latestSeq: number;
+    latestAt: number;
+    earliestAt: number;
+};
+/**
+ * The page reader's exact rule for what a session still owes in `[from, to]` past its consumed sequence `seen`, shared
+ * with the publication-boundary verifier so both agree:
+ *
+ * - **Hot, indexed:** active-branch events past `seen` in the window (active membership is an existence probe).
+ * - **Stale:** a stale or unbuilt active index (`needs_rebuild`, or `indexed_seq` behind the newest hot row) may not list
+ *   new events yet, so every hot event past `seen` in the window counts, without the membership filter.
+ * - **Cold:** zero such hot rows is not "nothing new" when the host's cold archiver holds the session (the same marker
+ *   `AgentTranscriptReader` reads as `cold`). Its archived events end at `last_seq` and predate both `archived_at` and
+ *   the window's own last activity (the newest of `transcript_updated_at`, `ended_at`, `updated_at`; else `created_at`;
+ *   else `archived_at`). A batch archiver stamps `archived_at` today on months-old sessions, so only that activity time
+ *   proves an archive holds nothing in `[from, to]`. Unless the archive provably holds no unseen sequence in the window,
+ *   the session is owed from the window start (its event times are unknown until it is rehydrated). Older marker
+ *   schemas without those columns may hold anything.
+ *
+ * One primary-key range scan of `transcript_events` past `seen` per session: never a quadratic `json_each` join, and no
+ * timestamp shortcut (a higher sequence can carry an earlier timestamp, so only the `[from, to]` predicate decides).
+ */
+export declare function owedActivityProbe(db: DatabaseSync): (sessionId: string, seen: number, from: number, to: number) => OwedActivity | undefined;
 /**
  * Opens the live agent database read-only inside one snapshot transaction and lists every session with active-branch
  * events in `[from, to]` newer than its `cursor` sequence, whose chat type is not in `excludeChatTypes` (default
@@ -53,31 +79,25 @@ export declare function readActiveSessionWindows<T>(options: {
     identity?: boolean;
     cursor?: Readonly<Record<string, number>>;
 }, empty: T, read: (windows: readonly ActiveSessionWindow[], reader: AgentTranscriptReader, generations: SessionGenerations) => T, missing?: T): T;
-/**
- * Read-only re-check of a paged sweep's transcript snapshot before taking the memory write lock. Returns the
- * sessions whose evidence changed since the sweep read them — a watched session whose rewrite generation moved (or that
- * left the window), or any listed, non-`skip` session that still owes activity in `[from, to]` past what the sweep
- * consumed under the page reader's exact rule ({@link owedActivityProbe}: a hot active event, an unindexed event behind a
- * stale active index, or a cold archive that may hold an unseen sequence; one that newly entered the window included) —
- * or `undefined` when the database no longer exists. Indexed probes per session, on a `readOnly` connection: the agent
- * database is never write-locked. Keep the connection open just long enough to validate its cheap revision at commit.
- */
-export declare function verifySweepSnapshotUnchanged(options: {
-    databasePath: string;
-    excludeChatTypes?: readonly ChatType[];
-    from: number;
-    to: number;
-    /** Each watched session's rewrite generation as the sweep first read it. */
+export type SweepSnapshotInput = Pick<StewardExcerptInput, "databasePath" | "excludeChatTypes" | "syntheticInput" | "from" | "to"> & {
     generations: ReadonlyMap<string, string>;
-    /** Per session, the sequence the sweep consumed it through. */
     consumed: Readonly<Record<string, number>>;
-    /** Sessions the sweep never reads (automation, cron). */
-    skip: (sessionKey: string) => boolean;
-}): {
+    automation: RegExp;
+};
+export declare function isSqliteBusy(error: unknown): boolean;
+type FileIdentity = {
+    ino: bigint;
+    dev: bigint;
+};
+export declare function sameSweepFile(path: string, file: FileIdentity): boolean;
+/** Pin the observer BEFORE the worker opens its snapshot. data_version is connection-local: never compare across
+ * handles or hold a read transaction on the observer (which would hide WAL commits). The caller owns a successful
+ * guard until publication; all unsuccessful paths close the observer here. */
+export declare function verifySweepSnapshotUnchanged(input: SweepSnapshotInput, signal?: AbortSignal): Promise<{
     changed: Set<string>;
-    stillCurrent: () => boolean;
     close: () => void;
-} | undefined;
+    stillCurrent: () => boolean;
+} | undefined>;
 /** Plain, structured-cloneable inputs of a pass's excerpt read (no runner, store or signal). */
 export type StewardExcerptInput = {
     databasePath: string;
@@ -96,6 +116,14 @@ export type StewardExcerptInput = {
     watchGenerations?: readonly string[];
 };
 export type StewardExcerptPass = "captains-log" | "expectations";
+export type TranscriptWorkerJob = {
+    pass: StewardExcerptPass;
+    input: StewardExcerptInput;
+} | {
+    pass: "sweep-snapshot";
+    input: SweepSnapshotInput;
+    file: FileIdentity;
+};
 /**
  * Resolves once every transcript worker spawned so far, including ones still terminating after an abort, has exited.
  * Shutdown awaits this so "stopped" means no steward thread still holds the agent database open.

@@ -1,6 +1,6 @@
 export const timingFields = ["setupMs", "queueWaitMs", "metadataMs", "storeSetupMs", "bm25Ms", "vectorMs",
     "vectorIndexCheckMs", "vectorScopeMs", "embeddingMs", "vectorScanMs", "hydrationMs", "vectorMappingMs",
-    "vectorOtherMs", "passageMs", "candidatePrepMs", "retrievalOtherMs", "otherMs"];
+    "vectorOtherMs", "passageMs", "candidatePrepMs", "retrievalOtherMs", "redundancyMs", "renderMs", "otherMs"];
 /** Freeze in-flight duration at abort, without changing the work's cancellation behavior. */
 export function startTiming(field, timings, signal) {
     if (!timings || signal?.aborted)

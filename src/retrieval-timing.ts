@@ -2,9 +2,16 @@ import type { VectorSearchTiming, VectorSearchTrace } from "@unblocklabs/qmd";
 
 export const timingFields = ["setupMs", "queueWaitMs", "metadataMs", "storeSetupMs", "bm25Ms", "vectorMs",
   "vectorIndexCheckMs", "vectorScopeMs", "embeddingMs", "vectorScanMs", "hydrationMs", "vectorMappingMs",
-  "vectorOtherMs", "passageMs", "candidatePrepMs", "retrievalOtherMs", "otherMs"] as const;
+  "vectorOtherMs", "passageMs", "candidatePrepMs", "retrievalOtherMs", "redundancyMs", "renderMs", "otherMs"] as const;
 type TimingField = typeof timingFields[number] | "retrievalMs" | "judgeMs" | "generationMs";
-export type RetrievalTimings = Partial<Record<TimingField | "metadataReloads" | "vectorScanAttempts", number>>;
+export type RetrievalTimings = Partial<Record<TimingField | "metadataReloads" | "vectorScanAttempts", number>> & {
+  /** Active queue holder at arrival, or the queued predecessor if dispatch hasn't started. */
+  queueHolder?: string;
+  activeLane?: "lex" | "vec";
+  activeTopicIndex?: number;
+  topicsPlanned?: number;
+  topicsCompleted?: number;
+};
 
 /** Freeze in-flight duration at abort, without changing the work's cancellation behavior. */
 export function startTiming(field: TimingField, timings?: RetrievalTimings, signal?: AbortSignal): () => void {

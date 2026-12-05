@@ -11,7 +11,8 @@ import type { QmdMemoryRuntime } from "../src/runtime.js";
 import { QmdMemoryManager } from "../src/manager.js";
 import { resolveSource, resolveSessionSource } from "../src/sources.js";
 import { computeBrightnessMap } from "../src/memory-brightness.js";
-import { DEFAULT_MAX_CONCURRENT_JUDGMENTS, memoryPassageId, searchMemory, type RecallCandidateTrace } from "../src/memory-search.js";
+import type { RetrievalTimings } from "../src/retrieval-timing.js";
+import { DEFAULT_MAX_CONCURRENT_JUDGMENTS, memoryPassageId, searchMemory, type MemoryCandidateManager, type RecallCandidateTrace } from "../src/memory-search.js";
 import { MEMORY_DATABASE } from "../src/memory-database.js";
 import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
 import type { SessionManifest } from "../src/session-sync-state.js";
@@ -304,6 +305,63 @@ function judgeAll(t: test.TestContext, judged: string[] = []) {
 }
 const judgeOptions = { apiKey: "k", timeoutMs: 100, conversation: { history: [], currentRequest: "Check Sarah's invoice and Pearl's disk" } };
 
+test("a spent judgment budget admits neither later topics, judgments, nor brightness", async t => {
+  const stage = new AbortController();
+  const started: string[] = [];
+  const judged = judgeAll(t);
+  const lookup = t.mock.fn(() => new Map());
+  const manager = { searchCandidates: async ({ lex }: { lex: string }) => {
+    started.push(lex);
+    await setImmediate();
+    stage.abort();
+    return [topicHit("first passage", 1), topicHit("capped passage", 0.8)];
+  } };
+  const traces: RecallCandidateTrace[] = [];
+  const result = await searchMemory(manager, [{ lex: "a", vec: "a" }, { lex: "b", vec: "b" }], {
+    ...judgeOptions, judgmentSignal: stage.signal, maxJudgeCandidates: 1, allowRetrievalFallback: true,
+    brightness: { recipe: "outcome_v1", lookup }, onTrace: hits => traces.push(...hits),
+  });
+  assert.deepEqual(started, ["a"]);
+  assert.deepEqual(judged, []);
+  assert.equal(lookup.mock.callCount(), 0);
+  assert.deepEqual(result.results, []);
+  assert.equal(result.judgmentsDeadline, 1);
+  assert.equal(result.requestsFailed, 0);
+  assert.deepEqual(traces.map(hit => hit.disposition), ["unjudged_deadline", "unjudged_cap"]);
+});
+
+test("manager retains interrupted topic and lane, and stops between topics on a soft deadline", async t => {
+  const root = await tempDir(t, "memory-search-topic-progress-");
+  const source = resolveSource(root, "*.md", "memory");
+  const qmd = await createStore({ dbPath: ":memory:", config: { collections: {
+    [source.collection]: { path: source.root, pattern: source.pattern },
+  } } });
+  const manager = new QmdMemoryManager({ dbPath: qmd.dbPath, workspaceDir: root, sources: [source], storeFactory: async () => qmd });
+  t.after(() => manager.close());
+  const topics = ["one", "two", "three"].map(word => ({ lex: word, vec: word }));
+  for (const mode of ["soft", "hard", "healthy"] as const) {
+    const hard = new AbortController(), soft = new AbortController();
+    const timings: RetrievalTimings = {};
+    const lanes: string[] = [];
+    const discover = t.mock.method(qmd, "discoverCandidates", async ({ query, lane }: { query: string; lane: string }) => {
+      lanes.push(query + ":" + lane);
+      if (mode === "soft" && query === "one" && lane === "vec") soft.abort();
+      if (mode === "hard" && query === "two" && lane === "vec") hard.abort();
+      return [];
+    });
+    const pending = searchMemory(manager, topics, { ...judgeOptions, signal: hard.signal, judgmentSignal: soft.signal, timings });
+    if (mode === "hard") await assert.rejects(pending, { name: "AbortError" });
+    else await pending;
+    assert.equal(timings.topicsPlanned, 3);
+    assert.equal(timings.topicsCompleted, mode === "healthy" ? 3 : 1);
+    assert.equal(timings.activeTopicIndex, mode === "hard" ? 1 : undefined);
+    assert.equal(timings.activeLane, mode === "hard" ? "vec" : undefined);
+    assert.deepEqual(lanes, topics.slice(0, mode === "hard" ? 2 : mode === "soft" ? 1 : 3)
+      .flatMap(({ lex }) => [lex + ":lex", lex + ":vec"]));
+    discover.mock.restore();
+  }
+});
+
 test("searchMemory keeps single-query behavior identical for a pair or a one-element list", async t => {
   const pair = { lex: "Sarah invoice", vec: "Sarah's invoice status" };
   const hits = [topicHit("alpha", 0.3), topicHit("beta", 0.2)];
@@ -407,6 +465,9 @@ test("outcome brightness reorders qualifying hits before truncation without chan
   const active = await searchMemory(manager, queries, { ...options, brightness, onTrace: value => { traces = value; } });
   assert.deepEqual(active.results.map(hit => [hit.path, hit.score]), [[helped.path, 0.8]]);
   assert.deepEqual(batches, [[hurt.path, helped.path]]);
+  const asyncRanked = await searchMemory(manager, queries, { ...options,
+    brightness: { ...brightness, lookup: async subjects => brightness.lookup(subjects) } });
+  assert.deepEqual(asyncRanked.results, active.results);
   assert.deepEqual(traces.map(trace => [trace.hit.path, trace.usefulnessScore, trace.disposition, trace.preBrightnessRank,
     trace.finalRank, trace.brightnessScore, trace.brightnessBoost]), [
     [hurt.path, 0.8, "rank_limit", 1, undefined, Math.tanh(-1.5 / 3), -1],
@@ -436,6 +497,30 @@ test("retrieval fallback honors the boost cap in both directions and keeps raw r
     trace.brightnessBoost, trace.emotionSalience, trace.emotionBonus]), [
     [1, 2, -1, -0.03, 0.75, -0.25], [2, 1, undefined, 0, undefined, undefined], [3, undefined, 1, 0.03, 0.5, 0.15],
   ]);
+});
+
+test("async brightness cannot outlive cancellation or return a hit withdrawn during lookup", async t => {
+  judgeAll(t);
+  const hit = topicHit("sensitive passage", 1);
+  for (const action of ["soft", "hard", "withdraw"] as const) {
+    let active = true;
+    const manager: MemoryCandidateManager = { searchCandidates: async () => [hit],
+      activeMemoryHits: hits => active ? [...hits] : [] };
+    const hard = new AbortController(), soft = new AbortController();
+    const pending = searchMemory(manager, { lex: "q", vec: "q" }, { ...judgeOptions,
+      signal: hard.signal, judgmentSignal: soft.signal, brightness: { recipe: "outcome_v1",
+        async lookup() {
+          await setImmediate();
+          if (action === "withdraw") { active = false; return new Map(); }
+          (action === "hard" ? hard : soft).abort();
+          return new Promise<never>(() => {}); // A worker that hasn't settled yet cannot hold the turn.
+        } } });
+    if (action === "hard") {
+      await assert.rejects(pending, { name: "AbortError" });
+    } else {
+      assert.deepEqual((await pending).results.map(hit => hit.path), action === "soft" ? [hit.path] : []);
+    }
+  }
 });
 
 test("multi-topic finalists reserve each topic's best qualifying hit before filling by usefulness", async t => {
