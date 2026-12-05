@@ -1,0 +1,7 @@
+{
+    "id": "unblock-memory",
+    "name": "Unblock Memory",
+    "version": "0.25.3",
+    "sdkApiVersion": 1,
+    "entry": "./dist/src/ooda-plugin.js"
+}

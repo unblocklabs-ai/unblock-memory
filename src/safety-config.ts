@@ -1,5 +1,4 @@
 import { DEFAULTS } from "./defaults.js";
-import { normalizeAgentIdStrict } from "openclaw/plugin-sdk/routing";
 import { isRecord } from "./guards.js";
 
 export type SafetyChannel = { name?: string; provider: string; accountId: string; channelId: string };
@@ -87,9 +86,11 @@ function scenario(value: unknown, index: number): SafetyScenario {
     if (!raw.length) throw new Error(`${at}.agentIds must be omitted or non-empty`);
     // The host normalizes agent IDs (lowercase), so match its form rather than the configured spelling.
     agentIds = [...new Set(raw.map((agentId, i) => {
-      const normalized = normalizeAgentIdStrict(text(agentId, `${at}.agentIds[${i}]`));
-      if (!normalized.ok) throw new Error(`${at}.agentIds[${i}] is not a valid agent ID`);
-      return normalized.value;
+      const input = text(agentId, `${at}.agentIds[${i}]`);
+      const id = /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(input) ? input.toLowerCase()
+        : input.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
+      if (!id) throw new Error(`${at}.agentIds[${i}] is not a valid agent ID`);
+      return id;
     }))];
   }
   return {

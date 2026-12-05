@@ -7,20 +7,17 @@ if (match === null) {
   throw new Error("Release tag must match vX.Y.Z or vX.Y.Z-prerelease");
 }
 
-const [packageJson, manifest] = await Promise.all([
-  readJson("package.json"),
-  readJson("openclaw.plugin.json"),
-]);
+const files = ["package.json", "openclaw.plugin.json", "ooda.plugin.json"];
+const [packageJson, ...manifests] = await Promise.all(files.map(readJson));
 const releaseVersion = match[1];
 
 if (packageJson.name !== "@unblocklabs/unblock-memory") {
   throw new Error(`Unexpected package name: ${String(packageJson.name)}`);
 }
-if (packageJson.version !== releaseVersion) {
-  throw new Error(`package.json is ${String(packageJson.version)}, release is ${releaseVersion}`);
-}
-if (manifest.version !== releaseVersion) {
-  throw new Error(`openclaw.plugin.json is ${String(manifest.version)}, release is ${releaseVersion}`);
+for (const [index, { version }] of [packageJson, ...manifests].entries()) {
+  if (version !== releaseVersion) {
+    throw new Error(`${files[index]} is ${String(version)}, release is ${releaseVersion}`);
+  }
 }
 
 console.log(`Release versions match: ${releaseVersion}`);

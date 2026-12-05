@@ -1,4 +1,4 @@
-import type { PersonDossier } from "./people-store.js";
+import type { PersonDossier } from "./people-database.js";
 /** Keep identity brief; interaction preferences are stored separately with evidence. */
 export declare const PEOPLE_BACKGROUND_MAX_WORDS: number;
 export declare const INTERACTION_DOSSIER_CATEGORIES: readonly ["preferences", "workingStyle"];

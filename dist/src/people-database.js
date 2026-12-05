@@ -1,0 +1,1097 @@
+import { DEFAULTS } from "./defaults.js";
+import { Buffer } from "node:buffer";
+import { randomUUID } from "node:crypto";
+import { immediateTransaction, openMemoryDatabase, tableExists, withBusyTimeout } from "./memory-database.js";
+import { Type } from "typebox";
+import { Value } from "typebox/value";
+import { AGENT_LESSON_MAX_TTL_MS, backgroundWordCount, INTERACTION_DOSSIER_CATEGORIES, isInteractionCategory, PEOPLE_BACKGROUND_MAX_WORDS, } from "./people-background.js";
+const BASELINE_DOSSIER_CATEGORIES = [
+    "role",
+    "priorities",
+    "preferences",
+    "successCriteria",
+    "workingStyle",
+    "relationship",
+    "openLoops",
+];
+const isoTimestampSchema = Type.String({
+    pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?(?:Z|[+-]\\d{2}:\\d{2})$",
+});
+const evidenceRefSchema = Type.Object({
+    source: Type.Union([
+        Type.Literal("session"),
+        Type.Literal("memory"),
+        Type.Literal("directory"),
+        Type.Literal("manual"),
+    ]),
+    locator: Type.String({ minLength: 1, maxLength: 1000 }),
+    observedAt: Type.Optional(isoTimestampSchema),
+}, { additionalProperties: false });
+/**
+ * Dossier write bounds shared with Steward People Learning (`DEFAULTS.steward.peopleShadow`; `0` = unlimited), so a
+ * raised Steward limit is accepted by the store instead of moving the rejection to the publish write.
+ */
+const WRITE_LIMITS = DEFAULTS.steward.peopleShadow;
+const bounded = (max) => max > 0 ? { maxLength: max } : {};
+const claimSchema = Type.Object({
+    statement: Type.String({ minLength: 1 }),
+    evidence: Type.Array(evidenceRefSchema, { minItems: 1 }),
+    epistemicType: Type.Union([
+        Type.Literal("observed"),
+        Type.Literal("reported"),
+        Type.Literal("inferred"),
+        Type.Literal("agent_assessment"),
+    ]),
+    confidence: Type.Optional(Type.Union([Type.Literal("low"), Type.Literal("medium"), Type.Literal("high")])),
+    scope: Type.Optional(Type.String({ pattern: "\\S" })),
+    reviewedAt: Type.Optional(isoTimestampSchema),
+    expiresAt: Type.Optional(isoTimestampSchema),
+}, { additionalProperties: false });
+// Keep the broad schema for legacy dossier and history reads only.
+const PERSON_DOSSIER_SCHEMA = Type.Object({
+    schemaVersion: Type.Literal(1),
+    blurb: Type.String({ minLength: 1, pattern: "\\S" }),
+    sections: Type.Array(Type.Object({
+        category: Type.Enum(BASELINE_DOSSIER_CATEGORIES),
+        claims: Type.Array(claimSchema, { minItems: 1 }),
+    }, { additionalProperties: false }), { maxItems: BASELINE_DOSSIER_CATEGORIES.length }),
+}, { additionalProperties: false });
+export const PERSON_DOSSIER_WRITE_SCHEMA = Type.Object({
+    ...PERSON_DOSSIER_SCHEMA.properties,
+    sections: Type.Array(Type.Object({
+        category: Type.Enum(["role", "relationship", ...INTERACTION_DOSSIER_CATEGORIES]),
+        claims: Type.Array(Type.Object({
+            ...claimSchema.properties,
+            statement: Type.String({ minLength: 1, ...bounded(WRITE_LIMITS.maxClaimChars) }),
+            scope: Type.Optional(Type.String({ pattern: "\\S", ...bounded(WRITE_LIMITS.maxScopeChars) })),
+            epistemicType: Type.Enum(["observed", "reported", "agent_assessment"]),
+        }, { additionalProperties: false }), { minItems: 1 }),
+    }, { additionalProperties: false }), { maxItems: 4 }),
+}, { additionalProperties: false });
+export class DossierConflictError extends Error {
+    constructor() { super("Dossier or person changed during review; inspect again before retrying"); }
+}
+function serializeDossier(dossier, maxBytes) {
+    const json = JSON.stringify(dossier);
+    if (maxBytes > 0 && Buffer.byteLength(json, "utf8") > maxBytes) {
+        throw new Error(`dossier must serialize to at most ${maxBytes} bytes`);
+    }
+    return json;
+}
+function parseDossierJson(json) {
+    return Value.Parse(PERSON_DOSSIER_SCHEMA, JSON.parse(json));
+}
+const OVERFLOW_KEY = "__people_todo_overflow__";
+function required(value, label) {
+    const normalized = value.trim();
+    if (!normalized)
+        throw new Error(`${label} must be a non-empty string`);
+    return normalized;
+}
+function optional(value) {
+    return value?.trim() || null;
+}
+/** Default window in which a repeat inbound sighting with unchanged metadata skips the `last_seen_at` write. */
+export const OBSERVATION_COALESCE_MS = 60_000;
+function seenWithin(lastSeenAt, now, windowMs) {
+    if (lastSeenAt === null)
+        return false;
+    // Out-of-order (older) sightings coalesce too: they would only move `last_seen_at` backwards.
+    return Date.parse(now) - Date.parse(lastSeenAt) < windowMs;
+}
+/** True when writing this observation would change nothing but `last_seen_at`/`updated_at`. */
+function observationUnchanged(row, owner, input) {
+    if (input.isDeactivated === true)
+        return false;
+    const same = (value, current) => {
+        const next = optional(value);
+        return next === null || next === current;
+    };
+    if (!same(input.displayName, row.display_name) || !same(input.realName, row.real_name) ||
+        !same(input.handle, row.handle) || !same(input.avatarUrl, row.avatar_url) || !same(input.title, row.title))
+        return false;
+    if (input.isBot !== undefined && Number(input.isBot) !== row.is_bot)
+        return false;
+    if (input.isDeactivated !== undefined && Number(input.isDeactivated) !== row.is_deactivated)
+        return false;
+    // A pending placeholder-name repair is a real change.
+    const name = [optional(input.displayName), optional(input.realName)].find(value => value !== null && value !== row.external_id);
+    return !(name && owner.display_name === row.external_id && owner.preferred_name === null);
+}
+function dossierReason(value) {
+    const reason = required(value, "reason");
+    const max = WRITE_LIMITS.maxDossierReasonChars;
+    if (max > 0 && reason.length > max)
+        throw new Error(`reason must not exceed ${max} characters`);
+    return reason;
+}
+function person(row) {
+    return {
+        id: row.id,
+        displayName: row.display_name,
+        preferredName: row.preferred_name,
+        status: row.status,
+        companyId: row.company_id,
+        injectionEnabled: row.injection_enabled === 1,
+        lastSeenAt: row.last_seen_at,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+    };
+}
+function identity(row) {
+    return {
+        personId: row.person_id,
+        provider: row.provider,
+        accountScope: row.account_scope,
+        externalId: row.external_id,
+        displayName: row.display_name,
+        realName: row.real_name,
+        handle: row.handle,
+        avatarUrl: row.avatar_url,
+        title: row.title,
+        isBot: row.is_bot === null ? null : row.is_bot === 1,
+        isDeactivated: row.is_deactivated === 1,
+        firstSeenAt: row.first_seen_at,
+        lastSeenAt: row.last_seen_at,
+        lastSyncedAt: row.last_synced_at,
+    };
+}
+function todo(row) {
+    return {
+        id: row.id,
+        deduplicationKey: row.deduplication_key,
+        kind: row.kind,
+        context: JSON.parse(row.context_json),
+        status: row.status,
+        occurrenceCount: row.occurrence_count,
+        firstSeenAt: row.first_seen_at,
+        lastSeenAt: row.last_seen_at,
+        resolvedAt: row.resolved_at,
+        resolutionNote: row.resolution_note,
+    };
+}
+function company(row) {
+    return {
+        id: row.id,
+        name: row.name,
+        primaryDomain: row.primary_domain,
+        status: row.status,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+    };
+}
+/**
+ * `FROM ... WHERE` selecting person `?`'s dossier (`d`) only while it is exactly the content of its latest change
+ * (`c`), a `replace` that a verification (`v`) certified. Any later edit makes the dossier unverified again.
+ */
+export const VERIFIED_DOSSIER_SQL = `
+  FROM person_dossiers d
+  JOIN person_dossier_verification v ON v.person_id = d.person_id
+  JOIN person_dossier_changes c ON c.person_id = d.person_id AND c.id = v.revision
+  WHERE d.person_id = ?
+    AND c.action = 'replace'
+    AND c.after_dossier_json = d.dossier_json
+    AND c.id = (
+      SELECT latest.id FROM person_dossier_changes latest
+      WHERE latest.person_id = d.person_id
+      ORDER BY latest.rowid DESC
+      LIMIT 1
+    )`;
+function ensureDossierVerificationTable(db) {
+    db.exec(`CREATE TABLE IF NOT EXISTS person_dossier_verification (
+    person_id TEXT PRIMARY KEY REFERENCES people(id) ON DELETE CASCADE,
+    revision TEXT NOT NULL, verification TEXT NOT NULL, verified_at TEXT NOT NULL
+  ) STRICT`);
+}
+function insertDossierChangeRow(db, params) {
+    const id = randomUUID();
+    db.prepare(`
+      INSERT INTO person_dossier_changes
+        (id, person_id, action, before_dossier_json, after_dossier_json, reason, changed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `)
+        .run(id, params.personId, params.action, params.beforeDossierJson, params.afterDossierJson, params.reason, params.changedAt);
+    return id;
+}
+function upsertDossierVerificationRow(db, personId, revision, verification, verifiedAt) {
+    db.prepare(`
+      INSERT INTO person_dossier_verification (person_id, revision, verification, verified_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(person_id) DO UPDATE SET
+        revision = excluded.revision,
+        verification = excluded.verification,
+        verified_at = excluded.verified_at
+    `)
+        .run(personId, revision, verification, verifiedAt);
+}
+/**
+ * Records a dossier verification inside the caller's existing SQLite write transaction.
+ * Callers sharing `unblock-memory.sqlite` use this to commit dossier verifications
+ * atomically with learning-receipt completion without nesting BEGIN IMMEDIATE.
+ */
+export function recordDossierVerificationInTransaction(db, personId, revision, verification, now = new Date().toISOString()) {
+    const normalizedVerification = required(verification, "verification");
+    ensureDossierVerificationTable(db);
+    const latestChange = db
+        .prepare("SELECT id, action, after_dossier_json FROM person_dossier_changes WHERE person_id = ? ORDER BY rowid DESC LIMIT 1")
+        .get(personId);
+    if ((latestChange?.id ?? null) !== revision)
+        throw new DossierConflictError();
+    const existing = db
+        .prepare("SELECT dossier_json FROM person_dossiers WHERE person_id = ?")
+        .get(personId);
+    if (!existing)
+        throw new DossierConflictError();
+    let verifiedRevision = revision;
+    if (verifiedRevision === null) {
+        // Pre-v4 dossiers have no change revision. Establish a baseline snapshot
+        // without rewriting their data or pretending the old write happened now.
+        verifiedRevision = insertDossierChangeRow(db, {
+            personId,
+            action: "replace",
+            beforeDossierJson: existing.dossier_json,
+            afterDossierJson: existing.dossier_json,
+            reason: "Legacy baseline after complete source validation",
+            changedAt: now,
+        });
+    }
+    else if (!latestChange ||
+        latestChange.action !== "replace" ||
+        latestChange.after_dossier_json !== existing.dossier_json) {
+        throw new DossierConflictError();
+    }
+    upsertDossierVerificationRow(db, personId, verifiedRevision, normalizedVerification, now);
+}
+/**
+ * The one mapping from resolved `people` config to store limits, shared by every entry point (plugin hooks, People
+ * learning, Steward publish). Each limit treats `0` as unlimited natively; omitted config uses `DEFAULTS.people`.
+ */
+export function peopleStoreOptions(people) {
+    return { maxOpenTodos: people?.todos.maxOpen ?? DEFAULTS.people.defaultTodosMaxOpen, dossierMaxBytes: DEFAULTS.people.dossierMaxBytes };
+}
+export class PeopleStore {
+    #db;
+    #maxOpenTodos;
+    #dossierMaxBytes;
+    #maxEvidenceRefsPerClaim;
+    #maxClaimsPerSection;
+    agentLessonMaxTtlMs;
+    #primerCacheReady = false;
+    #dossierVerificationReady = false;
+    /**
+     * `busyTimeoutMs` bounds the lock wait of the open itself (WAL switch, schema and migration), so a hot-path cold start
+     * fails fast instead of stalling a turn; the connection then reverts to the main default for later callers.
+     */
+    constructor(path, options) {
+        this.#db = openMemoryDatabase(path, options.busyTimeoutMs === undefined ? {} : { busyTimeoutMs: options.busyTimeoutMs });
+        this.#maxOpenTodos = options.maxOpenTodos;
+        this.#dossierMaxBytes = options.dossierMaxBytes ?? DEFAULTS.people.dossierMaxBytes;
+        // Do not reject a verified correction just because it brings a claim to 51 references.
+        this.#maxEvidenceRefsPerClaim = options.maxEvidenceRefsPerClaim ?? 0;
+        this.#maxClaimsPerSection = options.maxClaimsPerSection ?? 100;
+        this.agentLessonMaxTtlMs = options.agentLessonMaxTtlMs ?? AGENT_LESSON_MAX_TTL_MS;
+        try {
+            this.#migrate();
+            // The second index serves cross-scope matches (inside-out-store PERSON_MATCH).
+            // Additive, self-healing indexes: the dossier-change one serves the latest-rowid revision lookup,
+            // the people ones serve both listActivePeople shapes in index order.
+            this.#db.exec(`CREATE INDEX IF NOT EXISTS person_identities_person
+        ON person_identities(person_id, provider, account_scope, external_id);
+        CREATE INDEX IF NOT EXISTS person_identities_provider_external
+        ON person_identities(provider, external_id);
+        CREATE INDEX IF NOT EXISTS person_dossier_changes_person ON person_dossier_changes(person_id);
+        CREATE INDEX IF NOT EXISTS people_active_seen_id ON people(status, last_seen_at DESC, id);
+        CREATE INDEX IF NOT EXISTS people_seen_id ON people(last_seen_at DESC, id)`);
+            if (options.busyTimeoutMs !== undefined)
+                this.#db.exec(`PRAGMA busy_timeout=${DEFAULTS.sqlite.mainBusyTimeoutMs}`);
+        }
+        catch (error) {
+            this.#db.close();
+            throw error;
+        }
+    }
+    close() {
+        this.#db.close();
+    }
+    // Derived, bounded cache: no source text or credentials. Kept outside the
+    // authoritative dossier schema so older plugin versions can still open it.
+    #ensurePrimerCache() {
+        if (this.#primerCacheReady)
+            return;
+        this.#db.exec(`CREATE TABLE IF NOT EXISTS person_primer_judgments (
+      cache_key TEXT PRIMARY KEY,
+      person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+      judgment_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS person_primer_judgments_created
+      ON person_primer_judgments(created_at DESC, cache_key)`);
+        this.#primerCacheReady = true;
+    }
+    getPrimerJudgment(key) {
+        this.#ensurePrimerCache();
+        const row = this.#db.prepare("SELECT judgment_json FROM person_primer_judgments WHERE cache_key = ?")
+            .get(key);
+        if (!row)
+            return undefined;
+        try {
+            return JSON.parse(row.judgment_json);
+        }
+        catch {
+            return undefined;
+        }
+    }
+    cachePrimerJudgment(personId, key, judgment) {
+        this.#ensurePrimerCache();
+        this.#db.prepare("INSERT OR REPLACE INTO person_primer_judgments VALUES (?, ?, ?, ?)")
+            .run(key, personId, JSON.stringify(judgment), new Date().toISOString());
+        this.#db.exec(`DELETE FROM person_primer_judgments WHERE cache_key IN (
+      SELECT cache_key FROM person_primer_judgments ORDER BY created_at DESC, cache_key LIMIT -1 OFFSET 2000
+    )`);
+    }
+    upsertIdentity(input) {
+        return immediateTransaction(this.#db, () => {
+            const { personId, created } = this.#writeIdentity(input);
+            const personRow = this.#personRow(personId);
+            const identityRow = this.#identityRow(input.provider.trim(), input.accountScope.trim(), input.externalId.trim());
+            return { person: person(personRow), identity: identity(identityRow), created };
+        });
+    }
+    /**
+     * Hot-path inbound sighting (one per Slack message). Reads outside the write lock and skips the write when the
+     * identity was seen within `coalesceMs` with unchanged metadata; otherwise writes atomically (first creation and
+     * the inactive-person check stay under `BEGIN IMMEDIATE`) without hydrating a read-back result.
+     */
+    observeIdentity(input, options = {}) {
+        const coalesceMs = options.coalesceMs ?? OBSERVATION_COALESCE_MS;
+        const now = input.seenAt ?? new Date().toISOString();
+        const observation = { ...input, seenAt: now };
+        if (coalesceMs > 0) {
+            const existing = this.#identityRow(required(input.provider, "provider"), required(input.accountScope, "accountScope"), required(input.externalId, "externalId"));
+            const owner = existing && this.#personRow(existing.person_id);
+            if (existing && owner?.status === "active" && observationUnchanged(existing, owner, observation) &&
+                seenWithin(existing.last_seen_at, now, coalesceMs) && seenWithin(owner.last_seen_at, now, coalesceMs))
+                return "coalesced";
+        }
+        const result = immediateTransaction(this.#db, () => this.#writeIdentity(observation));
+        return result.created ? "created" : result.active ? "updated" : "inactive";
+    }
+    /** Runs `fn` with a temporary lock wait on this store's connection (hot-path callers fail fast). */
+    withBusyTimeout(busyTimeoutMs, fn) {
+        return withBusyTimeout(this.#db, busyTimeoutMs, fn);
+    }
+    /** Caller holds the write lock. */
+    #writeIdentity(input) {
+        const provider = required(input.provider, "provider");
+        const accountScope = required(input.accountScope, "accountScope");
+        const externalId = required(input.externalId, "externalId");
+        const directorySync = input.syncedAt !== undefined;
+        const now = input.seenAt ?? input.syncedAt ?? new Date().toISOString();
+        const existing = this.#identityRow(provider, accountScope, externalId);
+        const personId = existing?.person_id ?? randomUUID();
+        if (existing) {
+            const existingPerson = this.#personRow(personId);
+            if (existingPerson.status !== "active")
+                return { personId, created: false, active: false };
+        }
+        if (!existing) {
+            const displayName = optional(input.displayName) ?? optional(input.realName) ?? externalId;
+            this.#db
+                .prepare(`
+        INSERT INTO people
+          (id, display_name, status, injection_enabled, last_seen_at, created_at, updated_at)
+        VALUES (?, ?, 'active', 1, ?, ?, ?)
+      `)
+                .run(personId, displayName, directorySync ? null : now, now, now);
+            this.#db
+                .prepare(`
+        INSERT INTO person_identities
+          (person_id, provider, account_scope, external_id, display_name, real_name,
+           handle, avatar_url, title, is_bot, is_deactivated, first_seen_at,
+           last_seen_at, last_synced_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+                .run(personId, provider, accountScope, externalId, optional(input.displayName), optional(input.realName), optional(input.handle), optional(input.avatarUrl), optional(input.title), input.isBot === undefined ? null : Number(input.isBot), Number(input.isDeactivated ?? false), now, now, input.syncedAt ?? null);
+            if (provider === "slack" && !directorySync) {
+                this.#upsertTodoRow({
+                    deduplicationKey: `needs-enrichment:slack:${accountScope}:${externalId}`,
+                    kind: "needs_enrichment",
+                    context: { personId, provider, accountScope, externalId },
+                }, now);
+            }
+        }
+        else {
+            this.#db
+                .prepare(`
+        UPDATE person_identities SET
+          display_name = COALESCE(?, display_name),
+          real_name = COALESCE(?, real_name),
+          handle = COALESCE(?, handle),
+          avatar_url = COALESCE(?, avatar_url),
+          title = COALESCE(?, title),
+          is_bot = COALESCE(?, is_bot),
+          is_deactivated = COALESCE(?, is_deactivated),
+          last_seen_at = ?,
+          last_synced_at = COALESCE(?, last_synced_at)
+        WHERE provider = ? AND account_scope = ? AND external_id = ?
+      `)
+                .run(optional(input.displayName), optional(input.realName), optional(input.handle), optional(input.avatarUrl), optional(input.title), input.isBot === undefined ? null : Number(input.isBot), input.isDeactivated === undefined ? null : Number(input.isDeactivated), now, input.syncedAt ?? null, provider, accountScope, externalId);
+            const displayName = [optional(input.displayName), optional(input.realName)]
+                .find(name => name !== null && name !== externalId);
+            if (displayName) {
+                // Repair generated ID placeholders without renaming an established person.
+                this.#db.prepare(`
+          UPDATE people SET display_name = ?, updated_at = ?
+          WHERE id = ? AND display_name = ? AND preferred_name IS NULL
+        `).run(displayName, now, personId, externalId);
+            }
+            if (!directorySync) {
+                this.#db
+                    .prepare("UPDATE people SET last_seen_at = ?, updated_at = ? WHERE id = ?")
+                    .run(now, now, personId);
+            }
+        }
+        if (input.isDeactivated === true) {
+            this.#db
+                .prepare(`
+        UPDATE people SET status = 'unavailable', injection_enabled = 0,
+          updated_at = ? WHERE id = ?
+      `)
+                .run(now, personId);
+        }
+        return { personId, created: !existing, active: true };
+    }
+    findPersonByIdentity(provider, accountScope, externalId) {
+        const row = this.#db
+            .prepare(`
+      SELECT people.* FROM people
+      JOIN person_identities ON person_identities.person_id = people.id
+      WHERE person_identities.provider = ?
+        AND person_identities.account_scope = ?
+        AND person_identities.external_id = ?
+    `)
+            .get(provider, accountScope, externalId);
+        return row ? person(row) : undefined;
+    }
+    getPerson(personId) {
+        const row = this.#personRow(personId);
+        return row ? person(row) : undefined;
+    }
+    #personRow(personId) {
+        return this.#db.prepare("SELECT * FROM people WHERE id = ?").get(personId);
+    }
+    listIdentities(personId) {
+        return this.#db
+            .prepare(`
+      SELECT * FROM person_identities WHERE person_id = ?
+      ORDER BY provider, account_scope, external_id
+    `)
+            .all(personId)
+            .map((row) => identity(row));
+    }
+    getCompany(companyId) {
+        const row = this.#db.prepare("SELECT * FROM companies WHERE id = ?").get(companyId);
+        return row ? company(row) : undefined;
+    }
+    setCompany(personId, input) {
+        const name = required(input.name, "company name");
+        const primaryDomain = optional(input.primaryDomain);
+        const now = new Date().toISOString();
+        return immediateTransaction(this.#db, () => {
+            const target = this.#db.prepare("SELECT id FROM people WHERE id = ?").get(personId);
+            if (!target) {
+                return undefined;
+            }
+            let row = this.#db
+                .prepare("SELECT * FROM companies WHERE name = ? COLLATE NOCASE")
+                .get(name);
+            if (!row) {
+                const id = randomUUID();
+                this.#db
+                    .prepare(`
+          INSERT INTO companies (id, name, primary_domain, status, created_at, updated_at)
+          VALUES (?, ?, ?, 'active', ?, ?)
+        `)
+                    .run(id, name, primaryDomain, now, now);
+                row = this.#db.prepare("SELECT * FROM companies WHERE id = ?").get(id);
+            }
+            else if (primaryDomain && primaryDomain !== row.primary_domain) {
+                this.#db
+                    .prepare("UPDATE companies SET primary_domain = ?, updated_at = ? WHERE id = ?")
+                    .run(primaryDomain, now, row.id);
+                row = this.#db.prepare("SELECT * FROM companies WHERE id = ?").get(row.id);
+            }
+            this.#db
+                .prepare("UPDATE people SET company_id = ?, updated_at = ? WHERE id = ?")
+                .run(row.id, now, personId);
+            return company(row);
+        });
+    }
+    listActivePeople(limit = 50, offset = 0, includeInactive = false) {
+        // Separate shapes so each is served in order by its own index (no `? OR status=...` temp B-tree sort).
+        const sql = includeInactive
+            ? "SELECT * FROM people ORDER BY last_seen_at DESC, id LIMIT ? OFFSET ?"
+            : "SELECT * FROM people WHERE status = 'active' ORDER BY last_seen_at DESC, id LIMIT ? OFFSET ?";
+        return this.#db.prepare(sql).all(limit, offset).map((row) => person(row));
+    }
+    findIdentity(provider, accountScope, externalId) {
+        const row = this.#identityRow(provider, accountScope, externalId);
+        return row ? identity(row) : undefined;
+    }
+    setInjection(personId, enabled) {
+        const now = new Date().toISOString();
+        this.#db
+            .prepare("UPDATE people SET injection_enabled = ?, updated_at = ? WHERE id = ?")
+            .run(Number(enabled), now, personId);
+        return this.getPerson(personId);
+    }
+    validateDossier(input) {
+        return this.#parseAndSerializeDossier(input).dossier;
+    }
+    getDossierRevision(personId) {
+        const row = this.#db
+            .prepare("SELECT id FROM person_dossier_changes WHERE person_id = ? ORDER BY rowid DESC LIMIT 1")
+            .get(personId);
+        return row?.id ?? null;
+    }
+    isDossierVerified(personId) {
+        // Absence is unverified. An inventory read must never initialize this optional write-side table.
+        if (!this.#dossierVerificationReady && !tableExists(this.#db, "person_dossier_verification"))
+            return false;
+        this.#dossierVerificationReady = true;
+        const row = this.#db
+            .prepare(`SELECT 1 ${VERIFIED_DOSSIER_SQL}`)
+            .get(personId);
+        return row !== undefined;
+    }
+    getVerifiedDossier(personId) {
+        this.#ensureDossierVerification();
+        const row = this.#db
+            .prepare(`SELECT d.dossier_json, d.reviewed_at ${VERIFIED_DOSSIER_SQL}`)
+            .get(personId);
+        return row
+            ? {
+                dossier: parseDossierJson(row.dossier_json),
+                reviewedAt: row.reviewed_at,
+            }
+            : undefined;
+    }
+    recordDossierVerification(personId, revision, verification) {
+        const normalizedVerification = required(verification, "verification");
+        this.#ensureDossierVerification();
+        const now = new Date().toISOString();
+        immediateTransaction(this.#db, () => {
+            recordDossierVerificationInTransaction(this.#db, personId, revision, normalizedVerification, now);
+        });
+    }
+    #ensureDossierVerification() {
+        if (this.#dossierVerificationReady)
+            return;
+        ensureDossierVerificationTable(this.#db);
+        this.#dossierVerificationReady = true;
+    }
+    #insertDossierChange(params) {
+        return insertDossierChangeRow(this.#db, params);
+    }
+    #upsertDossierVerification(personId, revision, verification, verifiedAt) {
+        upsertDossierVerificationRow(this.#db, personId, revision, verification, verifiedAt);
+    }
+    #writeDossier(personId, reasonInput, input, expectedRevision, verificationInput) {
+        const { dossier, dossierJson } = this.#parseAndSerializeDossier(input);
+        const reason = dossierReason(reasonInput);
+        const verification = verificationInput === undefined ? undefined : required(verificationInput, "verification");
+        if (verification !== undefined)
+            this.#ensureDossierVerification();
+        const reviewedAt = new Date().toISOString();
+        return immediateTransaction(this.#db, () => {
+            const target = this.#db.prepare("SELECT id, status FROM people WHERE id = ?").get(personId);
+            if (!target)
+                return undefined;
+            if (expectedRevision !== undefined &&
+                (target.status !== "active" || this.getDossierRevision(personId) !== expectedRevision)) {
+                throw new DossierConflictError();
+            }
+            const existing = this.#db
+                .prepare("SELECT dossier_json FROM person_dossiers WHERE person_id = ?")
+                .get(personId);
+            if (existing)
+                parseDossierJson(existing.dossier_json);
+            this.#db
+                .prepare(`
+          INSERT INTO person_dossiers (person_id, dossier_json, blurb, reviewed_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(person_id) DO UPDATE SET
+            dossier_json = excluded.dossier_json,
+            blurb = excluded.blurb,
+            reviewed_at = excluded.reviewed_at
+        `)
+                .run(personId, dossierJson, dossier.blurb, reviewedAt);
+            const changeId = this.#insertDossierChange({
+                personId,
+                action: "replace",
+                beforeDossierJson: existing?.dossier_json ?? null,
+                afterDossierJson: dossierJson,
+                reason,
+                changedAt: reviewedAt,
+            });
+            if (verification !== undefined) {
+                this.#upsertDossierVerification(personId, changeId, verification, reviewedAt);
+            }
+            return { dossier, changeId };
+        });
+    }
+    /** Returns undefined when the person does not exist. */
+    replaceDossier(personId, reasonInput, input, expectedRevision) {
+        return this.#writeDossier(personId, reasonInput, input, expectedRevision)?.dossier;
+    }
+    /** Atomically replaces a dossier, records its history revision, and binds verification to that revision. */
+    replaceVerifiedDossier(personId, reasonInput, input, verificationInput, expectedRevision) {
+        return this.#writeDossier(personId, reasonInput, input, expectedRevision, verificationInput);
+    }
+    deleteDossier(personId, reasonInput, expectedRevision) {
+        const reason = dossierReason(reasonInput);
+        const changedAt = new Date().toISOString();
+        return immediateTransaction(this.#db, () => {
+            if (expectedRevision !== undefined && this.getDossierRevision(personId) !== expectedRevision) {
+                throw new DossierConflictError();
+            }
+            const existing = this.#db
+                .prepare("SELECT dossier_json FROM person_dossiers WHERE person_id = ?")
+                .get(personId);
+            if (!existing) {
+                return false;
+            }
+            parseDossierJson(existing.dossier_json);
+            this.#db.prepare("DELETE FROM person_dossiers WHERE person_id = ?").run(personId);
+            this.#insertDossierChange({
+                personId,
+                action: "delete",
+                beforeDossierJson: existing.dossier_json,
+                afterDossierJson: null,
+                reason,
+                changedAt,
+            });
+            return true;
+        });
+    }
+    getWhisperReceipt(threadKey, personId) {
+        const row = this.#db
+            .prepare(`
+      SELECT run_id, contribution, injected_at FROM person_whisper_receipts
+      WHERE thread_key = ? AND person_id = ?
+    `)
+            .get(threadKey, personId);
+        return row
+            ? { runId: row.run_id, contribution: row.contribution, injectedAt: row.injected_at }
+            : undefined;
+    }
+    recordWhisperReceipt(input) {
+        const threadKey = required(input.threadKey, "threadKey");
+        const runId = required(input.runId, "runId");
+        const contribution = required(input.contribution, "contribution");
+        const injectedAt = new Date().toISOString();
+        this.#db
+            .prepare(`
+      INSERT OR IGNORE INTO person_whisper_receipts
+        (thread_key, person_id, run_id, contribution, injected_at)
+      VALUES (?, ?, ?, ?, ?)
+    `)
+            .run(threadKey, input.personId, runId, contribution, injectedAt);
+        return this.getWhisperReceipt(threadKey, input.personId);
+    }
+    getDossier(personId) {
+        const row = this.#db
+            .prepare("SELECT dossier_json, reviewed_at FROM person_dossiers WHERE person_id = ?")
+            .get(personId);
+        return row
+            ? {
+                dossier: parseDossierJson(row.dossier_json),
+                reviewedAt: row.reviewed_at,
+            }
+            : undefined;
+    }
+    getDossierReviewedAt(personId) {
+        const row = this.#db
+            .prepare("SELECT reviewed_at FROM person_dossiers WHERE person_id = ?")
+            .get(personId);
+        return row?.reviewed_at;
+    }
+    listDossierChanges(personId, limit = 20, offset = 0) {
+        return this.#db
+            .prepare(`
+        SELECT id, person_id, action, reason, changed_at,
+          CASE WHEN before_dossier_json IS NULL THEN NULL
+            ELSE length(CAST(before_dossier_json AS BLOB)) END AS before_dossier_bytes,
+          CASE WHEN after_dossier_json IS NULL THEN NULL
+            ELSE length(CAST(after_dossier_json AS BLOB)) END AS after_dossier_bytes
+        FROM person_dossier_changes
+        WHERE person_id = ?
+        ORDER BY changed_at DESC, rowid DESC
+        LIMIT ? OFFSET ?
+      `)
+            .all(personId, limit, offset)
+            .map((value) => {
+            const row = value;
+            return {
+                id: row.id,
+                personId: row.person_id,
+                action: row.action,
+                beforeDossierBytes: row.before_dossier_bytes,
+                afterDossierBytes: row.after_dossier_bytes,
+                reason: row.reason,
+                changedAt: row.changed_at,
+            };
+        });
+    }
+    getDossierChange(personId, changeId) {
+        const row = this.#db
+            .prepare("SELECT * FROM person_dossier_changes WHERE person_id = ? AND id = ?")
+            .get(personId, changeId);
+        return row
+            ? {
+                id: row.id,
+                personId: row.person_id,
+                action: row.action,
+                beforeDossier: row.before_dossier_json === null
+                    ? null
+                    : parseDossierJson(row.before_dossier_json),
+                afterDossier: row.after_dossier_json === null
+                    ? null
+                    : parseDossierJson(row.after_dossier_json),
+                reason: row.reason,
+                changedAt: row.changed_at,
+            }
+            : undefined;
+    }
+    getDossierBlurb(personId) {
+        const row = this.#db
+            .prepare("SELECT blurb FROM person_dossiers WHERE person_id = ?")
+            .get(personId);
+        return row?.blurb;
+    }
+    softDeletePerson(personId) {
+        const now = new Date().toISOString();
+        return immediateTransaction(this.#db, () => {
+            const changed = this.#db
+                .prepare(`
+        UPDATE people SET status = 'unavailable', injection_enabled = 0,
+          updated_at = ? WHERE id = ?
+      `)
+                .run(now, personId);
+            if (changed.changes === 0) {
+                return undefined;
+            }
+            this.#upsertTodoRow({
+                deduplicationKey: `soft-delete-review:${personId}`,
+                kind: "soft_delete_review",
+                context: { personId },
+            }, now);
+            const updated = this.getPerson(personId);
+            return updated;
+        });
+    }
+    restorePerson(personId) {
+        const now = new Date().toISOString();
+        return immediateTransaction(this.#db, () => {
+            const changed = this.#db
+                .prepare(`
+        UPDATE people SET status = 'active', injection_enabled = 0, updated_at = ?
+        WHERE id = ? AND status = 'unavailable'
+      `)
+                .run(now, personId);
+            if (changed.changes === 0) {
+                return undefined;
+            }
+            const restored = this.getPerson(personId);
+            return restored;
+        });
+    }
+    resolveTodoByKey(deduplicationKey, note) {
+        const now = new Date().toISOString();
+        if (!this.#resolveTodoRow(deduplicationKey, note, now))
+            return undefined;
+        const row = this.#todoRowByKey(deduplicationKey);
+        return row ? todo(row) : undefined;
+    }
+    upsertTodo(input) {
+        const deduplicationKey = required(input.deduplicationKey, "deduplicationKey");
+        const kind = required(input.kind, "kind");
+        const now = new Date().toISOString();
+        return immediateTransaction(this.#db, () => {
+            const row = this.#upsertTodoRow({ deduplicationKey, kind, context: input.context }, now);
+            return todo(row);
+        });
+    }
+    listTodos(limit = 100, offset = 0) {
+        const bounded = Math.max(1, Math.min(100, Math.floor(limit)));
+        return this.#db
+            .prepare(`
+      SELECT * FROM people_todos
+      WHERE status IN ('open', 'overflow')
+      ORDER BY first_seen_at, id
+      LIMIT ? OFFSET ?
+    `)
+            .all(bounded, offset)
+            .map((row) => todo(row));
+    }
+    #upsertTodoRow(input, now) {
+        const contextJson = JSON.stringify(input.context ?? {});
+        const row = this.#todoRowByKey(input.deduplicationKey);
+        if (this.#maxOpenTodos > 0 && (!row || row.status === "resolved")) {
+            const count = this.#db
+                .prepare("SELECT COUNT(*) AS count FROM people_todos WHERE status = 'open'")
+                .get();
+            if (count.count >= this.#maxOpenTodos)
+                return this.#incrementOverflowTodo(now);
+        }
+        if (row?.status === "resolved") {
+            this.#db
+                .prepare(`
+        UPDATE people_todos
+        SET occurrence_count = occurrence_count + 1, context_json = ?, last_seen_at = ?,
+          status = 'open', resolved_at = NULL, resolution_note = NULL
+        WHERE id = ?
+      `)
+                .run(contextJson, now, row.id);
+            return this.#todoRowById(row.id);
+        }
+        if (row) {
+            this.#db
+                .prepare(`
+        UPDATE people_todos
+        SET occurrence_count = occurrence_count + 1, context_json = ?, last_seen_at = ?
+        WHERE id = ?
+      `)
+                .run(contextJson, now, row.id);
+            return this.#todoRowById(row.id);
+        }
+        const id = randomUUID();
+        this.#db
+            .prepare(`
+      INSERT INTO people_todos
+        (id, deduplication_key, kind, context_json, status, occurrence_count,
+         first_seen_at, last_seen_at)
+      VALUES (?, ?, ?, ?, 'open', 1, ?, ?)
+    `)
+            .run(id, input.deduplicationKey, input.kind, contextJson, now, now);
+        return this.#todoRowById(id);
+    }
+    #incrementOverflowTodo(now) {
+        const row = this.#todoRowByKey(OVERFLOW_KEY);
+        if (row) {
+            this.#db
+                .prepare(`
+        UPDATE people_todos SET occurrence_count = occurrence_count + 1, last_seen_at = ?,
+          status = 'overflow', resolved_at = NULL, resolution_note = NULL
+        WHERE id = ?
+      `)
+                .run(now, row.id);
+            return this.#todoRowById(row.id);
+        }
+        const id = randomUUID();
+        this.#db
+            .prepare(`
+      INSERT INTO people_todos
+        (id, deduplication_key, kind, context_json, status, occurrence_count,
+         first_seen_at, last_seen_at)
+      VALUES (?, ?, 'overflow', '{}', 'overflow', 1, ?, ?)
+    `)
+            .run(id, OVERFLOW_KEY, now, now);
+        return this.#todoRowById(id);
+    }
+    #todoRowById(id) {
+        return this.#db.prepare("SELECT * FROM people_todos WHERE id = ?").get(id);
+    }
+    #todoRowByKey(deduplicationKey) {
+        return this.#db.prepare("SELECT * FROM people_todos WHERE deduplication_key = ?").get(deduplicationKey);
+    }
+    #resolveTodoRow(deduplicationKey, note, now) {
+        const changed = this.#db
+            .prepare(`
+      UPDATE people_todos SET status = 'resolved', resolved_at = ?, resolution_note = ?, last_seen_at = ?
+      WHERE deduplication_key = ? AND status IN ('open', 'overflow')
+    `)
+            .run(now, note ?? null, now, deduplicationKey);
+        return changed.changes === 1;
+    }
+    #identityRow(provider, accountScope, externalId) {
+        return this.#db
+            .prepare(`
+      SELECT * FROM person_identities
+      WHERE provider = ? AND account_scope = ? AND external_id = ?
+    `)
+            .get(provider, accountScope, externalId);
+    }
+    #parseAndSerializeDossier(input) {
+        const dossier = Value.Parse(PERSON_DOSSIER_WRITE_SCHEMA, input);
+        this.#checkDossierRules(dossier);
+        return { dossier, dossierJson: serializeDossier(dossier, this.#dossierMaxBytes) };
+    }
+    #checkDossierRules(dossier) {
+        const categories = dossier.sections.map((section) => section.category);
+        if (new Set(categories).size !== categories.length) {
+            throw new Error("dossier sections must have unique categories");
+        }
+        if (backgroundWordCount(dossier.blurb) > PEOPLE_BACKGROUND_MAX_WORDS) {
+            throw new Error(`dossier blurb must not exceed ${PEOPLE_BACKGROUND_MAX_WORDS} words`);
+        }
+        for (const section of dossier.sections) {
+            if (this.#maxClaimsPerSection > 0 && section.claims.length > this.#maxClaimsPerSection) {
+                throw new Error(`A dossier section must not exceed ${this.#maxClaimsPerSection} claims`);
+            }
+            const interaction = isInteractionCategory(section.category);
+            for (const claim of section.claims) {
+                if (this.#maxEvidenceRefsPerClaim > 0 && claim.evidence.length > this.#maxEvidenceRefsPerClaim) {
+                    throw new Error(`A dossier claim must not exceed ${this.#maxEvidenceRefsPerClaim} evidence references`);
+                }
+                if (interaction && (!claim.reviewedAt || !claim.scope)) {
+                    throw new Error("Interaction claims require explicit scope and reviewedAt after source verification");
+                }
+                const reviewedAtMs = claim.reviewedAt === undefined ? undefined : Date.parse(claim.reviewedAt);
+                const expiresAtMs = claim.expiresAt === undefined ? undefined : Date.parse(claim.expiresAt);
+                if ((reviewedAtMs !== undefined && !Number.isFinite(reviewedAtMs)) ||
+                    (expiresAtMs !== undefined && !Number.isFinite(expiresAtMs))) {
+                    throw new Error("Invalid claim review/expiry date");
+                }
+                if (claim.epistemicType === "agent_assessment") {
+                    if (!interaction || reviewedAtMs === undefined || expiresAtMs === undefined) {
+                        throw new Error("Agent lessons require a preference/workingStyle section, reviewedAt and expiresAt");
+                    }
+                    const lifetime = expiresAtMs - reviewedAtMs;
+                    if (lifetime <= 0)
+                        throw new Error("Agent lessons must expire after review");
+                    if (this.agentLessonMaxTtlMs > 0 && lifetime > this.agentLessonMaxTtlMs) {
+                        throw new Error(`Agent lessons must expire within ${this.agentLessonMaxTtlMs / 86_400_000} days of review`);
+                    }
+                }
+            }
+        }
+    }
+    #migrate() {
+        // Already current: never take the write lock (a hot-path open must not queue behind a writer just to confirm this).
+        if (this.#db.prepare("SELECT version FROM memory_schema WHERE component='people'").get()?.version === 4)
+            return;
+        return immediateTransaction(this.#db, () => {
+            // Re-read under the write lock so concurrent first opens cannot both migrate.
+            const version = this.#db.prepare("SELECT version FROM memory_schema WHERE component='people'").get()?.version
+                ?? this.#db.prepare("PRAGMA user_version").get()?.user_version ?? 0;
+            if (![0, 1, 2, 3, 4].includes(Number(version)))
+                throw new Error(`unsupported PeopleSQL schema version: ${version}`);
+            if (version === 4) {
+                this.#db.prepare("INSERT OR IGNORE INTO memory_schema VALUES ('people',4)").run();
+                return;
+            }
+            if (version === 2) {
+                this.#db.exec(`
+          DROP TABLE person_evidence_receipts;
+        `);
+            }
+            else if (version === 1) {
+                this.#db.exec(`
+          DROP INDEX people_policy_seen;
+          ALTER TABLE people DROP COLUMN refinement_enabled;
+          UPDATE people SET injection_enabled = 1 WHERE status = 'active';
+
+          CREATE TABLE person_whisper_receipts (
+            thread_key TEXT NOT NULL,
+            person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+            run_id TEXT NOT NULL,
+            contribution TEXT NOT NULL,
+            injected_at TEXT NOT NULL,
+            PRIMARY KEY (thread_key, person_id)
+          ) STRICT;
+        `);
+            }
+            else if (version === 0) {
+                this.#db.exec(`
+        CREATE TABLE companies (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          primary_domain TEXT,
+          status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+
+        CREATE TABLE people (
+          id TEXT PRIMARY KEY,
+          display_name TEXT NOT NULL,
+          preferred_name TEXT,
+          status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'unavailable', 'archived')),
+          company_id TEXT REFERENCES companies(id),
+          injection_enabled INTEGER NOT NULL DEFAULT 1 CHECK (injection_enabled IN (0, 1)),
+          last_seen_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+
+        CREATE TABLE person_identities (
+          person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+          provider TEXT NOT NULL,
+          account_scope TEXT NOT NULL,
+          external_id TEXT NOT NULL,
+          display_name TEXT,
+          real_name TEXT,
+          handle TEXT,
+          avatar_url TEXT,
+          title TEXT,
+          is_bot INTEGER CHECK (is_bot IN (0, 1)),
+          is_deactivated INTEGER NOT NULL DEFAULT 0 CHECK (is_deactivated IN (0, 1)),
+          first_seen_at TEXT NOT NULL,
+          last_seen_at TEXT NOT NULL,
+          last_synced_at TEXT,
+          PRIMARY KEY (provider, account_scope, external_id)
+        ) STRICT;
+
+        CREATE TABLE person_dossiers (
+          person_id TEXT PRIMARY KEY REFERENCES people(id) ON DELETE CASCADE,
+          dossier_json TEXT NOT NULL,
+          blurb TEXT NOT NULL,
+          reviewed_at TEXT NOT NULL
+        ) STRICT;
+
+        CREATE TABLE people_todos (
+          id TEXT PRIMARY KEY,
+          deduplication_key TEXT NOT NULL UNIQUE,
+          kind TEXT NOT NULL,
+          context_json TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('open', 'resolved', 'overflow')),
+          occurrence_count INTEGER NOT NULL DEFAULT 1 CHECK (occurrence_count > 0),
+          first_seen_at TEXT NOT NULL,
+          last_seen_at TEXT NOT NULL,
+          resolved_at TEXT,
+          resolution_note TEXT
+        ) STRICT;
+
+        CREATE TABLE person_whisper_receipts (
+          thread_key TEXT NOT NULL,
+          person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+          run_id TEXT NOT NULL,
+          contribution TEXT NOT NULL,
+          injected_at TEXT NOT NULL,
+          PRIMARY KEY (thread_key, person_id)
+        ) STRICT;
+
+        CREATE INDEX people_status_seen ON people(status, last_seen_at);
+        CREATE INDEX people_todos_status_seen ON people_todos(status, last_seen_at);
+        `);
+            }
+            this.#db.exec(`
+        CREATE TABLE person_dossier_changes (
+          id TEXT PRIMARY KEY,
+          person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+          action TEXT NOT NULL CHECK (action IN ('replace', 'delete')),
+          before_dossier_json TEXT,
+          after_dossier_json TEXT,
+          reason TEXT NOT NULL,
+          changed_at TEXT NOT NULL
+        ) STRICT;
+
+        CREATE INDEX person_dossier_changes_person_changed
+          ON person_dossier_changes(person_id, changed_at DESC);
+        INSERT INTO memory_schema VALUES ('people',4)
+          ON CONFLICT(component) DO UPDATE SET version=excluded.version;
+      `);
+        });
+    }
+}

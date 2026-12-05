@@ -5,6 +5,7 @@ import type { FleetCommonsConfig, FleetCommonsSyncResult } from "./fleet-commons
 import type { MemoryPluginRuntimeContract } from "./contracts.js";
 import { QmdMemoryManager, type ManagerSessionConfig, type SkillCatalogEntry } from "./manager.js";
 import { type SessionSyncResult } from "./session-sync.js";
+import type { AgentEnv } from "./host-env.js";
 export type SessionSyncStatus = {
     status: "idle";
 } | {
@@ -67,6 +68,7 @@ export declare class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
         analysisExecutable?: string;
         keepEmbeddingModelWarm?: boolean;
         stateRoot?: string;
+        agentEnv?: AgentEnv;
         extraction?: ExtractionConfig;
         fleetCommons?: FleetCommonsConfig;
         syntheticInput?: ManagerSessionConfig["syntheticInput"];

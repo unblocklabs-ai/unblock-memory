@@ -13,6 +13,7 @@ import { QmdMemoryRuntime } from "../src/runtime.js";
 import { MEMORY_DATABASE } from "../src/memory-database.js";
 import { SessionSyncState } from "../src/session-sync-state.js";
 import { WorkFenceLostError, WorkStore } from "../src/work-store.js";
+import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
 import { listFiles } from "./helpers/session-index.js";
 import { tempDir } from "./helpers/temp-dir.js";
 
@@ -69,6 +70,37 @@ const sessionCorpora = [{
   maxExpandedTokens: 500,
   syncIntervalMinutes: 15,
 }] as const;
+
+test("session sync uses explicit agent paths without changing another agent's defaults", async t => {
+  const root = await tempDir(t, "unblock-memory-agent-env-");
+  const stateDir = join(root, "explicit-state");
+  const indexPath = join(root, "indexes", "custom.sqlite");
+  const dbPath = join(root, "databases", "custom.sqlite");
+  const transcriptPath = join(root, "transcript.sqlite");
+  await mkdir(stateDir);
+  const transcript = createAgentDatabase(transcriptPath);
+  try { insertSession(transcript, { sessionId: "from-override", chatType: "channel" }); }
+  finally { transcript.close(); }
+
+  const runtime = new QmdMemoryRuntime(sessionCorpora, { stateRoot: root, agentEnv: {
+    host: "openclaw", agentId: "main", workspaceDir: root, stateDir, indexPath, dbPath, timezone: "UTC",
+    transcriptSource: { kind: "openclaw", agentId: "main", dbPath: transcriptPath },
+  } });
+  try {
+    assert.equal((await runtime.startSessionSync(active, true)).status, "started");
+    let receipt = await runtime.sessionSyncStatus("main");
+    await waitFor(async () => {
+      receipt = await runtime.sessionSyncStatus("main");
+      return receipt.status === "completed" || receipt.status === "failed";
+    }, "explicit agent session sync");
+    assert.equal(receipt.status, "completed", JSON.stringify(receipt));
+    assert.equal(receipt.scanned, 1);
+    assert.equal(existsSync(indexPath), true);
+    assert.equal(existsSync(dbPath), true);
+    assert.equal(existsSync(stateDirFor(root)), false);
+    assert.equal(runtime.memoryDatabasePath("other"), join(root, "agents", "other", "unblock-memory", MEMORY_DATABASE));
+  } finally { await runtime.close(); }
+});
 
 test("cold skill search embeds the catalog without creating the memory index", async t => {
   const root = await tempDir(t, "unblock-memory-cold-skill-");

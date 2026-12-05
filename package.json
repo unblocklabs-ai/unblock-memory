@@ -1,11 +1,23 @@
 {
   "name": "@unblocklabs/unblock-memory",
-  "version": "0.25.2",
+  "version": "0.25.3",
   "description": "Workspace-native memory for OpenClaw, powered by QMD",
   "type": "module",
   "license": "MIT",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "exports": {
+    ".": "./dist/index.js",
+    "./ooda": "./dist/src/ooda-plugin.js",
+    "./defaults.json": "./defaults.json",
+    "./skills/*": "./skills/*",
+    "./scripts/*": "./scripts/*",
+    "./docs/*": "./docs/*",
+    "./openclaw.plugin.json": "./openclaw.plugin.json",
+    "./ooda.plugin.json": "./ooda.plugin.json",
+    "./package.json": "./package.json",
+    "./dist/*": "./dist/*"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/unblocklabs-ai/unblock-memory.git"
@@ -33,7 +45,8 @@
     "scripts/people-nightly-inventory.mjs",
     "scripts/people-review-coverage.mjs",
     "scripts/fleet-organism-hub.mjs",
-    "openclaw.plugin.json"
+    "openclaw.plugin.json",
+    "ooda.plugin.json"
   ],
   "scripts": {
     "build": "node node_modules/typescript/bin/tsc -p tsconfig.build.json",
@@ -63,6 +76,7 @@
     "@openclaw/plugin-inspector": "^0.3.10",
     "@types/node": "^24.6.0",
     "@types/picomatch": "^4.0.2",
+    "@unblocklabs/ooda-sdk": "0.0.3",
     "knip": "^6.32.2",
     "openclaw": "2026.11.5",
     "tsx": "^4.20.6",
@@ -70,15 +84,19 @@
     "typescript-fast": "npm:typescript@7.0.2"
   },
   "peerDependencies": {
+    "@unblocklabs/ooda-sdk": ">=0.0.3 <1.0.0",
     "openclaw": ">=2026.8.1-beta.3"
   },
   "peerDependenciesMeta": {
+    "@unblocklabs/ooda-sdk": {
+      "optional": true
+    },
     "openclaw": {
       "optional": true
     }
   },
   "engines": {
-    "node": ">=22.15.0"
+    "node": ">=22.16.0"
   },
   "openclaw": {
     "extensions": [

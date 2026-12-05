@@ -43,6 +43,7 @@ export class QmdMemoryRuntime {
     #analysisExecutable;
     #keepEmbeddingModelWarm;
     #stateRoot;
+    #agentEnv;
     #onError;
     #recallLedgerEnabled;
     #candidatesPerLane;
@@ -216,7 +217,7 @@ export class QmdMemoryRuntime {
     }
     #openSessionWork(agentId) {
         const directory = this.#stateDir(agentId);
-        const work = new WorkStore(curationDatabasePath(directory));
+        const work = new WorkStore(this.memoryDatabasePath(agentId));
         try {
             return { work, state: new SessionSyncState(work.db, agentId, directory), directory };
         }
@@ -233,12 +234,13 @@ export class QmdMemoryRuntime {
         this.#analysisExecutable = options.analysisExecutable;
         this.#keepEmbeddingModelWarm = options.keepEmbeddingModelWarm ?? true;
         this.#stateRoot = options.stateRoot ?? resolveStateDir();
+        this.#agentEnv = options.agentEnv;
         this.#recallLedgerEnabled = options.recallLedgerEnabled ?? false;
         this.#candidatesPerLane = options.candidatesPerLane;
         this.#onError = options.onError;
     }
     memoryDatabasePath(agentId) {
-        return curationDatabasePath(this.#stateDir(agentId));
+        return this.#env(agentId)?.dbPath ?? curationDatabasePath(this.#stateDir(agentId));
     }
     get fleetCommonsAllowExpired() {
         return this.#fleetCommons?.enabled === true && this.#fleetCommons.allowExpired;
@@ -400,7 +402,7 @@ export class QmdMemoryRuntime {
             const sessions = this.#sessionConfig(params.cfg, params.agentId);
             let result = !force && sessions
                 ? await unchangedSessionSync({ ...sessions, state: { read: () => state.readManifest() }, signal: abort.signal,
-                    workers: this.#sessionSyncWorkers }, qmdDatabasePath(run.directory))
+                    workers: this.#sessionSyncWorkers }, this.#indexPath(params.agentId))
                 : undefined;
             if (!result) {
                 abort.signal.throwIfAborted();
@@ -456,7 +458,7 @@ export class QmdMemoryRuntime {
     }
     async sessionSyncStatus(agentId) {
         const directory = this.#stateDir(agentId);
-        if (!lstatSync(curationDatabasePath(directory), { throwIfNoEntry: false }) &&
+        if (!lstatSync(this.memoryDatabasePath(agentId), { throwIfNoEntry: false }) &&
             !lstatSync(join(directory, "session-sync-status.json"), { throwIfNoEntry: false })) {
             return { status: "idle" };
         }
@@ -647,7 +649,7 @@ export class QmdMemoryRuntime {
         return manager.listSkills();
     }
     resolveSkillPath(params, path) {
-        const workspaceDir = resolveAgentWorkspaceDir(params.cfg, params.agentId);
+        const workspaceDir = this.#workspaceDir(params.cfg, params.agentId);
         const skillCorpora = this.#corpora.filter((corpus) => corpus.kind === "skills");
         const sources = resolveSources(workspaceDir, skillCorpora);
         const direct = resolveConfiguredSkillPath(workspaceDir, path, sources);
@@ -659,8 +661,7 @@ export class QmdMemoryRuntime {
             return path;
     }
     #createManager(cfg, agentId) {
-        const workspaceDir = resolveAgentWorkspaceDir(cfg, agentId);
-        const stateDir = this.#stateDir(agentId);
+        const workspaceDir = this.#workspaceDir(cfg, agentId);
         const fileCorpora = this.#corpora.filter((corpus) => corpus.kind === "files" || corpus.kind === "skills");
         const sessions = this.#sessionConfig(cfg, agentId);
         const sources = resolveSources(workspaceDir, fileCorpora);
@@ -668,8 +669,8 @@ export class QmdMemoryRuntime {
             sources.push(this.#sessionSource(agentId, sessions.chatTypes));
         return new QmdMemoryManager({
             workspaceDir,
-            dbPath: qmdDatabasePath(stateDir),
-            curationPath: curationDatabasePath(stateDir),
+            dbPath: this.#indexPath(agentId),
+            curationPath: this.memoryDatabasePath(agentId),
             extraction: this.#extraction,
             ...(this.#fleetCommons ? { fleetCommons: this.#fleetCommons } : {}),
             sources,
@@ -707,10 +708,10 @@ export class QmdMemoryRuntime {
             chatTypes: corpus.chatTypes, maxExpandedTokens: corpus.maxExpandedTokens,
             includeAutomation: corpus.includeAutomation, maxAgeDays: corpus.maxAgeDays,
             collection: this.#sessionSource(agentId, corpus.chatTypes).collection,
-            databasePath: agentTranscriptDatabase(cfg, agentId),
-            statePath: curationDatabasePath(stateDir),
+            databasePath: agentTranscriptDatabase(cfg, agentId, this.#agentEnv),
+            statePath: this.memoryDatabasePath(agentId),
             legacyStateDir: stateDir,
-            timezone: resolveTimezone(cfg.agents?.defaults?.userTimezone?.trim()),
+            timezone: resolveTimezone(this.#env(agentId)?.timezone ?? cfg.agents?.defaults?.userTimezone?.trim()),
             syntheticInput: this.#syntheticInput,
         };
     }
@@ -719,6 +720,15 @@ export class QmdMemoryRuntime {
         return resolveSessionSource(join(this.#stateDir(agentId), "sessions"), chatTypes);
     }
     #stateDir(agentId) {
-        return agentStateDir(agentId, this.#stateRoot);
+        return agentStateDir(agentId, this.#stateRoot, this.#agentEnv);
+    }
+    #env(agentId) {
+        return this.#agentEnv?.agentId === agentId ? this.#agentEnv : undefined;
+    }
+    #workspaceDir(cfg, agentId) {
+        return this.#env(agentId)?.workspaceDir ?? resolveAgentWorkspaceDir(cfg, agentId);
+    }
+    #indexPath(agentId) {
+        return this.#env(agentId)?.indexPath ?? qmdDatabasePath(this.#stateDir(agentId));
     }
 }

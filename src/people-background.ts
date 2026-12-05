@@ -1,5 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
-import type { PersonDossier } from "./people-store.js";
+import type { PersonDossier } from "./people-database.js";
 
 /** Keep identity brief; interaction preferences are stored separately with evidence. */
 export const PEOPLE_BACKGROUND_MAX_WORDS = DEFAULTS.people.backgroundMaxWords;
