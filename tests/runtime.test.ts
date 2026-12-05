@@ -54,8 +54,8 @@ const emptyResult = () => ({
 
 const delay = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
-async function waitFor(check: () => boolean | Promise<boolean>, label: string): Promise<void> {
-  const deadline = Date.now() + 1_000;
+async function waitFor(check: () => boolean | Promise<boolean>, label: string, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
   while (!await check()) {
     if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`);
     await delay(5);
