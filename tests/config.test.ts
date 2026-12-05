@@ -946,10 +946,14 @@ test("fleetCommons is off by default; enabling it admits \"fleet\" in memoryWhis
   assert.throws(() => resolveConfig({ fleetCommons: { enabled: true, feedPath: "/srv/feed.json" },
     corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] }, { name: "fleet", kind: "files", paths: ["fleet"] }] }),
   /reserves the derived corpus name fleet/u);
+  const manualOnly = { fleetCommons: { enabled: true, feedPath: "/srv/fleet/feed.json", syncIntervalMinutes: 0, timeoutMs: 0 } };
+  assert.equal(validate(manualOnly).ok, true);
+  assert.equal(resolveConfig(manualOnly).fleetCommons.syncIntervalMinutes, 0);
+  assert.equal(resolveConfig(manualOnly).fleetCommons.timeoutMs, 0);
   for (const invalid of [
     { enabled: true }, { enabled: "yes" }, { extra: true }, { endpoint: "ftp://fleet.example.test" },
     { endpoint: "https://user:pass@fleet.example.test" }, { feedPath: "relative/feed.json" }, { apiKeyFile: "token" },
-    { syncIntervalMinutes: 0 }, { timeoutMs: 0 }, { timeoutMs: 2 ** 31 }, { maxEntries: -1 }, { allowExpired: 1 },
+    { syncIntervalMinutes: -1 }, { timeoutMs: -1 }, { timeoutMs: 1.5 }, { maxEntries: -1 }, { allowExpired: 1 },
     { maxFeedBytes: -1 }, { endpoint: "https://user@fleet.example.test/commons" }, { endpoint: "https://fleet.example.test/a b" },
     { enabled: true, apiKeyFile: "/etc/fleet-token" },
   ]) {

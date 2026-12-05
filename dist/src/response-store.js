@@ -27,6 +27,7 @@ export class ResponseAuditStore {
     #db;
     #owned;
     #lease;
+    #leaseClockOffset = 0;
     reviews;
     constructor(path) {
         this.#owned = typeof path === "string";
@@ -91,19 +92,26 @@ export class ResponseAuditStore {
         if (!result.changes)
             return;
         this.#lease = token;
+        this.#leaseClockOffset = now - Date.now();
         return token;
     }
     renew(token, now = Date.now()) {
         if (!this.#db.prepare("UPDATE response_lease SET expires=? WHERE token=? AND expires>=?")
             .run(now + DEFAULTS.responseAudit.leaseMs, token, now).changes)
             throw new Error("Response audit lease lost");
+        if (this.#lease === token)
+            this.#leaseClockOffset = now - Date.now();
     }
-    release(token) { this.#db.prepare("DELETE FROM response_lease WHERE token=?").run(token); }
+    release(token) {
+        this.#db.prepare("DELETE FROM response_lease WHERE token=?").run(token);
+        if (this.#lease === token)
+            this.#lease = undefined;
+    }
     #write(fn) {
         if (this.#db.isTransaction)
             return fn();
         return immediateTransaction(this.#db, () => {
-            if (this.#lease && !this.#db.prepare("SELECT 1 FROM response_lease WHERE token=? AND expires>=?").get(this.#lease, Date.now())) {
+            if (this.#lease && !this.#db.prepare("SELECT 1 FROM response_lease WHERE token=? AND expires>=?").get(this.#lease, Date.now() + this.#leaseClockOffset)) {
                 throw new Error("Response audit lease lost");
             }
             return fn();
