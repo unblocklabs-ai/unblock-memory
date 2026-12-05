@@ -3,6 +3,7 @@ import type { ChatType } from "./config.js";
 import { createSessionProjector, type SessionMetadata, type SessionProjectionInput } from "./session-projector.js";
 import type { IndexedSession, SessionManifest } from "./session-sync-state.js";
 import { createWorkerTracker, type WorkerTracker } from "./worker-threads.js";
+import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 /** v10: Loggie retry copies are deduplicated before retention, so v9 documents must reproject on upgrade. */
 export declare const PROJECTOR_VERSION = 10;
 export type SessionSyncResult = {
@@ -41,6 +42,7 @@ type WindowRow = {
     activeEventCount: number;
     /** `0` while hot, else the archive identity (see {@link AgentTranscriptReader.coldMarkerSql}). */
     cold: number | string;
+    threadId?: string;
 };
 type Projector = ReturnType<typeof createSessionProjector>;
 type Projection = ReturnType<Projector["finish"]>;
@@ -74,6 +76,7 @@ type SnapshotWindow = {
 };
 type ProjectionOptions = {
     databasePath: string;
+    transcriptSource?: TranscriptSourceDescriptor;
     agentId: string;
     agentName: string;
     timezone: string;
@@ -135,6 +138,7 @@ type SnapshotManifest = Pick<SessionManifest, "projectionKey" | "ignoredSessions
 /** Plain, structured-cloneable inputs of one snapshot pass (the `session-sync-worker` `workerData`). */
 export type SnapshotRequest = {
     databasePath: string;
+    transcriptSource?: TranscriptSourceDescriptor;
     agentId: string;
     chatTypes: readonly ChatType[];
     includeAutomation?: boolean;
@@ -153,7 +157,7 @@ export type SnapshotRequest = {
  * the window's projector and are discarded at once, so even a ~100 MB transcript needs only its compact projection
  * resident. Runs on the `session-sync-worker` thread (see {@link streamSnapshot}).
  */
-export declare function readSnapshot(params: SnapshotRequest, consume: (window: SnapshotWindow) => void): void;
+export declare function readSnapshot(params: SnapshotRequest, consume: (window: SnapshotWindow) => void): void | Promise<void>;
 /** One runtime's session-sync worker threads, each tracked from spawn until its thread has actually exited. */
 export type SessionSyncWorkerTracker = WorkerTracker;
 export declare const createSessionSyncWorkerTracker: typeof createWorkerTracker;

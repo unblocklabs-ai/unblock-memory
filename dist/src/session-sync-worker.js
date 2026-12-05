@@ -11,7 +11,7 @@ const { request, control } = workerData;
 const acknowledged = new Int32Array(control);
 let posted = 0;
 try {
-    readSnapshot(request, window => {
+    await readSnapshot(request, window => {
         port.postMessage({ type: "window", window });
         posted += 1;
         // Backpressure: block until the parent consumed this window, so at most one projected window is ever in flight.

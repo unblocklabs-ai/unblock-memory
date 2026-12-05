@@ -43,7 +43,7 @@ export type MemoryRequestContext = Pick<
   | "agentAccountId"
   | "nativeChannelId"
   | "deliveryContext"
->;
+> & { oodaConversationId?: string };
 export type CorpusSearchOptions = Omit<NonNullable<
   Parameters<MemorySearchManagerContract["search"]>[1]
 >, "lexicalOnly"> & {

@@ -12,6 +12,7 @@ export type SessionMetadata = {
   chatType: ChatType;
   accountId?: string;
   conversationId?: string;
+  threadId?: string;
   startedAt: number;
 };
 
@@ -72,11 +73,7 @@ function textContent(value: unknown): string | undefined {
   if (!Array.isArray(value)) return undefined;
   const text = value.flatMap((item) => {
     const block = record(item);
-    if (!block || typeof block.type !== "string") throw new Error("invalid transcript content block");
-    if (!["text", "toolCall", "toolResult", "thinking", "image"].includes(block.type)) {
-      throw new Error(`unsupported transcript content block: ${block.type}`);
-    }
-    if (block.type === "text" && typeof block.text !== "string") {
+    if (block?.type === "text" && typeof block.text !== "string") {
       throw new Error("invalid transcript text block");
     }
     return block?.type === "text" && typeof block.text === "string" ? [block.text] : [];
@@ -190,6 +187,7 @@ type RetainedMessage = Omit<ProjectedMessage, "meeting"> & { meeting?: Omit<NonN
  */
 export function createSessionProjector(input: Omit<SessionProjectionInput, "events">): {
   add(event: SessionProjectionInput["events"][number]): void;
+  addMessageEvent(event: Record<string, unknown>, createdAt: number): void;
   finish(): SessionDocumentProjection | undefined;
 } {
   const messages: (RetainedMessage | undefined)[] = [];
@@ -203,7 +201,11 @@ export function createSessionProjector(input: Omit<SessionProjectionInput, "even
   const projectionInput = { ...input, events: [] } satisfies SessionProjectionInput;
   return {
     add(event) {
-      const projected = projectMessage(event, projectionInput);
+      const decoded = decodeTranscriptEvent(event);
+      if (decoded?.type === "message") this.addMessageEvent(decoded, event.createdAt);
+    },
+    addMessageEvent(event, createdAt) {
+      const projected = projectDecodedMessage(event.message, { createdAt }, projectionInput, event);
       if (!projected) return;
       const meeting = projected.meeting && { key: projected.meeting.key, hash: projected.meeting.hash,
         sequence: projected.meeting.sequence, complete: projected.meeting.complete };

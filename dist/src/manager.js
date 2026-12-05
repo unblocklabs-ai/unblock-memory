@@ -15,7 +15,7 @@ import { projectionHash, sessionMetadataByPath, syncSessionProjections, PROJECTO
 import { SessionSyncState } from "./session-sync-state.js";
 import { openMemoryDatabase } from "./memory-database.js";
 import { parseSessionMessageSpans, sessionContextSpans, sessionSnippetMessages } from "./session-projector.js";
-import { parseSafeVirtualPath, resolveConfiguredSkillPath, sourceMatchesPath } from "./sources.js";
+import { parseSafeVirtualPath, resolveConfiguredSkillPath, sourceMatchesPath, workspaceVirtualPaths } from "./sources.js";
 import { auditQualityPage } from "./quality-audit.js";
 import { qualityTaskPresence } from "./quality-triage.js";
 import { reviewIndexedClaim } from "./evidence-review.js";
@@ -30,6 +30,8 @@ import { parseDailyFilenameDateMs } from "./recall-ledger.js";
 import { memoryPassageId, SESSION_HIT_HASH } from "./memory-search.js";
 import { createWorkerTracker, openWorkerReader, resolveWorkerSpec } from "./worker-threads.js";
 import { ensureMaintenanceTable, mutateOwingPurge, purgeWithDebt, recordPurgeDebt, updateOwingPurge } from "./qmd-purge-debt.js";
+import { prepareOodaCollections } from "./qmd-legacy-import.js";
+import { readOodaSessionEvents } from "./events-reader.js";
 export { expandSessionSearchHit } from "./memory-passage.js";
 const WATCH_DEBOUNCE_MS = DEFAULTS.sqlite.watchDebounceMs;
 const WATCH_RETRY_MS = DEFAULTS.sqlite.watchRetryMs;
@@ -353,6 +355,10 @@ export class QmdMemoryManager {
     #hasSkills;
     #storeFactory;
     #keepModelsWarm;
+    #embeddings;
+    #legacyImport;
+    #legacyRecall;
+    #oodaAgentId;
     #analysisExecutable;
     #analysisRunner;
     #sessions;
@@ -422,7 +428,7 @@ export class QmdMemoryManager {
                 semanticChunkingVersion: "semanticChunkingVersion" in status ? status.semanticChunkingVersion : null,
                 sessionsNeedingProjection: manifest ? Object.values(manifest.sessions).filter(session => session.projectorVersion !== PROJECTOR_VERSION).length : 0,
                 needsEmbedding: status.needsEmbedding,
-                embeddingReady: status.needsEmbedding === 0 && status.hasVectorIndex,
+                embeddingReady: this.#embeddings && status.needsEmbedding === 0 && status.hasVectorIndex,
                 structuralChunksOmitted: this.#structuralDiagnosticsAvailable ? this.#structuralChunksOmitted : null,
                 retrieval: this.#retrievalTelemetry.snapshot(),
                 scope: "Projection count covers previously indexed sessions; omissions count this manager lifetime; null means dependency has not reported counts.",
@@ -441,6 +447,10 @@ export class QmdMemoryManager {
         this.#hasSkills = [...this.#sources.values()].some((source) => source.kind === "skills");
         this.#storeFactory = params.storeFactory;
         this.#keepModelsWarm = params.keepModelsWarm ?? true;
+        this.#embeddings = params.embeddings ?? true;
+        this.#legacyImport = params.legacyImport;
+        this.#legacyRecall = params.legacyRecall;
+        this.#oodaAgentId = params.oodaAgentId;
         this.#analysisExecutable = params.analysisExecutable;
         this.#analysisRunner = params.analysisRunner ?? runAnalysisWorker;
         this.#sessions = params.sessions;
@@ -511,7 +521,7 @@ export class QmdMemoryManager {
     }
     #startWatcher() {
         const paths = [...new Set([...this.#sources.values()]
-                .filter((source) => source.kind !== "sessions")
+                .filter((source) => source.kind !== "sessions" && source.kind !== "legacy")
                 .map((source) => source.watchPath))];
         if (paths.length === 0 || this.#watcher)
             return;
@@ -535,7 +545,7 @@ export class QmdMemoryManager {
         this.#watcher.on("all", (_event, path) => {
             if (this.#closed)
                 return;
-            const matchingSources = [...this.#sources.values()].filter((source) => source.kind !== "sessions" && sourceMatchesPath(source, path));
+            const matchingSources = [...this.#sources.values()].filter((source) => source.kind !== "sessions" && source.kind !== "legacy" && sourceMatchesPath(source, path));
             if (matchingSources.some((source) => source.kind === "skills"))
                 this.#invalidateSkills();
             if (!this.#watchMemory || !matchingSources.some((source) => source.kind !== "skills"))
@@ -610,17 +620,17 @@ export class QmdMemoryManager {
         this.#assertOpen();
         const store = await createStore({
             dbPath: this.#dbPath,
-            keepModelsWarm: this.#keepModelsWarm,
-            config: {
-                collections: Object.fromEntries(
-                // Sessions, extracted facts and Fleet Commons are QMD projected collections: written through the store, never globbed.
-                [...this.#indexSources.map((source) => [
-                        source.collection,
-                        source.kind === "sessions" ? { projected: true } : { path: source.root, pattern: source.pattern },
-                    ]), ...(this.#publishedExtraction
-                        ? [[EXTRACTED_COLLECTION, { projected: true, includeByDefault: false }]] : []),
-                    ...(this.#fleetCommons ? [[FLEET_COMMONS_COLLECTION, { projected: true, includeByDefault: false }]] : [])]),
-            },
+            keepModelsWarm: this.#embeddings && this.#keepModelsWarm,
+            ...(!this.#oodaAgentId ? { config: {
+                    collections: Object.fromEntries(
+                    // Sessions, extracted facts and Fleet Commons are QMD projected collections: written through the store, never globbed.
+                    [...this.#indexSources.filter(source => source.kind !== "legacy").map((source) => [
+                            source.collection,
+                            source.kind === "sessions" ? { projected: true } : { path: source.root, pattern: source.pattern },
+                        ]), ...(this.#publishedExtraction
+                            ? [[EXTRACTED_COLLECTION, { projected: true, includeByDefault: false }]] : []),
+                        ...(this.#fleetCommons ? [[FLEET_COMMONS_COLLECTION, { projected: true, includeByDefault: false }]] : [])]),
+                } } : {}),
         });
         return this.#publishStore({ kind: "native", store });
     }
@@ -640,8 +650,16 @@ export class QmdMemoryManager {
                 markStaleForAnalysisCollectionChange(internal.db, this.#indexCollections, this.#hasSkills);
             }
             if (opened.kind === "native") {
-                await this.#pruneUnconfiguredCollections(opened.store);
-                await ensureSemanticChunking(opened.store, this.#reviewLifetime.signal);
+                if (this.#oodaAgentId) {
+                    const projected = [...(this.#publishedExtraction ? [EXTRACTED_COLLECTION] : []),
+                        ...(this.#fleetCommons ? [FLEET_COMMONS_COLLECTION] : [])];
+                    await prepareOodaCollections(opened.store, this.#dbPath, this.#oodaAgentId, this.#indexSources, projected, this.#legacyImport, this.#reviewLifetime.signal);
+                }
+                else {
+                    await this.#pruneUnconfiguredCollections(opened.store);
+                }
+                if (this.#embeddings)
+                    await ensureSemanticChunking(opened.store, this.#reviewLifetime.signal);
                 this.#assertOpen();
             }
         }
@@ -864,7 +882,8 @@ export class QmdMemoryManager {
                     if (!now || !hash || !this.#sessionChatTypeAllowed(uri.relativePath) ||
                         now.sessionId !== before.sessionId || now.provider !== before.provider || now.chatType !== before.chatType ||
                         now.accountId !== before.accountId || now.conversationId !== before.conversationId || now.startedAt !== before.startedAt ||
-                        this.#sessionManifest?.sessions[now.sessionId]?.projectionHash !== hash)
+                        this.#sessionManifest?.sessions[now.sessionId]?.projectionHash !== hash ||
+                        !this.#sessionIsCurrent(now))
                         return false;
                     try {
                         return active.get(uri.collection, uri.relativePath)?.hash === hash;
@@ -903,6 +922,18 @@ export class QmdMemoryManager {
         const policy = this.#clusterSessionPolicy();
         return !!policy && sessionPathAllowed(policy, relativePath);
     }
+    #sessionIsCurrent(metadata) {
+        const check = this.#sessions?.isCurrent;
+        if (!check)
+            return true;
+        const indexed = this.#sessionManifest?.sessions[metadata.sessionId];
+        try {
+            return !!indexed && check(indexed);
+        }
+        catch {
+            return false;
+        }
+    }
     #clusterSessionPolicy() {
         const sessions = this.#sessions;
         return sessions && { collection: sessions.collection, chatTypes: sessions.chatTypes, pathOverrides: this.#sessionPathOverrides };
@@ -925,9 +956,14 @@ export class QmdMemoryManager {
         return allowed;
     }
     /** Search scope: session-filtered transcripts plus currently published extracted memories and Fleet Commons entries. */
-    #allowedPaths(collections, filter) {
+    #allowedPaths(collections, filter, context) {
         const sessions = this.#sessions;
-        const allowed = sessions && collections.includes(sessions.collection) ? this.#allowedSessionPaths(sessions, filter) : undefined;
+        let allowed = sessions && collections.includes(sessions.collection) ? this.#allowedSessionPaths(sessions, filter) : undefined;
+        const scope = sessions?.scope?.(context);
+        if (sessions && scope && collections.includes(sessions.collection)) {
+            const matches = sessionFilterPredicate(sessionFilterTerms(filter ?? {}));
+            allowed = { [sessions.collection]: [...this.#sessionMetadata].flatMap(([path, metadata]) => sessions.chatTypes.includes(metadata.chatType) && matches(metadata) && scope(metadata) && this.#sessionIsCurrent(metadata) ? [path] : []) };
+        }
         // Narrow read-only lookup: `id`/`revision` plus the metadata the scope needs, not full records.
         const extracted = collections.includes(EXTRACTED_COLLECTION)
             ? { [EXTRACTED_COLLECTION]: this.#publishedExtraction
@@ -960,8 +996,10 @@ export class QmdMemoryManager {
             // The purge itself skips spawning when nothing changed, no debt persists and no tombstone/orphan remains.
             await this.#cleanupRemovedDocuments?.(removedDocuments, "superseded");
         }
+        if (!this.#embeddings)
+            return 0;
         let chunksEmbedded = 0;
-        for (const collection of collections?.length ? collections : [undefined]) {
+        for (const collection of collections ?? (this.#oodaAgentId ? this.#indexCollections : [undefined])) {
             // The awaited purge may have outlived a close(): never embed into a store that is being torn down.
             this.#assertOpen();
             const embed = await this.#embed(store, { ...(collection ? { collection } : {}), force, chunkStrategy: "semantic" });
@@ -984,7 +1022,7 @@ export class QmdMemoryManager {
         const status = await store.getStatus();
         const collections = await store.listCollections();
         this.#files = collections.reduce((total, collection) => total + collection.active_count, 0);
-        this.#dirty = status.needsEmbedding > 0 || this.#watchCollections.size > 0;
+        this.#dirty = (this.#embeddings && status.needsEmbedding > 0) || this.#watchCollections.size > 0;
     }
     sync(params) {
         return this.#sync({ force: params?.force });
@@ -999,7 +1037,7 @@ export class QmdMemoryManager {
             try {
                 const store = await this.#getStore();
                 const collections = watchOnly ? watched : this.#indexSources.filter((source) => source.kind !== "sessions").map(source => source.collection);
-                await this.#updateAndEmbed(store, collections.length ? collections : undefined, force);
+                await this.#updateAndEmbed(store, collections.length || this.#oodaAgentId ? collections : undefined, force);
                 await this.#refreshIndexStatus(store);
             }
             catch (error) {
@@ -1023,6 +1061,7 @@ export class QmdMemoryManager {
             const index = this.#sessionIndex(store, sessions.collection, options.signal);
             const synced = await syncSessionProjections({
                 databasePath: sessions.databasePath,
+                transcriptSource: sessions.transcriptSource,
                 agentId: sessions.agentId,
                 agentName: sessions.agentName,
                 timezone: sessions.timezone,
@@ -1147,11 +1186,13 @@ export class QmdMemoryManager {
                 options.fence?.();
                 options.signal?.throwIfAborted();
                 this.#assertOpen();
+                if (!this.#embeddings)
+                    return 0;
                 const result = await this.#embed(store, { collection, chunkStrategy: "semantic", signal: options.signal });
                 this.#recordEmbedding(result);
                 return changed(completedEmbeddingCount(result));
             },
-            ready: async () => (await store.getStatus()).needsEmbedding === 0,
+            ready: async () => !this.#embeddings || (await store.getStatus()).needsEmbedding === 0,
         };
     }
     /** Trusted corpus name behind a native QMD collection id (`source-…`); skills and unknown ids are `undefined`. */
@@ -1487,7 +1528,9 @@ export class QmdMemoryManager {
                 return [];
             if (this.#sources.size === 0)
                 return [];
-            const collections = this.#collectionNames(opts?.corpora);
+            const collections = this.#recallCollections(opts?.corpora, opts?.requestContext);
+            if (!collections.length)
+                return [];
             opts?.signal?.throwIfAborted();
             await this.#operationChain;
             const sessions = this.#sessions;
@@ -1497,7 +1540,15 @@ export class QmdMemoryManager {
             }
             const store = await this.#getStore();
             opts?.signal?.throwIfAborted();
-            const allowedPaths = this.#allowedPaths(collections, opts?.sessionFilter);
+            const allowedPaths = this.#allowedPaths(collections, opts?.sessionFilter, opts?.requestContext);
+            if (!this.#embeddings) {
+                const native = store;
+                const hits = await discoverLaneCandidates(native, query, collections, "lex", { signal: opts?.signal,
+                    allowedPaths, candidatesPerLane: opts?.maxResults ?? 5 });
+                return this.#renderSearchHits(hits.map(hit => ({
+                    ...hit, chunkPos: hit.bestChunkPos, chunkLen: hit.bestChunk.length, displayPath: hit.file, score: hit.bm25?.score ?? 0,
+                })), store, opts);
+            }
             const hits = await store.vsearch(query, {
                 collection: collections,
                 limit: opts?.maxResults ?? 5,
@@ -1534,7 +1585,7 @@ export class QmdMemoryManager {
             return await this.#enqueue(async () => {
                 endQueueWait();
                 opts.signal?.throwIfAborted();
-                const collections = this.#collectionNames(opts.corpora);
+                const collections = this.#recallCollections(opts.corpora, opts.requestContext);
                 if (!collections.length) {
                     if (timings)
                         timings.topicsCompleted = topics.length;
@@ -1546,7 +1597,7 @@ export class QmdMemoryManager {
                         if (timings && !signal?.aborted)
                             timings.metadataReloads = Number(reloaded);
                     }
-                    return this.#allowedPaths(collections, opts.sessionFilter);
+                    return this.#allowedPaths(collections, opts.sessionFilter, opts.requestContext);
                 });
                 const store = await timeStage("storeSetupMs", timings, signal, () => this.#getAnalysisStore());
                 const settled = [];
@@ -1581,12 +1632,19 @@ export class QmdMemoryManager {
             endQueueWait();
         }
     }
+    #recallCollections(corpora, context) {
+        const collections = this.#collectionNames(corpora);
+        return !this.#legacyRecall || this.#legacyRecall(context) ? collections :
+            collections.filter(name => this.#sources.get(name)?.kind !== "legacy");
+    }
     async #discoverCandidates(store, queries, collections, allowedPaths, opts, documents) {
         const { timings, signal } = opts;
         const RRF_K = 60;
         const hits = new Map();
         // Serialize native QMD work. Cancellation prevents further queries/collections.
         for (const lane of ["lex", "vec"]) {
+            if (lane === "vec" && !this.#embeddings)
+                continue;
             opts.signal?.throwIfAborted();
             let candidates;
             if (timings)
@@ -1638,7 +1696,7 @@ export class QmdMemoryManager {
         return timeStage("passageMs", timings, signal, () => this.#renderSearchHits(fused, store, opts, true, documents));
     }
     async #renderSearchHits(hits, store, opts, whisperer = false, documents = new Map()) {
-        const tokenizer = store.internal?.llm;
+        const tokenizer = this.#embeddings ? store.internal?.llm : undefined;
         const results = [];
         const current = new Map(this.#currentExtracted(hits.map(hit => hit.file), opts?.sessionFilter).map(r => [extractedUri(r), r]));
         const fleet = new Map(hits.some(hit => hit.file.startsWith(FLEET_COMMONS_PREFIX))
@@ -1693,6 +1751,8 @@ export class QmdMemoryManager {
                     projection.projectionHash !== (hash ?? projectionHash(hit.body)))
                     continue;
                 if (matchesSession && (!document.session || !matchesSession(document.session)))
+                    continue;
+                if (this.#sessions?.isCurrent && (!document.session || !this.#sessionIsCurrent(document.session)))
                     continue;
             }
             const item = await this.#renderIndexedHit(hit, source, uri.relativePath, document, locator, {
@@ -1804,8 +1864,25 @@ export class QmdMemoryManager {
     async searchSkills(query, minScore, limit, signal) {
         return abortable(this.#runFenced(async () => {
             signal?.throwIfAborted();
-            if (!this.#hasSkills || !this.#getSkillCatalog().length)
+            const catalog = this.#getSkillCatalog();
+            if (!catalog.length)
                 return [];
+            if (!this.#embeddings) {
+                const words = (text) => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+                const queryWords = words(query), terms = new Set(queryWords);
+                if (!terms.size)
+                    return [];
+                const phrase = ` ${queryWords.join(" ")} `;
+                return catalog.flatMap(skill => {
+                    signal?.throwIfAborted();
+                    const name = words(skill.name).join(" ");
+                    const description = new Set(words(skill.description));
+                    const shared = [...description].filter(word => terms.has(word)).length;
+                    const score = name && phrase.includes(` ${name} `) ? 1 : shared
+                        ? shared / Math.sqrt(description.size * terms.size) : 0;
+                    return score > 0 && score >= minScore ? [{ ...skill, score }] : [];
+                }).sort((left, right) => right.score - left.score).slice(0, limit || Infinity);
+            }
             await abortable(this.#operationChain ?? Promise.resolve(), signal);
             signal?.throwIfAborted();
             return this.#withSkillStore(async (store) => {
@@ -1913,17 +1990,55 @@ export class QmdMemoryManager {
                 const entry = this.#currentFleet().find(candidate => relPath === fleetCommonsUri(candidate));
                 return entry ? buildReadResult({ content: fleetCommonsDocument(entry), path: relPath, from, lines, cursor }) : notFound();
             }
-            const safe = parseSafeVirtualPath(relPath, this.#sources);
-            if (!safe || safe.source.kind === "skills")
-                return notFound();
-            if (safe.source.kind === "sessions" && !this.#sessionChatTypeAllowed(safe.relativePath))
-                return notFound();
-            await this.#operationChain;
-            const store = await this.#getStore();
-            const doc = await store.get(safe.normalized, { includeBody: true });
-            if ("error" in doc || doc.filepath !== safe.normalized || doc.body === undefined)
-                return notFound();
-            return buildReadResult({ content: doc.body, path: safe.normalized, from, lines, cursor });
+            const sessions = this.#sessions;
+            const transcriptSource = sessions?.transcriptSource;
+            if (sessions && transcriptSource?.kind === "ooda") {
+                const citation = /^([^/\s]+):(\d+)$/u.exec(relPath);
+                if (citation) {
+                    const sessionId = citation[1], seq = Number(citation[2]);
+                    if (!Number.isSafeInteger(seq))
+                        return notFound();
+                    const scope = sessions.scope?.(params.requestContext);
+                    const result = await readOodaSessionEvents({
+                        agentId: sessions.agentId, transcriptSource, sessionId, fromSeq: seq, toSeq: seq,
+                        allowedChatTypes: sessions.chatTypes, includeAutomation: sessions.includeAutomation,
+                        callerSessionId: params.requestContext?.sessionId, maxChars: 0, maxEvents: 1,
+                        signal: params.signal ? AbortSignal.any([params.signal, this.#reviewLifetime.signal]) : this.#reviewLifetime.signal,
+                        ...(scope ? { windowVisible: ({ session, conversation }) => scope({
+                                sessionId, startedAt: session.createdAt, chatType: conversation.chatType, provider: conversation.medium,
+                                conversationId: conversation.conversationId, accountId: conversation.accountId ?? undefined,
+                                threadId: conversation.threadId ?? undefined,
+                            }) } : {}),
+                    });
+                    const content = result.status === "ok" ? result.events[0]?.text : undefined;
+                    return content ? buildReadResult({ content, path: relPath, from, lines, cursor }) : notFound();
+                }
+            }
+            const virtual = parseSafeVirtualPath(relPath, this.#sources);
+            const candidates = virtual ? [virtual] : this.#oodaAgentId
+                ? workspaceVirtualPaths(relPath, this.#workspaceDir, this.#sources) : [];
+            for (const safe of candidates) {
+                if (safe.source.kind === "skills")
+                    return notFound();
+                if (safe.source.kind === "legacy" && this.#legacyRecall && !this.#legacyRecall(params.requestContext))
+                    return notFound();
+                if (safe.source.kind === "sessions" && !this.#sessionChatTypeAllowed(safe.relativePath))
+                    return notFound();
+                await this.#operationChain;
+                const store = await this.#getStore();
+                const doc = await store.get(safe.normalized, { includeBody: true });
+                if ("error" in doc || doc.filepath !== safe.normalized || doc.body === undefined)
+                    continue;
+                if (safe.source.kind === "sessions" && (this.#sessions?.isCurrent || this.#sessions?.scope)) {
+                    this.#refreshSessionMetadata();
+                    const metadata = this.#sessionMetadata.get(safe.relativePath);
+                    const scope = this.#sessions.scope?.(params.requestContext);
+                    if (!metadata || !this.#sessionIsCurrent(metadata) || (scope && !scope(metadata)))
+                        return notFound();
+                }
+                return buildReadResult({ content: doc.body, path: safe.normalized, from, lines, cursor });
+            }
+            return notFound();
         });
     }
     status() {
@@ -1941,7 +2056,7 @@ export class QmdMemoryManager {
             workspaceDir: this.#workspaceDir,
             dbPath: this.#dbPath,
             sources: ["memory"],
-            vector: { enabled: true, available: !this.#dirty },
+            vector: { enabled: this.#embeddings, available: this.#embeddings && !this.#dirty },
             custom: {
                 corpora: [...corpora].map(([name, sources]) => sources[0]?.kind === "sessions"
                     ? { name, kind: "sessions", chatTypes: sources[0].chatTypes }

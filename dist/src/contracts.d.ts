@@ -32,7 +32,9 @@ export type SessionSearchFilter = {
     accountId?: string;
     conversationId?: string;
 };
-export type MemoryRequestContext = Pick<OpenClawPluginToolContext, "sessionKey" | "sessionId" | "messageChannel" | "agentAccountId" | "nativeChannelId" | "deliveryContext">;
+export type MemoryRequestContext = Pick<OpenClawPluginToolContext, "sessionKey" | "sessionId" | "messageChannel" | "agentAccountId" | "nativeChannelId" | "deliveryContext"> & {
+    oodaConversationId?: string;
+};
 export type CorpusSearchOptions = Omit<NonNullable<Parameters<MemorySearchManagerContract["search"]>[1]>, "lexicalOnly"> & {
     corpora?: readonly string[];
     /** Internal passage budget; oversized matched chunks are omitted, never sliced. */

@@ -1,3 +1,55 @@
+var __addDisposableResource = (this && this.__addDisposableResource) || function (env, value, async) {
+    if (value !== null && value !== void 0) {
+        if (typeof value !== "object" && typeof value !== "function") throw new TypeError("Object expected.");
+        var dispose, inner;
+        if (async) {
+            if (!Symbol.asyncDispose) throw new TypeError("Symbol.asyncDispose is not defined.");
+            dispose = value[Symbol.asyncDispose];
+        }
+        if (dispose === void 0) {
+            if (!Symbol.dispose) throw new TypeError("Symbol.dispose is not defined.");
+            dispose = value[Symbol.dispose];
+            if (async) inner = dispose;
+        }
+        if (typeof dispose !== "function") throw new TypeError("Object not disposable.");
+        if (inner) dispose = function() { try { inner.call(this); } catch (e) { return Promise.reject(e); } };
+        env.stack.push({ value: value, dispose: dispose, async: async });
+    }
+    else if (async) {
+        env.stack.push({ async: true });
+    }
+    return value;
+};
+var __disposeResources = (this && this.__disposeResources) || (function (SuppressedError) {
+    return function (env) {
+        function fail(e) {
+            env.error = env.hasError ? new SuppressedError(e, env.error, "An error was suppressed during disposal.") : e;
+            env.hasError = true;
+        }
+        var r, s = 0;
+        function next() {
+            while (r = env.stack.pop()) {
+                try {
+                    if (!r.async && s === 1) return s = 0, env.stack.push(r), Promise.resolve().then(next);
+                    if (r.dispose) {
+                        var result = r.dispose.call(r.value);
+                        if (r.async) return s |= 2, Promise.resolve(result).then(next, function(e) { fail(e); return next(); });
+                    }
+                    else s |= 1;
+                }
+                catch (e) {
+                    fail(e);
+                }
+            }
+            if (s === 1) return env.hasError ? Promise.reject(env.error) : Promise.resolve();
+            if (env.hasError) throw env.error;
+        }
+        return next();
+    };
+})(typeof SuppressedError === "function" ? SuppressedError : function (error, suppressed, message) {
+    var e = new Error(message);
+    return e.name = "SuppressedError", e.error = error, e.suppressed = suppressed, e;
+});
 import { DEFAULTS } from "./defaults.js";
 import { setTimeout as wait } from "node:timers/promises";
 import { createHash } from "node:crypto";
@@ -8,6 +60,7 @@ import { AgentTranscriptReader, agentTranscriptSchemaVersion, assertAgentTranscr
 import { isStandaloneAutomationSession } from "./session-chat-type.js";
 import { createSessionProjector, sessionDocumentPath, } from "./session-projector.js";
 import { createWorkerTracker, resolveWorkerSpec, spawnQuietWorker } from "./worker-threads.js";
+import { OodaTranscriptSource, oodaMessageEvent, visibleOodaEvent } from "./ooda-transcript-reader.js";
 /** v10: Loggie retry copies are deduplicated before retention, so v9 documents must reproject on upgrade. */
 export const PROJECTOR_VERSION = 10;
 // Source lives in src/, published code in dist/src/. Read our own pinned dependency
@@ -37,6 +90,7 @@ function windowMetadata(window) {
         chatType: window.chatType,
         accountId: window.accountId ?? undefined,
         conversationId: window.conversationId ?? undefined,
+        ...(window.threadId ? { threadId: window.threadId } : {}),
         startedAt: window.startedAt,
     };
 }
@@ -89,7 +143,7 @@ function ownedDocumentPaths(manifest) {
 function projectionKey(params) {
     return JSON.stringify([PROJECTOR_VERSION, params.databasePath, params.agentId,
         params.agentName, params.timezone, [...params.chatTypes].sort(), params.syntheticInput ?? null,
-        ...retentionPolicy(params)]);
+        ...retentionPolicy(params), ...(params.transcriptSource?.kind === "ooda" ? ["ooda"] : [])]);
 }
 function retentionPolicy(params) {
     return [params.includeAutomation ?? DEFAULTS.sessionSync.includeAutomation,
@@ -155,7 +209,12 @@ function snapshotManifest(manifest) {
  * resident. Runs on the `session-sync-worker` thread (see {@link streamSnapshot}).
  */
 export function readSnapshot(params, consume) {
-    const db = new DatabaseSync(params.databasePath, { readOnly: true });
+    const source = params.transcriptSource;
+    if (source && source.agentId !== params.agentId)
+        throw new Error("Transcript source agent mismatch");
+    if (source?.kind === "ooda")
+        return readOodaSnapshot(source, params, consume);
+    const db = new DatabaseSync(source?.dbPath ?? params.databasePath, { readOnly: true });
     try {
         db.exec(`PRAGMA query_only = ON; PRAGMA busy_timeout = ${DEFAULTS.sqlite.mainBusyTimeoutMs}; BEGIN`);
         const columns = inspectTranscriptColumns(db);
@@ -217,23 +276,10 @@ export function readSnapshot(params, consume) {
         const documentPaths = resolveDocumentPaths(windows, params.previousManifest);
         const { projection: options } = params;
         const read = (window) => {
-            const previous = params.previousManifest.sessions[window.sessionId];
             const documentPath = documentPaths.get(window.sessionId);
             const sourceFingerprint = JSON.stringify(window);
-            const entryProjectionKey = previous?.projectionKey ?? params.previousManifest.projectionKey;
-            const previouslyFailed = params.previousManifest.failedSessions?.[window.sessionId] !== undefined;
-            const coldFingerprint = params.previousManifest.coldSessions?.[window.sessionId];
-            // An archived window cannot be re-projected, so only its archive identity matters; a restored one is re-read once.
-            const unchanged = !params.force && !previouslyFailed && (window.cold ? coldFingerprint === sourceFingerprint
-                : coldFingerprint === undefined && (previous
-                    ? entryProjectionKey === params.currentProjectionKey &&
-                        previous.sourceFingerprint === sourceFingerprint &&
-                        previous.projectorVersion === PROJECTOR_VERSION &&
-                        previous.documentPath === documentPath
-                    : params.previousManifest.projectionKey === params.currentProjectionKey &&
-                        params.previousManifest.ignoredSessions?.[window.sessionId] === sourceFingerprint));
             const entry = (transcript) => ({ row: window, sourceFingerprint, documentPath, transcript });
-            if (unchanged)
+            if (snapshotUnchanged(params, window, documentPath, sourceFingerprint))
                 return entry({ state: "unchanged" });
             if (!options)
                 return entry({ state: "needs-read" });
@@ -295,6 +341,78 @@ export function readSnapshot(params, consume) {
     }
     finally {
         db.close();
+    }
+}
+function snapshotUnchanged(params, window, documentPath, sourceFingerprint) {
+    const manifest = params.previousManifest;
+    const previous = manifest.sessions[window.sessionId];
+    const cold = manifest.coldSessions?.[window.sessionId];
+    return !params.force && manifest.failedSessions?.[window.sessionId] === undefined &&
+        (window.cold ? cold === sourceFingerprint : cold === undefined && (previous
+            ? (previous.projectionKey ?? manifest.projectionKey) === params.currentProjectionKey &&
+                previous.sourceFingerprint === sourceFingerprint && previous.projectorVersion === PROJECTOR_VERSION &&
+                previous.documentPath === documentPath
+            : manifest.projectionKey === params.currentProjectionKey && manifest.ignoredSessions?.[window.sessionId] === sourceFingerprint));
+}
+async function readOodaSnapshot(source, params, consume) {
+    const env_1 = { stack: [], error: void 0, hasError: false };
+    try {
+        const transcripts = __addDisposableResource(env_1, await OodaTranscriptSource.open(source), false);
+        const [includeAutomation, maxAgeDays] = retentionPolicy(params);
+        const cutoff = (params.retentionAsOfMs ?? Date.now()) - maxAgeDays * 86_400_000;
+        const branches = new Map();
+        const rows = transcripts.listSessions().flatMap(session => {
+            if (!includeAutomation && (session.lane === "cron" || session.lane === "heartbeat" || session.lane === "subagent"))
+                return [];
+            const branch = transcripts.branchMetadata(session.sessionId);
+            if (!branch || branch.session.status === "archived" ||
+                (maxAgeDays && branch.session.updatedAt < cutoff) || !params.chatTypes.includes(branch.conversation.chatType))
+                return [];
+            branches.set(session.sessionId, branch);
+            const { conversation, rewriteGeneration, maxSeq } = branch;
+            return [{
+                    sessionId: session.sessionId, chatType: conversation.chatType, provider: conversation.medium,
+                    accountId: conversation.accountId, conversationId: conversation.conversationId, threadId: conversation.threadId ?? undefined,
+                    label: conversation.label ?? session.title, startedAt: branch.session.createdAt, sourceGeneration: rewriteGeneration,
+                    maxSeq, activeEventCount: maxSeq, cold: 0,
+                }];
+        });
+        const paths = resolveDocumentPaths(rows, params.previousManifest);
+        const { projection: options, limits } = params;
+        const read = async (row) => {
+            if (!options)
+                return { state: "needs-read" };
+            const diagnostics = emptyDiagnostics();
+            let events = 0;
+            try {
+                const projector = createSessionProjector({ ...windowMetadata(row), ...options, label: row.label ?? undefined, diagnostics });
+                const result = await transcripts.scanVisible(branches.get(row.sessionId), event => {
+                    if ((event.kind === "user" || event.kind === "assistant") && event.role === event.kind && visibleOodaEvent(event)) {
+                        events++;
+                        projector.addMessageEvent(oodaMessageEvent(event), event.occurredAt);
+                    }
+                }, { maxEvents: limits?.maxEvents ?? DEFAULTS.transcripts.maxEvents, maxBytes: limits?.maxBytes ?? DEFAULTS.transcripts.maxBytes });
+                if (result !== "ready")
+                    return { state: "unavailable", reason: result };
+                return { state: "ready", events, projection: projector.finish(), diagnostics };
+            }
+            catch {
+                return { state: "ready", events, projection: "error", diagnostics };
+            }
+        };
+        for (const row of rows) {
+            const documentPath = paths.get(row.sessionId);
+            const sourceFingerprint = JSON.stringify(row);
+            const transcript = snapshotUnchanged(params, row, documentPath, sourceFingerprint) ? { state: "unchanged" } : await read(row);
+            consume({ row, documentPath, sourceFingerprint, transcript });
+        }
+    }
+    catch (e_1) {
+        env_1.error = e_1;
+        env_1.hasError = true;
+    }
+    finally {
+        __disposeResources(env_1);
     }
 }
 export const createSessionSyncWorkerTracker = createWorkerTracker;
@@ -401,6 +519,10 @@ async function streamSnapshot(prepare, consume, signal, workers) {
                 reject(error);
                 return;
             }
+            if (spawnedRequest.transcriptSource?.kind === "ooda") {
+                reject(error);
+                return;
+            }
             try {
                 readSnapshot(spawnedRequest, consume);
                 resolve(true);
@@ -430,6 +552,7 @@ export async function unchangedSessionSync(params, indexPath) {
             return undefined;
         return {
             databasePath: params.databasePath,
+            transcriptSource: params.transcriptSource,
             agentId: params.agentId,
             chatTypes: params.chatTypes,
             includeAutomation: params.includeAutomation,
@@ -467,6 +590,7 @@ export function sessionMetadataByPath(manifest) {
             chatType: session.chatType,
             accountId: session.accountId,
             conversationId: session.conversationId,
+            ...(session.threadId ? { threadId: session.threadId } : {}),
             startedAt: session.startedAt,
         }]));
 }
@@ -668,6 +792,7 @@ async function syncSessionSnapshot(params) {
             hasUnownedUnavailableSessions(previousManifest);
         return {
             databasePath: params.databasePath,
+            transcriptSource: params.transcriptSource,
             agentId: params.agentId,
             chatTypes: params.chatTypes,
             includeAutomation: params.includeAutomation,

@@ -1,3 +1,4 @@
-import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
+import type { OpenClawPluginApi, OpenClawPluginToolContext } from "openclaw/plugin-sdk/plugin-entry";
 import type { UnblockMemoryConfig } from "./config.js";
-export declare function registerEventsTools(api: OpenClawPluginApi, config: UnblockMemoryConfig["eventsTools"]): void;
+import { type EventAccess } from "./events-reader.js";
+export declare function registerEventsTools(api: Pick<OpenClawPluginApi, "registerTool">, config: UnblockMemoryConfig["eventsTools"], access: (ctx: OpenClawPluginToolContext) => EventAccess | undefined, alwaysRegister?: boolean): void;

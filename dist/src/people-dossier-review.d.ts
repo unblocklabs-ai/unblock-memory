@@ -1,6 +1,6 @@
 import type { UnblockMemoryConfig } from "./config.js";
 import type { Person, PersonDossier } from "./people-store.js";
-import type { QmdMemoryRuntime } from "./runtime.js";
+import type { QmdMemoryRuntime } from "./qmd-runtime.js";
 import type { getContext } from "./tool-context.js";
 /** `maxCitations: 0` = unlimited distinct evidence ranges per assertion (shared with `evidence-review.ts`). */
 type CitationLimits = {

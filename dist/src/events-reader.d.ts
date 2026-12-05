@@ -1,4 +1,6 @@
 import type { ChatType } from "./config.js";
+import { type OodaBranch } from "./ooda-transcript-reader.js";
+import type { OodaTranscriptSourceDescriptor } from "./transcript-source.js";
 type Access = {
     databasePath: string;
     agentId: string;
@@ -12,6 +14,13 @@ type Access = {
     }) => boolean;
     includeAutomation?: boolean;
 };
+type OodaAccess = Omit<Access, "databasePath" | "sessionVisible"> & {
+    transcriptSource: OodaTranscriptSourceDescriptor;
+    signal?: AbortSignal;
+    conversationVisible?: (conversation: OodaBranch["conversation"]) => boolean;
+    windowVisible?: (window: OodaBranch) => boolean;
+};
+export type EventAccess = Access | OodaAccess;
 type Filters = {
     channel?: string;
     chatType?: ChatType;
@@ -36,7 +45,7 @@ export declare function listEventSessions(input: Access & Filters & Page & {
         sessionKey: string | null;
         displayName: string | null;
         channel: string | null;
-        chatType: "channel" | "group" | "direct" | null;
+        chatType: ChatType | null;
         startedAt: number;
         updatedAt: number;
         activeEventCount: number;
@@ -65,7 +74,7 @@ export declare function searchEventTranscripts(input: Access & Filters & Page & 
         messageId: string | null;
         snippet: string;
         channel: string | null;
-        chatType: "channel" | "group" | "direct" | null;
+        chatType: ChatType | null;
         displayName: string | null;
         sessionId: string;
         role: "user" | "assistant";
@@ -89,9 +98,11 @@ type ReadEvent = {
     role: Role | "toolResult";
     text?: string;
     toolName?: string;
+    toolCallId?: string;
     toolCalls?: {
         toolName: string;
         args?: string;
+        toolCallId?: string;
     }[];
     truncated?: true;
 };
@@ -142,4 +153,124 @@ export declare function readSessionEvents(input: Access & {
     };
     totalActiveEvents: number;
 };
+type OodaSearch = OodaAccess & Omit<Parameters<typeof searchEventTranscripts>[0], keyof Access>;
+type OodaRead = OodaAccess & Pick<Parameters<typeof readSessionEvents>[0], "sessionId" | "fromSeq" | "toSeq" | "aroundMessageId" | "radius" | "fromPosition" | "toPosition" | "limit" | "includeTools" | "maxChars" | "maxEvents">;
+export declare function listOodaEventSessions(input: OodaAccess & Filters & Page & {
+    nameContains?: string;
+}): Promise<Unavailable | {
+    status: "ok";
+    sessions: {
+        sessionId: string;
+        sessionKey: string | null;
+        displayName: string | null;
+        channel: string | null;
+        chatType: import("@unblocklabs/ooda-sdk").ChatType;
+        accountId: string | null;
+        threadId: string | null;
+        conversationId: string;
+        startedAt: number;
+        updatedAt: number;
+        activeEventCount: number | null;
+        isCold: boolean;
+        rewriteGeneration: string;
+        maxSeq: number;
+    }[];
+    total: number;
+    hasMore: boolean;
+}>;
+export declare function searchOodaEventTranscripts(input: OodaSearch): Promise<Unavailable | {
+    status: "ok";
+    hits: {
+        sessionId: string;
+        messageId: string | null;
+        seq: number;
+        role: Role;
+        timestamp: number;
+        observedAt: number;
+        channel: string | null;
+        chatType: ChatType;
+        threadId: string | null;
+        rewriteGeneration: string;
+        senderId: string | null;
+        displayName: string | null;
+        score: number;
+        snippet: string;
+    }[];
+    totalMatched: number;
+    hasMore: boolean;
+    queryMode: "fts5" | "literal_fallback";
+    skipped: {
+        cold: number;
+        stale: number;
+    };
+}>;
+export declare function readOodaSessionEvents(input: OodaRead): Promise<Unavailable | {
+    status: "not_found";
+    events?: undefined;
+    range?: undefined;
+    activeRange?: undefined;
+    truncated?: undefined;
+    totalActiveEvents?: undefined;
+    chatType?: undefined;
+    channel?: undefined;
+    threadId?: undefined;
+    rewriteGeneration?: undefined;
+} | {
+    status: "cold";
+    events?: undefined;
+    range?: undefined;
+    activeRange?: undefined;
+    truncated?: undefined;
+    totalActiveEvents?: undefined;
+    chatType?: undefined;
+    channel?: undefined;
+    threadId?: undefined;
+    rewriteGeneration?: undefined;
+} | {
+    status: "stale" | "anchor_not_found";
+    events?: undefined;
+    range?: undefined;
+    activeRange?: undefined;
+    truncated?: undefined;
+    totalActiveEvents?: undefined;
+    chatType?: undefined;
+    channel?: undefined;
+    threadId?: undefined;
+    rewriteGeneration?: undefined;
+} | {
+    status: "ok";
+    events: {
+        seq: number;
+        activePosition: number | null;
+        messageId: string | null;
+        timestamp: number;
+        observedAt: number;
+        senderId: string | null;
+        kind: import("@unblocklabs/ooda-sdk").CanonicalEventKind;
+        truncated?: boolean | undefined;
+        text?: string | undefined;
+        role: Role | "toolResult";
+        toolCalls?: {
+            toolName: string;
+            args?: string;
+            toolCallId?: string;
+        }[] | undefined;
+        toolCallId?: string | undefined;
+        toolName?: string | undefined;
+    }[];
+    range: {
+        fromSeq: number | null;
+        toSeq: number | null;
+    };
+    activeRange: {
+        fromPosition: number | null;
+        toPosition: number | null;
+    };
+    truncated: boolean;
+    totalActiveEvents: number | null;
+    chatType: import("@unblocklabs/ooda-sdk").ChatType;
+    channel: string;
+    threadId: string | null;
+    rewriteGeneration: string;
+}>;
 export {};

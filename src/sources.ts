@@ -11,7 +11,7 @@ export type ResolvedSource = {
   collection: string;
   corpus: string;
   configuredPath: string;
-  kind: "files" | "skills" | "sessions";
+  kind: "files" | "skills" | "sessions" | "legacy";
   root: string;
   pattern: string;
   watchPath: string;
@@ -167,10 +167,10 @@ export function parseSafeVirtualPath(
   if (!source || relativePath.includes("\0") || isAbsolute(relativePath)) return undefined;
   const portableRelativePath = relativePath.split(sep).join("/");
   if (!picomatch.isMatch(portableRelativePath, source.pattern, { dot: true })) return undefined;
-  if (source.kind === "sessions") {
+  if (source.kind === "sessions" || source.kind === "legacy") {
     // Projected documents exist only in QMD: validate the collection-relative path, never the filesystem.
     if (relativePath.includes("\\") || relativePath.split("/").some(part => !part || part === "." || part === "..") ||
-      !relativePath.toLowerCase().endsWith(".md")) return undefined;
+      (source.kind === "sessions" && !relativePath.toLowerCase().endsWith(".md"))) return undefined;
     return { source, relativePath, normalized: `qmd://${source.collection}/${relativePath}` };
   }
   const target = resolve(source.root, relativePath);
@@ -184,4 +184,17 @@ export function parseSafeVirtualPath(
     return undefined;
   }
   return { source, relativePath, normalized: `qmd://${source.collection}/${relativePath}` };
+}
+
+/** An OODA workspace alias can only select an exact document in a configured file source. */
+export function* workspaceVirtualPaths(path: string, workspaceDir: string, sources: ReadonlyMap<string, ResolvedSource>) {
+  if (isAbsolute(path) || path.includes("\\") || path.includes("\0") || path.split("/").includes("..")) return;
+  const target = resolve(workspaceDir, path);
+  for (const source of sources.values()) {
+    if (source.kind !== "files") continue;
+    const relativePath = relative(source.root, target);
+    if (escapes(relativePath)) continue;
+    const candidate = parseSafeVirtualPath(`qmd://${source.collection}/${relativePath.split(sep).join("/")}`, sources);
+    if (candidate) yield candidate;
+  }
 }

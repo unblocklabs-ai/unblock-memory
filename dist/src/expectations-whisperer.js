@@ -87,11 +87,11 @@ function loadTriggers(db, query, selectedIds) {
     FROM expectations
     WHERE agent_id = ? AND status = 'open'
     ${selectedIds === undefined ? "" : "AND id IN (SELECT value FROM json_each(?))"}
-    AND NOT (source_kind = 'captains_log' AND TRIM(audience_key) IN ('', 'workspace')) AND (
+    ${query.allAudiences ? "" : `AND NOT (source_kind = 'captains_log' AND TRIM(audience_key) IN ('', 'workspace')) AND (
       (chat_type = 'workspace' AND audience_key = 'workspace')
       OR (chat_type = ? AND audience_key = ?)
-    )
-  `).all(query.agentId, ...(selectedIds === undefined ? [] : [selectedIds]), query.chatType ?? null, scopedAudience(query));
+    )`}
+  `).all(query.agentId, ...(selectedIds === undefined ? [] : [selectedIds]), ...(query.allAudiences ? [] : [query.chatType ?? null, scopedAudience(query)]));
     return rows.map(row => ({ row, trigger: record(JSON.parse(row.trigger_spec_json)) }));
 }
 function matchTriggers(db, query, rows) {
@@ -121,7 +121,8 @@ function matchTriggers(db, query, rows) {
         // A conversation-scoped row only reaches here inside its own conversation, where its blocker is active.
         // `includeWorkspaceBlockers` only ever widens workspace-approved blockers.
         const activeBlocker = row.kind === "blocker" &&
-            (channelMatch || (row.chat_type === "workspace" ? workspaceBlockers : true));
+            (channelMatch || (row.chat_type === "workspace" ? workspaceBlockers
+                : !query.allAudiences || row.audience_key === scopedAudience(query)));
         const keywordMatch = !!prompt && strings(trigger?.keywords).some(keyword => hasKeyword(prompt, keyword));
         const reasons = [];
         if (channelMatch)
@@ -235,8 +236,9 @@ export function createExpectationsWhisperer(api, dbPathForAgent, config = {}) {
             ...audience, agentId, nowMs: Date.now(),
             prompt: event.currentUserMessage ?? queryUserText(event.prompt, audience.senderId),
             dueLeadMs, includeWorkspaceBlockers,
+            allAudiences: context.ooda && config.allAudiences?.(context.ooda.conversationId),
         };
-        const readItems = (selectedIds) => readers.read(agentId, dbPathForAgent(agentId), JSON.stringify([query.chatType, scopedAudience(query)]), db => loadTriggers(db, query), (rows, db) => matchTriggers(db, { ...query, nowMs: Date.now() }, selectedIds === undefined ? rows : loadTriggers(db, query, selectedIds)), []);
+        const readItems = (selectedIds) => readers.read(agentId, dbPathForAgent(agentId), JSON.stringify([query.allAudiences, query.chatType, scopedAudience(query)]), db => loadTriggers(db, query), (rows, db) => matchTriggers(db, { ...query, nowMs: Date.now() }, selectedIds === undefined ? rows : loadTriggers(db, query, selectedIds)), []);
         const selected = new Map();
         let chars = PREFIX.length + SUFFIX.length;
         for (const item of readItems()) {

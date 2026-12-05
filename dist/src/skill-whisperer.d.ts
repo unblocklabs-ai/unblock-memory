@@ -1,5 +1,5 @@
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
-import type { UnblockMemoryConfig } from "./config.js";
+import { type UnblockMemoryConfig } from "./config.js";
 import { type SkillCatalogEntry, type SkillSearchCandidate } from "./manager.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
 import type { RecallLedgerWriter } from "./recall-ledger.js";
@@ -19,7 +19,7 @@ type SkillWhispererRuntime = {
  * @public For callers assigning experiment recipes.
  */
 export declare function skillRecipeHash(config: UnblockMemoryConfig["skillWhisperer"]): string;
-export declare function registerSkillWhisperer(api: OpenClawPluginApi, runtime: SkillWhispererRuntime, config: UnblockMemoryConfig["skillWhisperer"], decisionModel: UnblockMemoryConfig["decisionModel"], diagnostics?: WhispererDiagnostics, recallLedger?: {
+export declare function registerSkillWhisperer(api: Pick<OpenClawPluginApi, "config" | "on" | "logger">, runtime: SkillWhispererRuntime, config: UnblockMemoryConfig["skillWhisperer"], decisionModel: UnblockMemoryConfig["decisionModel"], diagnostics?: WhispererDiagnostics, recallLedger?: {
     writer: RecallLedgerWriter;
     dbPathForAgent: (agentId: string) => string;
     recipeHash?: string;

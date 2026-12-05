@@ -6,6 +6,8 @@ declare const _default: {
         name: string;
         version: string;
         sdkApiVersion: number;
+        minSdkMinor: number;
+        skills: string[];
         entry: string;
     };
     register: typeof register;

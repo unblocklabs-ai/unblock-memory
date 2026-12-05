@@ -119,6 +119,7 @@ type CrystalWhisperOptions = {
    * hook context (the same key derived observations use). A blank result limits the turn to `workspace` crystals.
    */
   audienceKey?: (ctx: DeepThoughtAudienceIdentity) => string | undefined;
+  allAudiences?: (conversationId: string) => boolean;
   /** Crystals whispered per turn (default 2; `0` = unlimited). */
   maxHints?: number;
   minTokenOverlap?: number;
@@ -475,7 +476,7 @@ function buildRecallHits(
 }
 
 export function registerMemoryWhisperer(
-  api: OpenClawPluginApi,
+  api: Pick<OpenClawPluginApi, "config" | "on" | "logger">,
   runtime: MemoryWhispererRuntime,
   config: UnblockMemoryConfig["memoryWhisperer"],
   decisionModel: UnblockMemoryConfig["decisionModel"],
@@ -645,7 +646,8 @@ export function registerMemoryWhisperer(
     // Memory Crystals: one local read-only lookup (zero model calls), also off the retrieval critical path.
     const crystalLookup = startOptionalLookup(signal, log, "crystals_unavailable", crystals && crystalReader ? () => {
       const matches = crystalReader.find(crystals.dbPathForAgent(agentId), {
-        agentId, queryText: currentRequest, audienceKeys: [WORKSPACE_AUDIENCE, ...(crystalAudience ? [crystalAudience] : [])], allowedCorpora: corpora,
+        agentId, queryText: currentRequest, audienceKeys: context.ooda && crystals.allAudiences?.(context.ooda.conversationId)
+          ? "all" : [WORKSPACE_AUDIENCE, ...(crystalAudience ? [crystalAudience] : [])], allowedCorpora: corpora,
         ...(crystals.minTokenOverlap !== undefined ? { minTokenOverlap: crystals.minTokenOverlap } : {}),
         ...(crystals.minSharedTokens !== undefined ? { minSharedTokens: crystals.minSharedTokens } : {}),
         ...(crystals.ltmRankBoost !== undefined ? { ltmRankBoost: crystals.ltmRankBoost } : {}),
@@ -725,6 +727,7 @@ export function registerMemoryWhisperer(
       }
       readyManager = manager;
       const search = await searchMemory(manager, queries, {
+        ...(context.ooda ? { requestContext: { oodaConversationId: context.ooda.conversationId, sessionId, sessionKey } } : {}),
         corpora: searchedCorpora, signal, apiKey, endpoint: decisionModel.endpoint, model: decisionModel.model, timeoutMs: decisionModel.timeoutMs, conversation: judgeConversation,
         ...(config.timeoutMs ? { judgmentSignal: judgment.signal, turnDeadlineAt: started + config.timeoutMs } : {}),
         asOf, timings: turn.measurement, minUsefulness: config.minUsefulness, maxResults: maxFinalists,

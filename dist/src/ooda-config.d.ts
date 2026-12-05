@@ -1,0 +1,30 @@
+import type { ConversationRecord, OodaHostContext, TurnLane } from "@unblocklabs/ooda-sdk";
+import { type LegacyImport } from "./qmd-legacy-import.js";
+import type { SessionMetadata } from "./session-projector.js";
+export declare function resolveOodaConfig(host: OodaHostContext, raw?: Record<string, unknown>): {
+    env: {
+        host: "ooda";
+        agentId: string;
+        workspaceDir: string;
+        stateDir: string;
+        indexPath: string;
+        dbPath: string;
+        timezone: string;
+        transcriptSource: {
+            kind: "ooda";
+            agentId: string;
+            dbPath: string;
+            moduleUrl: string;
+        };
+    };
+    config: import("./config.js").UnblockMemoryConfig;
+    lanes: TurnLane[];
+    intervalMs: number;
+    wakeDeadlineMs: number;
+    embeddings: boolean;
+    legacyImport: LegacyImport | undefined;
+    scopeFor: (callerId: string | undefined) => {
+        conversation: (target: ConversationRecord) => boolean;
+        session: (target: SessionMetadata) => boolean;
+    } | undefined;
+};

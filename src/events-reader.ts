@@ -3,12 +3,15 @@ import {
   AgentTranscriptReader, agentTranscriptSchemaVersion, assertAgentTranscriptIdentity, decodeStoredTranscriptRow,
   decodeTranscriptEvent, hostSessionCatalog, inspectTranscriptColumns, type TranscriptWindowLimits,
 } from "./agent-transcript.js";
-import { isIncognitoSessionKey } from "openclaw/plugin-sdk/routing";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import type { CanonicalEvent } from "@unblocklabs/ooda-sdk";
 import type { ChatType } from "./config.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets, redactStructured } from "./expectations-store.js";
 import { detachString, nonBlank, record } from "./guards.js";
 import { chatTypeFromSessionKey, isStandaloneAutomationSession } from "./session-chat-type.js";
+import { OodaTranscriptSource, oodaMessageEvent, visibleOodaEvent, type OodaBranch } from "./ooda-transcript-reader.js";
+import type { OodaTranscriptSourceDescriptor } from "./transcript-source.js";
 
 const defaults = DEFAULTS.eventsTools;
 type Access = {
@@ -21,6 +24,13 @@ type Access = {
   sessionVisible?: (row: { key: string; requesterKey?: string }) => boolean;
   includeAutomation?: boolean;
 };
+type OodaAccess = Omit<Access, "databasePath" | "sessionVisible"> & {
+  transcriptSource: OodaTranscriptSourceDescriptor;
+  signal?: AbortSignal;
+  conversationVisible?: (conversation: OodaBranch["conversation"]) => boolean;
+  windowVisible?: (window: OodaBranch) => boolean;
+};
+export type EventAccess = Access | OodaAccess;
 type Filters = { channel?: string; chatType?: ChatType; since?: string; until?: string };
 type Page = { limit?: number; offset?: number };
 type Role = "user" | "assistant";
@@ -29,6 +39,7 @@ type WindowFilters = Pick<Filters, "channel" | "chatType"> & { sessionId?: strin
 
 const MAX = Number.MAX_SAFE_INTEGER;
 const limitSql = (limit: number) => limit || -1;
+const isIncognitoSessionKey = (key: string | null | undefined) => /^agent:[^:]+:(?:dashboard|subagent|internal-session-effects):incognito-[^:]+$/iu.test(key?.trim() ?? "");
 const headerNames = "(?:(?:proxy-)?authorization|(?:set-)?cookie|api-key|x-(?:[-\\w!#$%&'*+.^\\x60|~]+-)?(?:key|token|secret))";
 const sensitiveHeader = new RegExp("^" + headerNames + "$", "iu");
 const headerLine = new RegExp("(?<![\\p{L}\\p{N}\\p{M}_-])(" + headerNames + "[\\t ]*:[\\t ]*)[^\\r\\n]*(?:\\r?\\n[\\t ]+[^\\r\\n]*)*", "giu");
@@ -433,7 +444,7 @@ export function searchEventTranscripts(input: Access & Filters & Page & {
 
 type ReadEvent = {
   seq: number; activePosition: number; messageId: string | null; timestamp: number; role: Role | "toolResult";
-  text?: string; toolName?: string; toolCalls?: { toolName: string; args?: string }[]; truncated?: true;
+  text?: string; toolName?: string; toolCallId?: string; toolCalls?: { toolName: string; args?: string; toolCallId?: string }[]; truncated?: true;
 };
 
 function redactToolHeaders(value: unknown): unknown {
@@ -469,7 +480,7 @@ function eventPayload(event: Record<string, unknown>, includeTools: boolean,
       for (const value of message.content) {
         const block = record(value);
         if (block?.type === "toolCall" && typeof block.name === "string") {
-          toolCalls.push({ toolName: block.name, args: block.arguments });
+          toolCalls.push({ toolName: block.name, args: block.arguments, toolCallId: block.id });
         }
       }
     }
@@ -480,7 +491,8 @@ function eventPayload(event: Record<string, unknown>, includeTools: boolean,
         const toolName = spend(redactText(call.toolName));
         if (!toolName) return [];
         const args = call.args === undefined ? undefined : spend(redactJson(call.args));
-        return [{ toolName, ...(args === undefined ? {} : { args }) }];
+        return [{ toolName, ...(args === undefined ? {} : { args }),
+          ...(event.kind === "tool_call" && typeof call.toolCallId === "string" ? { toolCallId: redactText(call.toolCallId) } : {}) }];
       }) } : {}),
     };
   }
@@ -488,7 +500,8 @@ function eventPayload(event: Record<string, unknown>, includeTools: boolean,
   if (includeTools && message?.role === "toolResult") {
     const toolName = typeof message.toolName === "string" ? spend(redactText(message.toolName)) : undefined;
     const text = messageContent(message);
-    return { role: "toolResult", toolName, ...(text ? { text: spend(redactText(text)) } : {}) };
+    return { role: "toolResult", toolName, ...(text ? { text: spend(redactText(text)) } : {}),
+      ...(event.kind === "tool_result" && typeof message.toolCallId === "string" ? { toolCallId: redactText(message.toolCallId) } : {}) };
   }
 }
 
@@ -640,5 +653,244 @@ export function readSessionEvents(input: Access & {
     truncated ||= visited < selected && (!latest || events.length < latest);
     events.sort((a, b) => a.activePosition - b.activePosition);
     return { status: "ok" as const, events, truncated, range, activeRange, totalActiveEvents };
+  });
+}
+
+type OodaSearch = OodaAccess & Omit<Parameters<typeof searchEventTranscripts>[0], keyof Access>;
+type OodaRead = OodaAccess & Pick<Parameters<typeof readSessionEvents>[0],
+  "sessionId" | "fromSeq" | "toSeq" | "aroundMessageId" | "radius" | "fromPosition" | "toPosition" | "limit" | "includeTools" | "maxChars" | "maxEvents">;
+
+async function withOodaEvents<T>(input: OodaAccess, run: (source: OodaTranscriptSource) => T | Promise<T>): Promise<T | Unavailable> {
+  input.signal?.throwIfAborted();
+  let source;
+  try { source = await OodaTranscriptSource.open(input.transcriptSource); }
+  catch { return { status: "unavailable", reason: "transcript_database_unavailable" }; }
+  using reader = source;
+  input.signal?.throwIfAborted();
+  return await run(reader);
+}
+
+function oodaWindowAllowed(input: OodaAccess & Filters, branch: OodaBranch) {
+  const { session, conversation } = branch;
+  return input.allowedChatTypes.includes(conversation.chatType) &&
+    (!input.channel || input.channel.toLowerCase() === conversation.medium.toLowerCase()) &&
+    (!input.chatType || input.chatType === conversation.chatType) &&
+    (input.includeAutomation !== false || input.callerSessionId === session.sessionId ||
+      (session.lane !== "cron" && session.lane !== "heartbeat" && session.lane !== "subagent")) &&
+    (!input.conversationVisible || input.conversationVisible(conversation)) &&
+    (!input.windowVisible || input.windowVisible(branch));
+}
+
+/** Durable sequences start at 1 and are contiguous until the host rewrites the branch. */
+function oodaActiveCount({ rewriteGeneration, maxSeq }: OodaBranch) {
+  return rewriteGeneration === "0" || maxSeq === 0 ? maxSeq : null;
+}
+
+function oodaSessionView(branch: OodaBranch) {
+  const { session, conversation, rewriteGeneration, maxSeq } = branch;
+  return {
+    sessionId: session.sessionId, sessionKey: nullableText(session.sessionKey),
+    displayName: nullableText(session.title ?? conversation.label), channel: nullableText(conversation.medium),
+    chatType: conversation.chatType, accountId: nullableText(conversation.accountId), threadId: nullableText(conversation.threadId),
+    conversationId: conversation.conversationId, startedAt: session.createdAt, updatedAt: session.updatedAt,
+    activeEventCount: oodaActiveCount(branch), isCold: session.status === "archived", rewriteGeneration, maxSeq,
+  };
+}
+
+const inDates = (time: number, { since, until }: ReturnType<typeof dateBounds>) =>
+  (since === undefined || time >= since) && (until === undefined || time <= until);
+
+export function listOodaEventSessions(input: OodaAccess & Filters & Page & { nameContains?: string }) {
+  const dates = dateBounds(input);
+  const name = input.nameContains?.toLowerCase();
+  return withOodaEvents(input, async source => {
+    const rows = [];
+    for (const session of source.listSessions()) {
+      await nextTurn(undefined, { signal: input.signal });
+      if (!inDates(session.updatedAt, dates)) continue;
+      const branch = source.branchMetadata(session.sessionId);
+      if (!branch || !oodaWindowAllowed(input, branch) || !inDates(branch.session.updatedAt, dates)) continue;
+      const view = oodaSessionView(branch);
+      if (!name || [view.displayName, view.sessionKey].some(field => field?.toLowerCase().includes(name))) rows.push(view);
+    }
+    rows.sort((a, b) => b.updatedAt - a.updatedAt || b.sessionId.localeCompare(a.sessionId));
+    const offset = input.offset ?? 0, limit = input.limit ?? defaults.defaultSessionsLimit;
+    const sessions = rows.slice(offset, limit ? offset + limit : undefined);
+    return { status: "ok" as const, sessions, total: rows.length, hasMore: offset + sessions.length < rows.length };
+  });
+}
+
+export function searchOodaEventTranscripts(input: OodaSearch) {
+  const dates = dateBounds(input), query = input.query.trim();
+  if (!query) throw new Error("query must not be blank");
+  return withOodaEvents(input, async source => {
+    using scratch = new DatabaseSync(":memory:");
+    const matcher = transcriptMatcher(scratch, query);
+    const candidates: {
+      sessionId: string; messageId: string | null; seq: number; role: Role; timestamp: number; observedAt: number;
+      channel: string | null; chatType: ChatType; threadId: string | null; rewriteGeneration: string;
+      senderId: string | null; displayName: string | null; score: number; snippet: string;
+    }[] = [];
+    const ids = input.sessionId ? [input.sessionId] : source.listSessions().map(row => row.sessionId);
+    let cold = 0, stale = 0;
+    for (const id of ids) {
+      await nextTurn(undefined, { signal: input.signal });
+      const branch = source.branchMetadata(id);
+      if (!branch || !oodaWindowAllowed(input, branch)) continue;
+      if (branch.session.status === "archived") { cold++; continue; }
+      const view = oodaSessionView(branch);
+      const checkpoint = candidates.length;
+      const result = await source.scanVisible(branch, event => {
+        if (!visibleOodaEvent(event) || (event.kind !== "user" && event.kind !== "assistant") ||
+          (input.role && input.role !== event.role) || !inDates(event.occurredAt, dates)) return;
+        const visible = visibleText(oodaMessageEvent(event));
+        if (!visible?.text) return;
+        const match = matcher.match(visible.text);
+        if (!match) return;
+        candidates.push({
+          sessionId: id, messageId: nullableText(event.eventId), seq: event.seq, role: visible.role,
+          timestamp: event.occurredAt, observedAt: event.observedAt, channel: view.channel, chatType: view.chatType,
+          threadId: view.threadId, rewriteGeneration: view.rewriteGeneration, senderId: nullableText(event.senderId),
+          displayName: view.displayName, score: match.count / Math.log2(2 + visible.text.length),
+          snippet: matchExcerpt(visible.text, input.maxExcerptChars ?? defaults.defaultSnippetMaxChars, match),
+        });
+      }, { signal: input.signal });
+      if (result !== "ready") { candidates.length = checkpoint; stale++; }
+    }
+    // Relevance and occurredAt aren't monotonic in durable sequence order; exact counts and top results need every page.
+    candidates.sort((a, b) =>
+      (input.sort === "newest" || input.sort === "oldest" ? 0 : b.score - a.score) ||
+      (input.sort === "oldest" ? a.timestamp - b.timestamp : b.timestamp - a.timestamp) ||
+      b.sessionId.localeCompare(a.sessionId) || b.seq - a.seq);
+    const offset = input.offset ?? 0, limit = input.limit ?? defaults.defaultSearchLimit;
+    const hits = candidates.slice(offset, limit ? offset + limit : undefined);
+    return { status: "ok" as const, hits, totalMatched: candidates.length, hasMore: offset + hits.length < candidates.length,
+      queryMode: matcher.mode, skipped: { cold, stale } };
+  });
+}
+
+class StaleOodaBranch extends Error {}
+
+/** The public reader lacks an upper bound or backwards cursor. In reverse, use bounded sequence intervals. */
+async function* oodaBranchEvents(source: OodaTranscriptSource, branch: OodaBranch, input: {
+  from?: number; to?: number; reverse?: boolean; pageSize?: number; signal?: AbortSignal;
+}): AsyncGenerator<CanonicalEvent> {
+  const from = Math.max(1, input.from ?? 1), to = Math.min(input.to ?? MAX, branch.maxSeq);
+  const pageSize = Math.min(input.pageSize ?? Infinity, DEFAULTS.transcripts.oodaPageEvents);
+  let next = input.reverse ? to : from;
+  while (next >= from && next <= to) {
+    input.signal?.throwIfAborted();
+    const start = input.reverse ? Math.max(from, next - pageSize + 1) : next;
+    const end = input.reverse ? next : to;
+    const page = source.reader.readBranch(branch.session.sessionId, { fromSeq: start, limit: Math.min(pageSize, end - start + 1) });
+    if (page?.rewriteGeneration !== branch.rewriteGeneration || page.session.status === "archived" || page.maxSeq < branch.maxSeq) {
+      throw new StaleOodaBranch();
+    }
+    const events = page.events.filter(event => event.seq <= end);
+    if (input.reverse) events.reverse();
+    for (const event of events) {
+      input.signal?.throwIfAborted();
+      yield event;
+    }
+    const last = events.at(-1);
+    if (!input.reverse && (!last || last.seq === to)) break;
+    next = input.reverse ? start - 1 : last!.seq + 1;
+    if (next >= from && next <= to) await nextTurn(undefined, { signal: input.signal });
+  }
+}
+
+export function readOodaSessionEvents(input: OodaRead) {
+  const bySeq = input.fromSeq !== undefined || input.toSeq !== undefined;
+  const byPosition = input.fromPosition !== undefined || input.toPosition !== undefined;
+  const around = input.aroundMessageId !== undefined;
+  if (Number(bySeq) + Number(byPosition) + Number(around) > 1) throw new Error("Use one of a sequence range, active-position range, or aroundMessageId");
+  if ((input.fromSeq ?? 0) > (input.toSeq ?? MAX)) throw new Error("fromSeq must not come after toSeq");
+  if ((input.fromPosition ?? 0) > (input.toPosition ?? MAX)) throw new Error("fromPosition must not come after toPosition");
+  if (!around && input.radius !== undefined) throw new Error("radius requires aroundMessageId");
+  return withOodaEvents(input, async source => {
+    const branch = source.branchMetadata(input.sessionId);
+    if (!branch || !oodaWindowAllowed(input, branch)) return { status: "not_found" as const };
+    if (branch.session.status === "archived") return { status: "cold" as const };
+    const latest = !bySeq && !byPosition && !around;
+    let start = input.fromPosition ?? 0, end = input.toPosition ?? MAX;
+    let remaining = (input.maxChars ?? defaults.defaultReadMaxChars) || Infinity, visited = 0;
+    let truncated = false;
+    const maxEvents = (input.maxEvents ?? defaults.defaultReadMaxEvents) || Infinity;
+    const limit = latest ? (input.limit ?? defaults.defaultReadEvents) || Infinity : Infinity;
+    const visibleBudget = latest && input.includeTools !== true;
+    const reverse = latest || (byPosition && input.fromPosition === undefined);
+    const linearCount = oodaActiveCount(branch);
+    let totalActiveEvents = linearCount;
+    const events = [];
+    const range = { fromSeq: null as number | null, toSeq: null as number | null };
+    const activeRange = { fromPosition: null as number | null, toPosition: null as number | null };
+    try {
+      const scan = (bounds: Omit<Parameters<typeof oodaBranchEvents>[2], "signal"> = {}) =>
+        oodaBranchEvents(source, branch, { ...bounds, signal: input.signal });
+      if (around) {
+        let position = 0, anchor: number | undefined;
+        for await (const event of scan()) {
+          if (event.eventId === input.aroundMessageId && visibleOodaEvent(event)) { anchor = position; break; }
+          position++;
+        }
+        if (anchor === undefined) return { status: source.isCurrent(branch) ? "anchor_not_found" as const : "stale" as const };
+        start = Math.max(0, anchor - (input.radius ?? defaults.defaultReadRadius));
+        end = Math.min(MAX, anchor + (input.radius ?? defaults.defaultReadRadius));
+      }
+      // Only explicit positional navigation needs dense ordinals on a rewritten branch. Sequence/latest reads
+      // must not walk the old prefix just to calculate them or the full count, which the SDK doesn't expose.
+      const needsOrdinal = linearCount === null && (around || byPosition);
+      const from = linearCount !== null ? Math.max(input.fromSeq ?? 1, start + 1) : input.fromSeq;
+      let to = Math.min(input.toSeq ?? MAX, linearCount === null || end === MAX ? MAX : end + 1);
+      let index = 0;
+      if (reverse && needsOrdinal) {
+        // Locate the requested end position, not the end of the entire branch.
+        to = 0;
+        for await (const event of scan()) {
+          to = event.seq;
+          if (event.seq === branch.maxSeq) { totalActiveEvents = index + 1; break; }
+          if (index >= end) break;
+          index++;
+        }
+      }
+      for await (const event of scan({ from, to, reverse, pageSize: Math.min(maxEvents, limit) })) {
+        const position = linearCount !== null ? event.seq - 1 : needsOrdinal ? index : null;
+        index += reverse ? -1 : 1;
+        if (position !== null) {
+          if (event.seq === branch.maxSeq) totalActiveEvents = position + 1;
+          if ((!reverse && position > end) || (reverse && position < start)) break;
+          if (position < start || position > end) continue;
+        }
+        if (remaining === 0 || (visibleBudget ? events.length : visited) >= maxEvents) { truncated = true; break; }
+        visited++;
+        range.fromSeq = Math.min(range.fromSeq ?? event.seq, event.seq);
+        range.toSeq = Math.max(range.toSeq ?? event.seq, event.seq);
+        if (position !== null) {
+          activeRange.fromPosition = Math.min(activeRange.fromPosition ?? position, position);
+          activeRange.toPosition = Math.max(activeRange.toPosition ?? position, position);
+        }
+        if (!visibleOodaEvent(event) || !["user", "assistant", "tool_call", "tool_result"].includes(event.kind)) continue;
+        let clipped = false;
+        const value = eventPayload(oodaMessageEvent(event), input.includeTools === true, text => {
+          if (text.length > remaining) clipped = truncated = true;
+          const chunk = clip(text, remaining);
+          remaining -= chunk.length;
+          return chunk;
+        });
+        if (value) events.push({ ...value, ...(clipped ? { truncated: true } : {}),
+          seq: event.seq, activePosition: position, messageId: nullableText(event.eventId), timestamp: event.occurredAt,
+          observedAt: event.observedAt, senderId: nullableText(event.senderId), kind: event.kind });
+        if (events.length >= limit) break;
+      }
+      input.signal?.throwIfAborted();
+      if (!source.isCurrent(branch)) return { status: "stale" as const };
+    } catch (error) {
+      if (error instanceof StaleOodaBranch) return { status: "stale" as const };
+      throw error;
+    }
+    events.sort((a, b) => a.seq - b.seq);
+    return { status: "ok" as const, events, range, activeRange, truncated, totalActiveEvents,
+      chatType: branch.conversation.chatType, channel: branch.conversation.medium, threadId: branch.conversation.threadId,
+      rewriteGeneration: branch.rewriteGeneration };
   });
 }

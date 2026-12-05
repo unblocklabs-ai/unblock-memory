@@ -238,6 +238,7 @@ export function readExpectationExcerpts(input: StewardExcerptInput): Expectation
         if (skipped(window)) continue;
         // Any direct signal makes the session direct; a conversation without its full identity is never pooled.
         const effective: ChatType = chatType === "direct" || conversationKind === "direct" ? "direct" : chatType;
+        if (effective === "internal") continue;
         const sender = nonEmpty(senderId), native = nonEmpty(nativeChannelId)?.split(/:(?:thread|topic):/iu, 1)[0];
         const audienceKey = window.pooled ? undefined : effective === "direct"
           ? directAudienceKey(provider, accountId, sender)
@@ -579,6 +580,7 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
         const at = now();
         let changed = 0;
         for (const item of extracted) {
+          if (item.chatType === "internal") continue; // This OpenClaw sweep does not consume OODA internal sessions.
           const upsert = upsertExpectation(db, {
             agentId, dedupKey: item.dedupKey, kind: item.kind, sourceKind: "session_steward", sourceRef: item.sourceRef,
             audienceKey: item.audienceKey, chatType: item.chatType, summary: item.summary, expectedState: item.expectedState,

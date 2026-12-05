@@ -40,6 +40,7 @@ type CrystalWhisperOptions = {
      * hook context (the same key derived observations use). A blank result limits the turn to `workspace` crystals.
      */
     audienceKey?: (ctx: DeepThoughtAudienceIdentity) => string | undefined;
+    allAudiences?: (conversationId: string) => boolean;
     /** Crystals whispered per turn (default 2; `0` = unlimited). */
     maxHints?: number;
     minTokenOverlap?: number;
@@ -76,5 +77,5 @@ type RecallLedgerSink = {
     writer: RecallLedgerWriter;
     dbPathForAgent: (agentId: string) => string;
 };
-export declare function registerMemoryWhisperer(api: OpenClawPluginApi, runtime: MemoryWhispererRuntime, config: UnblockMemoryConfig["memoryWhisperer"], decisionModel: UnblockMemoryConfig["decisionModel"], diagnostics?: WhispererDiagnostics, recallLedger?: RecallLedgerSink, options?: MemoryWhispererOptions): WhispererPrompt | undefined;
+export declare function registerMemoryWhisperer(api: Pick<OpenClawPluginApi, "config" | "on" | "logger">, runtime: MemoryWhispererRuntime, config: UnblockMemoryConfig["memoryWhisperer"], decisionModel: UnblockMemoryConfig["decisionModel"], diagnostics?: WhispererDiagnostics, recallLedger?: RecallLedgerSink, options?: MemoryWhispererOptions): WhispererPrompt | undefined;
 export {};

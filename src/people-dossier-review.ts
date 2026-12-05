@@ -1,11 +1,10 @@
 import { DEFAULTS } from "./defaults.js";
-import { resolveAgentIdentity } from "openclaw/plugin-sdk/agent-runtime";
 import { abortable } from "./abortable.js";
 import type { UnblockMemoryConfig } from "./config.js";
 import type { EvidenceCitation } from "./evidence-review.js";
 import { isInteractionCategory } from "./people-background.js";
 import type { Person, PersonDossier } from "./people-store.js";
-import type { QmdMemoryRuntime } from "./runtime.js";
+import type { QmdMemoryRuntime } from "./qmd-runtime.js";
 import type { getContext } from "./tool-context.js";
 import { resolveDecisionCredential } from "./decision-client.js";
 
@@ -70,7 +69,7 @@ export async function reviewPersonDossier(params: {
     if (!apiKey) return unavailable("Decision model API key not configured; verify manually before saving");
     const { manager } = await abortable(runtime.getMemorySearchManager(active), signal);
     if (!manager) return unavailable("Memory index unavailable; verify manually before saving");
-    const agentName = resolveAgentIdentity(active.cfg, active.agentId)?.name?.trim() || params.agentName?.trim() || "the assistant";
+    const agentName = params.agentName?.trim() || "the assistant";
     for (const check of reviews.values()) {
       const review = await abortable(manager.reviewClaim({
         claim: check.statement, citations: check.citations,

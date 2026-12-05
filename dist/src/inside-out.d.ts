@@ -7,17 +7,6 @@ export { linkInsideOutPeople, purgeInsideOutPerson, refreshInsideOutBaselines, r
 /** One fenced `mode='run'` singleton per agent store replaces the old process-local lock. */
 export declare const INSIDE_OUT_WORK_KIND = "inside_out_grade";
 export declare const INSIDE_OUT_WORK_SCOPE = "agent";
-export type InsideOutConfig = {
-    enabled: boolean;
-    intervalMinutes: number;
-    maxInteractions: number;
-    maxContextTokens: number;
-    baselineMinInteractions: number;
-    /** Work lease per pass (ms); renewed every `heartbeatMs`, which must be shorter. */
-    leaseMs?: number;
-    heartbeatMs?: number;
-};
-export declare function resolveInsideOut(value: unknown): InsideOutConfig;
 type Message = {
     id: string;
     role: "user" | "assistant";

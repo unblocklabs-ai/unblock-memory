@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { ExtractionMessage, MemoryProposal } from "./extraction-model.js";
 import type { SessionMetadata } from "./session-projector.js";
 export type ExtractionSession = SessionMetadata & {
+    chatType: Exclude<SessionMetadata["chatType"], "internal">;
     sessionKey: string;
     changedAt?: number;
     sourceRevision?: string;

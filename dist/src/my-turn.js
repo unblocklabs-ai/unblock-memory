@@ -1,7 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
 import { DecisionError, noul } from "@unblocklabs/decisions";
-import { resolveAgentIdentity } from "openclaw/plugin-sdk/agent-runtime";
-import { parseAgentSessionKey, parseThreadSessionSuffix } from "openclaw/plugin-sdk/routing";
 import { abortable } from "./abortable.js";
 import { isRecord, nonBlank } from "./guards.js";
 import { CONVERSATION_INFO, conversationEnvelope } from "./response-text.js";
@@ -9,9 +7,8 @@ import { messageText, takeRecentWithinTokens } from "./whisperer-context.js";
 import { decideWithModel, estimateDecisionTokens, isDecisionTimeout, resolveDecisionCredential } from "./decision-client.js";
 import { hasWhispererTrigger } from "./whisperer-prompt.js";
 import { WhispererAdmissionTracker } from "./whisperer-admission.js";
-import { chatTypeFromSessionKey } from "./session-chat-type.js";
 const DEFAULT_CHAT_TYPES = ["group", "channel"];
-export function resolveMyTurn(value) {
+export function resolveMyTurn(value, ooda = false) {
     const config = value === undefined ? {} : value;
     if (!isRecord(config))
         throw new Error("myTurn must be an object");
@@ -25,8 +22,8 @@ export function resolveMyTurn(value) {
     if (typeof historyMessages !== "number" || !Number.isSafeInteger(historyMessages) || historyMessages < 1) {
         throw new Error("myTurn.historyMessages must be a positive integer");
     }
-    const chatTypes = config.chatTypes === undefined ? DEFAULT_CHAT_TYPES : config.chatTypes;
-    if (!Array.isArray(chatTypes) || !chatTypes.every((type) => type === "group" || type === "channel" || type === "direct")) {
+    const chatTypes = config.chatTypes === undefined ? ooda ? ["group", "channel", "direct", "internal"] : DEFAULT_CHAT_TYPES : config.chatTypes;
+    if (!Array.isArray(chatTypes) || !chatTypes.every((type) => type === "group" || type === "channel" || type === "direct" || (ooda && type === "internal"))) {
         throw new Error("myTurn.chatTypes must be an array of group, channel or direct");
     }
     const raw = config.channels ?? {};
@@ -97,23 +94,8 @@ function humanMessage(message) {
     if (envelope)
         return { role: "user", content: envelope.text, ...speaker };
 }
-/** Match the verified origin for provider-scoped keys, or use it for an unscoped DM. */
-function allowedProvider(sessionKey, agentId, provider, allowed) {
-    if (!provider)
-        return;
-    const base = parseThreadSessionSuffix(sessionKey).baseSessionKey ?? sessionKey;
-    const parsed = parseAgentSessionKey(base);
-    if (!parsed || parsed.agentId !== agentId.toLowerCase())
-        return;
-    const chatType = chatTypeFromSessionKey(base);
-    if (!chatType || !allowed.includes(chatType))
-        return;
-    const head = parsed.rest.split(":")[0];
-    if (head === provider || (chatType === "direct" && (parsed.rest === "main" || head === "direct" || head === "dm")))
-        return provider;
-}
 function buildMyTurnState(params) {
-    const { cfg, agentId, provider, prompt, messages, senderId, historyMessages } = params;
+    const { agentName, agentId, provider, prompt, messages, senderId, historyMessages } = params;
     const latest = messages.at(-1);
     const currentMessage = humanMessage(latest);
     // Without matching host-authored metadata, skip advice rather than guess that the trigger is human.
@@ -122,7 +104,7 @@ function buildMyTurnState(params) {
         return { ok: false, reason: "missing_identity" };
     }
     const state = {
-        agent: { id: agentId, name: resolveAgentIdentity(cfg, agentId)?.name?.trim() || agentId },
+        agent: { id: agentId, name: agentName },
         provider,
         currentMessage,
         history: [],
@@ -141,7 +123,7 @@ function buildMyTurnState(params) {
     }).items;
     return { ok: true, state };
 }
-export function registerMyTurn(api, config, decisionModel, diagnostics) {
+export function registerMyTurn(api, config, decisionModel, diagnostics, host) {
     if (!config.enabled)
         return;
     const sessions = new WhispererAdmissionTracker({
@@ -155,7 +137,11 @@ export function registerMyTurn(api, config, decisionModel, diagnostics) {
         const provenance = "inputProvenance" in context ? context.inputProvenance : undefined;
         if (isRecord(provenance) ? provenance.kind !== "external_user" : surface && surface !== "user")
             return;
-        const provider = allowedProvider(scope, agentId, context.messageProvider?.toLowerCase(), config.chatTypes ?? DEFAULT_CHAT_TYPES);
+        const allowed = config.chatTypes ?? DEFAULT_CHAT_TYPES;
+        const principal = context.ooda?.principal;
+        const provider = principal
+            ? principal.isBot === false && allowed.includes(principal.chatType) ? principal.medium.toLowerCase() : undefined
+            : host?.allowedProvider?.(scope, agentId, context.messageProvider?.toLowerCase(), allowed.filter((type) => type !== "internal"));
         if (!provider || config.channels[provider]?.enabled === false)
             return;
         if (!decisionModel.enabled) {
@@ -169,14 +155,14 @@ export function registerMyTurn(api, config, decisionModel, diagnostics) {
         if (admission.kind === "superseded")
             return;
         const entry = sessions.admit({ ...target, sessionKey: scope, init: () => undefined });
-        const { signal } = entry;
+        const signal = context.abortSignal ? AbortSignal.any([entry.signal, context.abortSignal]) : entry.signal;
         const record = (outcome) => diagnostics?.record(agentId, "myTurn", outcome);
         const clearDeadline = sessions.deadline(entry, DEADLINE_MS, "My Turn deadline");
         const check = async () => {
             try {
                 const built = buildMyTurnState({
-                    cfg: api.config,
                     agentId,
+                    agentName: host?.agentName(api.config, agentId) || agentId,
                     provider,
                     prompt: event.prompt,
                     messages: event.messages,

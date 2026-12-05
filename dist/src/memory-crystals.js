@@ -573,7 +573,8 @@ function resolveMatchQuery(query) {
     const now = query.nowMs ?? Date.now();
     if (typeof query.agentId !== "string" || !query.agentId.trim())
         return undefined;
-    const audiences = [...new Set((query.audienceKeys ?? []).filter(key => typeof key === "string" && key.trim()))];
+    const audiences = query.audienceKeys === "all" ? "all" :
+        [...new Set((query.audienceKeys ?? []).filter(key => typeof key === "string" && key.trim()))];
     const allowed = new Set(canonicalCorpora(query.allowedCorpora ?? []));
     if (!audiences.length || !allowed.size || typeof query.queryText !== "string")
         return undefined;
@@ -587,7 +588,8 @@ function readCrystalCandidates(db, { agentId, audiences }) {
     if (!hasTables(db, ["memory_crystals"]))
         return [];
     return db.prepare(`SELECT * FROM memory_crystals WHERE agent_id=? AND status='active'
-      AND audience_key IN (${audiences.map(() => "?").join(",")})`).all(agentId, ...audiences)
+      ${audiences === "all" ? "" : `AND audience_key IN (${audiences.map(() => "?").join(",")})`}`)
+        .all(agentId, ...(audiences === "all" ? [] : audiences))
         .map(row => {
         const value = crystal(row);
         return { value, tokens: derivedObservationTokens(`${value.title} ${value.summary}`) };
@@ -598,7 +600,8 @@ function matchIn(db, resolved, candidates = readCrystalCandidates(db, resolved))
     const matches = [];
     for (const { value: found, tokens: stored } of candidates) {
         // Defense in depth on top of the SQL filter: exact agent, allowed audience, live, every corpus allowed.
-        if (found.agentId !== resolved.agentId || found.status !== "active" || !audiences.includes(found.audienceKey))
+        if (found.agentId !== resolved.agentId || found.status !== "active" ||
+            (audiences !== "all" && !audiences.includes(found.audienceKey)))
             continue;
         if (found.staleAfterMs !== null && found.staleAfterMs <= now)
             continue;
@@ -640,7 +643,7 @@ export function createCrystalLookup() {
             const resolved = resolveMatchQuery(query);
             if (!resolved)
                 return [];
-            return readers.read(query.agentId, path, JSON.stringify([...resolved.audiences].sort()), db => readCrystalCandidates(db, resolved), (rows, db) => matchIn(db, resolved, rows), []);
+            return readers.read(query.agentId, path, resolved.audiences === "all" ? "all" : JSON.stringify([...resolved.audiences].sort()), db => readCrystalCandidates(db, resolved), (rows, db) => matchIn(db, resolved, rows), []);
         },
     };
 }

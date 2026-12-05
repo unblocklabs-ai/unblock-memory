@@ -187,8 +187,8 @@ export type CrystalMatchQuery = {
     agentId: string;
     /** The current user turn (or any text) to match against crystal `title + summary`. */
     queryText: string;
-    /** Exact audience keys the caller may see. Empty = nothing matches. */
-    audienceKeys: readonly string[];
+    /** Exact audience keys the caller may see. Empty = nothing matches. "all" is an explicit open host policy. */
+    audienceKeys: readonly string[] | "all";
     /** Every corpus a crystal draws on must be in this set. Empty = nothing matches. */
     allowedCorpora: readonly string[];
     /** Minimum overlap coefficient in `[0, 1]` (default 0.35). */

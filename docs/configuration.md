@@ -97,6 +97,10 @@ before advancing. Anchor reads spend their character budget on the anchor
 first. Cold, stale and unreadable transcripts are reported without repairing
 the index or restoring archives.
 
+On a rewritten OODA branch, latest and sequence reads return durable sequence
+ranges without scanning for dense positions. Use `fromSeq`/`toSeq` to page
+those results, or request positions or an anchor explicitly.
+
 ## Whisperer triggers
 
 `whispererTriggers` opts enabled whisperers into `cron`, `subagent`, and

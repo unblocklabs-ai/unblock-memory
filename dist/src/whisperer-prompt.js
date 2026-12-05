@@ -1,5 +1,6 @@
 import { WHISPERER_NAMES as ORDER } from "./config.js";
 import { nonBlank } from "./guards.js";
+import { abortable } from "./abortable.js";
 const SKIPPED = { whispererState: "skipped", injectedPaths: [] };
 /** Direct calls lack a dispatcher surface, so only the host's user trigger admits them. */
 export function hasWhispererTrigger(trigger, surface) {
@@ -30,50 +31,68 @@ export function whispererSurface(context) {
 }
 /** One host contribution keeps every whisperer after the user in a stable order; safety stays closest to the reply. */
 export function registerWhispererPrompt(api, whisperers, triggers, observeTurn, pinTurn, credentialForBuild) {
+    const build = createWhispererPrompt(api.logger, whisperers, triggers, observeTurn, pinTurn, credentialForBuild);
+    if (!Object.values(whisperers).some(Boolean) && !observeTurn)
+        return;
+    api.on("before_prompt_build", (event, context) => {
+        const surface = whispererSurface(context);
+        if (surface)
+            return build(surface, event, context);
+    });
+}
+export function createWhispererPrompt(logger, whisperers, triggers, observeTurn, pinTurn, credentialForBuild) {
     const ordered = ORDER.flatMap(name => {
         const handler = whisperers[name];
         return handler ? [{ name, handler }] : [];
     });
-    if (!ordered.length && !observeTurn)
-        return;
-    api.on("before_prompt_build", async (event, context) => {
-        const surface = whispererSurface(context);
-        if (!surface)
-            return;
+    return async (surface, event, context, deadline) => {
         let release;
         try {
             release = pinTurn?.(context);
         }
         catch {
-            api.logger.warn("unblock-memory turn telemetry failed");
+            logger.warn("unblock-memory turn telemetry failed");
         }
         try {
-            return await buildPrompt(surface, event, context);
+            return await buildPrompt(surface, event, context, deadline);
         }
         finally {
             try {
                 release?.();
             }
             catch {
-                api.logger.warn("unblock-memory turn telemetry failed");
+                logger.warn("unblock-memory turn telemetry failed");
             }
         }
-    });
-    async function buildPrompt(surface, event, context) {
+    };
+    async function buildPrompt(surface, event, context, deadline) {
         const admitted = surface === "user" ? ordered : ordered.filter(({ name }) => triggers[surface].includes(name));
         const credential = credentialForBuild?.();
-        const settled = await Promise.all(admitted.map(async ({ name, handler }) => {
+        const settled = Array.from(admitted, () => undefined);
+        const pending = Promise.all(admitted.map(async ({ name, handler }, index) => {
             try {
-                return { name, result: await handler(event, context, surface, credential) };
+                const result = await handler(event, context, surface, credential);
+                if (result && !deadline?.aborted)
+                    settled[index] = { name, result };
             }
             catch {
                 // One unavailable whisperer must not discard the others' context. Safety records its own failures first.
-                api.logger.warn(`unblock-memory ${name} whisperer contribution failed`);
-                return undefined;
+                if (!context.abortSignal?.aborted)
+                    logger.warn(`unblock-memory ${name} whisperer contribution failed`);
             }
         }));
-        // Final delivery boundary: every contribution is re-rendered as of NOW, after the slowest sibling settled, and its
-        // telemetry is taken from exactly what is delivered.
+        const cancelled = context.ooda ? context.abortSignal : undefined;
+        const wait = deadline && cancelled ? AbortSignal.any([deadline, cancelled]) : deadline ?? cancelled;
+        try {
+            await abortable(pending, wait);
+        }
+        catch (error) {
+            if (!wait?.aborted)
+                throw error;
+        }
+        // Finalize only contributions that settled within the budget, before cancelling their shared work signal.
+        if (context.ooda && context.abortSignal?.aborted)
+            return;
         const delivered = {};
         const results = settled.map(entry => {
             const result = entry?.result;
@@ -85,7 +104,7 @@ export function registerWhispererPrompt(api, whisperers, triggers, observeTurn, 
                     final = result.finalize();
                 }
                 catch {
-                    api.logger.warn(`unblock-memory ${entry.name} whisperer contribution failed`);
+                    logger.warn(`unblock-memory ${entry.name} whisperer contribution failed`);
                     final = undefined;
                 }
             }
@@ -100,7 +119,7 @@ export function registerWhispererPrompt(api, whisperers, triggers, observeTurn, 
                 observeTurn(event, context, surface, delivered);
             }
             catch {
-                api.logger.warn("unblock-memory turn telemetry failed");
+                logger.warn("unblock-memory turn telemetry failed");
             }
         }
         const content = results.filter(Boolean).join("\n");

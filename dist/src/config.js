@@ -7,7 +7,7 @@ import { resolveFleetCommonsConfig } from "./fleet-commons.js";
 import { resolveResponseAudit } from "./response-config.js";
 import { resolvePeoplePrimer } from "./people-primer-config.js";
 import { DEFAULT_LEARNING, resolvePeopleLearning } from "./people-learning-config.js";
-import { resolveInsideOut } from "./inside-out.js";
+import { resolveInsideOut } from "./inside-out-config.js";
 import { resolveSafetyWhisperer } from "./safety-config.js";
 import { resolveMyTurn } from "./my-turn.js";
 import { resolveStewardConfig } from "./steward-config.js";
@@ -19,6 +19,7 @@ import { DEFAULT_CRYSTAL_LTM_RANK_BOOST, DEFAULT_CRYSTAL_MATCH_MIN_SHARED_TOKENS
 const DEFAULT_PATHS = ["MEMORY.md", "USER.md", "memory/*.md", "memory/!(dreaming)/**/*.md"];
 const DEFAULT_SESSION_MAX_EXPANDED_TOKENS = 500;
 const CHAT_TYPES = ["channel", "group", "direct"];
+const OODA_CHAT_TYPES = [...CHAT_TYPES, "internal"];
 export const DEFAULT_CORPORA = [
     {
         name: "memory",
@@ -26,6 +27,7 @@ export const DEFAULT_CORPORA = [
         paths: DEFAULT_PATHS,
     },
 ];
+export const HOST_PROMPT_HOOK_TIMEOUT_MS = 15_000;
 export const WHISPERER_NAMES = ["memory", "skill", "people", "myTurn", "expectations", "safety"];
 const RETRIEVAL_DEFAULTS = DEFAULTS.retrieval;
 const skill = DEFAULTS.skillWhisperer;
@@ -193,7 +195,7 @@ function resolveQueryApi(value) {
     }
     return { endpoint: url?.href.replace(/\/$/u, "") ?? "", ...(apiKeyFile ? { apiKeyFile } : {}) };
 }
-function resolveMemoryWhisperer(value, corpora, extraction, fleetCommons) {
+function resolveMemoryWhisperer(value, corpora, extraction, fleetCommons, importedCorpora) {
     if (value === undefined) {
         return { ...DEFAULT_MEMORY_WHISPERER, api: resolveQueryApi(undefined), brightness: resolveBrightness(undefined) };
     }
@@ -225,9 +227,9 @@ function resolveMemoryWhisperer(value, corpora, extraction, fleetCommons) {
         throw new Error('unblock-memory memoryWhisperer.corpora may list "fleet" only when fleetCommons.enabled is true');
     }
     if (!Array.isArray(selected) || !selected.every((name) => typeof name === "string" &&
-        ((name === "extracted" && extractedPublished) || (name === "fleet" && fleetCommons.enabled) ||
+        ((name === "extracted" && extractedPublished) || (name === "fleet" && fleetCommons.enabled) || importedCorpora.includes(name) ||
             corpora.some(corpus => corpus.name === name && corpus.kind !== "skills")))) {
-        throw new Error("unblock-memory memoryWhisperer.corpora must list configured non-skill corpora (or published \"extracted\" / enabled \"fleet\")");
+        throw new Error("unblock-memory memoryWhisperer.corpora must list configured searchable non-skill corpora");
     }
     if (enabled && !selected.length)
         throw new Error("unblock-memory enabled memoryWhisperer requires explicit corpora");
@@ -375,7 +377,7 @@ function resolveSyntheticInput(value) {
     };
     return { enabled, skipFamilies: families, extraExactAliases: strings("extraExactAliases"), extraPrefixes: strings("extraPrefixes") };
 }
-function resolveCorpora(value) {
+function resolveCorpora(value, ooda) {
     if (value === undefined)
         return DEFAULT_CORPORA;
     if (!Array.isArray(value) || value.length === 0) {
@@ -408,10 +410,11 @@ function resolveCorpora(value) {
             if (name !== "sessions") {
                 throw new Error('unblock-memory session corpus must be named "sessions"');
             }
-            const chatTypes = corpus.chatTypes ?? ["channel", "group"];
+            const allowed = ooda ? OODA_CHAT_TYPES : CHAT_TYPES;
+            const chatTypes = corpus.chatTypes ?? (ooda ? OODA_CHAT_TYPES : ["channel", "group"]);
             if (!Array.isArray(chatTypes) ||
                 chatTypes.length === 0 ||
-                !chatTypes.every((chatType) => CHAT_TYPES.includes(chatType))) {
+                !chatTypes.every((chatType) => allowed.includes(chatType))) {
                 throw new Error(`unblock-memory corpus sessions chatTypes must contain channel, group, or direct`);
             }
             // The sync timer chunks long periods (`long-timer.ts`), so only the ms conversion bounds the interval.
@@ -519,16 +522,16 @@ function resolvePeople(value) {
         slackDirectory: { maxEntriesPerRun: integer(directory.maxEntriesPerRun, DEFAULTS.people.slackMaxEntriesPerRun, "people.slackDirectory.maxEntriesPerRun") },
     };
 }
-function resolveEventsTools(value, corpora) {
+function resolveEventsTools(value, corpora, ooda) {
     const { enabled: fallbackEnabled, ...limits } = DEFAULTS.eventsTools;
     const config = checkedConfig(value === undefined ? {} : value, ["enabled", "chatTypes", ...Object.keys(limits)], "eventsTools");
     const enabled = config.enabled === undefined ? fallbackEnabled : config.enabled;
     if (typeof enabled !== "boolean")
         throw new Error("unblock-memory eventsTools.enabled must be a boolean");
     const chatTypes = config.chatTypes === undefined
-        ? corpora.find(corpus => corpus.kind === "sessions")?.chatTypes ?? ["channel", "group"]
+        ? ooda ? OODA_CHAT_TYPES : corpora.find(corpus => corpus.kind === "sessions")?.chatTypes ?? ["channel", "group"]
         : config.chatTypes;
-    const isChatType = (type) => CHAT_TYPES.some(valid => valid === type);
+    const isChatType = (type) => (ooda ? OODA_CHAT_TYPES : CHAT_TYPES).some(valid => valid === type);
     if (!Array.isArray(chatTypes) || !chatTypes.every(isChatType)) {
         throw new Error("unblock-memory eventsTools.chatTypes must be an array of channel, group, or direct");
     }
@@ -543,11 +546,11 @@ function resolveEventsTools(value, corpora) {
         defaultSnippetMaxChars: integer(config.defaultSnippetMaxChars, limits.defaultSnippetMaxChars, "eventsTools.defaultSnippetMaxChars"),
     };
 }
-export function resolveConfig(value) {
+export function resolveConfig(value, host = "openclaw", importedCorpora = []) {
     if (value === undefined || value === null)
         value = {};
     const config = checkedConfig(value, ["corpora", "eventsTools", "retrieval", "keepEmbeddingModelWarm", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput"], "config");
-    const corpora = resolveCorpora(config.corpora);
+    const corpora = resolveCorpora(config.corpora, host === "ooda");
     const rawRetrieval = checkedConfig(config.retrieval === undefined ? {} : config.retrieval, Object.keys(RETRIEVAL_DEFAULTS), "retrieval");
     const retrieval = {
         defaultResults: integer(rawRetrieval.defaultResults, RETRIEVAL_DEFAULTS.defaultResults, "retrieval.defaultResults", 1),
@@ -614,17 +617,17 @@ export function resolveConfig(value) {
     if (fleetCommons.enabled && corpora.some(corpus => corpus.name === "fleet")) {
         throw new Error("unblock-memory fleetCommons reserves the derived corpus name fleet");
     }
-    return { corpora, eventsTools: resolveEventsTools(config.eventsTools, corpora), retrieval,
+    return { corpora, eventsTools: resolveEventsTools(config.eventsTools, corpora, host === "ooda"), retrieval,
         keepEmbeddingModelWarm, analysis: analysisConfig, people, peoplePrimer, skillWhisperer,
         syntheticInput: resolveSyntheticInput(config.syntheticInput),
-        myTurn: resolveMyTurn(config.myTurn),
+        myTurn: resolveMyTurn(config.myTurn, host === "ooda"),
         extraction,
         fleetCommons,
         qualityAudit: resolveQualityAudit(config.qualityAudit, corpora),
         evidenceReview,
         responseAudit: resolveResponseAudit(config.responseAudit, corpora),
         insideOut: resolveInsideOut(config.insideOut),
-        memoryWhisperer: resolveMemoryWhisperer(config.memoryWhisperer, corpora, extraction, fleetCommons),
+        memoryWhisperer: resolveMemoryWhisperer(config.memoryWhisperer, corpora, extraction, fleetCommons, importedCorpora),
         safetyWhisperer: resolveSafetyWhisperer(config.safetyWhisperer),
         expectationsWhisperer: resolveExpectationsWhisperer(config.expectationsWhisperer),
         whispererTriggers: resolveWhispererTriggers(config.whispererTriggers),

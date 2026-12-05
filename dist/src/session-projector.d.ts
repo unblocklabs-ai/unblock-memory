@@ -7,6 +7,7 @@ export type SessionMetadata = {
     chatType: ChatType;
     accountId?: string;
     conversationId?: string;
+    threadId?: string;
     startedAt: number;
 };
 export type SessionProjectionInput = SessionMetadata & {
@@ -78,6 +79,7 @@ type SessionDocumentProjection = {
  */
 export declare function createSessionProjector(input: Omit<SessionProjectionInput, "events">): {
     add(event: SessionProjectionInput["events"][number]): void;
+    addMessageEvent(event: Record<string, unknown>, createdAt: number): void;
     finish(): SessionDocumentProjection | undefined;
 };
 export declare function projectSessionDocument(input: SessionProjectionInput): SessionDocumentProjection | undefined;

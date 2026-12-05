@@ -1,4 +1,3 @@
-import { parseAgentSessionKey } from "openclaw/plugin-sdk/routing";
 import { nonBlank } from "./guards.js";
 import { HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
 import { PEOPLE_PREFERENCES_HEADER, renderPeopleDossier } from "./people-background.js";
@@ -126,6 +125,43 @@ function peopleContext(contribution) {
     const text = contribution.replace(/&/gu, "&amp;").replace(/</gu, "&lt;").replace(/>/gu, "&gt;");
     return { appendContext: `<people>${text}</people>` };
 }
+function peopleReceipt(store, personId, threadKey, runId, now, maxChars) {
+    const receiptKey = JSON.stringify([threadKey, runId]);
+    const previous = store.getWhisperReceipt(receiptKey, personId);
+    if (previous)
+        return previous.runId === runId ? peopleContext(previous.contribution) : undefined;
+    const verified = store.getVerifiedDossier(personId);
+    if (!verified)
+        return;
+    const contribution = renderPeopleDossier(verified.dossier, now, store.agentLessonMaxTtlMs, maxChars);
+    if (!contribution)
+        return;
+    const receipt = store.recordWhisperReceipt({ threadKey: receiptKey, personId, runId, contribution });
+    return receipt.runId === runId ? peopleContext(receipt.contribution) : undefined;
+}
+export function createOodaPeopleWhisperer(stores, config) {
+    return (_event, { ooda, agentId, runId }) => {
+        const principal = ooda?.principal;
+        if (!config.whisperer.enabled || !agentId || !runId || !ooda || !principal ||
+            principal.isBot !== false || !principal.accountId || !principal.userId)
+            return;
+        const store = stores.get(agentId, { busyTimeoutMs: HOT_PATH_BUSY_TIMEOUT_MS });
+        const find = () => store.findPersonByIdentity(principal.medium, principal.accountId, principal.userId);
+        return store.withBusyTimeout(HOT_PATH_BUSY_TIMEOUT_MS, () => {
+            const person = find();
+            if (!person || person.status !== "active" || !person.injectionEnabled || !store.getVerifiedDossier(person.id))
+                return;
+            const revision = store.getDossierRevision(person.id);
+            const hint = peopleReceipt(store, person.id, JSON.stringify([ooda.conversationId, principal.threadId]), runId, Date.now(), config.whisperer.maxChars);
+            return hint && { ...hint, finalize: () => {
+                    const live = find();
+                    if (live?.id === person.id && live.status === "active" && live.injectionEnabled &&
+                        store.getDossierRevision(live.id) === revision && store.isDossierVerified(live.id))
+                        return hint;
+                } };
+        });
+    };
+}
 export function registerPeopleHooks(api, stores, config, 
 /** Hot-path tuning: lock wait per inbound message/turn and the unchanged-sighting coalescing window (0 = always write). */
 options = {}) {
@@ -137,11 +173,12 @@ options = {}) {
     };
     const threadByRun = new Map();
     const pendingThreadByIdentity = new Map();
+    const sessionAgentId = options.sessionAgentId ?? (key => /^agent:([^:]+):[^:]/iu.exec(key?.trim() ?? "")?.[1]?.toLowerCase());
     api.on("message_received", (event, context) => {
         if (context.channelId !== "slack")
             return;
-        const parsed = parseAgentSessionKey(context.sessionKey);
-        if (!parsed)
+        const agentId = sessionAgentId(context.sessionKey);
+        if (!agentId)
             return;
         const accountScope = nonBlank(context.accountId);
         const externalId = nonBlank(context.senderId);
@@ -164,7 +201,7 @@ options = {}) {
             }
         }
         try {
-            const store = stores.get(parsed.agentId, { busyTimeoutMs });
+            const store = stores.get(agentId, { busyTimeoutMs });
             store.withBusyTimeout(busyTimeoutMs, () => {
                 if (!accountScope || !externalId) {
                     store.upsertTodo({
@@ -203,11 +240,11 @@ options = {}) {
         if ((!userSurface || origin !== undefined) && origin !== "external_user")
             return;
         const sessionKey = nonBlank(context.sessionKey);
-        const parsed = parseAgentSessionKey(sessionKey);
+        const agentId = sessionAgentId(sessionKey);
         const accountScope = nonBlank(context.accountId);
         const externalId = nonBlank(context.senderId);
         const runId = nonBlank(context.runId);
-        if (!sessionKey || !parsed || !accountScope || !externalId || !runId)
+        if (!sessionKey || !agentId || !accountScope || !externalId || !runId)
             return;
         const now = Date.now();
         const identityKey = promptIdentityKey(sessionKey, accountScope, externalId);
@@ -228,31 +265,14 @@ options = {}) {
         if (!threadKey)
             return;
         try {
-            const store = stores.get(parsed.agentId, { busyTimeoutMs });
+            const store = stores.get(agentId, { busyTimeoutMs });
             return store.withBusyTimeout(busyTimeoutMs, () => {
                 const person = store.findPersonByIdentity("slack", accountScope, externalId);
                 if (!person || person.status !== "active" || !person.injectionEnabled)
                     return;
                 // Refresh on every user turn, including reused/compacted Slack threads.
                 // A retry of this exact run replays the same snapshot.
-                const receiptKey = JSON.stringify([threadKey, runId]);
-                const previous = store.getWhisperReceipt(receiptKey, person.id);
-                if (previous) {
-                    return previous.runId === runId ? peopleContext(previous.contribution) : undefined;
-                }
-                const verified = store.getVerifiedDossier(person.id);
-                if (!verified)
-                    return;
-                const contribution = renderPeopleDossier(verified.dossier, now, store.agentLessonMaxTtlMs, config.whisperer.maxChars);
-                if (!contribution)
-                    return;
-                const receipt = store.recordWhisperReceipt({
-                    threadKey: receiptKey,
-                    personId: person.id,
-                    runId,
-                    contribution,
-                });
-                return receipt.runId === runId ? peopleContext(receipt.contribution) : undefined;
+                return peopleReceipt(store, person.id, threadKey, runId, now, config.whisperer.maxChars);
             });
         }
         catch (error) {

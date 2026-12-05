@@ -108,19 +108,19 @@ function queueMode(value) {
     return ["interrupt", "interrupts", "abort", "followup", "follow-ups", "followups", "collect", "coalesce"].includes(mode) ?
         "other" : undefined;
 }
-function disabledReason(hooks, config) {
+function disabledReason(hooks, config, ooda) {
     if (!config.decisionModel.enabled)
         return "decision_disabled";
-    if (hooks.allowConversationAccess !== true)
+    if (!ooda && hooks.allowConversationAccess !== true)
         return "conversation_access_not_allowed";
-    if (hooks.allowPromptInjection === false)
+    if (!ooda && hooks.allowPromptInjection === false)
         return "prompt_injection_not_allowed";
     if (!config.safetyWhisperer.scenarios.some(scenario => scenario.enabled))
         return "no_enabled_scenarios";
     return undefined;
 }
 /** Whether the host lets the check run at all; a skipped hook is not active protection. */
-export function safetyStatus(cfg, config) {
+export function safetyStatus(cfg, config, host = "openclaw") {
     const safety = config.safetyWhisperer;
     if (!safety.enabled)
         return { enabled: false, active: false, reason: "disabled" };
@@ -131,7 +131,7 @@ export function safetyStatus(cfg, config) {
     const timeouts = record(hooks.timeouts);
     const hostTimeoutMs = typeof timeouts?.before_prompt_build === "number" ? timeouts.before_prompt_build :
         typeof hooks.timeoutMs === "number" ? hooks.timeoutMs : undefined;
-    const reason = disabledReason(hooks, config);
+    const reason = disabledReason(hooks, config, host === "ooda");
     // The host times out the plugin's whole prompt contribution, so the slowest whisperer sets the bar.
     const slowestMs = Math.max(safety.timeoutMs, config.memoryWhisperer.enabled ? config.memoryWhisperer.timeoutMs : 0, config.skillWhisperer.enabled ? config.skillWhisperer.timeoutMs ?? SKILL_WHISPERER_TIMEOUT_MS : 0);
     // OpenClaw defaults to steering: a message sent during an active run joins it without a new prompt build.
@@ -140,15 +140,16 @@ export function safetyStatus(cfg, config) {
     const steers = queueMode(queue?.mode) !== "other" ||
         Boolean(byChannel && Object.values(byChannel).some(mode => queueMode(mode) === "steer"));
     const timeoutTooShort = hostTimeoutMs !== undefined && hostTimeoutMs < slowestMs;
-    const warnings = [...timeoutTooShort ? ["host_hook_timeout_below_whisperer_timeouts"] : [], ...steers ? ["queue_mode_steer"] : []];
+    const warnings = [...timeoutTooShort ? ["host_hook_timeout_below_whisperer_timeouts"] : [],
+        ...steers && host !== "ooda" ? ["queue_mode_steer"] : []];
     return { enabled: true, active: !reason, ...(reason ? { reason } : {}),
         ...(warnings.length ? { warnings } : {}), ...(timeoutTooShort ? { hostTimeoutMs, slowestWhispererMs: slowestMs } : {}) };
 }
-export function registerSafetyWhisperer(api, plugin, diagnostics) {
+export function registerSafetyWhisperer(api, plugin, diagnostics, host = "openclaw") {
     const config = plugin.safetyWhisperer, decisionModel = plugin.decisionModel;
     if (!config.enabled)
         return;
-    const status = safetyStatus(api.config, plugin);
+    const status = safetyStatus(api.config, plugin, host);
     if (!status.active || "warnings" in status) {
         api.logger.warn("unblock-memory safety_whisperer " + JSON.stringify({ event: "status", ...status }));
     }
@@ -157,12 +158,13 @@ export function registerSafetyWhisperer(api, plugin, diagnostics) {
     const activeControllers = new Map();
     let warnedMissingKey = false, warnedMissingIdentity = false;
     const warn = (fields) => api.logger.warn("unblock-memory safety_whisperer " + JSON.stringify(fields));
-    const check = async (event, context, agentId, controller, credential) => {
-        const { signal } = controller;
+    const check = async (event, context, agentId, controller, credential, hostSignal) => {
+        const signal = hostSignal ? AbortSignal.any([controller.signal, hostSignal]) : controller.signal;
         const recordOutcome = (outcome) => diagnostics?.record(agentId, "safety", outcome);
         const turn = trustedWhispererOrigin(context);
         let scenarios = [];
-        const timer = setTimeout(() => controller.abort(new DOMException("Safety deadline", "TimeoutError")), config.timeoutMs);
+        const timer = config.timeoutMs > 0
+            ? setTimeout(() => controller.abort(new DOMException("Safety deadline", "TimeoutError")), config.timeoutMs) : undefined;
         activeControllers.set(controller, { agentId, sessionId: nonBlank(context.sessionId), sessionKey: nonBlank(context.sessionKey) });
         try {
             if (!turn.provider || !turn.accountId || !turn.senderId) {
@@ -255,7 +257,7 @@ export function registerSafetyWhisperer(api, plugin, diagnostics) {
             return previous.result;
         }
         const controller = new AbortController();
-        const result = check(event, context, agentId, controller, credential ?? (() => resolveDecisionCredential(decisionModel)));
+        const result = check(event, context, agentId, controller, credential ?? (() => resolveDecisionCredential(decisionModel)), context.abortSignal);
         // Every new human turn is checked; without a run identity the result is not reused.
         if (key && runId) {
             const entry = runs ?? new Map();

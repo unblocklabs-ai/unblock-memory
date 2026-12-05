@@ -29,6 +29,7 @@ export type ExpectationsQuery = TurnAudience & {
     personId?: string;
     dueLeadMs?: number;
     includeWorkspaceBlockers?: boolean;
+    allAudiences?: boolean;
 };
 type ExpectationKind = "commitment" | "prediction" | "blocker" | "decision_outcome" | "todo";
 type Reason = "channel_match" | "person_match" | "due_or_overdue" | "active_blocker" | "keyword_match";
@@ -49,5 +50,6 @@ type TriggeredExpectation = {
 export declare function selectTriggeredExpectations(db: DatabaseSync, query: ExpectationsQuery): TriggeredExpectation[];
 export declare function createExpectationsWhisperer(api: Pick<OpenClawPluginApi, "on">, dbPathForAgent: (agentId: string) => string, config?: Partial<ExpectationsWhispererConfig> & {
     busyTimeoutMs?: number;
+    allAudiences?: (conversationId: string) => boolean;
 }): WhispererPrompt;
 export {};

@@ -18,6 +18,7 @@ export function getContext(ctx) {
             agentAccountId: ctx.agentAccountId,
             nativeChannelId: ctx.nativeChannelId,
             deliveryContext: ctx.deliveryContext,
+            ...(ctx.oodaConversationId ? { oodaConversationId: ctx.oodaConversationId } : {}),
         },
     };
 }

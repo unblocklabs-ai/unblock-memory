@@ -16,7 +16,7 @@ export declare function safetyConversation(prompt: string, messages: readonly un
     currentRequest: string;
 };
 /** Whether the host lets the check run at all; a skipped hook is not active protection. */
-export declare function safetyStatus(cfg: unknown, config: SafetyPluginConfig): {
+export declare function safetyStatus(cfg: unknown, config: SafetyPluginConfig, host?: "openclaw" | "ooda"): {
     readonly enabled: false;
     readonly active: false;
     readonly reason: "disabled";
@@ -28,5 +28,5 @@ export declare function safetyStatus(cfg: unknown, config: SafetyPluginConfig): 
     enabled: boolean;
     active: boolean;
 };
-export declare function registerSafetyWhisperer(api: OpenClawPluginApi, plugin: SafetyPluginConfig, diagnostics?: WhispererDiagnostics): WhispererPrompt | undefined;
+export declare function registerSafetyWhisperer(api: Pick<OpenClawPluginApi, "config" | "on" | "logger">, plugin: SafetyPluginConfig, diagnostics?: WhispererDiagnostics, host?: "openclaw" | "ooda"): WhispererPrompt | undefined;
 export {};

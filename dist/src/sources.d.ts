@@ -3,7 +3,7 @@ export type ResolvedSource = {
     collection: string;
     corpus: string;
     configuredPath: string;
-    kind: "files" | "skills" | "sessions";
+    kind: "files" | "skills" | "sessions" | "legacy";
     root: string;
     pattern: string;
     watchPath: string;
@@ -23,3 +23,9 @@ export declare function parseSafeVirtualPath(virtualPath: string, sources: Reado
     relativePath: string;
     normalized: string;
 } | undefined;
+/** An OODA workspace alias can only select an exact document in a configured file source. */
+export declare function workspaceVirtualPaths(path: string, workspaceDir: string, sources: ReadonlyMap<string, ResolvedSource>): Generator<{
+    source: ResolvedSource;
+    relativePath: string;
+    normalized: string;
+}, void, unknown>;

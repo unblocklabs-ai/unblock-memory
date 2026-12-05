@@ -9,7 +9,7 @@ import { resolveFleetCommonsConfig, type FleetCommonsConfig } from "./fleet-comm
 import { resolveResponseAudit, type ResponseAuditConfig } from "./response-config.js";
 import { resolvePeoplePrimer, type PeoplePrimerConfig } from "./people-primer-config.js";
 import { DEFAULT_LEARNING, resolvePeopleLearning, type PeopleLearningConfig } from "./people-learning-config.js";
-import { resolveInsideOut, type InsideOutConfig } from "./inside-out.js";
+import { resolveInsideOut, type InsideOutConfig } from "./inside-out-config.js";
 import { resolveSafetyWhisperer, type SafetyWhispererConfig } from "./safety-config.js";
 import { resolveMyTurn, type MyTurnConfig } from "./my-turn.js";
 import type { RecallLedgerConfig } from "./recall-ledger.js";
@@ -40,7 +40,8 @@ export type SkillCorpusConfig = {
 };
 
 const CHAT_TYPES = ["channel", "group", "direct"] as const;
-export type ChatType = (typeof CHAT_TYPES)[number];
+export type ChatType = (typeof CHAT_TYPES)[number] | "internal";
+const OODA_CHAT_TYPES = [...CHAT_TYPES, "internal"] as const;
 
 type SessionCorpusConfig = {
   name: "sessions";
@@ -71,6 +72,7 @@ export type DecisionModelPluginConfig = {
   timeoutMs: number;
 };
 
+export const HOST_PROMPT_HOOK_TIMEOUT_MS = 15_000;
 export const WHISPERER_NAMES = ["memory", "skill", "people", "myTurn", "expectations", "safety"] as const;
 export type WhispererName = (typeof WHISPERER_NAMES)[number];
 export type WhispererTriggersConfig = {
@@ -328,7 +330,8 @@ function resolveQueryApi(value: unknown): UnblockMemoryConfig["memoryWhisperer"]
 }
 
 function resolveMemoryWhisperer(value: unknown, corpora: readonly CorpusConfig[],
-  extraction: Pick<ExtractionConfig, "enabled" | "publish">, fleetCommons: Pick<FleetCommonsConfig, "enabled">): UnblockMemoryConfig["memoryWhisperer"] {
+  extraction: Pick<ExtractionConfig, "enabled" | "publish">, fleetCommons: Pick<FleetCommonsConfig, "enabled">,
+  importedCorpora: readonly string[]): UnblockMemoryConfig["memoryWhisperer"] {
   if (value === undefined) {
     return { ...DEFAULT_MEMORY_WHISPERER, api: resolveQueryApi(undefined), brightness: resolveBrightness(undefined) };
   }
@@ -358,9 +361,9 @@ function resolveMemoryWhisperer(value: unknown, corpora: readonly CorpusConfig[]
     throw new Error('unblock-memory memoryWhisperer.corpora may list "fleet" only when fleetCommons.enabled is true');
   }
   if (!Array.isArray(selected) || !selected.every((name): name is string => typeof name === "string" &&
-    ((name === "extracted" && extractedPublished) || (name === "fleet" && fleetCommons.enabled) ||
+    ((name === "extracted" && extractedPublished) || (name === "fleet" && fleetCommons.enabled) || importedCorpora.includes(name) ||
       corpora.some(corpus => corpus.name === name && corpus.kind !== "skills")))) {
-    throw new Error("unblock-memory memoryWhisperer.corpora must list configured non-skill corpora (or published \"extracted\" / enabled \"fleet\")");
+    throw new Error("unblock-memory memoryWhisperer.corpora must list configured searchable non-skill corpora");
   }
   if (enabled && !selected.length) throw new Error("unblock-memory enabled memoryWhisperer requires explicit corpora");
   const cooldownTurns = integer(config.cooldownTurns, DEFAULT_MEMORY_WHISPERER.cooldownTurns, "memoryWhisperer.cooldownTurns");
@@ -510,7 +513,7 @@ function resolveSyntheticInput(value: unknown): SyntheticInputFilterConfig | und
   return { enabled, skipFamilies: families, extraExactAliases: strings("extraExactAliases"), extraPrefixes: strings("extraPrefixes") };
 }
 
-function resolveCorpora(value: unknown): readonly CorpusConfig[] {
+function resolveCorpora(value: unknown, ooda: boolean): readonly CorpusConfig[] {
   if (value === undefined) return DEFAULT_CORPORA;
   if (!Array.isArray(value) || value.length === 0) {
     throw new Error("unblock-memory corpora must be a non-empty array");
@@ -545,11 +548,12 @@ function resolveCorpora(value: unknown): readonly CorpusConfig[] {
       if (name !== "sessions") {
         throw new Error('unblock-memory session corpus must be named "sessions"');
       }
-      const chatTypes = corpus.chatTypes ?? ["channel", "group"];
+      const allowed: readonly ChatType[] = ooda ? OODA_CHAT_TYPES : CHAT_TYPES;
+      const chatTypes = corpus.chatTypes ?? (ooda ? OODA_CHAT_TYPES : ["channel", "group"]);
       if (
         !Array.isArray(chatTypes) ||
         chatTypes.length === 0 ||
-        !chatTypes.every((chatType) => CHAT_TYPES.includes(chatType as ChatType))
+        !chatTypes.every((chatType) => allowed.includes(chatType as ChatType))
       ) {
         throw new Error(
           `unblock-memory corpus sessions chatTypes must contain channel, group, or direct`,
@@ -685,15 +689,15 @@ function resolvePeople(value: unknown): UnblockMemoryConfig["people"] {
   };
 }
 
-function resolveEventsTools(value: unknown, corpora: readonly CorpusConfig[]): UnblockMemoryConfig["eventsTools"] {
+function resolveEventsTools(value: unknown, corpora: readonly CorpusConfig[], ooda: boolean): UnblockMemoryConfig["eventsTools"] {
   const { enabled: fallbackEnabled, ...limits } = DEFAULTS.eventsTools;
   const config = checkedConfig(value === undefined ? {} : value, ["enabled", "chatTypes", ...Object.keys(limits)], "eventsTools");
   const enabled = config.enabled === undefined ? fallbackEnabled : config.enabled;
   if (typeof enabled !== "boolean") throw new Error("unblock-memory eventsTools.enabled must be a boolean");
   const chatTypes = config.chatTypes === undefined
-    ? corpora.find(corpus => corpus.kind === "sessions")?.chatTypes ?? ["channel", "group"]
+    ? ooda ? OODA_CHAT_TYPES : corpora.find(corpus => corpus.kind === "sessions")?.chatTypes ?? ["channel", "group"]
     : config.chatTypes;
-  const isChatType = (type: unknown): type is ChatType => CHAT_TYPES.some(valid => valid === type);
+  const isChatType = (type: unknown): type is ChatType => (ooda ? OODA_CHAT_TYPES : CHAT_TYPES).some(valid => valid === type);
   if (!Array.isArray(chatTypes) || !chatTypes.every(isChatType)) {
     throw new Error("unblock-memory eventsTools.chatTypes must be an array of channel, group, or direct");
   }
@@ -709,14 +713,15 @@ function resolveEventsTools(value: unknown, corpora: readonly CorpusConfig[]): U
   };
 }
 
-export function resolveConfig(value: unknown): UnblockMemoryConfig {
+export function resolveConfig(value: unknown, host: "openclaw" | "ooda" = "openclaw",
+  importedCorpora: readonly string[] = []): UnblockMemoryConfig {
   if (value === undefined || value === null) value = {};
   const config = checkedConfig(
     value,
     ["corpora", "eventsTools", "retrieval", "keepEmbeddingModelWarm", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput"],
     "config",
   );
-  const corpora = resolveCorpora(config.corpora);
+  const corpora = resolveCorpora(config.corpora, host === "ooda");
   const rawRetrieval = checkedConfig(config.retrieval === undefined ? {} : config.retrieval, Object.keys(RETRIEVAL_DEFAULTS), "retrieval");
   const retrieval = {
     defaultResults: integer(rawRetrieval.defaultResults, RETRIEVAL_DEFAULTS.defaultResults, "retrieval.defaultResults", 1),
@@ -789,17 +794,17 @@ export function resolveConfig(value: unknown): UnblockMemoryConfig {
   if (fleetCommons.enabled && corpora.some(corpus => corpus.name === "fleet")) {
     throw new Error("unblock-memory fleetCommons reserves the derived corpus name fleet");
   }
-  return { corpora, eventsTools: resolveEventsTools(config.eventsTools, corpora), retrieval,
+  return { corpora, eventsTools: resolveEventsTools(config.eventsTools, corpora, host === "ooda"), retrieval,
     keepEmbeddingModelWarm, analysis: analysisConfig, people, peoplePrimer, skillWhisperer,
     syntheticInput: resolveSyntheticInput(config.syntheticInput),
-    myTurn: resolveMyTurn(config.myTurn),
+    myTurn: resolveMyTurn(config.myTurn, host === "ooda"),
     extraction,
     fleetCommons,
     qualityAudit: resolveQualityAudit(config.qualityAudit, corpora),
     evidenceReview,
     responseAudit: resolveResponseAudit(config.responseAudit, corpora),
     insideOut: resolveInsideOut(config.insideOut),
-    memoryWhisperer: resolveMemoryWhisperer(config.memoryWhisperer, corpora, extraction, fleetCommons),
+    memoryWhisperer: resolveMemoryWhisperer(config.memoryWhisperer, corpora, extraction, fleetCommons, importedCorpora),
     safetyWhisperer: resolveSafetyWhisperer(config.safetyWhisperer),
     expectationsWhisperer: resolveExpectationsWhisperer(config.expectationsWhisperer),
     whispererTriggers: resolveWhispererTriggers(config.whispererTriggers),

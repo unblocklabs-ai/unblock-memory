@@ -1,10 +1,25 @@
 # Unblock Memory
 
-Long-term memory for OpenClaw agents. Unblock Memory indexes each agent's
+Long-term memory for OpenClaw and OODA agents. Unblock Memory indexes each agent's
 workspace Markdown, and optionally its past conversations, so the agent can find
 what it already knows with `memory_search` and check the source with `memory_get`.
 Results are ranked by how useful each passage is for the question, not only by
 keyword or vector similarity.
+
+## OODA
+
+OODA core 0.0.4+ loads `@unblocklabs/unblock-memory` through `ooda.plugin.json`.
+It registers the bundled skills and indexes workspace memory, knowledge, and
+canonical OODA sessions. Recall and Events cover all chat types by default.
+Use `sessionRecall` or corpus and Events settings to narrow access explicitly.
+
+Existing `stateDir`, `indexFile`, `legacyImport`, and `embeddings: false` settings
+still work. The default plugin databases are `unblock-memory/qmd.sqlite` and
+`unblock-memory/unblock-memory.sqlite` under the OODA state directory. The OODA
+transcript database is read-only to the plugin. Use `memory_sync_status` to
+check background projection; `memory_diagnostics` reports the active settings.
+Set `wakeDeadlineMs` to change the Whisperer budget (default 15,000 ms;
+`0` leaves it unlimited).
 
 ## Quick start
 

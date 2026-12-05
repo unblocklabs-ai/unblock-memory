@@ -7,7 +7,10 @@ import type { ExtractionMessage, MemoryProposal } from "./extraction-model.js";
 import type { SessionMetadata } from "./session-projector.js";
 import { jsonHash } from "./json-hash.js";
 
-export type ExtractionSession = SessionMetadata & { sessionKey: string; changedAt?: number; sourceRevision?: string };
+export type ExtractionSession = SessionMetadata & {
+  chatType: Exclude<SessionMetadata["chatType"], "internal">;
+  sessionKey: string; changedAt?: number; sourceRevision?: string;
+};
 type Checkpoint = { cursor: string | null; context: ExtractionMessage[]; since: number; completeRevision: string | null; policyFingerprint: string | null };
 export type ExtractedRecord = { id: string; revision: number; text: string; sessionId: string;
   observedAt: number; evidence: MemoryProposal["evidence"]; metadata: ExtractionSession; judgment: unknown };

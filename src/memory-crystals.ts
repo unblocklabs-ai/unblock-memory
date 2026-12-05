@@ -277,8 +277,8 @@ export type CrystalMatchQuery = {
   agentId: string;
   /** The current user turn (or any text) to match against crystal `title + summary`. */
   queryText: string;
-  /** Exact audience keys the caller may see. Empty = nothing matches. */
-  audienceKeys: readonly string[];
+  /** Exact audience keys the caller may see. Empty = nothing matches. "all" is an explicit open host policy. */
+  audienceKeys: readonly string[] | "all";
   /** Every corpus a crystal draws on must be in this set. Empty = nothing matches. */
   allowedCorpora: readonly string[];
   /** Minimum overlap coefficient in `[0, 1]` (default 0.35). */
@@ -762,7 +762,7 @@ export function summarizeCrystals(source: DbSource, agentId: string): MemoryCrys
 /* ───────────────────────────── Read-only matcher (Memory Whisperer hot path) ───────────────────────────── */
 
 type ResolvedMatchQuery = {
-  agentId: string; queryTokens: Set<string>; audiences: string[]; allowed: Set<string>; minOverlap: number; minShared: number;
+  agentId: string; queryTokens: Set<string>; audiences: string[] | "all"; allowed: Set<string>; minOverlap: number; minShared: number;
   maxResults: number; ltmBoost: number; now: number; includeMembers: boolean;
 };
 
@@ -775,7 +775,8 @@ function resolveMatchQuery(query: CrystalMatchQuery): ResolvedMatchQuery | undef
   if (!Number.isFinite(ltmBoost) || ltmBoost < 0) throw new RangeError("MemoryCrystals ltmRankBoost must be a non-negative number");
   const now = query.nowMs ?? Date.now();
   if (typeof query.agentId !== "string" || !query.agentId.trim()) return undefined;
-  const audiences = [...new Set((query.audienceKeys ?? []).filter(key => typeof key === "string" && key.trim()))];
+  const audiences = query.audienceKeys === "all" ? "all" as const :
+    [...new Set((query.audienceKeys ?? []).filter(key => typeof key === "string" && key.trim()))];
   const allowed = new Set(canonicalCorpora(query.allowedCorpora ?? []));
   if (!audiences.length || !allowed.size || typeof query.queryText !== "string") return undefined;
   const queryTokens = derivedObservationTokens(query.queryText);
@@ -787,7 +788,8 @@ function resolveMatchQuery(query: CrystalMatchQuery): ResolvedMatchQuery | undef
 function readCrystalCandidates(db: DatabaseSync, { agentId, audiences }: ResolvedMatchQuery) {
   if (!hasTables(db, ["memory_crystals"])) return [];
   return db.prepare(`SELECT * FROM memory_crystals WHERE agent_id=? AND status='active'
-      AND audience_key IN (${audiences.map(() => "?").join(",")})`).all(agentId, ...audiences)
+      ${audiences === "all" ? "" : `AND audience_key IN (${audiences.map(() => "?").join(",")})`}`)
+    .all(agentId, ...(audiences === "all" ? [] : audiences))
     .map(row => {
       const value = crystal(row);
       return { value, tokens: derivedObservationTokens(`${value.title} ${value.summary}`) };
@@ -799,7 +801,8 @@ function matchIn(db: DatabaseSync, resolved: ResolvedMatchQuery, candidates = re
   const matches: CrystalMatch[] = [];
   for (const { value: found, tokens: stored } of candidates) {
     // Defense in depth on top of the SQL filter: exact agent, allowed audience, live, every corpus allowed.
-    if (found.agentId !== resolved.agentId || found.status !== "active" || !audiences.includes(found.audienceKey)) continue;
+    if (found.agentId !== resolved.agentId || found.status !== "active" ||
+        (audiences !== "all" && !audiences.includes(found.audienceKey))) continue;
     if (found.staleAfterMs !== null && found.staleAfterMs <= now) continue;
     // `crystal()` already decoded `corpora_json` (malformed JSON decodes to `[]`, which never matches).
     if (!found.corpora.length || !found.corpora.every(corpus => allowed.has(corpus))) continue;
@@ -832,7 +835,7 @@ export function createCrystalLookup() {
     find(path: string, query: CrystalMatchQuery): CrystalMatch[] {
       const resolved = resolveMatchQuery(query);
       if (!resolved) return [];
-      return readers.read(query.agentId, path, JSON.stringify([...resolved.audiences].sort()),
+      return readers.read(query.agentId, path, resolved.audiences === "all" ? "all" : JSON.stringify([...resolved.audiences].sort()),
         db => readCrystalCandidates(db, resolved), (rows, db) => matchIn(db, resolved, rows), []);
     },
   };

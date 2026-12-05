@@ -46,6 +46,7 @@ export type ExpectationsQuery = TurnAudience & {
   personId?: string;
   dueLeadMs?: number;
   includeWorkspaceBlockers?: boolean;
+  allAudiences?: boolean;
 };
 
 type ExpectationKind = "commitment" | "prediction" | "blocker" | "decision_outcome" | "todo";
@@ -145,7 +146,7 @@ export function selectTriggeredExpectations(db: DatabaseSync, query: Expectation
   return matchTriggers(db, query, loadTriggers(db, query));
 }
 
-function loadTriggers(db: DatabaseSync, query: Pick<ExpectationsQuery, keyof TurnAudience | "agentId">, selectedIds?: string) {
+function loadTriggers(db: DatabaseSync, query: Pick<ExpectationsQuery, keyof TurnAudience | "agentId" | "allAudiences">, selectedIds?: string) {
   if (!hasTable(db, "expectations")) return [];
   // Workspace rows are workspace-approved and visible everywhere. A channel/group/direct row is visible ONLY inside
   // that exact conversation: a private group blocker is never broadcast into DMs or other channels.
@@ -155,11 +156,12 @@ function loadTriggers(db: DatabaseSync, query: Pick<ExpectationsQuery, keyof Tur
     FROM expectations
     WHERE agent_id = ? AND status = 'open'
     ${selectedIds === undefined ? "" : "AND id IN (SELECT value FROM json_each(?))"}
-    AND NOT (source_kind = 'captains_log' AND TRIM(audience_key) IN ('', 'workspace')) AND (
+    ${query.allAudiences ? "" : `AND NOT (source_kind = 'captains_log' AND TRIM(audience_key) IN ('', 'workspace')) AND (
       (chat_type = 'workspace' AND audience_key = 'workspace')
       OR (chat_type = ? AND audience_key = ?)
-    )
-  `).all(query.agentId, ...(selectedIds === undefined ? [] : [selectedIds]), query.chatType ?? null, scopedAudience(query)) as ExpectationRow[];
+    )`}
+  `).all(query.agentId, ...(selectedIds === undefined ? [] : [selectedIds]),
+    ...(query.allAudiences ? [] : [query.chatType ?? null, scopedAudience(query)])) as ExpectationRow[];
   return rows.map(row => ({ row, trigger: record(JSON.parse(row.trigger_spec_json)) }));
 }
 
@@ -189,7 +191,8 @@ function matchTriggers(db: DatabaseSync, query: ExpectationsQuery, rows: ReturnT
     // A conversation-scoped row only reaches here inside its own conversation, where its blocker is active.
     // `includeWorkspaceBlockers` only ever widens workspace-approved blockers.
     const activeBlocker = row.kind === "blocker" &&
-      (channelMatch || (row.chat_type === "workspace" ? workspaceBlockers : true));
+      (channelMatch || (row.chat_type === "workspace" ? workspaceBlockers
+        : !query.allAudiences || row.audience_key === scopedAudience(query)));
     const keywordMatch = !!prompt && strings(trigger?.keywords).some(keyword => hasKeyword(prompt, keyword));
     const reasons: Reason[] = [];
     if (channelMatch) reasons.push("channel_match");
@@ -270,7 +273,7 @@ type RecentHints = Map<string, { turn: number; status: HintStatus }>;
 export function createExpectationsWhisperer(
   api: Pick<OpenClawPluginApi, "on">,
   dbPathForAgent: (agentId: string) => string,
-  config: Partial<ExpectationsWhispererConfig> & { busyTimeoutMs?: number } = {},
+  config: Partial<ExpectationsWhispererConfig> & { busyTimeoutMs?: number; allAudiences?: (conversationId: string) => boolean } = {},
 ): WhispererPrompt {
   const { enabled, cooldownTurns, maxHints, maxPayloadChars, dueLeadMs, includeWorkspaceBlockers } = {
     ...EXPECTATIONS_WHISPERER_DEFAULTS, ...config,
@@ -313,8 +316,10 @@ export function createExpectationsWhisperer(
       ...audience, agentId, nowMs: Date.now(),
       prompt: event.currentUserMessage ?? queryUserText(event.prompt, audience.senderId),
       dueLeadMs, includeWorkspaceBlockers,
+      allAudiences: context.ooda && config.allAudiences?.(context.ooda.conversationId),
     };
-    const readItems = (selectedIds?: string) => readers.read(agentId, dbPathForAgent(agentId), JSON.stringify([query.chatType, scopedAudience(query)]),
+    const readItems = (selectedIds?: string) => readers.read(agentId, dbPathForAgent(agentId),
+      JSON.stringify([query.allAudiences, query.chatType, scopedAudience(query)]),
       db => loadTriggers(db, query), (rows, db) =>
         matchTriggers(db, { ...query, nowMs: Date.now() }, selectedIds === undefined ? rows : loadTriggers(db, query, selectedIds)), []);
     const selected = new Map<string, string>();

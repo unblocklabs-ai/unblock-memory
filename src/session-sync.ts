@@ -17,6 +17,8 @@ import {
 } from "./session-projector.js";
 import type { IndexedSession, SessionManifest } from "./session-sync-state.js";
 import { createWorkerTracker, resolveWorkerSpec, spawnQuietWorker, type WorkerTracker } from "./worker-threads.js";
+import type { OodaTranscriptSourceDescriptor, TranscriptSourceDescriptor } from "./transcript-source.js";
+import { OodaTranscriptSource, oodaMessageEvent, visibleOodaEvent, type OodaBranch } from "./ooda-transcript-reader.js";
 
 /** v10: Loggie retry copies are deduplicated before retention, so v9 documents must reproject on upgrade. */
 export const PROJECTOR_VERSION = 10;
@@ -80,6 +82,7 @@ type WindowRow = {
   activeEventCount: number;
   /** `0` while hot, else the archive identity (see {@link AgentTranscriptReader.coldMarkerSql}). */
   cold: number | string;
+  threadId?: string;
 };
 
 function windowMetadata(window: WindowRow): SessionMetadata {
@@ -89,6 +92,7 @@ function windowMetadata(window: WindowRow): SessionMetadata {
     chatType: window.chatType,
     accountId: window.accountId ?? undefined,
     conversationId: window.conversationId ?? undefined,
+    ...(window.threadId ? { threadId: window.threadId } : {}),
     startedAt: window.startedAt,
   };
 }
@@ -166,6 +170,7 @@ function ownedDocumentPaths(manifest: SnapshotManifest): [string, string][] {
 
 type ProjectionOptions = {
   databasePath: string;
+  transcriptSource?: TranscriptSourceDescriptor;
   agentId: string;
   agentName: string;
   timezone: string;
@@ -214,7 +219,7 @@ export type SessionManifestStore = { read(): SessionManifest; write(manifest: Se
 function projectionKey(params: ProjectionOptions): string {
   return JSON.stringify([PROJECTOR_VERSION, params.databasePath, params.agentId,
     params.agentName, params.timezone, [...params.chatTypes].sort(), params.syntheticInput ?? null,
-    ...retentionPolicy(params)]);
+    ...retentionPolicy(params), ...(params.transcriptSource?.kind === "ooda" ? ["ooda"] : [])]);
 }
 
 function retentionPolicy(params: Pick<ProjectionOptions, "includeAutomation" | "maxAgeDays">) {
@@ -280,6 +285,7 @@ function snapshotManifest(manifest: SessionManifest): SnapshotManifest {
 /** Plain, structured-cloneable inputs of one snapshot pass (the `session-sync-worker` `workerData`). */
 export type SnapshotRequest = {
   databasePath: string;
+  transcriptSource?: TranscriptSourceDescriptor;
   agentId: string;
   chatTypes: readonly ChatType[];
   includeAutomation?: boolean;
@@ -299,8 +305,11 @@ export type SnapshotRequest = {
  * the window's projector and are discarded at once, so even a ~100 MB transcript needs only its compact projection
  * resident. Runs on the `session-sync-worker` thread (see {@link streamSnapshot}).
  */
-export function readSnapshot(params: SnapshotRequest, consume: (window: SnapshotWindow) => void): void {
-  const db = new DatabaseSync(params.databasePath, { readOnly: true });
+export function readSnapshot(params: SnapshotRequest, consume: (window: SnapshotWindow) => void): void | Promise<void> {
+  const source = params.transcriptSource;
+  if (source && source.agentId !== params.agentId) throw new Error("Transcript source agent mismatch");
+  if (source?.kind === "ooda") return readOodaSnapshot(source, params, consume);
+  const db = new DatabaseSync(source?.dbPath ?? params.databasePath, { readOnly: true });
   try {
     db.exec(`PRAGMA query_only = ON; PRAGMA busy_timeout = ${DEFAULTS.sqlite.mainBusyTimeoutMs}; BEGIN`);
     const columns = inspectTranscriptColumns(db);
@@ -362,24 +371,11 @@ export function readSnapshot(params: SnapshotRequest, consume: (window: Snapshot
     const documentPaths = resolveDocumentPaths(windows, params.previousManifest);
     const { projection: options } = params;
     const read = (window: WindowRow): SnapshotWindow => {
-      const previous = params.previousManifest.sessions[window.sessionId];
       const documentPath = documentPaths.get(window.sessionId)!;
       const sourceFingerprint = JSON.stringify(window);
-      const entryProjectionKey = previous?.projectionKey ?? params.previousManifest.projectionKey;
-      const previouslyFailed = params.previousManifest.failedSessions?.[window.sessionId] !== undefined;
-      const coldFingerprint = params.previousManifest.coldSessions?.[window.sessionId];
-      // An archived window cannot be re-projected, so only its archive identity matters; a restored one is re-read once.
-      const unchanged = !params.force && !previouslyFailed && (window.cold ? coldFingerprint === sourceFingerprint
-        : coldFingerprint === undefined && (previous
-          ? entryProjectionKey === params.currentProjectionKey &&
-            previous.sourceFingerprint === sourceFingerprint &&
-            previous.projectorVersion === PROJECTOR_VERSION &&
-            previous.documentPath === documentPath
-          : params.previousManifest.projectionKey === params.currentProjectionKey &&
-            params.previousManifest.ignoredSessions?.[window.sessionId] === sourceFingerprint));
       const entry = (transcript: SnapshotWindow["transcript"]): SnapshotWindow =>
         ({ row: window, sourceFingerprint, documentPath, transcript });
-      if (unchanged) return entry({ state: "unchanged" });
+      if (snapshotUnchanged(params, window, documentPath, sourceFingerprint)) return entry({ state: "unchanged" });
       if (!options) return entry({ state: "needs-read" });
       if (window.cold) return entry({ state: "unavailable", reason: "cold" });
       // Without a source generation the window fails regardless; count its rows without projecting them.
@@ -417,6 +413,65 @@ export function readSnapshot(params: SnapshotRequest, consume: (window: Snapshot
     throw error;
   } finally {
     db.close();
+  }
+}
+
+function snapshotUnchanged(params: SnapshotRequest, window: WindowRow, documentPath: string, sourceFingerprint: string) {
+  const manifest = params.previousManifest;
+  const previous = manifest.sessions[window.sessionId];
+  const cold = manifest.coldSessions?.[window.sessionId];
+  return !params.force && manifest.failedSessions?.[window.sessionId] === undefined &&
+    (window.cold ? cold === sourceFingerprint : cold === undefined && (previous
+      ? (previous.projectionKey ?? manifest.projectionKey) === params.currentProjectionKey &&
+        previous.sourceFingerprint === sourceFingerprint && previous.projectorVersion === PROJECTOR_VERSION &&
+        previous.documentPath === documentPath
+      : manifest.projectionKey === params.currentProjectionKey && manifest.ignoredSessions?.[window.sessionId] === sourceFingerprint));
+}
+
+async function readOodaSnapshot(source: OodaTranscriptSourceDescriptor, params: SnapshotRequest, consume: (window: SnapshotWindow) => void) {
+  using transcripts = await OodaTranscriptSource.open(source);
+  const [includeAutomation, maxAgeDays] = retentionPolicy(params);
+  const cutoff = (params.retentionAsOfMs ?? Date.now()) - maxAgeDays * 86_400_000;
+  const branches = new Map<string, OodaBranch>();
+  const rows = transcripts.listSessions().flatMap(session => {
+    if (!includeAutomation && (session.lane === "cron" || session.lane === "heartbeat" || session.lane === "subagent")) return [];
+    const branch = transcripts.branchMetadata(session.sessionId);
+    if (!branch || branch.session.status === "archived" ||
+        (maxAgeDays && branch.session.updatedAt < cutoff) || !params.chatTypes.includes(branch.conversation.chatType)) return [];
+    branches.set(session.sessionId, branch);
+    const { conversation, rewriteGeneration, maxSeq } = branch;
+    return [{
+      sessionId: session.sessionId, chatType: conversation.chatType, provider: conversation.medium,
+      accountId: conversation.accountId, conversationId: conversation.conversationId, threadId: conversation.threadId ?? undefined,
+      label: conversation.label ?? session.title, startedAt: branch.session.createdAt, sourceGeneration: rewriteGeneration,
+      maxSeq, activeEventCount: maxSeq, cold: 0,
+    } satisfies WindowRow];
+  });
+  const paths = resolveDocumentPaths(rows, params.previousManifest);
+  const { projection: options, limits } = params;
+  const read = async (row: WindowRow): Promise<SnapshotWindow["transcript"]> => {
+    if (!options) return { state: "needs-read" };
+    const diagnostics = emptyDiagnostics();
+    let events = 0;
+    try {
+      const projector = createSessionProjector({ ...windowMetadata(row), ...options, label: row.label ?? undefined, diagnostics });
+      const result = await transcripts.scanVisible(branches.get(row.sessionId)!, event => {
+        if ((event.kind === "user" || event.kind === "assistant") && event.role === event.kind && visibleOodaEvent(event)) {
+          events++;
+          projector.addMessageEvent(oodaMessageEvent(event), event.occurredAt);
+        }
+      }, { maxEvents: limits?.maxEvents ?? DEFAULTS.transcripts.maxEvents, maxBytes: limits?.maxBytes ?? DEFAULTS.transcripts.maxBytes });
+      if (result !== "ready") return { state: "unavailable", reason: result };
+      return { state: "ready", events, projection: projector.finish(), diagnostics };
+    } catch {
+      return { state: "ready", events, projection: "error", diagnostics };
+    }
+  };
+  for (const row of rows) {
+    const documentPath = paths.get(row.sessionId)!;
+    const sourceFingerprint = JSON.stringify(row);
+    const transcript = snapshotUnchanged(params, row, documentPath, sourceFingerprint) ? { state: "unchanged" as const } : await read(row);
+    consume({ row, documentPath, sourceFingerprint, transcript });
   }
 }
 
@@ -516,6 +571,7 @@ async function streamSnapshot(prepare: () => SnapshotRequest | undefined, consum
     worker.once("messageerror", error => finish(() => reject(error)));
     worker.once("error", error => finish(() => {
       if (online || spec.compiled) { reject(error); return; }
+      if (spawnedRequest.transcriptSource?.kind === "ooda") { reject(error); return; }
       try { readSnapshot(spawnedRequest, consume); resolve(true); } catch (inlineError) { reject(inlineError); }
     }));
     worker.once("exit", code => finish(() => reject(new Error(`Session sync worker exited with code ${code}`))));
@@ -543,6 +599,7 @@ export async function unchangedSessionSync(
       Object.keys(manifest.failedSessions ?? {}).length > 0 || hasUnownedUnavailableSessions(manifest)) return undefined;
     return {
       databasePath: params.databasePath,
+      transcriptSource: params.transcriptSource,
       agentId: params.agentId,
       chatTypes: params.chatTypes,
       includeAutomation: params.includeAutomation,
@@ -579,6 +636,7 @@ export function sessionMetadataByPath(manifest: SessionManifest): Map<string, Se
     chatType: session.chatType,
     accountId: session.accountId,
     conversationId: session.conversationId,
+    ...(session.threadId ? { threadId: session.threadId } : {}),
     startedAt: session.startedAt,
   }]));
 }
@@ -819,6 +877,7 @@ async function syncSessionSnapshot(params: SessionSyncParams) {
       hasUnownedUnavailableSessions(previousManifest);
     return {
       databasePath: params.databasePath,
+      transcriptSource: params.transcriptSource,
       agentId: params.agentId,
       chatTypes: params.chatTypes,
       includeAutomation: params.includeAutomation,

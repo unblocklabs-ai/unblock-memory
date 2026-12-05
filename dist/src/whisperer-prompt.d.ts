@@ -1,11 +1,16 @@
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
+import type { WakeContext } from "@unblocklabs/ooda-sdk";
 import { type WhispererName, type WhispererTriggersConfig } from "./config.js";
 import type { WhispererTurnOutcome } from "./fallback-search.js";
 declare const apiTypes: OpenClawPluginApi;
 type PromptHook = Parameters<typeof apiTypes.on<"before_prompt_build">>[1];
 export type WhispererSurface = "user" | keyof WhispererTriggersConfig;
 type PromptCredential = () => Promise<string | undefined>;
-export type WhispererPrompt = (...args: [...Parameters<PromptHook>, surface?: WhispererSurface, credential?: PromptCredential]) => ReturnType<PromptHook>;
+type PromptContext = Parameters<PromptHook>[1] & {
+    ooda?: Pick<WakeContext, "principal" | "conversationId">;
+    abortSignal?: AbortSignal;
+};
+export type WhispererPrompt = (event: Parameters<PromptHook>[0], context: PromptContext, surface?: WhispererSurface, credential?: PromptCredential) => ReturnType<PromptHook>;
 /**
  * One whisperer's contribution. `finalize` is an optional, synchronous re-render invoked once every admitted whisperer has
  * settled, right before the combined prompt is emitted: it returns the contribution as it may be delivered NOW (e.g.
@@ -48,4 +53,7 @@ export type WhispererTurnObserver = (event: Parameters<PromptHook>[0], context: 
 export type WhispererTurnPin = (context: Parameters<PromptHook>[1]) => () => void;
 /** One host contribution keeps every whisperer after the user in a stable order; safety stays closest to the reply. */
 export declare function registerWhispererPrompt(api: OpenClawPluginApi, whisperers: Partial<Record<WhispererName, WhispererPrompt>>, triggers: WhispererTriggersConfig, observeTurn?: WhispererTurnObserver, pinTurn?: WhispererTurnPin, credentialForBuild?: () => PromptCredential): void;
+export declare function createWhispererPrompt(logger: Pick<OpenClawPluginApi["logger"], "warn">, whisperers: Partial<Record<WhispererName, WhispererPrompt>>, triggers: WhispererTriggersConfig, observeTurn?: WhispererTurnObserver, pinTurn?: WhispererTurnPin, credentialForBuild?: () => PromptCredential): (surface: WhispererSurface, event: Parameters<PromptHook>[0], context: PromptContext, deadline?: AbortSignal) => Promise<{
+    appendContext: string;
+} | undefined>;
 export {};

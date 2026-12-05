@@ -286,6 +286,8 @@ export function readCaptainsLogExcerpts(input) {
             // Handles go to emitted messages only; the id is the one Inside Out grades by, so ID-less events join their grades too.
             const messages = emitted.map(({ role, text, messageId }) => ({ role, text, ref: `m${++handle}`, messageId: messageId }));
             const effective = conversationKind === "direct" ? "direct" : chatType;
+            if (effective === "internal")
+                continue;
             const channel = humanChannelLabel(effective, conversationLabel);
             // A DM's native id is a person's, never a channel trigger.
             const native = effective !== "direct" && typeof nativeChannelId === "string" && nativeChannelId.trim()

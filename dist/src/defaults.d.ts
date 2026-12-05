@@ -236,6 +236,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
     };
     steward: {
         maxActiveBackground: number;
+        overnightDailyLogMaxSources: number;
         outcomePublicationChunkSize: number;
         leaseMs: number;
         shutdownGraceMs: number;
@@ -279,6 +280,8 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         maxEvents: number;
         maxBytes: number;
         maxCompressedEventBytes: number;
+        oodaPageEvents: number;
+        oodaPageBytes: number;
     };
     eventsTools: {
         enabled: boolean;

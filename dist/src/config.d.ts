@@ -4,7 +4,7 @@ import { type FleetCommonsConfig } from "./fleet-commons.js";
 import { type ResponseAuditConfig } from "./response-config.js";
 import { type PeoplePrimerConfig } from "./people-primer-config.js";
 import { type PeopleLearningConfig } from "./people-learning-config.js";
-import { type InsideOutConfig } from "./inside-out.js";
+import { type InsideOutConfig } from "./inside-out-config.js";
 import { type SafetyWhispererConfig } from "./safety-config.js";
 import { type MyTurnConfig } from "./my-turn.js";
 import type { RecallLedgerConfig } from "./recall-ledger.js";
@@ -23,7 +23,7 @@ export type SkillCorpusConfig = {
     paths: readonly string[];
 };
 declare const CHAT_TYPES: readonly ["channel", "group", "direct"];
-export type ChatType = (typeof CHAT_TYPES)[number];
+export type ChatType = (typeof CHAT_TYPES)[number] | "internal";
 type SessionCorpusConfig = {
     name: "sessions";
     kind: "sessions";
@@ -43,6 +43,7 @@ export type DecisionModelPluginConfig = {
     apiKeyFile?: string;
     timeoutMs: number;
 };
+export declare const HOST_PROMPT_HOOK_TIMEOUT_MS = 15000;
 export declare const WHISPERER_NAMES: readonly ["memory", "skill", "people", "myTurn", "expectations", "safety"];
 export type WhispererName = (typeof WHISPERER_NAMES)[number];
 export type WhispererTriggersConfig = {
@@ -177,5 +178,5 @@ export type UnblockMemoryConfig = {
 };
 export declare const DEFAULT_PEOPLE_CONFIG: UnblockMemoryConfig["people"];
 export type MemoryWhispererMode = "v2" | "legacy";
-export declare function resolveConfig(value: unknown): UnblockMemoryConfig;
+export declare function resolveConfig(value: unknown, host?: "openclaw" | "ooda", importedCorpora?: readonly string[]): UnblockMemoryConfig;
 export {};

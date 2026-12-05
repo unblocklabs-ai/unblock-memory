@@ -6,7 +6,8 @@ import type { CorpusMemorySearchResult, CorpusSearchOptions, MemoryEmbeddingProb
 import type { ChatType } from "./config.js";
 import { type MaintenanceStatus, type MaintenanceTask, type TemporalBasis } from "./curation.js";
 import { type SessionSyncResult, type SessionSyncWorkerTracker } from "./session-sync.js";
-import { type SessionManifest } from "./session-sync-state.js";
+import { type IndexedSession, type SessionManifest } from "./session-sync-state.js";
+import { type SessionMetadata } from "./session-projector.js";
 import { type ResolvedSource } from "./sources.js";
 import { type QualityCursor } from "./quality-audit.js";
 import { qualityTaskPresence } from "./quality-triage.js";
@@ -14,6 +15,8 @@ import { reviewIndexedClaim } from "./evidence-review.js";
 import { reviewClusterIngestion } from "./cluster-review.js";
 import type { QueryPair } from "./query-contract.js";
 import { type SessionHashHit } from "./memory-search.js";
+import { type LegacyImport } from "./qmd-legacy-import.js";
+import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 export { expandSessionSearchHit } from "./memory-passage.js";
 type MemoryReadParams = {
     relPath: string;
@@ -21,6 +24,7 @@ type MemoryReadParams = {
     lines?: number;
     cursor?: MemoryReadCursor;
     requestContext?: MemoryRequestContext;
+    signal?: AbortSignal;
 };
 type CancellableEmbedOptions = NonNullable<Parameters<QMDStore["embed"]>[0]> & {
     signal?: AbortSignal;
@@ -37,6 +41,9 @@ export type ManagerSessionConfig = {
     maxAgeDays?: number;
     collection: string;
     databasePath: string;
+    transcriptSource?: TranscriptSourceDescriptor;
+    isCurrent?: (session: IndexedSession) => boolean;
+    scope?: (context: MemoryRequestContext | undefined) => ((session: SessionMetadata) => boolean) | undefined;
     /** `unblock-memory.sqlite`: holds the session manifest (QMD holds the projected documents). */
     statePath: string;
     /** Pre-0.18 state directory whose `sessions-manifest.json` is imported once on upgrade. */
@@ -158,6 +165,10 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
         sources: readonly ResolvedSource[];
         storeFactory?: () => Promise<ManagerStore>;
         keepModelsWarm?: boolean;
+        embeddings?: boolean;
+        legacyImport?: LegacyImport;
+        legacyRecall?: (context: MemoryRequestContext | undefined) => boolean;
+        oodaAgentId?: string;
         analysisExecutable?: string;
         analysisRunner?: AnalysisRunner;
         sessions?: ManagerSessionConfig;

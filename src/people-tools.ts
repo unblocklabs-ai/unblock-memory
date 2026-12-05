@@ -1,10 +1,10 @@
 import { DEFAULTS } from "./defaults.js";
-import { jsonResult } from "openclaw/plugin-sdk/agent-runtime";
+import { jsonResult } from "./tool-result.js";
 import type {
   OpenClawPluginApi,
   OpenClawPluginToolContext,
 } from "openclaw/plugin-sdk/plugin-entry";
-import { Type, type Static } from "typebox";
+import { IsLiteralString, Type, type Static, type TObject, type TSchema, type TUnion } from "typebox";
 import { Value } from "typebox/value";
 import type { UnblockMemoryConfig } from "./config.js";
 import { renderPeopleWhisper } from "./people-hooks.js";
@@ -13,19 +13,18 @@ import {
   DossierConflictError,
   PERSON_DOSSIER_WRITE_SCHEMA,
   type PeopleStore,
-  type PeopleStores,
-} from "./people-store.js";
-import { getContext, runtimeConfig } from "./tool-context.js";
-import type { QmdMemoryRuntime } from "./runtime.js";
+} from "./people-database.js";
+import type { PeopleStorePool as PeopleStores } from "./people-store-pool.js";
+import { getContext, type AgentDisplayName } from "./tool-context.js";
+import type { QmdMemoryRuntime } from "./qmd-runtime.js";
 import { reviewPersonDossier } from "./people-dossier-review.js";
 import {
-  createOpenClawSlackDirectory,
   syncSlackDirectory,
   type SlackDirectoryReader,
-} from "./slack-directory.js";
+} from "./people-directory.js";
 
 const nonEmpty = Type.String({ pattern: "\\S", maxLength: 1000 });
-const inspectParameters = Type.Union([
+const inspectVariants = Type.Union([
   Type.Object(
     {
       view: Type.Literal("person"),
@@ -120,7 +119,7 @@ const inspectParameters = Type.Union([
   ),
 ]);
 
-const updateParameters = Type.Union([
+const updateVariants = Type.Union([
   Type.Object(
     {
       action: Type.Literal("set_injection"),
@@ -186,6 +185,28 @@ const updateParameters = Type.Union([
   ),
 ]);
 
+/** Tool transports require object roots; the original closed variants still validate execution. */
+function objectParameters({ anyOf }: TUnion<TObject[]>) {
+  const byKey = new Map<string, Set<TSchema>>();
+  for (const variant of anyOf) {
+    for (const [key, schema] of Object.entries(variant.properties)) {
+      let schemas = byKey.get(key);
+      if (!schemas) byKey.set(key, schemas = new Set());
+      schemas.add(schema);
+    }
+  }
+  return Type.Object(Object.fromEntries([...byKey].map(([key, set]) => {
+    const schemas = [...set];
+    const schema = schemas.length === 1 ? schemas[0]! : schemas.every(IsLiteralString)
+      ? Type.Enum([...new Set(schemas.map(value => value.const))], { type: "string" })
+      : Type.Union(schemas);
+    return [key, anyOf.every(variant => variant.required?.includes(key)) ? schema : Type.Optional(schema)];
+  })), { additionalProperties: false });
+}
+
+const inspectParameters = objectParameters(inspectVariants);
+const updateParameters = objectParameters(updateVariants);
+
 const syncParameters = Type.Object(
   {
     accountId: Type.String({ pattern: "\\S", maxLength: 200 }),
@@ -236,7 +257,7 @@ function personView(
   };
 }
 
-type UpdateInput = Static<typeof updateParameters>;
+type UpdateInput = Static<typeof updateVariants>;
 type ReplaceDossierInput = Extract<UpdateInput, { action: "replace_dossier" }>;
 
 function nextPageOffset(offset: number, count: number, limit: number): number | null {
@@ -250,6 +271,7 @@ async function handleReplaceDossier(params: {
   active: NonNullable<ReturnType<typeof getContext>>;
   input: ReplaceDossierInput;
   signal?: AbortSignal;
+  agentDisplayName?: AgentDisplayName;
 }) {
   const { store, config, runtime, active, input, signal } = params;
   const person = store.getPerson(input.personId);
@@ -274,7 +296,7 @@ async function handleReplaceDossier(params: {
         active,
         person,
         dossier: proposed,
-        agentName: input.agentName,
+        agentName: params.agentDisplayName?.(active.cfg, active.agentId) || input.agentName,
         signal,
       });
   if (review.needsReview || signal?.aborted) {
@@ -328,7 +350,8 @@ function createInspectTool(
       "List active people, inspect one person, read dossier change history, or list actionable people todos. injectionEligible is a record-level preview, not proof that global hooks or an already-served thread will inject.",
     parameters: inspectParameters,
     async execute(_toolCallId: string, raw: unknown) {
-      const input = Value.Parse(inspectParameters, raw);
+      if (!Value.Check(inspectVariants, raw)) throw new Error("Invalid memory_people_inspect arguments for the selected view");
+      const input = raw;
       if (input.view === "person") {
         return jsonResult(personView(stores, active.agentId, input, config.whisperer.maxChars));
       }
@@ -380,7 +403,8 @@ function createInspectTool(
   };
 }
 
-function createUpdateTool(stores: PeopleStores, config: UnblockMemoryConfig, runtime: QmdMemoryRuntime, ctx: OpenClawPluginToolContext) {
+function createUpdateTool(stores: PeopleStores, config: UnblockMemoryConfig, runtime: QmdMemoryRuntime, ctx: OpenClawPluginToolContext,
+  agentDisplayName?: AgentDisplayName) {
   const active = getContext(ctx);
   if (!active) return null;
   return {
@@ -390,7 +414,8 @@ function createUpdateTool(stores: PeopleStores, config: UnblockMemoryConfig, run
       `Curate ongoing interaction feedback during nightly dreaming for the exact person. Replace a complete dossier: identity blurb <=${DEFAULTS.people.backgroundMaxWords} words; role/relationship, preferences and workingStyle sections. Cite original evidence for every claim; preserve verified existing claims and their scope. Agent-assessed lessons require reviewedAt and expiresAt. Automatic review checks every statement; use source-specific manualVerification only after checking original sources yourself. Delete contradicted/stale claims with a reason. Context refreshes on the next user turn.`,
     parameters: updateParameters,
     async execute(_toolCallId: string, raw: unknown, signal?: AbortSignal) {
-      const input = Value.Parse(updateParameters, raw);
+      if (!Value.Check(updateVariants, raw)) throw new Error("Invalid memory_people_update arguments for the selected action");
+      const input = raw;
       const store = stores.get(active.agentId);
       switch (input.action) {
         case "set_injection": {
@@ -398,7 +423,7 @@ function createUpdateTool(stores: PeopleStores, config: UnblockMemoryConfig, run
           return jsonResult(person ? { status: "ok", person } : { status: "not_found" });
         }
         case "replace_dossier":
-          return handleReplaceDossier({ store, config, runtime, active, input, signal });
+          return handleReplaceDossier({ store, config, runtime, active, input, signal, agentDisplayName });
         case "delete_dossier":
           try {
             return jsonResult(
@@ -441,7 +466,7 @@ function createUpdateTool(stores: PeopleStores, config: UnblockMemoryConfig, run
 
 function createSyncTool(
   stores: PeopleStores,
-  reader: SlackDirectoryReader,
+  reader: () => SlackDirectoryReader | undefined,
   maxEntriesPerRun: number,
   ctx: OpenClawPluginToolContext,
 ) {
@@ -451,16 +476,18 @@ function createSyncTool(
     name: "memory_people_sync",
     label: "Sync Slack People",
     description:
-      "Enrich this agent's people store from one OpenClaw-authenticated Slack directory account (users:read). Use nextCursor to resume. Skips unavailable people; deactivation disables the linked person and injection.",
+      "Enrich this agent's people store from an authenticated Slack directory account (users:read). Use nextCursor to resume. Skips unavailable people; deactivation disables the linked person and injection.",
     parameters: syncParameters,
     async execute(_toolCallId: string, raw: unknown, signal?: AbortSignal) {
       const input = Value.Parse(syncParameters, raw);
       const limit = Math.min(input.limit ?? Infinity, maxEntriesPerRun || Infinity);
       try {
+        const directory = reader();
+        if (!directory) return jsonResult({ status: "unavailable", error: "Enable a Slack plugin that provides slack.directory with users:read access, then retry." });
         return jsonResult(
           await syncSlackDirectory({
             store: stores.get(active.agentId),
-            reader,
+            reader: directory,
             accountId: input.accountId.trim(),
             limit: limit === Infinity ? 0 : limit,
             cursor: input.cursor,
@@ -478,26 +505,24 @@ function createSyncTool(
 }
 
 export function registerPeopleTools(
-  api: OpenClawPluginApi,
+  api: Pick<OpenClawPluginApi, "registerTool">,
   stores: PeopleStores,
   config: UnblockMemoryConfig,
   runtime: QmdMemoryRuntime,
-  directoryReader?: SlackDirectoryReader,
+  directoryReader?: SlackDirectoryReader | ((ctx: OpenClawPluginToolContext) => SlackDirectoryReader | undefined),
+  agentDisplayName?: AgentDisplayName,
 ): void {
   api.registerTool((ctx) => createInspectTool(stores, config.people, ctx), {
     names: ["memory_people_inspect"],
   });
-  api.registerTool((ctx) => createUpdateTool(stores, config, runtime, ctx), {
+  api.registerTool((ctx) => createUpdateTool(stores, config, runtime, ctx, agentDisplayName), {
     names: ["memory_people_update"],
   });
   api.registerTool(
     (ctx) =>
       createSyncTool(
         stores,
-        directoryReader ??
-          createOpenClawSlackDirectory({
-            getConfig: () => runtimeConfig(ctx),
-          }),
+        () => typeof directoryReader === "function" ? directoryReader(ctx) : directoryReader,
         config.people.slackDirectory?.maxEntriesPerRun ?? DEFAULTS.people.slackMaxEntriesPerRun,
         ctx,
       ),

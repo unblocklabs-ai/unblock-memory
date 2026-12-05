@@ -1,25 +1,25 @@
 import { DEFAULTS } from "./defaults.js";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import { jsonResult, resolveAgentIdentity } from "openclaw/plugin-sdk/agent-runtime";
+import { jsonResult } from "./tool-result.js";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { UnblockMemoryConfig } from "./config.js";
-import type { PeopleStores } from "./people-store.js";
-import type { QmdMemoryRuntime } from "./runtime.js";
-import { getContext } from "./tool-context.js";
+import type { PeopleStorePool as PeopleStores } from "./people-store-pool.js";
+import type { QmdMemoryRuntime } from "./qmd-runtime.js";
+import { getContext, type AgentDisplayName } from "./tool-context.js";
 import { resolveDecisionCredential } from "./decision-client.js";
 import { primePersonDossier } from "./people-primer.js";
 import { abortable } from "./abortable.js";
 import { backgroundWordCount, PEOPLE_BACKGROUND_MAX_WORDS } from "./people-background.js";
 import { peopleCitationLimits } from "./people-dossier-review.js";
 
-function primerParameters(maxChars: number, { maxCitationLines, maxCitations }: ReturnType<typeof peopleCitationLimits>) {
+function primerParameters({ maxCitationLines, maxCitations }: ReturnType<typeof peopleCitationLimits>) {
   return Type.Object({
     personId: Type.String({ pattern: "\\S", maxLength: 1000 }),
     agentName: Type.Optional(Type.String({ pattern: "\\S", maxLength: 100,
       description: "Your human-facing name, e.g. Bill, when no agent identity name is configured. Never a person's name guessed from search results." })),
     draft: Type.Optional(Type.Object({
-      blurb: Type.String({ pattern: "\\S", ...(maxChars ? { maxLength: maxChars } : {}),
+      blurb: Type.String({ pattern: "\\S",
         description: `Background snippet (at most ${DEFAULTS.people.backgroundMaxWords} words). Supplying a draft reviews it instead of running searches.` }),
       citations: Type.Array(Type.Object({
         path: Type.String({ pattern: "^qmd://", ...(DEFAULTS.review.maxCitationPathChars
@@ -30,10 +30,12 @@ function primerParameters(maxChars: number, { maxCitationLines, maxCitations }: 
   }, { additionalProperties: false });
 }
 
-export function registerPeoplePrimerTool(api: OpenClawPluginApi, runtime: QmdMemoryRuntime, stores: PeopleStores, config: UnblockMemoryConfig,
-  limits?: Parameters<typeof peopleCitationLimits>[0]) {
+export function registerPeoplePrimerTool(api: Pick<OpenClawPluginApi, "registerTool">, runtime: QmdMemoryRuntime, stores: PeopleStores, config: UnblockMemoryConfig,
+  limits?: Parameters<typeof peopleCitationLimits>[0], agentDisplayName?: AgentDisplayName) {
   const running = new Set<string>();
-  const parameters = primerParameters(config.people.whisperer.maxChars, peopleCitationLimits(limits));
+  const parameters = primerParameters(peopleCitationLimits(limits));
+  const maxChars = config.people.whisperer.maxChars;
+  const draftLength = maxChars ? Type.String({ maxLength: maxChars }) : undefined;
   api.registerTool(ctx => {
     const active = getContext(ctx);
     if (!active) return null;
@@ -43,6 +45,9 @@ export function registerPeoplePrimerTool(api: OpenClawPluginApi, runtime: QmdMem
       parameters,
       async execute(_id: string, params: unknown, signal?: AbortSignal) {
         const { personId, agentName: suppliedName, draft } = Value.Parse(parameters, params);
+        if (draft && draftLength && !Value.Check(draftLength, draft.blurb)) {
+          throw new Error(`Background snippet must not exceed ${maxChars} characters`);
+        }
         if (!config.people.enabled || !config.peoplePrimer.enabled || !config.decisionModel.enabled) return jsonResult({ status: "disabled" });
         if (draft && backgroundWordCount(draft.blurb) > PEOPLE_BACKGROUND_MAX_WORDS) {
           return jsonResult({ status: "invalid", needsReview: true, reason: `Background snippet must not exceed ${DEFAULTS.people.backgroundMaxWords} words` });
@@ -63,7 +68,7 @@ export function registerPeoplePrimerTool(api: OpenClawPluginApi, runtime: QmdMem
           if (identities.length && identities.every(i => i.isBot === true || i.isDeactivated)) return jsonResult({ status: "unavailable", reason: "No active human identity" });
           const { manager } = await abortable(runtime.getMemorySearchManager(active), combined);
           if (!manager) return jsonResult({ status: "unavailable", reason: "Memory unavailable" });
-          const agentName = resolveAgentIdentity(active.cfg, active.agentId)?.name?.trim() || suppliedName?.trim() || "the assistant";
+          const agentName = agentDisplayName?.(active.cfg, active.agentId) || suppliedName?.trim() || "the assistant";
           if (draft) return jsonResult(await manager.reviewClaim({ claim: draft.blurb, citations: draft.citations,
             personBackground: { name: person.preferredName ?? person.displayName, agentName },
             corpora: config.peoplePrimer.corpora, apiKey, endpoint: config.decisionModel.endpoint, model: config.decisionModel.model,

@@ -26,8 +26,6 @@ import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
  * nothing and supersedes nothing.
  */
 export declare const OVERNIGHT_KIND = "overnight_thinking";
-/** Distinct citation sources per daily-log note (`0` = unlimited). */
-export declare const DEFAULT_DAILY_LOG_MAX_SOURCES = 3;
 /** Idempotent; safe both standalone and inside an open transaction (it never nests `BEGIN`). */
 export declare function ensureOvernightThinkingSchema(db: DatabaseSync): void;
 export type OvernightConfidence = "high" | "medium" | "low";

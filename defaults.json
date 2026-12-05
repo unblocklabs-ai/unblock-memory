@@ -229,6 +229,7 @@
   },
   "steward": {
     "maxActiveBackground": 1,
+    "overnightDailyLogMaxSources": 3,
     "outcomePublicationChunkSize": 200,
     "leaseMs": 300000,
     "shutdownGraceMs": 5000,
@@ -269,7 +270,9 @@
   "transcripts": {
     "maxEvents": 0,
     "maxBytes": 0,
-    "maxCompressedEventBytes": 0
+    "maxCompressedEventBytes": 0,
+    "oodaPageEvents": 100,
+    "oodaPageBytes": 262144
   },
   "eventsTools": {
     "enabled": true,

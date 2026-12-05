@@ -52,7 +52,7 @@ const DAY_MS = 86_400_000;
 const WEEK_HOURS = 168;
 const SLOT_PROBE_MS = 15 * 60_000;
 /** Distinct citation sources per daily-log note (`0` = unlimited). */
-export const DEFAULT_DAILY_LOG_MAX_SOURCES = 3;
+const DEFAULT_DAILY_LOG_MAX_SOURCES = DEFAULTS.steward.overnightDailyLogMaxSources;
 
 const SCHEMA = `CREATE TABLE IF NOT EXISTS voltaire_shifts (
   id TEXT PRIMARY KEY,

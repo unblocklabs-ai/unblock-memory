@@ -1,6 +1,6 @@
 {
   "name": "@unblocklabs/unblock-memory",
-  "version": "0.25.3",
+  "version": "0.26.0",
   "description": "Workspace-native memory for OpenClaw, powered by QMD",
   "type": "module",
   "license": "MIT",
@@ -72,11 +72,13 @@
     "yaml": "2.9.0"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.32.0",
     "@openclaw/ai": "2026.11.5",
     "@openclaw/plugin-inspector": "^0.3.10",
     "@types/node": "^24.6.0",
     "@types/picomatch": "^4.0.2",
-    "@unblocklabs/ooda-sdk": "0.0.3",
+    "@unblocklabs/ooda-core": "0.0.4",
+    "@unblocklabs/ooda-sdk": "0.0.4",
     "knip": "^6.32.2",
     "openclaw": "2026.11.5",
     "tsx": "^4.20.6",
@@ -84,7 +86,7 @@
     "typescript-fast": "npm:typescript@7.0.2"
   },
   "peerDependencies": {
-    "@unblocklabs/ooda-sdk": ">=0.0.3 <1.0.0",
+    "@unblocklabs/ooda-sdk": ">=0.0.4 <1.0.0",
     "openclaw": ">=2026.8.1-beta.3"
   },
   "peerDependenciesMeta": {

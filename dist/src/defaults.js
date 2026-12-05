@@ -40,7 +40,7 @@ const unlimited = new Set([
     "skillWhisperer.maxRedactionChars", "myTurn.maxTrackedSessions", "myTurn.maxRunsPerSession",
     "safetyWhisperer.maxTrackedSessions", "safetyWhisperer.maxRunsPerSession",
     "review.maxCitations", "review.maxCitationPathChars",
-    "steward.skillApply.lockWaitMs", "steward.skillApply.lockStaleMs",
+    "steward.skillApply.lockWaitMs", "steward.skillApply.lockStaleMs", "steward.overnightDailyLogMaxSources",
     "manager.watchRetries", "manager.maxDuplicateGroups",
     "extraction.maxProposals", "extraction.maxFactChars", "extraction.maxQuoteChars", "extraction.maxEvidencePerProposal",
     "responseAudit.maxSessionEvents", "responseAudit.maxSessionBytes", "responseAudit.maxEpisodeChars",

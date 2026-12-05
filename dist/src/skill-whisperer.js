@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
+import { HOST_PROMPT_HOOK_TIMEOUT_MS } from "./config.js";
 import { DEFAULTS } from "./defaults.js";
 import { readSkillCatalogEntry, skillCatalogRevision } from "./manager.js";
 import { scoreSkillCatalog } from "./decision-ranking.js";
@@ -9,7 +10,7 @@ import { buildSkillWhispererQuery, MAX_SKILL_QUERY_CHARS, recentSkillMessages } 
 import { SkillSessionStore } from "./skill-session-store.js";
 import { abortable } from "./abortable.js";
 import { redactSecrets } from "./expectations-store.js";
-import { isRecord, nonBlank } from "./guards.js";
+import { isRecord, nonBlank, record } from "./guards.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { matchesEndedSession } from "./whisperer-admission.js";
 import { trustedWhispererOrigin, whispererSurface } from "./whisperer-prompt.js";
@@ -23,8 +24,6 @@ const DAY_MS = 86_400_000;
 const RETENTION_MS = (settings.sessionRetentionDays || Infinity) * DAY_MS;
 const RETENTION_TOUCH_MS = Math.min(60 * 60 * 1000, RETENTION_MS / 2);
 export const SKILL_WHISPERER_TIMEOUT_MS = settings.timeoutMs;
-/** OpenClaw's default `before_prompt_build` hook timeout, used when the host configures none and passes no abort signal. */
-const HOST_PROMPT_HOOK_TIMEOUT_MS = 15_000;
 /**
  * Secret-redacted trailing `max` characters of `text`. The WHOLE text is redacted (`redactSecrets` is linear-time) before
  * the bound is applied, so a slice can never cut a secret (or its `password=` key) away from the text that identifies it.
@@ -542,9 +541,12 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
             (isRecord(event.result) && event.result.isError === true))
             return;
         const scope = sessionScope(context);
-        const path = isRead ? readPath(event.params) : undefined;
-        const skillName = isSkillsRead ? readSkillName(event.params) : undefined;
-        if (!scope || (isRead ? !path : !skillName || !runtime.listSkills))
+        const result = record(event.result);
+        const pinnedPath = isSkillsRead && context.ooda === true
+            ? nonBlank(record(result?.details)?.skillPath) : undefined;
+        const path = isRead ? readPath(event.params) : pinnedPath;
+        const skillName = isSkillsRead && !pinnedPath ? readSkillName(event.params) : undefined;
+        if (!scope || (!path && (!skillName || !runtime.listSkills)))
             return;
         const runId = context.runId ?? event.runId;
         const ephemeral = sessions.get(sessionKey(agentId, scope, true));
@@ -559,7 +561,7 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
         try {
             const params = paramsFor(agentId);
             let canonicalPath = path ? runtime.resolveSkillPath(params, path) : undefined;
-            if (isRead && !canonicalPath)
+            if (path && !canonicalPath)
                 return;
             // Observing an unpinned cron read must not create a session (or evict a live user session).
             const state = runLocal ? ephemeral : stateFor(key, agentId, scope, context);
@@ -568,7 +570,7 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
             const store = runLocal ? undefined : storeFor(agentId);
             const skills = hydrate(state, store);
             let catalog;
-            if (runtime.listSkills) {
+            if (runtime.listSkills && !pinnedPath) {
                 const signal = context.abortSignal
                     ? AbortSignal.any([state.lifetime.signal, context.abortSignal]) : state.lifetime.signal;
                 try {
@@ -586,7 +588,7 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
                 matchedByName = [...catalog.entries()].find(([, entry]) => entry.name.toLowerCase() === target);
                 canonicalPath = matchedByName?.[0];
             }
-            const verifyPath = isRead ? path : matchedByName?.[1].path;
+            const verifyPath = path ?? matchedByName?.[1].path;
             if (!canonicalPath || !verifyPath || sessions.get(key) !== state || context.abortSignal?.aborted ||
                 (runId && state.seenRuns.has(runId)) || runtime.resolveSkillPath(params, verifyPath) !== canonicalPath)
                 return;

@@ -27,7 +27,7 @@ export function extractionSessions(databasePath: string, agentId: string, chatTy
         -- Fail closed (as Steward transcripts do): a conversation whose kind disagrees with its window is never read.
         AND (c.kind IS NULL OR c.kind=w.chat_type) ORDER BY w.created_at,w.session_id`)
       .all(...chatTypes).map(r => ({ sessionId: String(r.session_id), sessionKey: String(r.session_key),
-        chatType: r.chat_type as ChatType, provider: r.provider === null ? undefined : String(r.provider),
+        chatType: r.chat_type as ExtractionSession["chatType"], provider: r.provider === null ? undefined : String(r.provider),
         accountId: r.account_id === null ? undefined : String(r.account_id),
         conversationId: r.conversation_id === null ? undefined : String(r.conversation_id), startedAt: Number(r.started_at), changedAt: Number(r.changed_at),
         // The host uses this append-stable watermark for transcript cache validation.

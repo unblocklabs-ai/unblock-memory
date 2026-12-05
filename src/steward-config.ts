@@ -5,7 +5,6 @@ import { isAbsolute } from "node:path";
 import { DEFAULT_EMOTIONAL_SALIENCE_OPTIONS } from "./emotional-salience.js";
 import { isRecord } from "./guards.js";
 import { CRYSTALS_DEFAULTS } from "./steward-crystals.js";
-import { DEFAULT_DAILY_LOG_MAX_SOURCES } from "./steward-overnight.js";
 import { SKILLS_DEFAULTS } from "./steward-skills.js";
 import { DEFAULTS } from "./defaults.js";
 
@@ -366,7 +365,7 @@ const DEFAULT_STEWARD_CONFIG: StewardConfig = {
     writeDailyLogNotes: true,
     dailyLogChatTypes: ["workspace", "channel"],
     dailyLogCorpora: ["memory", "knowledge"],
-    dailyLogMaxSources: DEFAULT_DAILY_LOG_MAX_SOURCES,
+    dailyLogMaxSources: DEFAULTS.steward.overnightDailyLogMaxSources,
     timeoutMs: 0,
   },
   // Default-on is safe: proposals are review-only and nothing touches a live skill without an operator apply.
