@@ -12,6 +12,7 @@ import { responseUserText } from "./response-text.js";
 import { reviewWindow } from "./people-learning-time.js";
 import { manifestRevision } from "./people-learning-store.js";
 import { fsyncDirectory, tryPublicationLock, waitForPublicationLock } from "./skill-proposals-store.js";
+import { oodaTranscriptEvent, visibleOodaEvent } from "./ooda-transcript-reader.js";
 /**
  * Trimmed, non-empty sentence spans of a blurb: `[start, end)` is the trimmed sentence and `segmentEnd` the end of its
  * segment (trailing whitespace included). This order IS the blurb-assertion order of `dossierAssertions`.
@@ -394,7 +395,7 @@ function collectManifestAssertions(manifest, dossiers, people, kind) {
         manifest.assertions = [...dossiers].flatMap(([personId, dossier]) => dossierAssertions(personId, dossier));
     }
 }
-export function inventoryPeople(options) {
+export function inventoryPeople(options, ooda) {
     const now = options.now ?? Date.now(), { people, agentId, kind } = options;
     const window = reviewWindow(now, options.timezone, kind, options.day);
     const id = `${kind}:${window.localDay}`;
@@ -409,15 +410,56 @@ export function inventoryPeople(options) {
     };
     if (!byIdentity.size)
         gap("No authoritative local people identities; synchronize the host directory before claiming roster coverage");
+    const limits = {
+        maxEvents: options.maxSessionEvents === 0 ? Infinity : options.maxSessionEvents,
+        maxBytes: options.maxSessionBytes === 0 ? Infinity : options.maxSessionBytes,
+    };
+    const publish = (sessionId, inventory) => {
+        options.checkAbort?.();
+        const result = inventory.finish(options.exportRoot, gap, options.onCreate);
+        if (!result)
+            return;
+        manifest.sessions.push(result.exported);
+        for (const person of manifest.roster)
+            if (result.participants.has(person.personId))
+                person.sessionIds.push(sessionId);
+    };
+    if (ooda) {
+        for (const session of ooda.listSessions()) {
+            options.checkAbort?.();
+            if (session.lane === "cron" || session.lane === "heartbeat" || session.lane === "subagent")
+                continue;
+            const { sessionId } = session;
+            const branch = ooda.branchMetadata(sessionId);
+            if (!branch) {
+                gap("Transcript source changed during inventory", sessionId);
+                continue;
+            }
+            if (branch.conversation.chatType === "internal")
+                continue;
+            const { conversationId, medium: provider, accountId } = branch.conversation;
+            const inventory = sessionInventory({ sessionId, conversationId, provider, accountId }, window, byIdentity, true);
+            const status = ooda.scanBranch(branch, event => {
+                options.checkAbort?.();
+                if (visibleOodaEvent(event))
+                    inventory.visit({ seq: event.seq, createdAt: event.occurredAt,
+                        eventJson: JSON.stringify(oodaTranscriptEvent(event, branch.conversation)) });
+            }, limits);
+            if (status !== "ready") {
+                gap(`Transcript ${status}; activity unknown`, sessionId);
+                continue;
+            }
+            if (inventory.active)
+                publish(sessionId, inventory);
+        }
+        collectManifestAssertions(manifest, dossiers, people, kind);
+        return manifest;
+    }
     let db;
     try {
         db = new DatabaseSync(options.databasePath, { readOnly: true });
         db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${DEFAULTS.sqlite.peopleInventoryBusyTimeoutMs}; BEGIN`);
         const reader = new AgentTranscriptReader(db, agentId);
-        const limits = {
-            maxEvents: options.maxSessionEvents === 0 ? Infinity : options.maxSessionEvents,
-            maxBytes: options.maxSessionBytes === 0 ? Infinity : options.maxSessionBytes,
-        };
         // Hot event timestamps establish possible review-window activity before decoding or applying a byte budget.
         // Check raw events here because an incomplete active projection must still surface as a source gap.
         const sessions = db.prepare(`SELECT w.session_id sessionId, w.session_key sessionKey,
@@ -457,14 +499,7 @@ export function inventoryPeople(options) {
                     gap("Missing or unsupported conversation type; relevance unknown", sessionId);
                     continue;
                 }
-                options.checkAbort?.();
-                const result = inventory.finish(options.exportRoot, gap, options.onCreate);
-                if (!result)
-                    continue;
-                manifest.sessions.push(result.exported);
-                for (const person of manifest.roster)
-                    if (result.participants.has(person.personId))
-                        person.sessionIds.push(sessionId);
+                publish(sessionId, inventory);
             }
             catch {
                 options.checkAbort?.();

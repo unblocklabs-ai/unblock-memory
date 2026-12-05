@@ -6,9 +6,7 @@ import { chunkFingerprint, type TemporalAnnotation, type CurationStore } from ".
 import { DEFAULTS } from "./defaults.js";
 
 const DEFAULT_CLUSTER_LIMIT = 20;
-const MAX_CLUSTER_LIMIT = 50;
 const DEFAULT_MEMBER_LIMIT = 20;
-const MAX_MEMBER_LIMIT = 50;
 const MAX_ALIASES_PER_MEMBER = 5;
 const MAX_TOTAL_ALIASES = 50;
 
@@ -771,7 +769,7 @@ function readClustersSnapshot(
   if (!run) {
     return { status: "not_analyzed", ...readMetadata(), clusters: [], noise: null };
   }
-  const limit = Math.max(1, Math.min(MAX_CLUSTER_LIMIT, Math.floor(requestedLimit)));
+  const limit = requestedLimit === 0 ? -1 : Math.max(1, Math.floor(requestedLimit));
   const offset = Math.max(0, Math.floor(requestedOffset));
   const rows = db.prepare(`
     SELECT
@@ -869,7 +867,7 @@ function readClusterSnapshot(
   if (!row) {
     return { status: "not_found", runId: run.id, ...metadata };
   }
-  const limit = Math.max(1, Math.min(MAX_MEMBER_LIMIT, Math.floor(requestedLimit)));
+  const limit = requestedLimit === 0 ? -1 : Math.max(1, Math.floor(requestedLimit));
   const offset = Math.max(0, Math.floor(requestedOffset));
   const total = clusterId === -1 ? row.available_size : availableSize(db, run.id, clusterId);
   const pageMembers = members(db, run.id, clusterId, limit, offset, sort, temporal);

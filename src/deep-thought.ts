@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
-import { jsonResult } from "openclaw/plugin-sdk/agent-runtime";
-import type { OpenClawConfig, OpenClawPluginToolContext } from "openclaw/plugin-sdk/plugin-entry";
+import { jsonResult } from "./tool-result.js";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/plugin-entry";
 import type { UnblockMemoryConfig } from "./config.js";
 import type { MemoryReadCursor, MemoryReadResult, MemoryRequestContext } from "./contracts.js";
 import { abortable } from "./abortable.js";
@@ -15,7 +15,7 @@ import { isInteractionCategory, isRenderableInteractionClaim } from "./people-ba
 import { searchMemory, type MemoryCandidateManager } from "./memory-search.js";
 import { prepareQueryConversation } from "./query-contract.js";
 import { selectJudgeConversation } from "./judge-context.js";
-import { getContext } from "./tool-context.js";
+import { getContext, type MemoryToolContext } from "./tool-context.js";
 import type { StewardConfig } from "./steward-config.js";
 import type { StewardRunner, StewardToolDef, StewardUsage } from "./steward-runner.js";
 
@@ -169,6 +169,8 @@ export type DeepThoughtConfig = {
 
 export type DeepThoughtDeps = {
   runtime: DeepThoughtRuntime;
+  /** Service lifetime, including jobs returned to the caller for later polling. */
+  lifetime?: AbortSignal;
   runner: Pick<StewardRunner, "run">;
   config: DeepThoughtConfig;
   decisionModel: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "apiKey" | "apiKeyFile" | "endpoint" | "model" | "timeoutMs">;
@@ -395,6 +397,19 @@ export function cancelAllDeepThoughtJobs(): void {
     if (!job.outcome) job.controller.abort(new DOMException("Gateway stopping", "AbortError"));
   }
   jobs.clear();
+}
+
+export async function drainDeepThoughtJobs(runtime: DeepThoughtRuntime): Promise<void> {
+  const jobs = jobRegistry();
+  const pending = [];
+  for (const [id, job] of jobs) {
+    if (job.runtime !== runtime) continue;
+    jobs.delete(id);
+    clearAnyTimer(job.cleanupTimer);
+    if (!job.outcome) job.controller.abort(new DOMException("Memory service stopping", "AbortError"));
+    pending.push(job.promise);
+  }
+  await Promise.allSettled(pending);
 }
 
 /* ───────────────────────────── Helpers ───────────────────────────── */
@@ -834,7 +849,7 @@ async function runDeepThought(
   // Disposed on every exit (failed admission, cache hit, busy, job settle) so no deadline timer chain outlives the call.
   const deadline = timeoutMs > 0 ? createDisposableLongSignal(timeoutMs) : undefined;
   const timeoutSignal = deadline?.signal;
-  const runSignal = timeoutSignal ? AbortSignal.any([jobController.signal, timeoutSignal]) : jobController.signal;
+  const runSignal = AbortSignal.any([jobController.signal, ...(timeoutSignal ? [timeoutSignal] : []), ...(deps.lifetime ? [deps.lifetime] : [])]);
 
   // Verified-answer cache: generations are captured BEFORE the run, so anything indexed mid-run makes the saved row stale.
   // A cold index can make capturing them slow; that wait counts against syncWaitMs. When it does not settle in time,
@@ -850,7 +865,7 @@ async function runDeepThought(
   const jobs = jobRegistry();
   const generationsReady = audienceKey ? captureGenerations(deps, approvedCorpora) : Promise.resolve(undefined);
   // A stalled lookup can never hold admission past the caller's cancellation or the job deadline.
-  const admission = AbortSignal.any([...(signal ? [signal] : []), ...(timeoutSignal ? [timeoutSignal] : [])]);
+  const admission = signal ? AbortSignal.any([signal, runSignal]) : runSignal;
   let timely: Awaited<ReturnType<typeof settleWithin<Record<string, number> | undefined>>>;
   try {
     timely = await settleWithin(abortable(generationsReady, admission), syncWaitMs);
@@ -1120,8 +1135,8 @@ export async function runDeepThoughtInvestigation(deps: DeepThoughtDeps, request
 }
 
 /** Tool factory: `api.registerTool((ctx) => createDeepThoughtTool(ctx, deps), { names: ["deep_thought"] })`. */
-export function createDeepThoughtTool(ctx: OpenClawPluginToolContext, deps: DeepThoughtDeps | undefined) {
-  if (!deps?.config.enabled) return null;
+export function createDeepThoughtTool(ctx: MemoryToolContext, getDeps: DeepThoughtDeps | (() => DeepThoughtDeps) | undefined) {
+  if (!getDeps || (typeof getDeps !== "function" && !getDeps.config.enabled)) return null;
   const active = getContext(ctx);
   if (!active) return null;
   return {
@@ -1131,6 +1146,8 @@ export function createDeepThoughtTool(ctx: OpenClawPluginToolContext, deps: Deep
     parameters: deepThoughtParameters,
     async execute(_toolCallId: string, raw: unknown, signal?: AbortSignal): Promise<ReturnType<typeof jsonResult>> {
       const params = Value.Parse(deepThoughtParameters, raw);
+      const deps = typeof getDeps === "function" ? getDeps() : getDeps;
+      if (!deps.config.enabled) return jsonResult({ status: "unavailable", error: "Deep Thought is disabled" });
       const outcome = await runDeepThought(active, params, deps, signal);
       return jsonResult(outcome);
     },

@@ -17,6 +17,7 @@ type Writer = {
   setActiveLeaf(sessionId: string, eventId: string): void;
   getSessionById(id: string): SessionRecord;
   getConversation(id: string): ConversationRecord | null;
+  recordOutboundIntent: OodaHostContext["recordOutboundIntent"];
   close(): void;
 };
 // The pinned core's public reader runs against its actual schema and writer, not a reimplemented SQLite fixture.
@@ -41,7 +42,7 @@ export async function eventually<T>(read: () => T | Promise<T>, accept: (value: 
   assert.fail("Condition did not become true: " + JSON.stringify(await read()));
 }
 
-export async function oodaMemory(t: TestContext, pluginConfig: Record<string, unknown> = {}) {
+export async function oodaMemory(t: TestContext, pluginConfig: Record<string, unknown> = {}, medium = "slack") {
   const root = mkdtempSync(join(tmpdir(), "unblock-ooda-phase2-"));
   const workspace = join(root, "workspace"), dbPath = join(root, "ooda.db");
   mkdirSync(workspace);
@@ -55,6 +56,7 @@ export async function oodaMemory(t: TestContext, pluginConfig: Record<string, un
     onCommitted(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
   };
   const tools = new Map<string, OodaTool>(), capabilities = new Map<string, unknown>();
+  const rpcs = new Map<string, Parameters<OodaHostContext["registerRpc"]>[1]>();
   const registry = new ToolRegistry({ permissions: { deny: [] } });
   const transforms = new Set<ToolResultTransform>(), contributors: WakeContributor[] = [];
   let service: OodaService | undefined;
@@ -69,7 +71,8 @@ export async function oodaMemory(t: TestContext, pluginConfig: Record<string, un
     logger, transcripts: reader, children: { onEvent: notExpected, setCardMessageId: notExpected },
     registerCapability: (name, capability) => { capabilities.set(name, capability); },
     capability: <T,>(name: string) => capabilities.get(name) as T | undefined,
-    registerRpc: notExpected, commitIngress: notExpected, dispatchTurn: notExpected, isSessionRunning: notExpected,
+    registerRpc: (name, handler) => { assert.equal(rpcs.has(name), false); rpcs.set(name, handler); },
+    commitIngress: notExpected, dispatchTurn: notExpected, isSessionRunning: notExpected,
     steerSession: notExpected, abortSession: notExpected, executeTool: notExpected, listTools: notExpected, recordOutboundIntent: notExpected,
   };
   await plugin.register({
@@ -92,11 +95,11 @@ export async function oodaMemory(t: TestContext, pluginConfig: Record<string, un
       rmSync(root, { recursive: true, force: true });
     }
   });
-  const principal: Principal = { medium: "slack", accountId: "work", userId: "U_MIRA", userName: "Mira",
+  const principal: Principal = { medium, accountId: "work", userId: "U_MIRA", userName: "Mira",
     channelId: "D123", threadId: "1234.56", chatType: "direct", isBot: false };
   let eventCount = 0;
-  const commit = (sessionKey: string, principal: Principal, text: string, emit = true) => {
-    const receipt = writer.commitIngress({ eventKey: `event:${++eventCount}`, sessionKey, principal, prompt: `Decorated: ${text}`, displayText: text });
+  const commit = (sessionKey: string, principal: Principal, text: string, emit = true, occurredAt?: number) => {
+    const receipt = writer.commitIngress({ eventKey: `event:${++eventCount}`, sessionKey, principal, prompt: `Decorated: ${text}`, displayText: text, occurredAt });
     const context: ToolCallContext = { sessionKey, sessionId: receipt.sessionId, conversationId: receipt.conversationId,
       agentId: host.agentId, runId: `run-${eventCount}`, lane: "user", principal, workspace };
     assert.ok(receipt.eventId);
@@ -107,7 +110,7 @@ export async function oodaMemory(t: TestContext, pluginConfig: Record<string, un
     });
     return { context, event: canonical };
   };
-  const main = commit("slack:direct:mira", principal, "Remember the cobalt lantern.");
+  const main = commit(`${medium}:direct:mira`, principal, "Remember the cobalt lantern.");
   async function call(name: string, input: Record<string, unknown> = {}, ctx = main.context) {
     const tool = tools.get(name);
     assert.ok(tool, name);
@@ -130,6 +133,11 @@ export async function oodaMemory(t: TestContext, pluginConfig: Record<string, un
       recentEvents: publicReader.readBranch(main.context.sessionId)?.events ?? [], deadlineMs: 5_000, contextStrategy: "append",
       ...overrides });
   }
-  return { root, workspace, dbPath, writer, publicReader, host, tools, registry, service: runningService, main, call, sync, wake,
+  async function rpc(name: string, params: Record<string, unknown> = {}, signal: AbortSignal = new AbortController().signal): Promise<unknown> {
+    const handler = rpcs.get(name);
+    assert.ok(handler, name);
+    return handler(params, { signal });
+  }
+  return { root, workspace, dbPath, writer, publicReader, host, tools, registry, service: runningService, main, call, sync, wake, rpc, rpcs,
     listeners, capabilities, transforms, contributors, commit, state: join(root, "unblock-memory") };
 }

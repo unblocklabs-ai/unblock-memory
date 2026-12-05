@@ -265,7 +265,7 @@ test("lists short cluster references and fetches representative and noise member
   }
 });
 
-test("pages clusters past the 50-row list cap with offset and nextOffset", async (t) => {
+test("cluster pages honor the requested size, including unlimited", async (t) => {
   const root = await tempDir(t, "unblock-memory-page-clusters-");
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
   try {
@@ -285,6 +285,8 @@ test("pages clusters past the 50-row list cap with offset and nextOffset", async
     assert.deepEqual(rest.page, { offset: 50, returned: 5, total: 55, hasMore: false });
     const seen = new Set([...first.clusters, ...rest.clusters].map(cluster => cluster.clusterId));
     assert.equal(seen.size, 55, "pages neither repeat nor skip a cluster");
+    assert.equal(readClusters(db, 55).clusters.length, 55, "positive requests are not capped at 50");
+    assert.equal(readClusters(db, 0).clusters.length, 55, "zero returns all clusters");
   } finally {
     await store.close();
   }

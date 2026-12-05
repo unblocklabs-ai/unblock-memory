@@ -9,6 +9,7 @@ import { liveTranscriptMessageId } from "./inside-out-sources.js";
 import { readTableColumns } from "./memory-database.js";
 import { classifySyntheticInput, isSyntheticEvidence, syntheticFamilyEnabled } from "./synthetic-input.js";
 import { resolveWorkerSpec, spawnWorker } from "./worker-threads.js";
+import { oodaTranscriptEvent, visibleOodaEvent } from "./ooda-transcript-reader.js";
 export const UNSEEN_SEQUENCE = -1;
 /**
  * The page reader's exact rule for what a session still owes in `[from, to]` past its consumed sequence `seen`, shared
@@ -71,21 +72,9 @@ export function owedActivityProbe(db) {
         return { latestSeq: lastSeq ?? seen + 1, latestAt: Math.min(to, archivedAt ?? to), earliestAt: from };
     };
 }
-/**
- * Opens the live agent database read-only inside one snapshot transaction and lists every session with active-branch
- * events in `[from, to]` newer than its `cursor` sequence, whose chat type is not in `excludeChatTypes` (default
- * `["direct"]`), oldest activity first. Returns `empty` when no chat type remains or the database does not exist.
- *
- * The cursor is a keyed `Map` probed in JS, and each session's activity is one primary-key range scan of
- * `transcript_events` past its cursor sequence (active membership is an existence probe), so thousands of
- * already-consumed sessions cost one empty range probe each, never a quadratic `json_each` join. No timestamp shortcut:
- * a higher sequence can carry an earlier timestamp, so only the `[from, to]` predicate on each event decides.
- *
- * A configured database that does not exist returns `missing` (a pass's `sourceUnavailable` read), never a
- * certified-empty read: callers must not advance capture or sweep marks on it. A cold-archived session whose hot rows were deleted is still listed (its read
- * is `unavailable`) whenever its archive may hold unseen sequences in `[from, to]`, so it holds capture time.
- */
-export function readActiveSessionWindows(options, empty, read, missing = empty) {
+export function readActiveSessionWindows(options, empty, read, missing = empty, ooda) {
+    if (ooda)
+        return readOodaWindows(ooda, options, read, missing);
     const excluded = options.excludeChatTypes ?? ["direct"];
     const chatTypes = ["channel", "group", "direct"].filter(type => !excluded.includes(type));
     if (!chatTypes.length)
@@ -138,6 +127,51 @@ export function readActiveSessionWindows(options, empty, read, missing = empty) 
     finally {
         db.close();
     }
+}
+function readOodaWindows(ooda, options, read, missing) {
+    const branches = new Map(), generations = new Map();
+    const windows = [];
+    for (const session of ooda.listSessions()) {
+        // Canonical lanes are more reliable than host-specific automation session key patterns.
+        if (session.lane === "cron" || session.lane === "heartbeat" || session.lane === "subagent")
+            continue;
+        const branch = ooda.branchMetadata(session.sessionId);
+        if (!branch)
+            return missing;
+        const { sessionId, sessionKey } = session;
+        const c = branch.conversation, chatType = c.chatType;
+        if (chatType === "internal" || options.excludeChatTypes?.includes(chatType))
+            continue;
+        generations.set(sessionId, branch.rewriteGeneration);
+        const seen = Object.hasOwn(options.cursor ?? {}, sessionId) ? options.cursor[sessionId] : UNSEEN_SEQUENCE;
+        if (branch.maxSeq <= seen)
+            continue;
+        const activity = ooda.windowActivity(branch, seen, options.from, options.to);
+        if (activity === null || !ooda.isCurrent(branch, true))
+            return missing;
+        if (!activity)
+            continue;
+        branches.set(sessionId, { branch, latestSeq: activity.latestSeq });
+        windows.push({ sessionId, sessionKey, chatType, conversationKind: chatType, conversationLabel: c.label,
+            provider: c.medium, accountId: c.accountId ?? "default", senderId: c.nativePeerId,
+            nativeChannelId: c.nativeChannelId ?? c.conversationId, ...activity });
+    }
+    windows.sort((a, b) => a.latestAt - b.latestAt || (a.sessionId < b.sessionId ? -1 : 1));
+    return read(windows, { forEachActiveEvent: (sessionId, visit, limits) => {
+            const entry = branches.get(sessionId);
+            if (!entry || entry.branch.session.status === "archived")
+                return { kind: "cold" };
+            const { branch, latestSeq } = entry;
+            // Prior user activity can open or close an unattended turn. Do not hydrate
+            // events beyond the last sequence that can contribute to this capture.
+            const kind = ooda.scanWindow(branch, event => {
+                if (!visibleOodaEvent(event))
+                    return;
+                return visit({ seq: event.seq, createdAt: event.occurredAt,
+                    eventJson: JSON.stringify(oodaTranscriptEvent(event, branch.conversation)) }) === false ? false : undefined;
+            }, { ...limits, from: options.from, through: options.to, maxSeq: latestSeq, keepUserContext: true });
+            return { kind };
+        } }, generations);
 }
 export function isSqliteBusy(error) {
     const code = record(error)?.errcode;
@@ -220,7 +254,7 @@ export function activeTranscriptWorkers() {
  * (`.ts`) checkout whose harness cannot load a worker falls back to `inline`.
  */
 export function runStewardExcerptRead(pass, input, signal, inline) {
-    return runTranscriptWorker({ pass, input }, signal, inline);
+    return runTranscriptWorker({ pass, input }, signal, input.transcriptSource?.kind === "ooda" ? undefined : inline);
 }
 function runTranscriptWorker(job, signal, inline) {
     if (signal?.aborted)

@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import type { ResponseEpisode } from "./response-episodes.js";
 import { type ResponseJudgment, type ResponseStageContracts, type ResponseStages, type judgeMemoryOpportunity, type judgeResponseFollowup } from "./response-judge.js";
 import { responseOutcome } from "./response-outcome.js";
@@ -36,11 +37,13 @@ export type ResponseReportOptions = {
 export declare class ResponseAuditStore {
     #private;
     readonly reviews: ResponseReviews;
-    constructor(path: string);
+    constructor(path: string | DatabaseSync);
     /** Claim one bounded scheduled attempt, never replay every missed interval. */
     claimScheduled(now: number, intervalMs: number): boolean;
     acquire(now: number): string | undefined;
+    renew(token: string, now?: number): void;
     release(token: string): void;
+    refreshReviews(cohort: string, since: number): number;
     activeSessions(cohort: string, since: number): string[];
     observe(cohort: string, sessionId: string, episodes: readonly ResponseEpisode[]): void;
     needsJudgment(cohort: string, e: ResponseEpisode, now: number): boolean;

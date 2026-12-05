@@ -7,6 +7,8 @@ import { immediateTransaction, readTableColumns } from "./memory-database.js";
 import { jsonHash } from "./json-hash.js";
 
 export const RESPONSE_REVIEW_POLICY = "response-review-v2";
+export const RESPONSE_ANNOTATION_KINDS = ["model", "prompt", "deployment", "other"] as const;
+export const RESPONSE_MAX_NOTE = 4000;
 export type ResponseReviewStatus = "pending" | "resolved" | "dismissed" | "deferred";
 export type ResponseReviewDecisionOptions = {
   expectedInputHash?: string;
@@ -23,7 +25,8 @@ function evidenceRevision(cohort: string, inputHash: string, detail: string): st
 export class ResponseReviews {
   #provenanceColumnsReady = false;
 
-  constructor(private readonly db: DatabaseSync) {
+  constructor(private readonly db: DatabaseSync, readOnly = false) {
+    if (readOnly) return;
     db.exec(`CREATE TABLE IF NOT EXISTS response_review_tasks (
       id TEXT PRIMARY KEY, episode_id TEXT NOT NULL, family TEXT NOT NULL, human_key TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
       reviewer_kind TEXT, resolution_note TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
@@ -84,7 +87,7 @@ export class ResponseReviews {
       DO UPDATE SET input_hash=excluded.input_hash,policy=excluded.policy`).run(cohort, episodeId, inputHash, RESPONSE_REVIEW_POLICY);
   }
   refresh(cohort: string, since: number) {
-    return immediateTransaction(this.db, () => {
+    const refresh = () => {
       const rows = this.db.prepare(`SELECT r.id,r.input_hash,r.result FROM response_results r
         LEFT JOIN response_review_versions v ON v.cohort=r.cohort AND v.episode_id=r.id
         WHERE r.cohort=? AND r.active=1 AND r.status='ok' AND r.episode_at>=?
@@ -92,7 +95,8 @@ export class ResponseReviews {
         .all(cohort, since, RESPONSE_REVIEW_POLICY);
       for (const row of rows) this.sync(cohort, String(row.id), String(row.input_hash), JSON.parse(String(row.result)) as ResponseResult, Date.now());
       return rows.length;
-    });
+    };
+    return this.db.isTransaction ? refresh() : immediateTransaction(this.db, refresh);
   }
   reconcile(cohort: string, sessionId: string) {
     this.db.prepare(`UPDATE response_review_evidence AS e SET active=CASE WHEN EXISTS (
@@ -160,7 +164,7 @@ export class ResponseReviews {
   ) {
     const trimmedNote = note.trim();
     if (!["pending", "resolved", "dismissed", "deferred"].includes(status) || !["human", "agent"].includes(reviewer) ||
-      !trimmedNote || note.length > 4000) throw new Error("Invalid response review decision");
+      !trimmedNote || note.length > RESPONSE_MAX_NOTE) throw new Error("Invalid response review decision");
     if (options?.expectedInputHash !== undefined && !options.expectedInputHash.trim()) {
       throw new Error("Invalid expected response review input hash");
     }
@@ -204,7 +208,8 @@ export class ResponseReviews {
     return recorded;
   }
   annotate(occurredAt: number, kind: string, note: string) {
-    if (!Number.isFinite(occurredAt) || !["model", "prompt", "deployment", "other"].includes(kind) || !note.trim() || note.length > 4000) throw new Error("Invalid response annotation");
+    if (!Number.isFinite(occurredAt) || !RESPONSE_ANNOTATION_KINDS.some(value => value === kind) || !note.trim() ||
+        note.length > RESPONSE_MAX_NOTE) throw new Error("Invalid response annotation");
     const id = randomUUID();
     this.db.prepare("INSERT INTO response_annotations VALUES(?,?,?,?)").run(id, occurredAt, kind, note.trim());
     return id;

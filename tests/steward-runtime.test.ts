@@ -20,7 +20,8 @@ import { listSkillProposals, sha256, upsertSkillProposal, type SkillProposalInpu
 import { resolveStewardConfig } from "../src/steward-config.js";
 import { type CaptainsLogDecide } from "../src/steward-expectations.js";
 import { createStewardRunner, type StewardCompleteRequest, type StewardCompleteResult, type StewardRunner } from "../src/steward-runner.js";
-import { registerStewardRuntime, type StewardMemoryAccess } from "../src/steward-runtime.js";
+import { type StewardMemoryAccess } from "../src/steward-runtime.js";
+import { registerStewardRuntime } from "../src/openclaw-steward-runtime.js";
 import { WorkStore } from "../src/work-store.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
 import { purgeCapable } from "./helpers/purge-capable.js";

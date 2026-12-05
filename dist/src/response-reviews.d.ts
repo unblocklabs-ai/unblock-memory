@@ -1,6 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { ResponseResult } from "./response-store.js";
 export declare const RESPONSE_REVIEW_POLICY = "response-review-v2";
+export declare const RESPONSE_ANNOTATION_KINDS: readonly ["model", "prompt", "deployment", "other"];
+export declare const RESPONSE_MAX_NOTE = 4000;
 export type ResponseReviewStatus = "pending" | "resolved" | "dismissed" | "deferred";
 export type ResponseReviewDecisionOptions = {
     expectedInputHash?: string;
@@ -10,7 +12,7 @@ export type ResponseReviewDecisionOptions = {
 export declare class ResponseReviews {
     #private;
     private readonly db;
-    constructor(db: DatabaseSync);
+    constructor(db: DatabaseSync, readOnly?: boolean);
     sync(cohort: string, episodeId: string, inputHash: string, result: ResponseResult, now: number): void;
     refresh(cohort: string, since: number): number;
     reconcile(cohort: string, sessionId: string): void;

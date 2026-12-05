@@ -22,19 +22,19 @@ export class ResponsePeople {
         }
     }
     resolve(e) {
-        const accountScope = e.session.accountId, senderId = e.senderId;
+        const { accountId: accountScope, provider = "slack" } = e.session, senderId = e.senderId;
         let personId = null;
         if (accountScope) {
             try {
                 const row = this.#db?.prepare(`SELECT p.id FROM people p JOIN person_identities i ON i.person_id=p.id
-          WHERE i.provider='slack' AND i.account_scope=? AND i.external_id=? AND p.status='active'`).get(accountScope, senderId);
+          WHERE i.provider=? AND i.account_scope=? AND i.external_id=? AND p.status='active'`).get(provider, accountScope, senderId);
                 if (typeof row?.id === "string")
                     personId = row.id;
             }
             catch { /* Optional people-store compatibility must not break the audit. */ }
         }
-        return { key: JSON.stringify(["slack", accountScope || `unknown-session:${e.session.sessionId}`, senderId]),
-            provider: "slack", accountScope, senderId, personId };
+        return { key: JSON.stringify([provider, accountScope || `unknown-session:${e.session.sessionId}`, senderId]),
+            provider, accountScope, senderId, personId };
     }
     close() { this.#db?.close(); }
 }

@@ -2,6 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import { jsonResult } from "./tool-result.js";
 import { IsLiteralString, Type } from "typebox";
 import { Value } from "typebox/value";
+import { record } from "./guards.js";
 import { renderPeopleWhisper } from "./people-hooks.js";
 import { renderPeopleDossier } from "./people-background.js";
 import { DossierConflictError, PERSON_DOSSIER_WRITE_SCHEMA, } from "./people-database.js";
@@ -135,6 +136,17 @@ function objectParameters({ anyOf }) {
         return [key, anyOf.every(variant => variant.required?.includes(key)) ? schema : Type.Optional(schema)];
     })), { additionalProperties: false });
 }
+function pickOodaVariant(raw, variants) {
+    const input = record(raw);
+    if (!input)
+        return raw;
+    for (const variant of variants.anyOf) {
+        const picked = Object.fromEntries(Object.entries(input).filter(([key]) => Object.hasOwn(variant.properties, key)));
+        if (Value.Check(variant, picked))
+            return picked;
+    }
+    return raw;
+}
 const inspectParameters = objectParameters(inspectVariants);
 const updateParameters = objectParameters(updateVariants);
 const syncParameters = Type.Object({
@@ -229,7 +241,7 @@ async function handleReplaceDossier(params) {
         throw error;
     }
 }
-function createInspectTool(stores, config, ctx) {
+function createInspectTool(stores, config, ctx, host) {
     const active = getContext(ctx);
     if (!active)
         return null;
@@ -239,9 +251,9 @@ function createInspectTool(stores, config, ctx) {
         description: "List active people, inspect one person, read dossier change history, or list actionable people todos. injectionEligible is a record-level preview, not proof that global hooks or an already-served thread will inject.",
         parameters: inspectParameters,
         async execute(_toolCallId, raw) {
-            if (!Value.Check(inspectVariants, raw))
+            const input = host === "ooda" ? pickOodaVariant(raw, inspectVariants) : raw;
+            if (!Value.Check(inspectVariants, input))
                 throw new Error("Invalid memory_people_inspect arguments for the selected view");
-            const input = raw;
             if (input.view === "person") {
                 return jsonResult(personView(stores, active.agentId, input, config.whisperer.maxChars));
             }
@@ -292,7 +304,7 @@ function createInspectTool(stores, config, ctx) {
         },
     };
 }
-function createUpdateTool(stores, config, runtime, ctx, agentDisplayName) {
+function createUpdateTool(stores, config, runtime, ctx, agentDisplayName, host) {
     const active = getContext(ctx);
     if (!active)
         return null;
@@ -302,9 +314,13 @@ function createUpdateTool(stores, config, runtime, ctx, agentDisplayName) {
         description: `Curate ongoing interaction feedback during nightly dreaming for the exact person. Replace a complete dossier: identity blurb <=${DEFAULTS.people.backgroundMaxWords} words; role/relationship, preferences and workingStyle sections. Cite original evidence for every claim; preserve verified existing claims and their scope. Agent-assessed lessons require reviewedAt and expiresAt. Automatic review checks every statement; use source-specific manualVerification only after checking original sources yourself. Delete contradicted/stale claims with a reason. Context refreshes on the next user turn.`,
         parameters: updateParameters,
         async execute(_toolCallId, raw, signal) {
-            if (!Value.Check(updateVariants, raw))
+            const args = record(raw);
+            if (args?.action === "set_injection" && typeof args.enabled !== "boolean") {
+                throw new Error("Invalid memory_people_update arguments: enabled must be a boolean");
+            }
+            const input = host === "ooda" ? pickOodaVariant(raw, updateVariants) : raw;
+            if (!Value.Check(updateVariants, input))
                 throw new Error("Invalid memory_people_update arguments for the selected action");
-            const input = raw;
             const store = stores.get(active.agentId);
             switch (input.action) {
                 case "set_injection": {
@@ -383,11 +399,11 @@ function createSyncTool(stores, reader, maxEntriesPerRun, ctx) {
         },
     };
 }
-export function registerPeopleTools(api, stores, config, runtime, directoryReader, agentDisplayName) {
-    api.registerTool((ctx) => createInspectTool(stores, config.people, ctx), {
+export function registerPeopleTools(api, stores, config, runtime, directoryReader, agentDisplayName, host = "openclaw") {
+    api.registerTool((ctx) => createInspectTool(stores, config.people, ctx, host), {
         names: ["memory_people_inspect"],
     });
-    api.registerTool((ctx) => createUpdateTool(stores, config, runtime, ctx, agentDisplayName), {
+    api.registerTool((ctx) => createUpdateTool(stores, config, runtime, ctx, agentDisplayName, host), {
         names: ["memory_people_update"],
     });
     api.registerTool((ctx) => createSyncTool(stores, () => typeof directoryReader === "function" ? directoryReader(ctx) : directoryReader, config.people.slackDirectory?.maxEntriesPerRun ?? DEFAULTS.people.slackMaxEntriesPerRun, ctx), {

@@ -102,7 +102,7 @@ const nonEmpty = (value) => typeof value === "string" && value.trim() ? value.tr
  * was considered, or a character budget left messages unread. Pure and structured-cloneable: runs on the steward
  * transcript worker (see `runStewardExcerptRead`).
  */
-export function readExpectationExcerpts(input) {
+export function readExpectationExcerpts(input, ooda) {
     const { databasePath, agentId, excludeChatTypes, from, to, cursor } = input;
     return readActiveSessionWindows({ databasePath, agentId, excludeChatTypes, from, to, cursor, identity: true }, { excerpts: [] }, (windows, reader, sessionGenerations) => {
         const excerpts = [];
@@ -178,7 +178,7 @@ export function readExpectationExcerpts(input) {
         return { excerpts, ...(Number.isFinite(resumeAtMs) ? { resumeAtMs } : {}), ...(unread.length ? { unread } : {}),
             ...(more ? { more: true } : {}), ...(unattributedUnread ? { unattributedUnread: true } : {}), consumed,
             ...(generations ? { generations } : {}) };
-    }, { excerpts: [], sourceUnavailable: true });
+    }, { excerpts: [], sourceUnavailable: true }, ooda);
 }
 function bucketByAudience(excerpts) {
     const buckets = new Map();
@@ -349,7 +349,7 @@ export async function runExpectationsPass(options) {
         ...(deterministic ? { deterministic } : {}), ...(usage ? { usage } : {}), ...(nextDueAt !== undefined ? { nextDueAt } : {}) });
     try {
         workStore.enqueue({ ...key, dueAt: 0, now: startedAt });
-        claim = workStore.claim({ ...key, owner: options.owner, leaseMs, now: startedAt });
+        claim = workStore.claim({ ...key, owner: options.owner, leaseMs, now: startedAt, ignoreDueAt: options.ignoreDueAt });
         if (!claim) {
             const miss = claimMissStatus(workStore, key);
             nextDueAt = miss.dueAt;
@@ -389,7 +389,7 @@ export async function runExpectationsPass(options) {
         const windowStart = Math.max(0, Math.min(lookbackStart, watermark.lastCapturedAtMs > 0 ? watermark.lastCapturedAtMs : Infinity, watermark.resumeAtMs ?? Infinity));
         // Off the gateway thread: window queries and full-history decompression would otherwise stall it for seconds.
         const readOffThread = (input) => {
-            const full = { databasePath, agentId, excludeChatTypes: options.excludeChatTypes,
+            const full = { databasePath, agentId, transcriptSource: options.transcriptSource, excludeChatTypes: options.excludeChatTypes,
                 syntheticInput: options.syntheticInput, ...input };
             return runStewardExcerptRead("expectations", full, signal, () => readExpectationExcerpts(full));
         };
@@ -640,7 +640,7 @@ export async function runExpectationsPass(options) {
                     const previous = snapshot;
                     snapshot = undefined;
                     previous?.close();
-                    snapshot = await verifySweepSnapshotUnchanged({ databasePath, excludeChatTypes: options.excludeChatTypes, from, to: startedAt,
+                    snapshot = await verifySweepSnapshotUnchanged({ databasePath, transcriptSource: options.transcriptSource, excludeChatTypes: options.excludeChatTypes, from, to: startedAt,
                         generations: firstGenerations, consumed: cursor, automation: AUTOMATION, syntheticInput: options.syntheticInput }, signal);
                     if (!snapshot || snapshot.stillCurrent())
                         break;

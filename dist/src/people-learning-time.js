@@ -36,3 +36,12 @@ export function reviewWindow(now, timezone, kind, day) {
     return { localDay: shiftDate(untilDay, -1), timezone,
         since: dayBoundary(sinceDay, localDate), until: dayBoundary(untilDay, localDate) };
 }
+/** Nightly is fresh for the latest completed local day; weekly for any of the last seven. */
+export function freshPeopleReview(ledger, kind, timezone, now) {
+    const latest = reviewWindow(now, timezone, kind).localDay;
+    for (let offset = 0; offset < (kind === "nightly" ? 1 : 7); offset++) {
+        const run = ledger.get(`${kind}:${shiftDate(latest, -offset)}`);
+        if (run && !run.manifest.inventoryPending)
+            return run;
+    }
+}

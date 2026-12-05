@@ -1,6 +1,7 @@
 import { type TranscriptReadLimits } from "./agent-transcript.js";
 import type { InsideOutTranscriptRequest, InsideOutTranscriptReply } from "./inside-out-transcript-worker.js";
 import type { SyntheticInputFilterConfig } from "./synthetic-input.js";
+import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 /**
  * Marks a streamed live user turn whose `message.content` is already grading's visible text (a {@link UserTurnDecision}
  * `keep`). A symbol, never a JSON field: raw file/archive JSONL can never carry it, so those turns are always classified.
@@ -102,6 +103,8 @@ type Paths = {
     databasePath: string;
     sessionsDir?: string;
     sessionId?: string;
+    transcriptSource?: TranscriptSourceDescriptor;
+    reasoningModule?: string;
     /** Live-transcript read limits; `0`/omitted = unlimited, so long sessions are graded rather than skipped. */
     limits?: Omit<TranscriptReadLimits, "maxSeq">;
     /** Grading's exact user-turn classifier: every live user turn is decided by it while streaming. */

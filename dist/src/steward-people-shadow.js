@@ -9,7 +9,7 @@ import { jsonHash } from "./json-hash.js";
 import { record, nonBlank } from "./guards.js";
 import { blurbSentenceSpans, dossierAssertions, withPeopleArtifacts } from "./people-learning-inventory.js";
 import { manifestRevision, LEARNING_RECEIPT_SCHEMA, PeopleLearningStore } from "./people-learning-store.js";
-import { PeopleStore, peopleStoreOptions, recordDossierVerificationInTransaction, VERIFIED_DOSSIER_SQL } from "./people-store.js";
+import { PeopleStore, peopleStoreOptions, recordDossierVerificationInTransaction, VERIFIED_DOSSIER_SQL } from "./people-database.js";
 import { startWorkHeartbeat, WorkFenceLostError } from "./work-store.js";
 // Steward People Learning: adjudicates immutable People Learning manifest assertions.
 //
@@ -665,8 +665,12 @@ function publishInTransaction(db, input) {
 function writeDossierRevision(db, personId, beforeJson, validated, reason, at) {
     const wasVerified = dossierIsVerified(db, personId);
     const dossierJson = JSON.stringify(validated);
-    db.prepare("UPDATE person_dossiers SET dossier_json=?, blurb=?, reviewed_at=? WHERE person_id=?")
-        .run(dossierJson, validated.blurb, at, personId);
+    if (beforeJson === null)
+        db.prepare("INSERT INTO person_dossiers (person_id,dossier_json,blurb,reviewed_at) VALUES (?,?,?,?)")
+            .run(personId, dossierJson, validated.blurb, at);
+    else
+        db.prepare("UPDATE person_dossiers SET dossier_json=?, blurb=?, reviewed_at=? WHERE person_id=?")
+            .run(dossierJson, validated.blurb, at, personId);
     const changeId = randomUUID();
     db.prepare(`INSERT INTO person_dossier_changes (id, person_id, action, before_dossier_json, after_dossier_json, reason, changed_at)
     VALUES (?, ?, 'replace', ?, ?, ?, ?)`).run(changeId, personId, beforeJson, dossierJson, reason, at);
@@ -722,7 +726,9 @@ function publishInteractionsInTransaction(db, input) {
     const current = readDossier(db, artifact.personId);
     if (current.revision !== artifact.dossierRevision)
         throw new StaleDossierError();
-    if (!current.dossier || current.json === undefined) {
+    const bootstrap = input.bootstrap && current.revision === null && current.json === undefined &&
+        artifact.evidence.some(e => e.role === "user");
+    if ((!current.dossier || current.json === undefined) && !bootstrap) {
         return done("skipped", "No dossier to extend; Steward never creates a dossier from interaction learning alone");
     }
     const accepted = screened.filter(x => x.decision.outcome === "accepted");
@@ -730,7 +736,7 @@ function publishInteractionsInTransaction(db, input) {
         return done("recorded", `No new claims: ${result.summary}`);
     const byHandle = new Map(artifact.evidence.map(e => [e.handle, e]));
     const known = knownStatements(current.dossier);
-    let working = current.dossier;
+    let working = current.dossier ?? { schemaVersion: 1, blurb: "Observed in an attributed conversation.", sections: [] };
     const claims = [...skippedByHost];
     const appliedClaims = [];
     for (const { proposal } of accepted) {
@@ -741,6 +747,10 @@ function publishInteractionsInTransaction(db, input) {
         }
         // Every cited handle was minted and verified; keep the most recent refs within the dossier schema's own bound.
         const cited = proposal.citedHandles.flatMap(handle => byHandle.get(handle) ?? []);
+        if (bootstrap && !cited.some(e => e.role === "user")) {
+            claims.push({ section: proposal.section, statement: proposal.statement, outcome: "skipped", reason: "First dossier requires cited human evidence" });
+            continue;
+        }
         const claim = {
             statement: proposal.statement.trim(), evidence: CLAIM_EVIDENCE_MAX > 0 ? evidenceRefsOf(cited).slice(-CLAIM_EVIDENCE_MAX) : evidenceRefsOf(cited),
             epistemicType: proposal.epistemicType, confidence: proposal.confidence, scope: proposal.scope.trim(), reviewedAt: at,
@@ -771,7 +781,7 @@ function publishInteractionsInTransaction(db, input) {
     const reason = clip(`Steward People Learning learned ${appliedClaims.length} new claim(s) from manifest ${artifact.manifestId}: ` +
         `${appliedClaims.map(p => `[${p.section}/${p.confidence}] ${p.statement}`).join("; ")} | sources: ` +
         `${sourceRefsOf(appliedClaims.flatMap(p => p.citedHandles.flatMap(h => byHandle.get(h) ?? []))).join(", ")}`, DOSSIER_REASON_CHARS);
-    const written = writeDossierRevision(db, artifact.personId, current.json, working, reason, at);
+    const written = writeDossierRevision(db, artifact.personId, current.json ?? null, working, reason, at);
     return done("applied", result.summary, { claims, ...written });
 }
 /* ───────────────────────────── Receipt checkpoint (publish mode) ───────────────────────────── */
@@ -1069,12 +1079,9 @@ function commit(store, claim, publish) {
 const SYSTEMIC_FAILURES = new Set(["missing_credentials", "auth_denied", "lifecycle_reload", "transient_provider"]);
 /** Codes that are this item's fault (bad output, oversized packet, a packet too slow to adjudicate): strike toward quarantine. */
 const ITEM_FAILURES = new Set(["invalid_output", "context_overflow", "timeout"]);
-async function ensureManifests(context, agentId, signal) {
+async function ensureManifests(context, signal) {
     try {
-        // Lazy: shadow passes (and plain proposal tooling) never load the cron/tool runtime.
-        const { ensurePeopleLearningManifests } = await import("./people-learning-runtime.js");
-        return await ensurePeopleLearningManifests({ cfg: context.cfg, config: context.config, agentId, signal,
-            ...(context.stateRoot !== undefined ? { stateRoot: context.stateRoot } : {}) });
+        return await context.ensure(signal);
     }
     catch (error) {
         return ["nightly", "weekly"].map(kind => ({ kind, status: "error", error: safeError(error) }));
@@ -1167,7 +1174,7 @@ export async function runPeopleShadowPass(options) {
     // Scheduled publishing then adjudicates ONLY those authorized runs: a disabled (opted-out) agent or review kind, or
     // one whose inventory failed, contributes nothing, never a fallback to stored manifests. Explicit ids still win.
     if (publishing && options.inventoryContext && !options.signal?.aborted) {
-        result.inventory = await ensureManifests(options.inventoryContext, options.agentId, options.signal);
+        result.inventory = await ensureManifests(options.inventoryContext, options.signal);
     }
     let manifestIds = options.manifestIds;
     if (publishing && options.inventoryContext && !manifestIds?.length) {
@@ -1237,6 +1244,7 @@ export async function runPeopleShadowPass(options) {
         result.enqueued += 1;
     }
     const config = options.inventoryContext?.config;
+    const bootstrap = publishing && options.inventoryContext?.bootstrapDossiers === true;
     // Publish mode only: a People store on the same file validates edits with the store's exact dossier rules.
     const people = publishing ? new PeopleStore(options.dbPath, peopleStoreOptions(config?.people)) : undefined;
     const minConfidence = options.minConfidence ?? "medium";
@@ -1246,7 +1254,7 @@ export async function runPeopleShadowPass(options) {
         : undefined;
     const learnPublisher = (staged, artifact) => people
         ? (domain) => publishInteractionsInTransaction(domain, { claim: staged, artifact,
-            validate: dossier => people.validateDossier(dossier), at: new Date(now()).toISOString() })
+            validate: dossier => people.validateDossier(dossier), at: new Date(now()).toISOString(), bootstrap })
         : undefined;
     const settle = (scope, outcome, success, failure, claimed, count) => {
         // A non-fence commit error rolled everything back: release without a strike so the staged artifact resumes later.
@@ -1482,7 +1490,8 @@ export async function runPeopleShadowPass(options) {
                     droppedExcerpts: packet.dropped, clippedExcerpts: packet.clipped },
             };
             const hostUnresolved = !packet.evidence.length ? "No approved in-account evidence excerpts for this person"
-                : !dossierNow.dossier ? "No dossier to extend; Steward never creates a dossier from interaction learning alone" : undefined;
+                : !dossierNow.dossier && !(bootstrap && dossierNow.revision === null && packet.evidence.some(e => e.role === "user"))
+                    ? "No dossier to extend; Steward never creates a dossier from interaction learning alone" : undefined;
             if (hostUnresolved) {
                 // Nothing citable (or nothing to extend): the only honest answer is unresolved; spend no tokens.
                 const artifact = { ...base, source: "host", decisions: [], proposedAt: new Date(now()).toISOString(),
@@ -1524,7 +1533,8 @@ export async function runPeopleShadowPass(options) {
         }
         // Publish mode: project completed publications into each manifest's LearningReceipt.
         if (people) {
-            const analysisApproved = options.analysisApproved ?? (config ? await analysisApprovedFor(config) : undefined);
+            const analysisApproved = options.analysisApproved ?? (config
+                ? config.responseAudit.enabled && config.decisionModel.enabled && config.responseAudit.intervalMinutes > 0 : undefined);
             const seen = new Set();
             for (const run of result.manifests) {
                 if (seen.has(run.manifestId))
@@ -1545,14 +1555,6 @@ export async function runPeopleShadowPass(options) {
         people?.close();
     }
     return result;
-}
-async function analysisApprovedFor(config) {
-    try {
-        return (await import("./people-learning-runtime.js")).isPeopleLearningAnalysisApproved(config);
-    }
-    catch {
-        return undefined;
-    }
 }
 /** Scope is `<manifestId>:<personId>:<assertionId>`; manifest ids contain colons, person/assertion ids do not. */
 function parseScope(scope) {

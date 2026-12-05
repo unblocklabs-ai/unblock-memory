@@ -163,6 +163,13 @@ export declare function baselineFingerprint(db: DatabaseSync, options: {
  * the emotion values other ledgers derived from those grades: Captain's Log salience grounded on a purged message
  * (the log text stays) and Inside Out signals on Outcome Ledger rows in a purged session (verdicts stay).
  */
+export declare function previewEmotionPurge(db: DatabaseSync, personId: string, grades: boolean, effectivePerson: string): {
+    captainsLogEntries: number;
+    outcomes: number;
+    baselines: number;
+    assessments: number;
+    grades: number;
+};
 export declare function purgeEmotionProfile(db: DatabaseSync, personId: string, options?: {
     grades?: boolean;
 }): {

@@ -13,6 +13,8 @@ import { messageText } from "./whisperer-context.js";
 import type { InsideOutTranscriptRequest, InsideOutTranscriptReply } from "./inside-out-transcript-worker.js";
 import type { SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { openWorkerReader, resolveWorkerSpec } from "./worker-threads.js";
+import { OodaTranscriptSource, oodaTranscriptEvent, visibleOodaEvent } from "./ooda-transcript-reader.js";
+import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 
 /**
  * Marks a streamed live user turn whose `message.content` is already grading's visible text (a {@link UserTurnDecision}
@@ -143,6 +145,8 @@ type SourceReader = InsideOutSourceRef & { read: () => InsideOutSource };
 export type InsideOutSourceRef = { source: string; sessionId?: string; signature: string; revision: string };
 type Paths = {
   agentId: string; databasePath: string; sessionsDir?: string; sessionId?: string;
+  transcriptSource?: TranscriptSourceDescriptor;
+  reasoningModule?: string;
   /** Live-transcript read limits; `0`/omitted = unlimited, so long sessions are graded rather than skipped. */
   limits?: Omit<TranscriptReadLimits, "maxSeq">;
   /** Grading's exact user-turn classifier: every live user turn is decided by it while streaming. */
@@ -157,7 +161,8 @@ export class InsideOutTranscriptUnavailable extends Error {
 export function openInsideOutTranscriptReader(paths: InsideOutSourcePaths, storePath: string, signal?: AbortSignal) {
   const reader = openWorkerReader<InsideOutTranscriptRequest, InsideOutTranscriptReply>(
     resolveWorkerSpec(new URL("./inside-out-transcript-worker.ts", import.meta.url)), {
-      signal, workerData: { paths, storePath }, sdkImports: ["openclaw/plugin-sdk/text-chunking"],
+      signal, workerData: { paths, storePath },
+      sdkImports: paths.reasoningModule ? [paths.reasoningModule] : undefined,
     });
   return {
     ...reader,
@@ -215,6 +220,30 @@ async function fileSessionId(path: string, fallback: string) {
 
 /** No age cutoff. Visit live sessions, then archives, then files, newest first within each tier. */
 export async function* readInsideOutSources(paths: Paths, errors: string[]): AsyncGenerator<SourceReader> {
+  if (paths.transcriptSource?.kind === "ooda") {
+    using ooda = await OodaTranscriptSource.open(paths.transcriptSource);
+    for (const entry of ooda.listSessions()) {
+      if (paths.sessionId && entry.sessionId !== paths.sessionId) continue;
+      const branch = ooda.branchMetadata(entry.sessionId);
+      if (!branch) continue;
+      const { sessionId } = entry, source = `ooda:${sessionId}`, revision = branch.rewriteGeneration;
+      yield { source, sessionId, revision, signature: JSON.stringify([revision, branch.maxSeq, entry.status]),
+        read: () => {
+          if (entry.status === "archived") throw new InsideOutTranscriptUnavailable("cold");
+          const events: InsideOutEvent[] = [];
+          const status = ooda.scanBranch(branch, event => {
+            if (event.kind === "compaction") { events.push({ type: "reset", seq: event.seq, timestamp: new Date(event.occurredAt).toISOString() }); return; }
+            if (!visibleOodaEvent(event)) return;
+            const compact = compactLiveEvent(oodaTranscriptEvent(event, branch.conversation), paths.classifyUserTurn);
+            if (compact) events.push(compact);
+          }, paths.limits);
+          if (status !== "ready") throw new InsideOutTranscriptUnavailable(status);
+          return { sessionId, source, events, lastSeq: branch.maxSeq,
+            channel: branch.conversation.medium, account: branch.conversation.accountId ?? "" };
+        } };
+    }
+    return;
+  }
   const metadata = new Map<string, { channel: string; account: string }>();
   const published = new Set<string>();
   if (existsSync(paths.databasePath)) {

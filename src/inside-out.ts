@@ -20,12 +20,12 @@ import {
 } from "./emotion-baselines.js";
 import { PERSON_MATCH, openInsideOutStore, refreshInsideOutBaselinesAsync } from "./inside-out-store.js";
 import { jsonHash } from "./json-hash.js";
-import { stripReasoningTagsFromText } from "openclaw/plugin-sdk/text-chunking";
 import { conversationUserText } from "./response-text.js";
 import { humanEvidenceText, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { readTableColumns, tableExists } from "./memory-database.js";
 import { WorkFenceLostError, WorkStore, safeDeadline, startWorkHeartbeat, type WorkClaim } from "./work-store.js";
 import { LEASE_MS, HEARTBEAT_MS } from "./inside-out-config.js";
+import { OodaTranscriptSource } from "./ooda-transcript-reader.js";
 
 export { linkInsideOutPeople, purgeInsideOutPerson, refreshInsideOutBaselines, refreshInsideOutBaselinesAsync } from "./inside-out-store.js";
 
@@ -114,8 +114,8 @@ export function humanIdentity(source: InsideOutSource, message: NonNullable<Insi
 }
 
 /** A message's gradeable text, or `undefined` for a bare control reply that grading skips without touching history. */
-function gradeableText(text: string): string | undefined {
-  const stripped = stripReasoningTagsFromText(text).trim();
+function gradeableText(text: string, strip: (text: string) => string): string | undefined {
+  const stripped = strip(text).trim();
   return ["NO_REPLY", "HEARTBEAT_OK", "NO_HEARTBEAT"].includes(stripped) ? undefined : stripped;
 }
 
@@ -126,9 +126,13 @@ const HOST_PREFIX = /^(?:\[cron:|\[OpenClaw heartbeat poll\]|\[Inter-session mes
  * `display` carriers on the message or event, `extraPrefixes`, bare control replies, decorated prompts). {@link interactions}
  * and the streaming source reader both use it, so a streamed transcript retains exactly what grading reads.
  */
-export function userTurnClassifier(syntheticInput?: SyntheticInputFilterConfig): UserTurnClassifier {
+const stripOodaReasoning = (text: string) => text
+  .replace(/<\s*(think|thinking|thought|analysis)\s*>[\s\S]*?<\/\s*\1\s*>/giu, "")
+  .replace(/<\/?\s*final\s*>/giu, "");
+
+export function userTurnClassifier(syntheticInput?: SyntheticInputFilterConfig, strip = stripOodaReasoning): UserTurnClassifier {
   return (message, event, raw) => {
-    const text = gradeableText(raw);
+    const text = gradeableText(raw, strip);
     if (text === undefined) return { action: "skip" };
     // The same classifier Captain's Log uses, so both agree on what the human actually wrote. Every provenance location is
     // checked: an `external_user` in one never masks an enabled cron/internal carrier in another (a reset, zero body).
@@ -148,9 +152,10 @@ export function userTurnClassifier(syntheticInput?: SyntheticInputFilterConfig):
 }
 
 export function* interactions(source: InsideOutSource, budget: number, cached: (id: string) => boolean, after: number,
-  syntheticInput?: SyntheticInputFilterConfig, purged: (sessionId: string, messageId: string) => boolean = () => false) {
+  syntheticInput?: SyntheticInputFilterConfig, purged: (sessionId: string, messageId: string) => boolean = () => false,
+  strip = stripOodaReasoning) {
   let history: Message[] = [], thread: string | undefined;
-  const classify = userTurnClassifier(syntheticInput);
+  const classify = userTurnClassifier(syntheticInput, strip);
   const at = (e: InsideOutSource["events"][number]) => e.message?.role === "user" && typeof e.message.timestamp === "number"
     ? e.message.timestamp : Date.parse(e.timestamp ?? "");
   const events = source.events.filter(e => e.type === "message" || e.type === "reset");
@@ -169,7 +174,7 @@ export function* interactions(source: InsideOutSource, budget: number, cached: (
     // User turns meet the provenance-carrier exclusion only after the classifier (see `ungraded`).
     if (!m || !parsed || ungraded(m, parsed.role !== "user")) continue;
     // User turns are decided only by the shared classifier (which applies `gradeableText` itself).
-    let text = parsed.role === "user" ? "" : gradeableText(parsed.text);
+    let text = parsed.role === "user" ? "" : gradeableText(parsed.text, strip);
     if (text === undefined) continue;
     if (parsed.role === "user") {
       // A streamed live turn was already decided by this same classifier; only its visible text was retained.
@@ -235,9 +240,7 @@ export async function repairInsideOutIdentities(options: InsideOutSourcePaths & 
     const rows = db.prepare("SELECT message_id FROM inside_out WHERE source=? AND person_id IS NULL");
     const update = db.prepare(`UPDATE inside_out SET channel=?,sender_id=?,human_key=?
       WHERE source=? AND message_id=? AND person_id IS NULL AND (channel<>? OR sender_id<>? OR human_key<>?)`);
-    const { agentId, databasePath, sessionsDir, sessionId, limits, syntheticInput } = options;
-    transcriptReader = openInsideOutTranscriptReader({ agentId, databasePath, sessionsDir, sessionId, limits, syntheticInput },
-      options.storePath, options.signal);
+    transcriptReader = openInsideOutTranscriptReader(options, options.storePath, options.signal);
     for await (const reader of transcriptReader.sources(errors)) {
       if (!sources.has(reader.source)) continue;
       const ids = new Set(rows.all(reader.source).map(row => String(row.message_id)));
@@ -271,6 +274,7 @@ type ReviewContext = {
   signal?: AbortSignal;
   retry?: boolean;
   sessionId?: string;
+  ooda?: OodaTranscriptSource;
   result: InsideOutRunResult;
   statements: {
     person?: PreparedStatement;
@@ -405,6 +409,12 @@ async function reviewSource(
   if (loaded.kind !== "loaded") throw new Error("Invalid Inside Out transcript response");
   const { sessionId, lastSeq } = loaded;
   if (scopedSessionId && scopedSessionId !== sessionId) return;
+  const current = () => {
+    if (!context.ooda) return true;
+    const live = context.ooda.reader.getSessionMeta(sessionId);
+    return !!live && !live.archived && live.rewriteGeneration === reader.revision && live.maxSeq >= lastSeq;
+  };
+  const stale = () => { result.errors.push(sourceDiagnostic(reader.source, "stale")); };
   result.sources++;
   for (;;) {
     signal?.throwIfAborted();
@@ -414,6 +424,7 @@ async function reviewSource(
     const interaction = next.value;
     if (!interaction) break;
     if (budgetExhausted()) return;
+    if (!current()) { stale(); return; }
     // Recheck retry eligibility immediately before inference so purged grades are never re-sent to the decision model.
     if (retryPass && !statements.retryable.get(interaction.id, rubric, ...retryableGradeArgs(retry, retryPass.retryCutoff, config.insideOut.maxContextTokens))) {
       continue;
@@ -423,8 +434,9 @@ async function reviewSource(
     // This history was retained across earlier awaits; its previous purge checks may no longer be current.
     interaction.state.history = interaction.state.history.filter(message => !statements.purged(sessionId, message.id));
     const { probabilities, intensity, error, model } = await gradeInteraction(interaction, { apiKey, config, signal });
+    signal?.throwIfAborted();
     // Fenced on the lease attempt: a pass that lost its lease (hot replacement, expiry) can never publish late.
-    const saved = work.withFence(claim, () => statements.purged(sessionId, interaction.messageId) ? undefined : statements.save.run(
+    const saved = work.withFence(claim, () => !current() ? null : statements.purged(sessionId, interaction.messageId) ? undefined : statements.save.run(
       interaction.id, rubric, sessionId, interaction.messageId, interaction.assistantId,
       interaction.human, interaction.sender, interaction.channel, reader.source, interaction.targetAt, Date.now(), model,
       Number(interaction.trimmed), ...probabilities, error,
@@ -433,6 +445,7 @@ async function reviewSource(
       intensity ? INTENSITY_RUBRIC : null, error ? null : insideOutValence(probabilities),
       PURGED_GRADE,
     ));
+    if (saved === null) { stale(); return; }
     if (saved && Number(saved.changes) > 0) {
       if (error) result.failed++; else result.reviewed++;
     }
@@ -440,13 +453,14 @@ async function reviewSource(
   // Only exhausted snapshots advance: partial passes resume using the existing per-interaction cache.
   if (!retryPass) {
     signal?.throwIfAborted();
-    work.withFence(claim, () => statements.finish.run(
-      reader.source, rubric, sessionId, reader.signature, reader.revision, lastSeq,
-    ));
+    work.withFence(claim, () => {
+      if (!current()) { stale(); return; }
+      statements.finish.run(reader.source, rubric, sessionId, reader.signature, reader.revision, lastSeq);
+    });
   }
 }
 
-type InsideOutRunOptions = { agentId: string; databasePath: string; sessionsDir?: string; storePath: string;
+type InsideOutRunOptions = InsideOutSourcePaths & { storePath: string;
   config: UnblockMemoryConfig; signal?: AbortSignal; retry?: boolean; sessionId?: string;
   /** Explicit operator/CLI pass: claim now when unleased instead of waiting for the schedule. */
   manual?: boolean;
@@ -493,6 +507,7 @@ export async function runInsideOut(options: InsideOutRunOptions) {
     heartbeat = startWorkHeartbeat(work, held, { intervalMs: options.heartbeatMs ?? config.insideOut.heartbeatMs ?? HEARTBEAT_MS, leaseMs,
       onFenceLost: error => fence.abort(error) });
     const rubric = insideOutRubric(config.decisionModel.endpoint);
+    using ooda = options.transcriptSource?.kind === "ooda" ? await OodaTranscriptSource.open(options.transcriptSource) : undefined;
     const context: ReviewContext = {
       apiKey,
       config,
@@ -502,6 +517,7 @@ export async function runInsideOut(options: InsideOutRunOptions) {
       signal,
       retry: options.retry,
       sessionId: options.sessionId,
+      ooda,
       result,
       statements: {
         person: tableExists(store, "person_identities")
@@ -547,9 +563,9 @@ export async function runInsideOut(options: InsideOutRunOptions) {
     };
     const budgetExhausted = () => exhausted(config, result);
     // Discover unseen work across all sources first. Failures never rewind the forward cursor.
-    const { agentId, databasePath, sessionsDir, sessionId, limits } = options;
-    transcriptReader = openInsideOutTranscriptReader({ agentId, databasePath, sessionsDir, sessionId, limits,
-      syntheticInput: config.syntheticInput }, storePath, signal);
+    const { agentId, databasePath, transcriptSource, reasoningModule, sessionsDir, sessionId, limits } = options;
+    transcriptReader = openInsideOutTranscriptReader({ agentId, databasePath, transcriptSource, reasoningModule, sessionsDir, sessionId,
+      limits, syntheticInput: config.syntheticInput }, storePath, signal);
     for await (const reader of transcriptReader.sources(result.errors)) {
       await reviewSource(reader, transcriptReader, context);
       if (budgetExhausted()) break;
@@ -633,7 +649,7 @@ export function reportInsideOutBaselineOverview(path: string, options: Parameter
   } finally { db.close(); }
 }
 
-export function reportInsideOut(path: string, options: { summary?: boolean; sender?: string; sessionId?: string; since?: number;
+export function reportInsideOut(path: string | DatabaseSync, options: { summary?: boolean; sender?: string; sessionId?: string; since?: number;
   emotion?: string; min?: number; bucket?: string; personId?: string; personal?: boolean; deviationHistory?: boolean;
   /** Prior intensity grades needed before an export row gets a relative intensity percentile. */
   minInteractions?: number } = {}) {
@@ -641,8 +657,8 @@ export function reportInsideOut(path: string, options: { summary?: boolean; send
   if (options.bucket && !["day", "week"].includes(options.bucket)) throw new Error("Bucket must be day or week");
   const min = options.min ?? 0;
   if (!Number.isFinite(min) || min < 0 || min > 1) throw new Error("Minimum probability must be between 0 and 1");
-  if (!existsSync(path)) return [];
-  const db = new DatabaseSync(path, { readOnly: true });
+  if (typeof path === "string" && !existsSync(path)) return [];
+  const db = typeof path === "string" ? new DatabaseSync(path, { readOnly: true }) : path;
   try {
     if (!tableExists(db, "inside_out")) return [];
     const columns = readTableColumns(db, "inside_out");
@@ -664,5 +680,5 @@ export function reportInsideOut(path: string, options: { summary?: boolean; send
     return db.prepare(`SELECT human_key,channel,rubric,model,${bucket} bucket,count(*) interactions,
       ${INSIDE_OUT_EMOTIONS.map(e => `avg(${e}) ${e}`).join(",")},${absolute} FROM inside_out ${where} AND error IS NULL
       GROUP BY human_key,channel,rubric,model,bucket ORDER BY bucket,human_key`).all(...params);
-  } finally { db.close(); }
+  } finally { if (typeof path === "string") db.close(); }
 }

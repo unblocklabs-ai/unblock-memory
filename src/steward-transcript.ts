@@ -10,6 +10,8 @@ import { liveTranscriptMessageId } from "./inside-out-sources.js";
 import { readTableColumns } from "./memory-database.js";
 import { classifySyntheticInput, isSyntheticEvidence, syntheticFamilyEnabled, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { resolveWorkerSpec, spawnWorker } from "./worker-threads.js";
+import { oodaTranscriptEvent, visibleOodaEvent, type OodaBranch, type OodaTranscriptSource } from "./ooda-transcript-reader.js";
+import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 
 /**
  * Transcript mechanics shared by the Captain's Log and Expectations Steward passes. Audience admission, per-pass filters
@@ -111,11 +113,15 @@ export function owedActivityProbe(db: DatabaseSync): (sessionId: string, seen: n
  * certified-empty read: callers must not advance capture or sweep marks on it. A cold-archived session whose hot rows were deleted is still listed (its read
  * is `unavailable`) whenever its archive may hold unseen sequences in `[from, to]`, so it holds capture time.
  */
-export function readActiveSessionWindows<T>(options: {
+type WindowReader = Pick<AgentTranscriptReader, "forEachActiveEvent">;
+type WindowOptions = {
   databasePath: string; agentId: string; excludeChatTypes?: readonly ChatType[]; from: number; to: number; identity?: boolean;
   cursor?: Readonly<Record<string, number>>;
-}, empty: T, read: (windows: readonly ActiveSessionWindow[], reader: AgentTranscriptReader, generations: SessionGenerations) => T,
-  missing: T = empty): T {
+};
+export function readActiveSessionWindows<T>(options: WindowOptions, empty: T,
+  read: (windows: readonly ActiveSessionWindow[], reader: WindowReader, generations: SessionGenerations) => T,
+  missing: T = empty, ooda?: OodaTranscriptSource): T {
+  if (ooda) return readOodaWindows(ooda, options, read, missing);
   const excluded = options.excludeChatTypes ?? ["direct"];
   const chatTypes = (["channel", "group", "direct"] as const).filter(type => !excluded.includes(type));
   if (!chatTypes.length) return empty;
@@ -164,7 +170,46 @@ export function readActiveSessionWindows<T>(options: {
   } finally { db.close(); }
 }
 
-export type SweepSnapshotInput = Pick<StewardExcerptInput, "databasePath" | "excludeChatTypes" | "syntheticInput" | "from" | "to"> & {
+function readOodaWindows<T>(ooda: OodaTranscriptSource, options: WindowOptions,
+  read: (windows: readonly ActiveSessionWindow[], reader: WindowReader, generations: SessionGenerations) => T, missing: T): T {
+  const branches = new Map<string, { branch: OodaBranch; latestSeq: number }>(), generations = new Map<string, string>();
+  const windows: ActiveSessionWindow[] = [];
+  for (const session of ooda.listSessions()) {
+    // Canonical lanes are more reliable than host-specific automation session key patterns.
+    if (session.lane === "cron" || session.lane === "heartbeat" || session.lane === "subagent") continue;
+    const branch = ooda.branchMetadata(session.sessionId);
+    if (!branch) return missing;
+    const { sessionId, sessionKey } = session;
+    const c = branch.conversation, chatType = c.chatType;
+    if (chatType === "internal" || options.excludeChatTypes?.includes(chatType)) continue;
+    generations.set(sessionId, branch.rewriteGeneration);
+    const seen = Object.hasOwn(options.cursor ?? {}, sessionId) ? options.cursor![sessionId]! : UNSEEN_SEQUENCE;
+    if (branch.maxSeq <= seen) continue;
+    const activity = ooda.windowActivity(branch, seen, options.from, options.to);
+    if (activity === null || !ooda.isCurrent(branch, true)) return missing;
+    if (!activity) continue;
+    branches.set(sessionId, { branch, latestSeq: activity.latestSeq });
+    windows.push({ sessionId, sessionKey, chatType, conversationKind: chatType, conversationLabel: c.label,
+      provider: c.medium, accountId: c.accountId ?? "default", senderId: c.nativePeerId,
+      nativeChannelId: c.nativeChannelId ?? c.conversationId, ...activity });
+  }
+  windows.sort((a, b) => a.latestAt - b.latestAt || (a.sessionId < b.sessionId ? -1 : 1));
+  return read(windows, { forEachActiveEvent: (sessionId, visit, limits) => {
+    const entry = branches.get(sessionId);
+    if (!entry || entry.branch.session.status === "archived") return { kind: "cold" };
+    const { branch, latestSeq } = entry;
+    // Prior user activity can open or close an unattended turn. Do not hydrate
+    // events beyond the last sequence that can contribute to this capture.
+    const kind = ooda.scanWindow(branch, event => {
+      if (!visibleOodaEvent(event)) return;
+      return visit({ seq: event.seq, createdAt: event.occurredAt,
+        eventJson: JSON.stringify(oodaTranscriptEvent(event, branch.conversation)) }) === false ? false : undefined;
+    }, { ...limits, from: options.from, through: options.to, maxSeq: latestSeq, keepUserContext: true });
+    return { kind };
+  } }, generations);
+}
+
+export type SweepSnapshotInput = Pick<StewardExcerptInput, "databasePath" | "transcriptSource" | "excludeChatTypes" | "syntheticInput" | "from" | "to"> & {
   generations: ReadonlyMap<string, string>;
   consumed: Readonly<Record<string, number>>;
   automation: RegExp;
@@ -223,6 +268,7 @@ export async function verifySweepSnapshotUnchanged(input: SweepSnapshotInput, si
 /** Plain, structured-cloneable inputs of a pass's excerpt read (no runner, store or signal). */
 export type StewardExcerptInput = {
   databasePath: string; agentId: string; excludeChatTypes?: readonly ChatType[]; syntheticInput?: SyntheticInputFilterConfig;
+  transcriptSource?: TranscriptSourceDescriptor;
   from: number; to: number; cursor: Readonly<Record<string, number>>;
   /** Partially consumed oversized messages: resume each at its redacted-text offset. */
   partial?: Readonly<Record<string, PartialMessage>>;
@@ -259,7 +305,7 @@ export function activeTranscriptWorkers(): number {
  */
 export function runStewardExcerptRead<T>(pass: StewardExcerptPass, input: StewardExcerptInput, signal: AbortSignal | undefined,
   inline: () => T): Promise<T> {
-  return runTranscriptWorker({ pass, input }, signal, inline);
+  return runTranscriptWorker({ pass, input }, signal, input.transcriptSource?.kind === "ooda" ? undefined : inline);
 }
 
 function runTranscriptWorker<T>(job: TranscriptWorkerJob, signal?: AbortSignal, inline?: () => T): Promise<T> {
@@ -369,7 +415,7 @@ function resumeOffset(resume: PartialMessage | undefined, seq: number, redacted:
  * disqualifies the session, and the earliest uncollected eligible message is reported as `overflowAt`. (Active
  * branches are root-to-leaf paths, so active order is sequence order — the order the budget consumes.)
  */
-export function readSessionCandidates(reader: AgentTranscriptReader, sessionId: string, options: {
+export function readSessionCandidates(reader: WindowReader, sessionId: string, options: {
   seenSeq: number; from: number; to: number; maxChars: number; resume?: PartialMessage;
   classify: (eventJson: string) => ReturnType<typeof visibleTranscriptMessage>; automation: RegExp; routinePing: RegExp;
   /** Also record each candidate's Inside Out message id (computed now, while its row is in hand). */

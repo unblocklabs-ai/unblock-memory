@@ -244,7 +244,7 @@ function transcriptMessage(eventJson, syntheticInput) {
     return visibleTranscriptMessage(parsed, INJECTED_CONTEXT, syntheticInput);
 }
 /** Pure, structured-cloneable excerpt read: runs on the steward transcript worker (see `runStewardExcerptRead`). */
-export function readCaptainsLogExcerpts(input) {
+export function readCaptainsLogExcerpts(input, ooda) {
     const { databasePath, agentId, excludeChatTypes, from, to, cursor } = input;
     return readActiveSessionWindows({ databasePath, agentId, excludeChatTypes, from, to, cursor, identity: true }, { excerpts: [] }, (windows, reader) => {
         const excerpts = [];
@@ -302,7 +302,7 @@ export function readCaptainsLogExcerpts(input) {
             }
         }
         return { excerpts, ...(Number.isFinite(resumeAtMs) ? { resumeAtMs } : {}) };
-    }, { excerpts: [], sourceUnavailable: true });
+    }, { excerpts: [], sourceUnavailable: true }, ooda);
 }
 function dailyStamp(time, timezone) {
     const parts = new Intl.DateTimeFormat("en-US", {
@@ -572,6 +572,7 @@ function applyCapture(watermark, capture, lastEntryHash = watermark.lastEntryHas
 /** Scheduled pass (or read-only preview). Only a live WorkStore attempt may append or move the watermark. */
 export async function runCaptainsLogPass(options) {
     const { agentId, workStore, dryRun, workspaceDir, now = Date.now } = options;
+    const db = workStore?.db ?? options.previewDb;
     const startedAt = now();
     const interval = options.intervalMinutes ?? 180, lookback = options.lookbackMinutes ?? 190;
     for (const [name, value, min] of [["intervalMinutes", interval, 1], ["lookbackMinutes", lookback, 0],
@@ -592,34 +593,37 @@ export async function runCaptainsLogPass(options) {
     const leaseMs = options.leaseMs ?? DEFAULTS.steward.leaseMs;
     const key = { kind: CAPTAINS_LOG_KIND, scope: agentId, mode: "run" };
     let claim;
-    const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs: options.heartbeatMs, now });
-    const { signal } = fence;
+    const fence = workStore && !dryRun ? createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs: options.heartbeatMs, now }) : undefined;
+    const signal = fence?.signal ?? options.signal ?? new AbortController().signal;
     let sessions = 0, usage, nextDueAt, distillationError;
     const recoveredEntryIds = [];
     const result = (outcome) => ({ sessions, ...(usage ? { usage } : {}), ...(nextDueAt !== undefined ? { nextDueAt } : {}),
         ...(distillationError && outcome.status !== "failed" && outcome.status !== "aborted" ? { distillationError } : {}),
         ...(recoveredEntryIds.length ? { recoveredEntryIds } : {}), ...outcome });
-    const acquireClaim = (at) => workStore.claim({ ...key, owner: options.owner, leaseMs, now: at });
-    const unavailable = () => {
+    const acquireClaim = (at) => workStore?.claim({ ...key, owner: options.owner, leaseMs, now: at, ignoreDueAt: options.ignoreDueAt });
+    const unavailable = (workStore) => {
         const miss = claimMissStatus(workStore, key);
         nextDueAt = miss.dueAt;
         return result({ status: miss.status });
     };
     try {
-        if (!dryRun) {
+        if (workStore && !dryRun) {
             workStore.enqueue({ ...key, dueAt: 0, now: startedAt });
             claim = acquireClaim(startedAt);
             if (!claim)
-                return unavailable();
-            fence.startHeartbeat(claim);
+                return unavailable(workStore);
+            fence?.startHeartbeat(claim);
             ensureCaptainsLogSchema(workStore.db);
         }
-        const readWatermark = () => recoverWatermark(workspaceDir, claim?.artifactJson ??
-            (dryRun ? workStore.get(key.kind, key.scope)?.artifactJson : null) ?? null);
+        const readWatermark = () => {
+            const preview = dryRun && db && tableExists(db, "work_items")
+                ? db.prepare("SELECT artifact_json FROM work_items WHERE kind=? AND scope=?").get(key.kind, key.scope)?.artifact_json : null;
+            return recoverWatermark(workspaceDir, claim?.artifactJson ?? (typeof preview === "string" ? preview : null));
+        };
         const usageJson = () => usage ? JSON.stringify(usage) : undefined;
         const finish = (captured, publish, dueAt = targetDueAt) => {
             signal.throwIfAborted();
-            if (!claim)
+            if (!claim || !workStore)
                 return;
             const held = claim;
             workStore.commitWithDomain(held, { nextDueAt: dueAt, keepArtifact: true, usageJson: usageJson(), now: now() }, db => {
@@ -628,7 +632,7 @@ export async function runCaptainsLogPass(options) {
                     workStore.stageArtifact(held, { stage: "watermark", artifactJson: JSON.stringify(captured), now: now() });
             });
             claim = undefined;
-            fence.stopHeartbeat();
+            fence?.stopHeartbeat();
             nextDueAt = dueAt;
         };
         const lockPath = join(realpathSync(workspaceDir), ".unblock-memory-captains-log.lock");
@@ -636,7 +640,7 @@ export async function runCaptainsLogPass(options) {
         const recover = claim ? await waitForPublicationLock(lockPath, signal) : undefined;
         try {
             snapshot = readWatermark();
-            while (claim && snapshot.recovered) {
+            while (workStore && claim && snapshot.recovered) {
                 // Commit the recovered rows before a fresh receipt can replace their only durable copy.
                 const { watermark, recovered } = snapshot;
                 // The previous attempt may have stopped after writing bytes but before its fsync.
@@ -646,8 +650,8 @@ export async function runCaptainsLogPass(options) {
                 recoveredEntryIds.push(...(recovered.entries ?? []).map((_, ordinal) => entryId(agentId, recovered, ordinal)));
                 claim = acquireClaim(at);
                 if (!claim)
-                    return unavailable();
-                fence.startHeartbeat(claim);
+                    return unavailable(workStore);
+                fence?.startHeartbeat(claim);
                 snapshot = readWatermark();
             }
         }
@@ -661,15 +665,15 @@ export async function runCaptainsLogPass(options) {
         // Never negative: a huge lookback would otherwise persist a pre-epoch capture time the schema then rejects.
         // A window a missing source could not read (`resumeAtMs`) still opens the next one, even before any capture.
         const windowStart = Math.max(0, Math.min(lookbackStart, watermark.lastCapturedAtMs > 0 ? watermark.lastCapturedAtMs : Infinity, watermark.resumeAtMs ?? Infinity));
-        const input = { databasePath: options.databasePath, agentId, excludeChatTypes: options.excludeChatTypes,
+        const input = { databasePath: options.databasePath, transcriptSource: options.transcriptSource, agentId, excludeChatTypes: options.excludeChatTypes,
             syntheticInput: options.syntheticInput, from: windowStart, to: startedAt, cursor: watermark.sessionMaxSeq,
             partial: watermark.sessionPartial, maxSessions: options.maxSessionsPerRun ?? 0, maxCharsPerSession: options.maxCharsPerSession ?? 0 };
         // Off the gateway thread: window queries and full-history decompression would otherwise stall it for seconds.
         const read = await runStewardExcerptRead("captains-log", input, signal, () => readCaptainsLogExcerpts(input));
         const { excerpts } = read;
         sessions = excerpts.length;
-        if (includeSalience && sessions)
-            annotateSalience(workStore.db, excerpts, salience);
+        if (db && includeSalience && sessions)
+            annotateSalience(db, excerpts, salience);
         if (!sessions) {
             // An empty but incomplete read (a stale index, a cap) still holds capture time at what it owes until repair; a
             // missing transcript source captures nothing, but persists the first window it missed (capture time unchanged).
@@ -699,7 +703,7 @@ export async function runCaptainsLogPass(options) {
         for (const [audienceKey, bucket] of groups) {
             // A scoped distillation never sees the shared file or another audience's excerpts. Legacy unscoped excerpts
             // can still enter the daily file, but cannot feed any expectation mirror or decision.
-            let existing = redactSecrets(audienceKey ? listCaptainsLogEntries(workStore.db, { agentId, day: stamp.day, audienceKey })
+            let existing = redactSecrets(audienceKey ? (db ? listCaptainsLogEntries(db, { agentId, day: stamp.day, audienceKey }) : [])
                 .sort((a, b) => a.capturedAtMs - b.capturedAtMs || a.ordinal - b.ordinal)
                 .map(({ topic, summary }) => `${topic}: ${summary}`).join("\n") : rawExisting);
             if (maxExisting > 0 && existing.length > maxExisting)
@@ -740,7 +744,7 @@ export async function runCaptainsLogPass(options) {
         const bullets = entries.map(({ topic, summary, blocked }) => `- **${blocked ? "[BLOCKED] " : ""}${topic}:** ${summary}`);
         const section = `${LOG_HEADING}${stamp.time})\n\n${bullets.join("\n")}\n`;
         const markdown = `\n\n${section}`;
-        if (!claim)
+        if (!claim || !workStore)
             return result({ status: "preview", filePath, markdown });
         // Files and SQLite cannot commit atomically together. Stage the fingerprint and redacted ledger delta
         // before appending so the exact Markdown section can prove which entries and sequences to commit on retry.
@@ -766,14 +770,14 @@ export async function runCaptainsLogPass(options) {
             entries: published.map(({ salienceSignals: _signals, ...entry }, ordinal) => ({ ...entry, id: entryId(agentId, receipt, ordinal) })) });
     }
     catch (error) {
-        return options.signal?.aborted ? release("aborted") : release("failed", fence.lost(error)
+        return options.signal?.aborted ? release("aborted") : release("failed", fence?.lost(error)
             ? "fence_lost" : redactSecrets(error instanceof Error ? error.message : String(error)));
     }
     finally {
-        fence.stopHeartbeat();
+        fence?.stopHeartbeat();
     }
     function release(status, reason = "aborted") {
-        if (claim) {
+        if (claim && workStore) {
             const retryAt = status === "failed" ? retryDueAt() : targetDueAt;
             if (releaseFencedClaim(workStore, claim, { error: reason, retryAt, usageJson: usage ? JSON.stringify(usage) : undefined, now: now() })) {
                 nextDueAt = retryAt;

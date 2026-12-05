@@ -5,15 +5,17 @@ import { type DeepThoughtDeps } from "./deep-thought.js";
 import { type FleetCommonsSyncResult } from "./fleet-commons.js";
 import type { SkillCatalogEntry } from "./manager.js";
 import { type OutcomeLedgerPassResult } from "./outcome-ledger.js";
+import { type SkillSource } from "./skill-proposals-store.js";
 import { type CaptainsLogPassResult } from "./steward-captains-log.js";
 import type { StewardConfig } from "./steward-config.js";
 import { type CrystalsPassResult } from "./steward-crystals.js";
 import { type CaptainsLogDecide, type ExpectationsPassResult, type ResolveFromCaptainsLogResult } from "./steward-expectations.js";
-import { type PeopleShadowPassResult } from "./steward-people-shadow.js";
+import { type PeopleInventoryContext, type PeopleShadowPassResult } from "./steward-people-shadow.js";
 import { type OvernightThinkingPassResult } from "./steward-overnight.js";
 import type { StewardRunner } from "./steward-runner.js";
 import { type StewardSkillsPassResult } from "./steward-skills.js";
 import { WorkStore } from "./work-store.js";
+import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 /** Process-wide (all agents, all plugin instances) background Steward slot; returns a one-shot release or undefined at capacity. */
 export declare function tryAcquireBackgroundSlot(maxActive: number): (() => void) | undefined;
 export declare function activeBackgroundStewards(): number;
@@ -56,7 +58,7 @@ export type StewardMemoryAccess = {
         agentId: string;
     }): Promise<SkillCatalogEntry[]>;
 };
-type StewardRuntimeOptions = {
+export type StewardRuntimeOptions = {
     config: StewardConfig;
     /** Full plugin config (needed by publish-mode People Learning inventory and Captain's Log). */
     pluginConfig?: UnblockMemoryConfig;
@@ -71,7 +73,12 @@ type StewardRuntimeOptions = {
     transcriptDbForAgent?(cfg: OpenClawConfig, agentId: string): string;
     workspaceDirForAgent?(cfg: OpenClawConfig, agentId: string): string;
     listAgents?(cfg: OpenClawConfig): string[];
+    transcriptSource?: TranscriptSourceDescriptor;
+    timezone?: string;
+    peopleInventory?(cfg: OpenClawConfig, agentId: string): PeopleInventoryContext | undefined;
     shutdownGraceMs?: number;
+    /** The owning host closes (rather than replacing) its service only after all admitted work settles. */
+    drainOnStop?: boolean;
     /** Window for the staggered first tick after `gateway_start` (default `startup.jitterMaxMs`; `0` starts at once). */
     startupJitterMaxMs?: number;
     /** Test seam for the post-Captain's-Log d1.2 expectation check (defaults to `@unblocklabs/decisions`). */
@@ -79,10 +86,14 @@ type StewardRuntimeOptions = {
     /** Memory runtime bridge (lazy: the plugin builds its runtime after registering the Steward). Absent = Crystals skip. */
     memory?(): StewardMemoryAccess | undefined;
 };
-export declare function registerStewardRuntime(api: OpenClawPluginApi, options: StewardRuntimeOptions): {
+/** Configured skills sources (root + glob) for one agent: the only places `skill-apply` may write a `SKILL.md`. */
+export declare function skillSources(pluginConfig: UnblockMemoryConfig | undefined, workspaceDir: string): SkillSource[] | undefined;
+type Paths = Required<Pick<StewardRuntimeOptions, "dbPathForAgent" | "transcriptDbForAgent" | "workspaceDirForAgent" | "listAgents" | "openWorkStore">>;
+export declare function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on" | "logger" | "registrationMode">, options: StewardRuntimeOptions & Paths): {
     owner: string;
     tick: () => Promise<void>;
     stop: () => Promise<void>;
+    runNow(agentId: string, signal: AbortSignal, kind?: string, dryRun?: boolean): Promise<unknown>;
     lastResults: () => Map<string, PeopleShadowPassResult>;
     lastCaptainsLogResults: () => Map<string, CaptainsLogPassResult>;
     lastOutcomeLedgerResults: () => Map<string, OutcomeLedgerPassResult>;
@@ -93,4 +104,5 @@ export declare function registerStewardRuntime(api: OpenClawPluginApi, options: 
     lastSkillsResults: () => Map<string, StewardSkillsPassResult>;
     enabled: boolean;
 };
+export declare function registerStewardCli(api: OpenClawPluginApi, options: StewardRuntimeOptions & Paths, dbPathForAgent: (agentId: string) => string, openWorkStore: (dbPath: string) => WorkStore, transcriptDbForAgent: (cfg: OpenClawConfig, agentId: string) => string, workspaceDirForAgent: (cfg: OpenClawConfig, agentId: string) => string): void;
 export {};

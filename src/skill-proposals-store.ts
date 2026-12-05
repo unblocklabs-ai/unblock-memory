@@ -710,6 +710,19 @@ function acquireApplyLock(dir: string, waitMs: number, staleMs: number): () => v
   }
 }
 
+async function waitForApplyLock(dir: string, waitMs: number, staleMs: number, signal: AbortSignal): Promise<() => void> {
+  const path = join(dir, APPLY_LOCK_NAME), attempt = fileLockAttempt(path, staleMs);
+  const deadline = waitMs > 0 ? performance.now() + waitMs : Infinity;
+  for (let delay = 5; ; delay = Math.min(delay * 2, 100)) {
+    signal.throwIfAborted();
+    const release = attempt();
+    if (release) return release;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw new SkillProposalError("locked", `Another skill apply holds ${path}`);
+    await delayAsync(Math.min(delay, remaining), undefined, { signal });
+  }
+}
+
 /** A `description_update` must carry exactly the description its content declares, or the reviewed text is not what lands. */
 function assertDescriptionRoundTrip(proposal: SkillProposal): void {
   if (proposal.kind !== "description_update") return;
@@ -767,7 +780,7 @@ function planApply(current: SkillProposal, target: string): { alreadyApplied: bo
  * recording that), the row is marked `applied` without writing. `dryRun` previews the diff without locking, writing or
  * changing state.
  */
-export function applyApprovedProposal(db: DatabaseSync, input: ApplyInput): ApplySkillProposalResult {
+function prepareApply(db: DatabaseSync, input: ApplyInput) {
   if (!input.dryRun && db.isTransaction) throw new Error("Skill apply must own its publication transaction");
   if (!hasTable(db)) throw new SkillProposalError("not_found", `Skill proposal ${input.id} not found`);
   const lockWaitMs = input.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS, lockStaleMs = input.lockStaleMs ?? DEFAULT_LOCK_STALE_MS;
@@ -778,7 +791,7 @@ export function applyApprovedProposal(db: DatabaseSync, input: ApplyInput): Appl
   let target = targetOf(initial, input);
   if (input.dryRun) {
     const plan = planApply(initial, target);
-    return { status: "preview", proposal: initial, targetPath: target, diff: plan.diff, bytesWritten: 0 };
+    return { preview: { status: "preview", proposal: initial, targetPath: target, diff: plan.diff, bytesWritten: 0 } as const };
   }
   if (initial.kind === "new_skill") {
     const created = creatableDirectories(target, input.allowedSources);
@@ -789,9 +802,30 @@ export function applyApprovedProposal(db: DatabaseSync, input: ApplyInput): Appl
       target = targetOf(initial, input);
     }
   }
-  // Lock order is always file lock, then SQLite write lock, so two appliers can never deadlock on each other.
-  const release = acquireApplyLock(dirname(target), lockWaitMs, lockStaleMs);
+  return { target, lockWaitMs, lockStaleMs };
+}
+
+export function applyApprovedProposal(db: DatabaseSync, input: ApplyInput): ApplySkillProposalResult {
+  const plan = prepareApply(db, input);
+  if (plan.preview) return plan.preview;
+  const release = acquireApplyLock(dirname(plan.target), plan.lockWaitMs, plan.lockStaleMs);
+  try { return applyUnderLock(db, input, plan.target); } finally { release(); }
+}
+
+export async function applyApprovedProposalAsync(db: DatabaseSync, input: ApplyInput, signal: AbortSignal): Promise<ApplySkillProposalResult> {
+  signal.throwIfAborted();
+  const plan = prepareApply(db, input);
+  if (plan.preview) return plan.preview;
+  const release = await waitForApplyLock(dirname(plan.target), plan.lockWaitMs, plan.lockStaleMs, signal);
   try {
+    signal.throwIfAborted();
+    return applyUnderLock(db, input, plan.target);
+  } finally { release(); }
+}
+
+function applyUnderLock(db: DatabaseSync, input: ApplyInput, target: string): ApplySkillProposalResult {
+  // Lock order is always file lock, then SQLite write lock, so two appliers can never deadlock on each other.
+  {
     const current = approvedProposal(db, input);
     if (targetOf(current, input) !== target) throw new SkillProposalError("conflict", `Skill proposal ${input.id} target changed during apply`);
     const plan = planApply(current, target);
@@ -823,7 +857,7 @@ export function applyApprovedProposal(db: DatabaseSync, input: ApplyInput): Appl
       }
       throw error;
     }
-  } finally { release(); }
+  }
 }
 
 /* ───────────────────────────── Reads ───────────────────────────── */

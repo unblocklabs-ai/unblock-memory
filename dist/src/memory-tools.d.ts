@@ -25,7 +25,7 @@ export type RecallLedgerSink = {
 };
 export type MemoryManager = NonNullable<Awaited<ReturnType<QmdMemoryRuntime["getMemorySearchManager"]>>["manager"]>;
 export declare function createSearchTool(runtime: QmdMemoryRuntime, ctx: OpenClawPluginToolContext, decisionModel: UnblockMemoryConfig["decisionModel"], retrieval: UnblockMemoryConfig["retrieval"], diagnostics: WhispererDiagnostics, recallLedger?: RecallLedgerSink, fallback?: FallbackSearchTracker, host?: "openclaw" | "ooda"): AnyAgentTool | null;
-export declare function createGetTool(runtime: QmdMemoryRuntime, ctx: OpenClawPluginToolContext, recallLedger?: RecallLedgerSink, fallback?: FallbackSearchTracker): {
+export declare function createGetTool(runtime: QmdMemoryRuntime, ctx: OpenClawPluginToolContext, recallLedger?: RecallLedgerSink, fallback?: FallbackSearchTracker, host?: "openclaw" | "ooda"): {
     name: string;
     label: string;
     description: string;

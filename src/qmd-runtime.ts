@@ -120,7 +120,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
   startFleetCommonsSchedule(onError: (error: unknown) => void, options: Omit<FleetCommonsScheduleHooks, "onError"> = {}): void {
     this.stopFleetCommonsSchedule();
     const fleetCommons = this.#fleetCommons;
-    if (this.#shutdownStarted || !fleetCommons?.enabled) return;
+    if (this.#shutdownStarted || !fleetCommons?.enabled || !fleetCommons.syncIntervalMinutes) return;
     const scheduleController = new AbortController();
     const schedule = { controller: scheduleController, hooks: { ...options, onError } };
     this.#fleetCommonsSchedule = schedule;
@@ -160,7 +160,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
 
   /** Background sync of one open manager: errors and rejected entries are reported, never thrown. */
   async #syncFleetCommonsFor(agentId: string, manager: QmdMemoryManager, schedule?: FleetCommonsSchedule): Promise<void> {
-    if (!this.#fleetCommons?.enabled) return;
+    if (!this.#fleetCommons?.enabled || !this.#fleetCommons.syncIntervalMinutes) return;
     const hooks = schedule?.hooks;
     const lifetime = this.#fleetCommonsLifetime.signal;
     const signal = schedule ? AbortSignal.any([lifetime, schedule.controller.signal]) : lifetime;

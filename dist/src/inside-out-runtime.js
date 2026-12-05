@@ -51,6 +51,7 @@ export function registerInsideOut(api, config) {
             throw new Error("Unknown Inside Out agent");
         const agentDir = resolveAgentDir(cfg, agentId);
         return { agentId, databasePath: agentTranscriptDatabase(cfg, agentId), sessionsDir: join(dirname(agentDir), "sessions"),
+            reasoningModule: "openclaw/plugin-sdk/text-chunking",
             storePath: join(agentStateDir(agentId), MEMORY_DATABASE) };
     };
     api.registerCli(({ program, config: cfg }) => {

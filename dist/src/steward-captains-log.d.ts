@@ -160,8 +160,9 @@ export type CaptainsLogPassOptions = {
     agentId: string;
     /** The live OpenClaw agent database, not the plugin work database. */
     databasePath: string;
+    transcriptSource?: StewardExcerptInput["transcriptSource"];
+    ignoreDueAt?: boolean;
     workspaceDir: string;
-    workStore: WorkStore;
     runner: Pick<StewardRunner, "complete">;
     owner: string;
     timezone?: string;
@@ -191,14 +192,20 @@ export type CaptainsLogPassOptions = {
     baselineMinInteractions?: number;
     /** Remaining salience weights and thresholds; the top-level thresholds above take precedence. */
     salience?: EmotionalSalienceOptions;
-    /** Preview without acquiring a lease, creating a file, or moving the schedule or watermark. */
-    dryRun?: boolean;
     signal?: AbortSignal;
     leaseMs?: number;
     heartbeatMs?: number;
     syntheticInput?: SyntheticInputFilterConfig;
     now?: () => number;
-};
+} & ({
+    workStore: WorkStore;
+    dryRun?: boolean;
+    previewDb?: never;
+} | {
+    workStore?: never;
+    dryRun: true;
+    previewDb: DatabaseSync | undefined;
+});
 /** A Captain's Log entry as just appended, with its durable ledger id. */
 type AppendedCaptainsLogEntry = Omit<CapturedEntry, "salienceSignals"> & {
     id: string;
@@ -263,7 +270,7 @@ export type CaptainsLogExcerptRead = {
     sourceUnavailable?: true;
 };
 /** Pure, structured-cloneable excerpt read: runs on the steward transcript worker (see `runStewardExcerptRead`). */
-export declare function readCaptainsLogExcerpts(input: StewardExcerptInput): CaptainsLogExcerptRead;
+export declare function readCaptainsLogExcerpts(input: StewardExcerptInput, ooda?: import("./ooda-transcript-reader.js").OodaTranscriptSource): CaptainsLogExcerptRead;
 /**
  * Checked append to `<dir>/<day>.md` (e.g. Overnight shift notes): the directory and log are never followed through a
  * symlink (no-follow open + inode recheck), and the write is fsynced. Returns the log path.

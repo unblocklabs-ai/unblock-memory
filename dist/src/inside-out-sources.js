@@ -1,3 +1,55 @@
+var __addDisposableResource = (this && this.__addDisposableResource) || function (env, value, async) {
+    if (value !== null && value !== void 0) {
+        if (typeof value !== "object" && typeof value !== "function") throw new TypeError("Object expected.");
+        var dispose, inner;
+        if (async) {
+            if (!Symbol.asyncDispose) throw new TypeError("Symbol.asyncDispose is not defined.");
+            dispose = value[Symbol.asyncDispose];
+        }
+        if (dispose === void 0) {
+            if (!Symbol.dispose) throw new TypeError("Symbol.dispose is not defined.");
+            dispose = value[Symbol.dispose];
+            if (async) inner = dispose;
+        }
+        if (typeof dispose !== "function") throw new TypeError("Object not disposable.");
+        if (inner) dispose = function() { try { inner.call(this); } catch (e) { return Promise.reject(e); } };
+        env.stack.push({ value: value, dispose: dispose, async: async });
+    }
+    else if (async) {
+        env.stack.push({ async: true });
+    }
+    return value;
+};
+var __disposeResources = (this && this.__disposeResources) || (function (SuppressedError) {
+    return function (env) {
+        function fail(e) {
+            env.error = env.hasError ? new SuppressedError(e, env.error, "An error was suppressed during disposal.") : e;
+            env.hasError = true;
+        }
+        var r, s = 0;
+        function next() {
+            while (r = env.stack.pop()) {
+                try {
+                    if (!r.async && s === 1) return s = 0, env.stack.push(r), Promise.resolve().then(next);
+                    if (r.dispose) {
+                        var result = r.dispose.call(r.value);
+                        if (r.async) return s |= 2, Promise.resolve(result).then(next, function(e) { fail(e); return next(); });
+                    }
+                    else s |= 1;
+                }
+                catch (e) {
+                    fail(e);
+                }
+            }
+            if (s === 1) return env.hasError ? Promise.reject(env.error) : Promise.resolve();
+            if (env.hasError) throw env.error;
+        }
+        return next();
+    };
+})(typeof SuppressedError === "function" ? SuppressedError : function (error, suppressed, message) {
+    var e = new Error(message);
+    return e.name = "SuppressedError", e.error = error, e.suppressed = suppressed, e;
+});
 import { DEFAULTS } from "./defaults.js";
 import { createReadStream, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -11,6 +63,7 @@ import { detachString, record } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
 import { messageText } from "./whisperer-context.js";
 import { openWorkerReader, resolveWorkerSpec } from "./worker-threads.js";
+import { OodaTranscriptSource, oodaTranscriptEvent, visibleOodaEvent } from "./ooda-transcript-reader.js";
 /**
  * Marks a streamed live user turn whose `message.content` is already grading's visible text (a {@link UserTurnDecision}
  * `keep`). A symbol, never a JSON field: raw file/archive JSONL can never carry it, so those turns are always classified.
@@ -123,7 +176,8 @@ export class InsideOutTranscriptUnavailable extends Error {
 }
 export function openInsideOutTranscriptReader(paths, storePath, signal) {
     const reader = openWorkerReader(resolveWorkerSpec(new URL("./inside-out-transcript-worker.ts", import.meta.url)), {
-        signal, workerData: { paths, storePath }, sdkImports: ["openclaw/plugin-sdk/text-chunking"],
+        signal, workerData: { paths, storePath },
+        sdkImports: paths.reasoningModule ? [paths.reasoningModule] : undefined,
     });
     return {
         ...reader,
@@ -185,6 +239,49 @@ async function fileSessionId(path, fallback) {
 }
 /** No age cutoff. Visit live sessions, then archives, then files, newest first within each tier. */
 export async function* readInsideOutSources(paths, errors) {
+    if (paths.transcriptSource?.kind === "ooda") {
+        const env_1 = { stack: [], error: void 0, hasError: false };
+        try {
+            const ooda = __addDisposableResource(env_1, await OodaTranscriptSource.open(paths.transcriptSource), false);
+            for (const entry of ooda.listSessions()) {
+                if (paths.sessionId && entry.sessionId !== paths.sessionId)
+                    continue;
+                const branch = ooda.branchMetadata(entry.sessionId);
+                if (!branch)
+                    continue;
+                const { sessionId } = entry, source = `ooda:${sessionId}`, revision = branch.rewriteGeneration;
+                yield { source, sessionId, revision, signature: JSON.stringify([revision, branch.maxSeq, entry.status]),
+                    read: () => {
+                        if (entry.status === "archived")
+                            throw new InsideOutTranscriptUnavailable("cold");
+                        const events = [];
+                        const status = ooda.scanBranch(branch, event => {
+                            if (event.kind === "compaction") {
+                                events.push({ type: "reset", seq: event.seq, timestamp: new Date(event.occurredAt).toISOString() });
+                                return;
+                            }
+                            if (!visibleOodaEvent(event))
+                                return;
+                            const compact = compactLiveEvent(oodaTranscriptEvent(event, branch.conversation), paths.classifyUserTurn);
+                            if (compact)
+                                events.push(compact);
+                        }, paths.limits);
+                        if (status !== "ready")
+                            throw new InsideOutTranscriptUnavailable(status);
+                        return { sessionId, source, events, lastSeq: branch.maxSeq,
+                            channel: branch.conversation.medium, account: branch.conversation.accountId ?? "" };
+                    } };
+            }
+            return;
+        }
+        catch (e_1) {
+            env_1.error = e_1;
+            env_1.hasError = true;
+        }
+        finally {
+            __disposeResources(env_1);
+        }
+    }
     const metadata = new Map();
     const published = new Set();
     if (existsSync(paths.databasePath)) {

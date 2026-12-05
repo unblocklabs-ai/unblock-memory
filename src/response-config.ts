@@ -29,6 +29,7 @@ export type ResponseAuditConfig = {
   maxEpisodes: number;
   maxSessionsPerPass: number;
   intervalMinutes: number;
+  deadlineMs?: number;
   memoryCorpora: string[];
 } & Partial<typeof episodeLimits & typeof memoryLimits>;
 
@@ -47,7 +48,8 @@ export function resolveResponseAudit(value: unknown, corpora: readonly CorpusCon
   const defaults: Required<ResponseAuditConfig> = { enabled: false, sentimentEnabled: true, senderIds: [], chatTypes: ["direct"],
     historyMessages: DEFAULTS.responseAudit.defaultHistoryMessages, lookbackDays: DEFAULTS.responseAudit.defaultLookbackDays,
     maxEpisodes: DEFAULTS.responseAudit.defaultMaxEpisodes, maxSessionsPerPass: DEFAULTS.responseAudit.maxSessionsPerPass,
-    intervalMinutes: DEFAULTS.responseAudit.defaultIntervalMinutes, memoryCorpora: [], ...episodeLimits, ...memoryLimits };
+    intervalMinutes: DEFAULTS.responseAudit.defaultIntervalMinutes, deadlineMs: DEFAULTS.responseAudit.deadlineMs,
+    memoryCorpora: [], ...episodeLimits, ...memoryLimits };
   if (value === undefined) return defaults;
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("responseAudit must be an object");
   const v = value as Record<string, unknown>;
@@ -74,7 +76,7 @@ export function resolveResponseAudit(value: unknown, corpora: readonly CorpusCon
   if (memoryCorpora.some(name => !corpora.some(c => c.name === name && c.kind === "files"))) {
     throw new Error("responseAudit.memoryCorpora must name configured file corpora");
   }
-  const integer = (key: "historyMessages" | "lookbackDays" | "maxEpisodes" | "maxSessionsPerPass" | "intervalMinutes" |
+  const integer = (key: "historyMessages" | "lookbackDays" | "maxEpisodes" | "maxSessionsPerPass" | "intervalMinutes" | "deadlineMs" |
     keyof typeof episodeLimits | keyof typeof memoryLimits) => {
     const n = given(key);
     if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0) throw new Error(`invalid responseAudit.${key}`);
@@ -82,7 +84,7 @@ export function resolveResponseAudit(value: unknown, corpora: readonly CorpusCon
   };
   return { enabled, sentimentEnabled, senderIds, chatTypes, memoryCorpora, historyMessages: integer("historyMessages"),
     lookbackDays: integer("lookbackDays"), maxEpisodes: integer("maxEpisodes"), maxSessionsPerPass: integer("maxSessionsPerPass"),
-    intervalMinutes: integer("intervalMinutes"), maxSessionEvents: integer("maxSessionEvents"), maxSessionBytes: integer("maxSessionBytes"),
+    intervalMinutes: integer("intervalMinutes"), deadlineMs: integer("deadlineMs"), maxSessionEvents: integer("maxSessionEvents"), maxSessionBytes: integer("maxSessionBytes"),
     maxEpisodeChars: integer("maxEpisodeChars"), maxFollowupChars: integer("maxFollowupChars"),
     maxFollowupMessages: integer("maxFollowupMessages"), maxFeedbackMessages: integer("maxFeedbackMessages"),
     memoryCandidateMaxDocChars: integer("memoryCandidateMaxDocChars"), memoryCandidateLimit: integer("memoryCandidateLimit") };

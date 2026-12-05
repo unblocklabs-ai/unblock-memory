@@ -15,7 +15,7 @@ import { peopleStoreOptions } from "./people-database.js";
 import { PeopleStorePool } from "./people-store-pool.js";
 import { oodaSlackDirectory } from "./ooda-slack-directory.js";
 import { WhispererDiagnostics } from "./diagnostics.js";
-import { createWhispererPrompt, type WhispererSurface } from "./whisperer-prompt.js";
+import { createWhispererPrompt, trustedWhispererOrigin, type WhispererSurface, type WhispererTurnObserver } from "./whisperer-prompt.js";
 import { registerMemoryWhisperer } from "./memory-whisperer.js";
 import { registerSkillWhisperer } from "./skill-whisperer.js";
 import { registerMyTurn } from "./my-turn.js";
@@ -29,10 +29,25 @@ import { HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
 import { nonBlank, record } from "./guards.js";
 import { createDisposableLongSignal, setLongInterval } from "./long-timer.js";
 import { DEFAULTS } from "./defaults.js";
-import { isSqliteBusy } from "./work-store.js";
+import { isSqliteBusy, WorkStore } from "./work-store.js";
 import type { PeopleStore } from "./people-database.js";
 import type { MemoryToolContext } from "./tool-context.js";
 import { jsonResult } from "./tool-result.js";
+import { registerCurationTools } from "./curation-tools.js";
+import { registerReviewTools } from "./review-tools.js";
+import { createDeepThoughtTool, drainDeepThoughtJobs, type DeepThoughtDeps } from "./deep-thought.js";
+import { DeepThoughtStore, deepThoughtAudienceKey, type DeepThoughtAudienceIdentity } from "./deep-thought-store.js";
+import { createStewardRunner } from "./steward-runner.js";
+import { resolveStewardCredential } from "./steward-config.js";
+import { createStewardRuntime } from "./steward-runtime.js";
+import { createOodaPeopleInventory } from "./ooda-people-inventory.js";
+import { createOodaOperator } from "./ooda-operator.js";
+import { oodaCancelMethod, oodaRpcMethods } from "./ooda-rpc-methods.js";
+import { normalizeOodaToolInput, oodaToolSchema } from "./ooda-tool-schema.js";
+import { FallbackSearchTracker } from "./fallback-search.js";
+import { classifySyntheticInput } from "./synthetic-input.js";
+import { queryUserText } from "./response-text.js";
+import type { SkillCatalogEntry } from "./manager.js";
 
 type Settings = ReturnType<typeof resolveOodaConfig>;
 type GetTool = (context: MemoryToolContext) => ReturnType<OpenClawPluginToolFactory>;
@@ -103,6 +118,26 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     },
   });
   const stores = new PeopleStorePool(dbPathForAgent, peopleStoreOptions(config.people));
+  const runner = createStewardRunner({ config: config.steward,
+    // The Steward scheduler's on/off switch is independent of an explicit investigation or operator run.
+    resolveApiKey: () => resolveStewardCredential({ ...config.steward, enabled: true }, config.decisionModel) });
+  let deepThoughtStore: DeepThoughtStore | undefined;
+  const synthesisScope = (identity: DeepThoughtAudienceIdentity) => settings.scopeFor(identity.conversationId)
+    ? deepThoughtAudienceKey(identity) : `ooda:${env.agentId}`;
+  const deepThought = (): DeepThoughtDeps => {
+    if (!deepThoughtStore) {
+      try { deepThoughtStore = new DeepThoughtStore(env.dbPath); }
+      catch (error) { warn(error); }
+    }
+    return { runtime, runner, lifetime: signal, config: config.steward.deepThought, decisionModel: config.decisionModel,
+      people: { enabled: config.people.enabled, stores }, store: deepThoughtStore,
+      getCollectionGenerations: async corpora => await runtime.committedCollectionGenerations(i, corpora) ?? {},
+      audienceKey: ({ agentId, requestContext, requesterSenderId }) => synthesisScope({
+        agentId, conversationId: requestContext.oodaConversationId, sessionKey: requestContext.sessionKey,
+        provider: requestContext.messageChannel, accountId: requestContext.agentAccountId, senderId: requesterSenderId,
+      }),
+    };
+  };
   const ledger: RecallLedgerSink | undefined = config.recallLedger.enabled ? {
     writer: new RecallLedgerWriter({ ...config.recallLedger, onError: warn }),
     dbPathForAgent,
@@ -111,27 +146,39 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
   const brightness = w.brightness;
   const searchRecipeHash = brightness && w.recipeHash === brightnessRecipeHash(brightness.recipe) ? undefined : w.recipeHash;
   const { hooks, emit } = wakeHooks(host);
+  const fallback = ledger && new FallbackSearchTracker({ ...ledger,
+    recipeHash: w.enabled && config.decisionModel.enabled ? w.recipeHash ?? "default" : "default",
+    previewMaxChars: config.recallLedger.fallbackPreviewMaxChars ?? DEFAULTS.recallLedger.defaultFallbackPreviewMaxChars,
+    ttlMs: config.recallLedger.turnContextTtlMs ?? DEFAULTS.recallLedger.defaultTurnContextTtlMs,
+    maxEntries: config.recallLedger.maxTurnContexts ?? DEFAULTS.recallLedger.defaultMaxTurnContexts });
+  const observeTurn: WhispererTurnObserver | undefined = fallback && ((event, context, _surface, delivered) => {
+    const raw = event.currentUserMessage ?? event.prompt;
+    const input = classifySyntheticInput({ text: queryUserText(raw) ?? raw, inputProvenance: context.inputProvenance }, config.syntheticInput);
+    fallback.observeTurn({ agentId: env.agentId, runId: context.runId, sessionId: context.sessionId, sessionKey: context.sessionKey,
+      trigger: context.trigger, inputFamily: input.family, ...trustedWhispererOrigin(context), whisperer: delivered.memory });
+  });
+  async function diagnose() {
+    const { manager, error } = await runtime.getMemorySearchManager(i);
+    return {
+      qmd: manager ? { ...manager.status(), ...await manager.diagnostics(), embeddingsEnabled: settings.embeddings } : { error },
+      sessionSync: await runtime.sessionSyncStatus(env.agentId),
+      whisperers: { ...diagnostics.snapshot(env.agentId), enabled: Object.keys(whisperers).filter(key => Boolean(whisperers[key as keyof typeof whisperers])) },
+      people: { enabled: config.people.enabled, primerEnabled: config.peoplePrimer.enabled, slackDirectory: !!oodaSlackDirectory(host) },
+      recallLedger: ledger?.writer.stats(),
+      ooda: { sdkMinor: host.sdkMinorVersion, stateDir: env.stateDir, indexPath: env.indexPath,
+        transcriptReader: reader ? "open" : "pending_or_unavailable", lanes: settings.lanes },
+    };
+  }
   const tools = new Map<string, GetTool>([
     ["memory_search", ctx => createSearchTool(runtime, ctx, config.decisionModel, config.retrieval, diagnostics,
-      ledger && { ...ledger, recipeHash: searchRecipeHash }, undefined, "ooda")],
-    ["memory_get", ctx => createGetTool(runtime, ctx, ledger)],
+      ledger && { ...ledger, recipeHash: searchRecipeHash }, fallback, "ooda")],
+    ["memory_get", ctx => createGetTool(runtime, ctx, ledger, fallback, "ooda")],
     ["memory_sync_sessions", ctx => createSyncSessionsTool(runtime, ctx)],
     ["memory_sync_status", ctx => createSyncStatusTool(runtime, ctx)],
     ["memory_diagnostics", () => ({
       name: "memory_diagnostics", label: "Memory Diagnostics", description: "Inspect QMD, session sync, Whisperer activity and PeopleSQL on OODA.",
       parameters: { type: "object", properties: {}, additionalProperties: false },
-      async execute() {
-        const { manager, error } = await runtime.getMemorySearchManager(i);
-        return jsonResult({
-          qmd: manager ? { ...manager.status(), ...await manager.diagnostics(), embeddingsEnabled: settings.embeddings } : { error },
-          sessionSync: await runtime.sessionSyncStatus(env.agentId),
-          whisperers: { ...diagnostics.snapshot(env.agentId), enabled: Object.keys(whisperers).filter(key => Boolean(whisperers[key as keyof typeof whisperers])) },
-          people: { enabled: config.people.enabled, primerEnabled: config.peoplePrimer.enabled,
-            slackDirectory: !!oodaSlackDirectory(host) },
-          ooda: { sdkMinor: host.sdkMinorVersion, stateDir: env.stateDir, indexPath: env.indexPath,
-            transcriptReader: reader ? "open" : "pending_or_unavailable", lanes: settings.lanes },
-        });
-      },
+      async execute() { return jsonResult(await diagnose()); },
     })],
   ]);
   const registrar: Pick<OpenClawPluginApi, "registerTool"> = {
@@ -141,18 +188,22 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     },
   };
   registerPeopleTools(registrar, stores, config, runtime, ctx => oodaSlackDirectory(host,
-    ctx.messageChannel === "slack" ? ctx.agentAccountId : undefined), agentName);
+    ctx.messageChannel === "slack" ? ctx.agentAccountId : undefined), agentName, "ooda");
   registerPeoplePrimerTool(registrar, runtime, stores, config, undefined, agentName);
   registerEventsTools(registrar, config.eventsTools, ctx => ({
     agentId: env.agentId, transcriptSource: env.transcriptSource, allowedChatTypes: config.eventsTools.chatTypes,
     callerSessionId: ctx.sessionId, conversationVisible: settings.scopeFor((ctx as MemoryToolContext).oodaConversationId)?.conversation,
   }), true);
+  registerCurationTools(registrar, runtime, config);
+  registerReviewTools({ ...registrar, config: i.cfg }, runtime, config, diagnostics, false);
+  tools.set("deep_thought", ctx => createDeepThoughtTool(ctx, deepThought));
 
   const whisperers = {
     memory: registerMemoryWhisperer(hooks, runtime, { ...w, maxHints: w.maxHints || Infinity }, config.decisionModel, diagnostics,
       ledger, {
         syntheticInput: config.syntheticInput, recipeHash: w.recipeHash,
         ...(w.derivedObservations ? { derivedObservations: {
+          audienceKey: synthesisScope,
           dbPathForAgent, maxHints: w.derivedMaxHints, maxPayloadChars: w.maxInjectedChars,
           minTokenOverlap: w.derivedMinTokenOverlap, minSharedTokens: w.derivedMinSharedTokens,
           getCollectionGenerations: (agentId, corpora) => runtime.committedCollectionGenerations({ cfg: i.cfg, agentId }, corpora),
@@ -180,7 +231,30 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     safety: registerSafetyWhisperer(hooks, config, diagnostics, "ooda"),
   };
   const build = createWhispererPrompt(host.logger, whisperers, config.whispererTriggers,
-    undefined, undefined, () => promptDecisionCredential(config.decisionModel));
+    observeTurn, undefined, () => promptDecisionCredential(config.decisionModel));
+
+  const peopleInventory = createOodaPeopleInventory(settings);
+  const steward = createStewardRuntime({ ...hooks, registrationMode: "full" }, { config: config.steward, pluginConfig: config, timezone: env.timezone,
+    drainOnStop: true,
+    transcriptSource: env.transcriptSource, transcriptDbForAgent: () => env.transcriptSource.dbPath,
+    workspaceDirForAgent: () => env.workspaceDir, listAgents: () => [env.agentId], dbPathForAgent,
+    openWorkStore: dbPath => new WorkStore(dbPath), createRunner: () => runner, peopleInventory: () => peopleInventory,
+    memory: () => ({
+      getMemorySearchManager: params => runtime.getMemorySearchManager(params),
+      analysisExecutable: !!config.analysis.executable,
+      deepThought: () => config.steward.deepThought.enabled ? deepThought() : undefined,
+      async skillCatalog(params) {
+        const canonical = new Map<string, SkillCatalogEntry>();
+        for (const entry of await runtime.listSkills(params)) {
+          const path = runtime.resolveSkillPath(params, entry.path);
+          if (path && !canonical.has(path)) canonical.set(path, { ...entry, path });
+        }
+        return [...canonical.values()];
+      },
+    }),
+  });
+  const operator = createOodaOperator({ settings, runtime, agentName, steward, people: peopleInventory,
+    diagnostics: diagnose, signal, track, warn, flushRecall: () => ledger?.writer.flush() });
 
   function track<T>(work: Promise<T>) {
     requests.add(work);
@@ -225,7 +299,8 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
       if (signal.aborted) return;
       const accountScope = nonBlank(principal?.accountId), externalId = nonBlank(principal?.userId);
       if (config.people.enabled && kind === "user" && principal?.isBot === false && accountScope && externalId) {
-        pendingPeople.set(JSON.stringify([principal.medium, accountScope, externalId]), {
+        const key = JSON.stringify([principal.medium, accountScope, externalId]);
+        pendingPeople.set(key, {
           provider: principal.medium, accountScope, externalId, displayName: principal.userName, isBot: false,
         });
       }
@@ -238,9 +313,10 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
       const interval = setLongInterval(() => queue(true), settings.intervalMs, { unref: true });
       disposers.push(() => interval.clear());
     }
-    runtime.startFleetCommonsSchedule(warn, { signal });
     void track((async () => {
       await nextTurn(undefined, { signal });
+      runtime.startFleetCommonsSchedule(warn, { signal });
+      operator.start();
       await emit("gateway_start", { port: 0 }, { abortSignal: signal });
       if (signal.aborted) return;
       try {
@@ -252,9 +328,15 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
 
   async function stop() {
     lifetime.abort();
+    operator.stop();
     clearTimeout(scheduled);
     for (const dispose of disposers) dispose();
-    const outcomes = await Promise.allSettled([runtime.close(), emit("gateway_stop", {}, {}), ...requests]);
+    const outcomes = await Promise.allSettled([
+      runtime.close(), emit("gateway_stop", {}, {}), ...requests,
+    ]);
+    await drainDeepThoughtJobs(runtime);
+    // Manual excerpts also start workers when the scheduler is disabled.
+    if (!steward.enabled) await steward.stop();
     try {
       const deadline = performance.now() + DEFAULTS.sqlite.mainBusyTimeoutMs;
       while (pendingPeople.size) {
@@ -268,7 +350,10 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
       try { stores.closeAll(); }
       finally {
         try { reader?.[Symbol.dispose](); }
-        finally { await ledger?.writer.close(); }
+        finally {
+          try { deepThoughtStore?.close(); }
+          finally { await ledger?.writer.close(); }
+        }
       }
     }
     const failure = outcomes[0];
@@ -331,14 +416,15 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
         nativeChannelId: ctx.principal.channelId, oodaConversationId: ctx.conversationId,
       });
       if (!tool || Array.isArray(tool)) throw new Error("Memory tool unavailable");
-      const result = await tool.execute(ctx.toolCallId ?? "", params, abortSignal);
+      const args = normalizeOodaToolInput(name, tool.parameters as JsonSchemaObject, params);
+      const result = await tool.execute(ctx.toolCallId ?? "", args, abortSignal);
       abortSignal.throwIfAborted();
       return { content: result.content.flatMap(item => item.type === "text" ? [{ type: "text" as const, text: item.text }] : []),
         details: record(result.details) };
     })().catch(error => ({ ...jsonResult({ error: error instanceof Error ? error.message : String(error) }), isError: true })));
   }
 
-  return { tools, start, stop, contribute, execute, observeTool };
+  return { tools, start, stop, contribute, execute, observeTool, rpc: operator.rpc, cancel: operator.cancel };
 }
 
 function register(api: OodaPluginApi): void {
@@ -347,6 +433,7 @@ function register(api: OodaPluginApi): void {
   const diagnostics = new WhispererDiagnostics();
   let prepared: ReturnType<typeof instance> | undefined = instance(host, settings, diagnostics);
   let current: ReturnType<typeof instance> | undefined, transition = Promise.resolve();
+  let desiredRunning = false;
   const serial = (action: () => Promise<void> | void) => {
     const next = transition.then(action);
     transition = next.catch(() => {});
@@ -354,9 +441,10 @@ function register(api: OodaPluginApi): void {
   };
   const start = () => {
     if (!current) {
-      current = prepared ?? instance(host, settings, diagnostics);
+      const next = prepared ?? instance(host, settings, diagnostics);
       prepared = undefined;
-      current.start();
+      next.start();
+      current = next;
     }
   };
   const stop = async () => {
@@ -369,10 +457,21 @@ function register(api: OodaPluginApi): void {
     const tool = factory({ config: {}, agentId: host.agentId });
     if (!tool || Array.isArray(tool)) throw new Error(`Unblock Memory tool descriptor unavailable: ${name}`);
     const parameters = structuredClone(tool.parameters) as JsonSchemaObject;
-    api.registerTool({ name, label: tool.label, description: tool.description, parameters,
+    if (parameters.type !== "object" || !record(parameters.properties) ||
+        ["anyOf", "oneOf", "allOf", "not"].some(key => Object.hasOwn(parameters, key))) {
+      throw new Error(`Unblock Memory tool parameters must be an object: ${name}`);
+    }
+    api.registerTool({ name, label: tool.label, description: tool.description, parameters: oodaToolSchema(parameters, name),
       execute: (params, ctx) => current?.execute(name, params, ctx) ?? Promise.resolve(jsonResult({ status: "unavailable", error: "Memory service is not running" })),
     });
   }
+  for (const method of oodaRpcMethods) {
+    host.registerRpc(method, (params, { signal }) => {
+      if (!current) throw Error("Memory service is not running");
+      return current.rpc(method, params, signal);
+    });
+  }
+  host.registerRpc(oodaCancelMethod, params => Promise.resolve(current?.cancel(params) ?? { cancelled: false }));
   api.registerWakeContributor({
     id: "unblock-memory-whisperers",
     get deadlineMs() { return settings.wakeDeadlineMs; },
@@ -383,10 +482,12 @@ function register(api: OodaPluginApi): void {
   api.registerService({
     id: "unblock-memory-sync",
     start: () => serial(() => {
+      desiredRunning = true;
       unsubscribeTransform ??= registerTransform?.(event => { current?.observeTool(event); return event.result; });
       start();
     }),
     stop: () => serial(async () => {
+      desiredRunning = false;
       unsubscribeTransform?.();
       unsubscribeTransform = undefined;
       await stop();
@@ -394,11 +495,10 @@ function register(api: OodaPluginApi): void {
     onConfigReload: next => {
       const replacement = resolveOodaConfig(host, next);
       return serial(async () => {
-        const running = !!current;
         await stop();
         prepared = undefined;
         settings = replacement;
-        if (running) start();
+        if (desiredRunning) start();
       });
     },
   });

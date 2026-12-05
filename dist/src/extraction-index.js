@@ -37,15 +37,15 @@ export function extractedHit(record, score) {
  * the collection is embedded (incremental, and repairs interruptions between publication and embedding). Every update
  * or withdrawal owes `removed` purge debt and is securely purged (FTS blocks included) before this resolves.
  */
-export async function syncExtractedIndex(store, records, signal) {
+export async function syncExtractedIndex(store, records, signal, embed = true) {
     const documents = records.map(record => {
         const date = new Date(record.observedAt).toISOString();
         return { path: extractedPath(record), content: record.text, createdAt: date, modifiedAt: date };
     });
-    return syncProjectedOwingPurge(store, EXTRACTED_COLLECTION, documents, { embed: true, chunkStrategy: "semantic", cleanup: true, signal });
+    return syncProjectedOwingPurge(store, EXTRACTED_COLLECTION, documents, { embed, chunkStrategy: "semantic", cleanup: true, signal });
 }
 /** The receipt lives with the index: rebuilding it or changing its collection invalidates prior acknowledgement. */
-export async function publishExtractedIndex(store, revision, records, signal) {
+export async function publishExtractedIndex(store, revision, records, signal, embed = true) {
     const db = store.internal.db;
     db.exec(`CREATE TABLE IF NOT EXISTS ${PUBLICATION_TABLE} (
     id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL, generation INTEGER NOT NULL
@@ -54,12 +54,14 @@ export async function publishExtractedIndex(store, revision, records, signal) {
     if (revision !== undefined && receipt?.revision === revision &&
         receipt.generation === await store.getCollectionGeneration(EXTRACTED_COLLECTION) &&
         !readPurgeDebt(db)) {
+        if (!embed)
+            return false;
         const { getHashesNeedingEmbedding } = await loadQmdEmbedding();
         if (!getHashesNeedingEmbedding(db, EXTRACTED_COLLECTION, store.internal.llm?.embedModelName))
             return false;
     }
     signal?.throwIfAborted();
-    const result = await syncExtractedIndex(store, records(), signal);
+    const result = await syncExtractedIndex(store, records(), signal, embed);
     if (revision !== undefined) {
         db.prepare(`INSERT OR REPLACE INTO ${PUBLICATION_TABLE} VALUES(1, ?, ?)`).run(revision, result.generation);
     }

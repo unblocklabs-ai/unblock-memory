@@ -108,7 +108,7 @@ test("config defaults off and validates source, policy, and scheduling fields", 
   for (const [candidate, reason] of [
     [{ enabled: true }, /requires endpoint or feedPath/], [{ enabled: "true" }, /enabled/],
     [{ endpoint: "file:///feed.json" }, /endpoint/], [{ feedPath: "feed.json" }, /feedPath/],
-    [{ maxEntries: -1 }, /maxEntries/], [{ timeoutMs: 0 }, /timeoutMs/],
+    [{ maxEntries: -1 }, /maxEntries/], [{ timeoutMs: -1 }, /timeoutMs/],
     [{ maxFeedBytes: -1 }, /maxFeedBytes/], [{ maxFeedBytes: 1.5 }, /maxFeedBytes/],
     [{ endpoint: "https://user@fleet.example.test/commons" }, /endpoint/], [{ endpoint: "https://fleet.example.test/a b" }, /endpoint/],
     [{ syncIntervalMinutes: Infinity }, /syncIntervalMinutes/], [{ allowExpired: "true" }, /allowExpired/],
@@ -197,7 +197,7 @@ test("local feed projects only clean entries into QMD, skips unchanged sets, and
       qmd.syncProjectedCollection(name, docs, { ...options, embed: false })) };
     const config = resolveFleetCommonsConfig({ enabled: true, endpoint, feedPath });
     const fetchImpl: typeof fetch = async () => assert.fail("offline feed should not fetch");
-    const options = { storePath, store, config, fetchImpl };
+    const options = { storePath, store, config, fetchImpl, embed: false };
     const unsafe = { ...entry, id: "c0ak9plcpqf", body: "Email hello@example.test" };
     await writeFile(feedPath, JSON.stringify([entry, unsafe, workaround, { ...outage, body: unsafe.body }]));
     const first = await syncFleetCommons(options);
@@ -205,7 +205,7 @@ test("local feed projects only clean entries into QMD, skips unchanged sets, and
       { id: "#2", reasons: ["id: Slack ID", "body: email address"] }, { id: "queue-outage", reasons: ["body: email address"] },
     ] });
     assert.equal(store.syncProjectedCollection.mock.calls[0]?.arguments[0], "unblock-fleet");
-    assert.deepEqual(store.syncProjectedCollection.mock.calls[0]?.arguments[2], { embed: true, chunkStrategy: "semantic", cleanup: true });
+    assert.deepEqual(store.syncProjectedCollection.mock.calls[0]?.arguments[2], { embed: false, chunkStrategy: "semantic", cleanup: true });
     assert.deepEqual(readFleetCommonsEntries(storePath), [workaround, entry]);
     assert.equal(await qmd.getDocumentBody("qmd://unblock-fleet/task-run/1"), entry.body);
     assert.equal(await qmd.getDocumentBody("qmd://unblock-fleet/c0ak9plcpqf/1"), null);
@@ -257,6 +257,31 @@ test("a failed QMD projection is retried on a 304 for the same feed", async t =>
   assert.deepEqual(await syncFleetCommons(options), { status: "not_modified", changed: true, count: 1, rejected: [] });
   assert.equal(store.syncProjectedCollection.mock.callCount(), 2);
   assert.ok(summarizeFleetCommons(storePath).feedDigest);
+});
+
+test("an unchanged Fleet feed repays embedding debt when embeddings are re-enabled", async t => {
+  await using dir = await fixture();
+  const store = await createStore({ dbPath: join(dir.path, "index.sqlite"),
+    config: { collections: { "unblock-fleet": { projected: true } } } });
+  const llm = store.internal.llm!;
+  const model = llm.embedModelName;
+  t.mock.method(llm, "withEmbeddingPool", async (operation: () => Promise<unknown>) => operation());
+  t.mock.method(llm, "tokenize", async () => [1, 2, 3]);
+  t.mock.method(llm, "embed", async () => ({ embedding: [1, 0], model }));
+  t.mock.method(llm, "embedBatch", async (texts: string[]) => texts.map(() => ({ embedding: [1, 0], model })));
+  const fetchImpl: typeof fetch = async (_url, init) => new Headers(init?.headers).has("if-none-match")
+    ? new Response(null, { status: 304 }) : Response.json([entry], { headers: { ETag: '"embed-v1"' } });
+  const options = { store, storePath: join(dir.path, "cache.sqlite"), fetchImpl,
+    config: resolveFleetCommonsConfig({ enabled: true, endpoint }) };
+  try {
+    await syncFleetCommons({ ...options, embed: false });
+    assert.equal((await store.getStatus()).needsEmbedding, 1);
+    assert.deepEqual(await syncFleetCommons({ ...options, embed: true }),
+      { status: "not_modified", changed: true, count: 1, rejected: [] });
+    assert.equal((await store.getStatus()).needsEmbedding, 0);
+    assert.deepEqual(await syncFleetCommons({ ...options, embed: true }),
+      { status: "not_modified", changed: false, count: 1, rejected: [] });
+  } finally { await store.close(); }
 });
 
 test("an HTTP deadline cancels a stalled response body without replacing the last good snapshot", async () => {
@@ -379,7 +404,7 @@ test("a missing or emptied unblock-fleet projection is re-projected on 304 and o
   try {
     let failEmbedding = false;
     const sync = t.mock.fn<QMDStore["syncProjectedCollection"]>(async (name, docs, options) => {
-      assert.equal(options?.embed, true);
+      assert.equal(options?.embed, false);
       const projected = await qmd.syncProjectedCollection(name, docs, { ...options, embed: false });
       if (failEmbedding) throw new Error("embedding failed after documents committed");
       return projected;
@@ -388,7 +413,7 @@ test("a missing or emptied unblock-fleet projection is re-projected on 304 and o
     const store = { get internal() { return qmd.internal; }, syncProjectedCollection: sync, listCollections: () => qmd.listCollections(),
       addCollection: (name: string, opts: Parameters<QMDStore["addCollection"]>[1]) => qmd.addCollection(name, opts) };
     await writeFile(feedPath, JSON.stringify([entry, workaround]));
-    const options = { storePath, store, config: resolveFleetCommonsConfig({ enabled: true, feedPath }) };
+    const options = { storePath, store, config: resolveFleetCommonsConfig({ enabled: true, feedPath }), embed: false };
     await syncFleetCommons(options);
     assert.partialDeepStrictEqual(await syncFleetCommons(options), { changed: false });
     assert.equal(sync.mock.callCount(), 1);

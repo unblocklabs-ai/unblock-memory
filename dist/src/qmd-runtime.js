@@ -76,7 +76,7 @@ export class QmdMemoryRuntime {
     startFleetCommonsSchedule(onError, options = {}) {
         this.stopFleetCommonsSchedule();
         const fleetCommons = this.#fleetCommons;
-        if (this.#shutdownStarted || !fleetCommons?.enabled)
+        if (this.#shutdownStarted || !fleetCommons?.enabled || !fleetCommons.syncIntervalMinutes)
             return;
         const scheduleController = new AbortController();
         const schedule = { controller: scheduleController, hooks: { ...options, onError } };
@@ -117,7 +117,7 @@ export class QmdMemoryRuntime {
     }
     /** Background sync of one open manager: errors and rejected entries are reported, never thrown. */
     async #syncFleetCommonsFor(agentId, manager, schedule) {
-        if (!this.#fleetCommons?.enabled)
+        if (!this.#fleetCommons?.enabled || !this.#fleetCommons.syncIntervalMinutes)
             return;
         const hooks = schedule?.hooks;
         const lifetime = this.#fleetCommonsLifetime.signal;

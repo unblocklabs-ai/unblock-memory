@@ -11,7 +11,7 @@ import { PeopleStores, peopleStoreOptions, recordDossierVerificationInTransactio
 import { dossierAssertions, lockPeopleArtifacts, withPeopleArtifacts } from "./people-learning-inventory.js";
 import { openWorkerReader, resolveWorkerSpec } from "./worker-threads.js";
 import { PeopleLearningStore, LEARNING_RECEIPT_SCHEMA } from "./people-learning-store.js";
-import { learningForAgent } from "./people-learning-config.js";
+import { isLearningEnabled, learningForAgent } from "./people-learning-config.js";
 import { resolveTimezone } from "./session-projector.js";
 import { reconcilePeopleLearning, learningSession, LEARNING_TOOLS } from "./people-learning-cron.js";
 import { MEMORY_DATABASE, hasMemoryTable } from "./memory-database.js";
@@ -22,7 +22,7 @@ import { ResponseAuditStore } from "./response-store.js";
 import { getContext } from "./tool-context.js";
 import { record } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
-import { reviewWindow, shiftDate } from "./people-learning-time.js";
+import { freshPeopleReview } from "./people-learning-time.js";
 import { DEFAULTS } from "./defaults.js";
 const LEARNING_PARAMETERS = Type.Union([
     Type.Object({ action: Type.Literal("inventory"), kind: Type.Enum(["nightly", "weekly"]) }, { additionalProperties: false }),
@@ -48,18 +48,8 @@ function resolvePluginConfig(cfg, fallback) {
     const entry = cfg.plugins?.entries?.["unblock-memory"];
     return resolveConfig(entry ? entry.config : fallback);
 }
-function isLearningEnabled(config, agentId, kind) {
-    if (!config.people.enabled || !config.people.whisperer.enabled)
-        return false;
-    const agent = learningForAgent(config.people.learning, agentId);
-    return agent.enabled && (kind === undefined || agent[kind]);
-}
 function isLearningAuthorized(cfg, config, job) {
     return listAgentIds(cfg).includes(job.agentId) && isLearningEnabled(config, job.agentId, job.kind);
-}
-/** Whether automatic external analysis is approved for People Learning receipts (else receipts record `not_approved`). */
-export function isPeopleLearningAnalysisApproved(config) {
-    return isAnalysisApproved(config);
 }
 function isAnalysisApproved(config) {
     return config.responseAudit.enabled && config.decisionModel.enabled && config.responseAudit.intervalMinutes > 0;
@@ -348,17 +338,6 @@ function handleCheckpointAction(options) {
         }));
     }));
 }
-/** A nightly manifest is fresh for the latest completed local day; a weekly one for any of the last 7 completed days. */
-function freshRun(ledger, kind, timezone, now) {
-    const latest = reviewWindow(now, timezone, kind).localDay;
-    const days = kind === "nightly" ? 1 : 7;
-    for (let offset = 0; offset < days; offset++) {
-        const run = ledger.get(`${kind}:${shiftDate(latest, -offset)}`);
-        if (run && !run.manifest.inventoryPending)
-            return run;
-    }
-    return undefined;
-}
 /**
  * Self-sufficient Steward publishing: create the immutable nightly/weekly People Learning manifest for the current
  * review window through the same `inventoryPeople` pipeline the cron's `inventory` action uses, but only when no fresh
@@ -383,7 +362,7 @@ export async function ensurePeopleLearningManifests(options) {
             }
             try {
                 const paths = reviewPaths(cfg, config, agentId, stateRoot);
-                const fresh = withLearningStore(paths.storePath, agentId, ledger => freshRun(ledger, kind, timezone, Date.now()));
+                const fresh = withLearningStore(paths.storePath, agentId, ledger => freshPeopleReview(ledger, kind, timezone, Date.now()));
                 if (fresh) {
                     results.push({ kind, runId: fresh.manifest.id, manifestRevision: fresh.manifestRevision, status: "fresh" });
                     continue;

@@ -27,6 +27,7 @@ import { responseUserText } from "./response-text.js";
 import { reviewWindow } from "./people-learning-time.js";
 import { manifestRevision, type PeopleLearningStore } from "./people-learning-store.js";
 import { fsyncDirectory, tryPublicationLock, waitForPublicationLock } from "./skill-proposals-store.js";
+import { oodaTranscriptEvent, visibleOodaEvent, type OodaTranscriptSource } from "./ooda-transcript-reader.js";
 
 export type ReviewKind = "nightly" | "weekly";
 type ReviewGap = { id: string; reason: string; sessionId?: string };
@@ -424,7 +425,7 @@ export function inventoryPeople(options: {
   people: PeopleStore; databasePath: string; exportRoot: string;
   maxSessionEvents?: number; maxSessionBytes?: number;
   checkAbort?: () => void; onCreate?: (file: string) => void;
-}): ReviewManifest {
+}, ooda?: OodaTranscriptSource): ReviewManifest {
   const now = options.now ?? Date.now(), { people, agentId, kind } = options;
   const window = reviewWindow(now, options.timezone, kind, options.day);
   const id = `${kind}:${window.localDay}`;
@@ -438,15 +439,43 @@ export function inventoryPeople(options: {
     manifest.sourceGaps.push({ ...value, id: jsonHash(value) });
   };
   if (!byIdentity.size) gap("No authoritative local people identities; synchronize the host directory before claiming roster coverage");
+  const limits = {
+    maxEvents: options.maxSessionEvents === 0 ? Infinity : options.maxSessionEvents,
+    maxBytes: options.maxSessionBytes === 0 ? Infinity : options.maxSessionBytes,
+  };
+  const publish = (sessionId: string, inventory: ReturnType<typeof sessionInventory>) => {
+    options.checkAbort?.();
+    const result = inventory.finish(options.exportRoot, gap, options.onCreate);
+    if (!result) return;
+    manifest.sessions.push(result.exported);
+    for (const person of manifest.roster) if (result.participants.has(person.personId)) person.sessionIds.push(sessionId);
+  };
+  if (ooda) {
+    for (const session of ooda.listSessions()) {
+      options.checkAbort?.();
+      if (session.lane === "cron" || session.lane === "heartbeat" || session.lane === "subagent") continue;
+      const { sessionId } = session;
+      const branch = ooda.branchMetadata(sessionId);
+      if (!branch) { gap("Transcript source changed during inventory", sessionId); continue; }
+      if (branch.conversation.chatType === "internal") continue;
+      const { conversationId, medium: provider, accountId } = branch.conversation;
+      const inventory = sessionInventory({ sessionId, conversationId, provider, accountId }, window, byIdentity, true);
+      const status = ooda.scanBranch(branch, event => {
+        options.checkAbort?.();
+        if (visibleOodaEvent(event)) inventory.visit({ seq: event.seq, createdAt: event.occurredAt,
+          eventJson: JSON.stringify(oodaTranscriptEvent(event, branch.conversation)) });
+      }, limits);
+      if (status !== "ready") { gap(`Transcript ${status}; activity unknown`, sessionId); continue; }
+      if (inventory.active) publish(sessionId, inventory);
+    }
+    collectManifestAssertions(manifest, dossiers, people, kind);
+    return manifest;
+  }
   let db: DatabaseSync | undefined;
   try {
     db = new DatabaseSync(options.databasePath, { readOnly: true });
     db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${DEFAULTS.sqlite.peopleInventoryBusyTimeoutMs}; BEGIN`);
     const reader = new AgentTranscriptReader(db, agentId);
-    const limits = {
-      maxEvents: options.maxSessionEvents === 0 ? Infinity : options.maxSessionEvents,
-      maxBytes: options.maxSessionBytes === 0 ? Infinity : options.maxSessionBytes,
-    };
     // Hot event timestamps establish possible review-window activity before decoding or applying a byte budget.
     // Check raw events here because an incomplete active projection must still surface as a source gap.
     const sessions = db.prepare(`SELECT w.session_id sessionId, w.session_key sessionKey,
@@ -474,11 +503,7 @@ export function inventoryPeople(options: {
         if (snapshot.kind !== "ready") { gap(`Transcript ${snapshot.kind}; activity unknown`, sessionId); continue; }
         if (!inventory.active) continue;
         if (!supported) { gap("Missing or unsupported conversation type; relevance unknown", sessionId); continue; }
-        options.checkAbort?.();
-        const result = inventory.finish(options.exportRoot, gap, options.onCreate);
-        if (!result) continue;
-        manifest.sessions.push(result.exported);
-        for (const person of manifest.roster) if (result.participants.has(person.personId)) person.sessionIds.push(sessionId);
+        publish(sessionId, inventory);
       } catch {
         options.checkAbort?.();
         gap("Native transcript read or review export failed; session inventory incomplete", sessionId);

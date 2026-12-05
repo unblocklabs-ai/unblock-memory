@@ -2,18 +2,22 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parentPort } from "node:worker_threads";
-import { record } from "./guards.js";
+import { nonBlank, record } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
 import { dossierAssertions, inventoryPeople, privateJson, withPeopleArtifacts, type ReviewManifest } from "./people-learning-inventory.js";
 import { PeopleLearningStore, PeopleSourceConflict, peopleSourceRevision, retryPeopleSource } from "./people-learning-store.js";
 import { immediateTransaction } from "./memory-database.js";
 import { reviewWindow } from "./people-learning-time.js";
-import { PeopleStore } from "./people-store.js";
+import { PeopleStore } from "./people-database.js";
 import { serveWorkerReader } from "./worker-threads.js";
+import { OodaTranscriptSource, visibleOodaEvent } from "./ooda-transcript-reader.js";
+import type { CanonicalEvent } from "@unblocklabs/ooda-sdk";
+import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 
 export type PeopleInventoryRequest = Omit<Parameters<typeof inventoryPeople>[0], "people" | "exportRoot" | "checkAbort" | "onCreate"> & {
   root: string; storePath: string; peoplePath: string; peopleOptions: ConstructorParameters<typeof PeopleStore>[1];
   legacyPath: string; workspaceOwners: string[]; legacyBacklogMaxBytes?: number; control: SharedArrayBuffer;
+  transcriptSource?: TranscriptSourceDescriptor;
 };
 
 function importLegacyBacklog(request: PeopleInventoryRequest, ledger: PeopleLearningStore, people: PeopleStore, manifest: ReviewManifest,
@@ -55,12 +59,13 @@ function importLegacyBacklog(request: PeopleInventoryRequest, ledger: PeopleLear
   }
 }
 
-function runInventory(request: PeopleInventoryRequest) {
+async function runInventory(request: PeopleInventoryRequest) {
   const cancelled = new Int32Array(request.control);
   const checkAbort = () => { if (Atomics.load(cancelled, 0)) throw new Error("People inventory cancelled"); };
   checkAbort();
   const { root, agentId, kind } = request;
   let people: PeopleStore | undefined, ledger: PeopleLearningStore | undefined, other: DatabaseSync | undefined;
+  using ooda = request.transcriptSource?.kind === "ooda" ? await OodaTranscriptSource.open(request.transcriptSource) : undefined;
   try {
     const source = people = new PeopleStore(request.peoplePath, request.peopleOptions);
     const review = ledger = new PeopleLearningStore(request.storePath, agentId);
@@ -76,14 +81,37 @@ function runInventory(request: PeopleInventoryRequest) {
       const id = `${kind}:${reviewWindow(now, request.timezone, kind, request.day).localDay}`;
       const window = () => review.get(id)?.manifest.window;
       const prior = window();
+      if (ooda) {
+        const bounds = reviewWindow(now, prior?.timezone ?? request.timezone, kind, prior?.localDay ?? request.day);
+        for (const session of ooda.listSessions()) {
+          if (session.status === "archived" || !["user", "api", "cli"].includes(session.lane)) continue;
+          const branch = ooda.branchMetadata(session.sessionId);
+          const accountScope = nonBlank(branch?.conversation.accountId);
+          if (!branch || !accountScope) continue;
+          const seen = new Map<string, CanonicalEvent>();
+          const status = ooda.scanBranch(branch, event => {
+            checkAbort();
+            if (event.kind === "user" && event.senderId && event.visibility.isBot === false && visibleOodaEvent(event) &&
+                event.occurredAt >= bounds.since && event.occurredAt < bounds.until &&
+                event.occurredAt >= (seen.get(event.senderId)?.occurredAt ?? -Infinity)) seen.set(event.senderId, event);
+          }, { maxEvents: request.maxSessionEvents, maxBytes: request.maxSessionBytes });
+          if (status !== "ready") continue;
+          for (const [externalId, event] of seen) {
+            checkAbort();
+            source.observeIdentity({ provider: branch.conversation.medium, accountScope, externalId,
+              displayName: event.senderName ?? undefined, isBot: false, seenAt: new Date(event.occurredAt).toISOString() });
+          }
+        }
+      }
+      const inventoryRevision = ooda ? sourceRevision() : revision;
       const validate = () => {
         checkAbort();
-        if (revision !== sourceRevision() || jsonHash(prior ?? null) !== jsonHash(window() ?? null)) {
+        if (inventoryRevision !== sourceRevision() || jsonHash(prior ?? null) !== jsonHash(window() ?? null)) {
           throw new PeopleSourceConflict("People inventory sources changed; retry");
         }
       };
       const manifest = inventoryPeople({ ...request, now, people: source, timezone: prior?.timezone ?? request.timezone,
-        day: prior?.localDay ?? request.day, exportRoot: join(root, "exports"), checkAbort, onCreate: artifacts.onCreate });
+        day: prior?.localDay ?? request.day, exportRoot: join(root, "exports"), checkAbort, onCreate: artifacts.onCreate }, ooda);
       validate();
       importLegacyBacklog(request, review, source, manifest, checkAbort, artifacts.onCreate);
       review.planMissedWindows(manifest, checkAbort);
@@ -100,5 +128,5 @@ function runInventory(request: PeopleInventoryRequest) {
   }
 }
 
-export type PeopleInventoryResult = ReturnType<typeof runInventory>;
+export type PeopleInventoryResult = Awaited<ReturnType<typeof runInventory>>;
 serveWorkerReader(parentPort!, runInventory);

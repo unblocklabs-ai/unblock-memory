@@ -34,3 +34,14 @@ export function reviewWindow(now: number, timezone: string, kind: "nightly" | "w
   return { localDay: shiftDate(untilDay, -1), timezone,
     since: dayBoundary(sinceDay, localDate), until: dayBoundary(untilDay, localDate) };
 }
+import type { PeopleLearningStore } from "./people-learning-store.js";
+
+
+/** Nightly is fresh for the latest completed local day; weekly for any of the last seven. */
+export function freshPeopleReview(ledger: Pick<PeopleLearningStore, "get">, kind: "nightly" | "weekly", timezone: string, now: number) {
+  const latest = reviewWindow(now, timezone, kind).localDay;
+  for (let offset = 0; offset < (kind === "nightly" ? 1 : 7); offset++) {
+    const run = ledger.get(`${kind}:${shiftDate(latest, -offset)}`);
+    if (run && !run.manifest.inventoryPending) return run;
+  }
+}

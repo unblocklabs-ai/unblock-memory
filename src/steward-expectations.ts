@@ -106,6 +106,8 @@ export type ExpectationsPassOptions = {
   runner?: Pick<StewardRunner, "complete">;
   /** The live OpenClaw agent database (`openclaw-agent.sqlite`). Required for session extraction and sweeps. */
   databasePath?: string;
+  transcriptSource?: StewardExcerptInput["transcriptSource"];
+  ignoreDueAt?: boolean;
   timezone?: string;
   intervalMinutes?: number;
   /** Session window per pass; `0` = all history. */
@@ -215,7 +217,7 @@ export type ExpectationExcerptRead = {
  * was considered, or a character budget left messages unread. Pure and structured-cloneable: runs on the steward
  * transcript worker (see `runStewardExcerptRead`).
  */
-export function readExpectationExcerpts(input: StewardExcerptInput): ExpectationExcerptRead {
+export function readExpectationExcerpts(input: StewardExcerptInput, ooda?: import("./ooda-transcript-reader.js").OodaTranscriptSource): ExpectationExcerptRead {
   const { databasePath, agentId, excludeChatTypes, from, to, cursor } = input;
   return readActiveSessionWindows<ExpectationExcerptRead>({ databasePath, agentId, excludeChatTypes, from, to, cursor, identity: true },
     { excerpts: [] }, (windows, reader, sessionGenerations) => {
@@ -284,7 +286,7 @@ export function readExpectationExcerpts(input: StewardExcerptInput): Expectation
       return { excerpts, ...(Number.isFinite(resumeAtMs) ? { resumeAtMs } : {}), ...(unread.length ? { unread } : {}),
         ...(more ? { more: true as const } : {}), ...(unattributedUnread ? { unattributedUnread: true as const } : {}), consumed,
         ...(generations ? { generations } : {}) };
-    }, { excerpts: [], sourceUnavailable: true });
+    }, { excerpts: [], sourceUnavailable: true }, ooda);
 }
 
 function bucketByAudience(excerpts: readonly SessionExcerpt[]): Map<string, SessionExcerpt[]> {
@@ -472,7 +474,7 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
 
   try {
     workStore.enqueue({ ...key, dueAt: 0, now: startedAt });
-    claim = workStore.claim({ ...key, owner: options.owner, leaseMs, now: startedAt });
+    claim = workStore.claim({ ...key, owner: options.owner, leaseMs, now: startedAt, ignoreDueAt: options.ignoreDueAt });
     if (!claim) {
       const miss = claimMissStatus(workStore, key);
       nextDueAt = miss.dueAt;
@@ -517,7 +519,7 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
       watermark.resumeAtMs ?? Infinity));
     // Off the gateway thread: window queries and full-history decompression would otherwise stall it for seconds.
     const readOffThread = (input: Omit<StewardExcerptInput, "databasePath" | "agentId" | "excludeChatTypes" | "syntheticInput">) => {
-      const full: StewardExcerptInput = { databasePath, agentId, excludeChatTypes: options.excludeChatTypes,
+      const full: StewardExcerptInput = { databasePath, agentId, transcriptSource: options.transcriptSource, excludeChatTypes: options.excludeChatTypes,
         syntheticInput: options.syntheticInput, ...input };
       return runStewardExcerptRead("expectations", full, signal, () => readExpectationExcerpts(full));
     };
@@ -732,7 +734,7 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
           const previous = snapshot;
           snapshot = undefined;
           previous?.close();
-          snapshot = await verifySweepSnapshotUnchanged({ databasePath, excludeChatTypes: options.excludeChatTypes, from, to: startedAt,
+          snapshot = await verifySweepSnapshotUnchanged({ databasePath, transcriptSource: options.transcriptSource, excludeChatTypes: options.excludeChatTypes, from, to: startedAt,
             generations: firstGenerations, consumed: cursor, automation: AUTOMATION, syntheticInput: options.syntheticInput }, signal);
           if (!snapshot || snapshot.stillCurrent()) break;
         }

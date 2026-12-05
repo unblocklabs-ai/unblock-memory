@@ -34,3 +34,9 @@ export function learningForAgent(config, agentId) {
     const options = { ...DEFAULT_LEARNING, ...base, ...agents?.[agentId] };
     return { ...options, enabled: config.enabled !== false && options.enabled };
 }
+export function isLearningEnabled({ people }, agentId, kind) {
+    if (!people.enabled || !people.whisperer.enabled)
+        return false;
+    const agent = learningForAgent(people.learning, agentId);
+    return agent.enabled && (kind === undefined || agent[kind]);
+}

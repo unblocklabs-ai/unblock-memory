@@ -1,11 +1,11 @@
 import { Type, type Static } from "typebox";
-import { jsonResult } from "openclaw/plugin-sdk/agent-runtime";
-import type { OpenClawConfig, OpenClawPluginToolContext } from "openclaw/plugin-sdk/plugin-entry";
+import { jsonResult } from "./tool-result.js";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/plugin-entry";
 import type { UnblockMemoryConfig } from "./config.js";
 import type { MemoryReadCursor, MemoryReadResult, MemoryRequestContext } from "./contracts.js";
 import { type DeepThoughtStore } from "./deep-thought-store.js";
 import { type MemoryCandidateManager } from "./memory-search.js";
-import { getContext } from "./tool-context.js";
+import { getContext, type MemoryToolContext } from "./tool-context.js";
 import type { StewardConfig } from "./steward-config.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 /** The curator's final answer (wrapped by the runner's `submit_result` with a status). */
@@ -133,6 +133,8 @@ export type DeepThoughtConfig = {
 };
 export type DeepThoughtDeps = {
     runtime: DeepThoughtRuntime;
+    /** Service lifetime, including jobs returned to the caller for later polling. */
+    lifetime?: AbortSignal;
     runner: Pick<StewardRunner, "run">;
     config: DeepThoughtConfig;
     decisionModel: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "apiKey" | "apiKeyFile" | "endpoint" | "model" | "timeoutMs">;
@@ -210,6 +212,7 @@ export declare function clearAnyTimer(timer: unknown): void;
 export declare function activeDeepThoughts(): number;
 /** Abort and clear any background `deep_thought` jobs on Gateway stop (or test cleanup). */
 export declare function cancelAllDeepThoughtJobs(): void;
+export declare function drainDeepThoughtJobs(runtime: DeepThoughtRuntime): Promise<void>;
 /**
  * Headless investigation for background callers (the Overnight Thinking Steward): no tool-call wrapper and no caller
  * session. It always investigates fresh (`bypassCache`), waits for completion (no `jobId` hand-off), and saves a
@@ -229,7 +232,7 @@ export declare function runDeepThoughtInvestigation(deps: DeepThoughtDeps, reque
     signal?: AbortSignal;
 }): Promise<DeepThoughtOutcome>;
 /** Tool factory: `api.registerTool((ctx) => createDeepThoughtTool(ctx, deps), { names: ["deep_thought"] })`. */
-export declare function createDeepThoughtTool(ctx: OpenClawPluginToolContext, deps: DeepThoughtDeps | undefined): {
+export declare function createDeepThoughtTool(ctx: MemoryToolContext, getDeps: DeepThoughtDeps | (() => DeepThoughtDeps) | undefined): {
     name: string;
     label: string;
     description: string;

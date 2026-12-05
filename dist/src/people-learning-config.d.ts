@@ -1,4 +1,5 @@
 import { Type, type Static } from "typebox";
+import type { UnblockMemoryConfig } from "./config.js";
 export declare const PEOPLE_LEARNING_SCHEMA: Type.TObject<{
     agents: Type.TOptional<Type.TRecord<"^.*$", Type.TObject<{
         enabled: Type.TOptional<Type.TBoolean>;
@@ -37,3 +38,4 @@ export declare function learningForAgent(config: PeopleLearningConfig, agentId: 
     legacyJobIds?: string[] | undefined;
     agents: {};
 };
+export declare function isLearningEnabled({ people }: Pick<UnblockMemoryConfig, "people">, agentId: string, kind?: "nightly" | "weekly"): boolean;

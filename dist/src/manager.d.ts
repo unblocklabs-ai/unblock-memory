@@ -20,6 +20,7 @@ import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 export { expandSessionSearchHit } from "./memory-passage.js";
 type MemoryReadParams = {
     relPath: string;
+    docid?: boolean;
     from?: number;
     lines?: number;
     cursor?: MemoryReadCursor;

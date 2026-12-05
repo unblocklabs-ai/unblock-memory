@@ -9,6 +9,8 @@ keyword or vector similarity.
 ## OODA
 
 OODA core 0.0.4+ loads `@unblocklabs/unblock-memory` through `ooda.plugin.json`.
+`@unblocklabs/ooda-core` 0.0.5 or later is recommended for durable outbound delivery
+action correlation and automatic RPC cancellation when the HTTP client disconnects.
 It registers the bundled skills and indexes workspace memory, knowledge, and
 canonical OODA sessions. Recall and Events cover all chat types by default.
 Use `sessionRecall` or corpus and Events settings to narrow access explicitly.
@@ -20,6 +22,25 @@ transcript database is read-only to the plugin. Use `memory_sync_status` to
 check background projection; `memory_diagnostics` reports the active settings.
 Set `wakeDeadlineMs` to change the Whisperer budget (default 15,000 ms;
 `0` leaves it unlimited).
+
+OODA exposes all 21 memory tools, including Curation, Review, and Deep Thought.
+Steward, extraction, response auditing, Inside Out, and Fleet Commons schedules
+are off until enabled in the plugin config. One-off runs are available through
+the daemon without enabling their schedules.
+
+```sh
+unblock-memory --config ~/.ooda/ooda.json diagnostics
+unblock-memory steward status
+unblock-memory steward expectations --run
+unblock-memory extract run --since 2026-12-01
+```
+
+The CLI uses the daemon's private Unix socket and checks the agent ID. It loads
+`--config`, `OODA_CONFIG`, `./ooda.json`, or `~/.ooda/ooda.json`, in that order.
+`--socket` is relative to the working directory; `api.enabled: false` disables
+socket access. `--timeout-ms 0` leaves the request unlimited. `sync run` waits
+for completion by default; use `--no-wait` for admission only. Offline commands
+are read-only. Use `extract report --limit N --after CURSOR` to page the report.
 
 ## Quick start
 

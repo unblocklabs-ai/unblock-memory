@@ -1,5 +1,6 @@
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
+import type { UnblockMemoryConfig } from "./config.js";
 
 const overrides = Type.Object({
   enabled: Type.Optional(Type.Boolean()),
@@ -35,4 +36,10 @@ export function learningForAgent(config: PeopleLearningConfig, agentId: string) 
   const { agents, ...base } = config;
   const options = { ...DEFAULT_LEARNING, ...base, ...agents?.[agentId] };
   return { ...options, enabled: config.enabled !== false && options.enabled };
+}
+
+export function isLearningEnabled({ people }: Pick<UnblockMemoryConfig, "people">, agentId: string, kind?: "nightly" | "weekly") {
+  if (!people.enabled || !people.whisperer.enabled) return false;
+  const agent = learningForAgent(people.learning, agentId);
+  return agent.enabled && (kind === undefined || agent[kind]);
 }

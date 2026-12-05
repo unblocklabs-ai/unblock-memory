@@ -9,6 +9,8 @@ import type { ChatType } from "./config.js";
 import type { ExtractionSession } from "./extraction-store.js";
 import type { ExtractionMessage } from "./extraction-model.js";
 import { projectDecodedMessage, projectMessage, type SessionProjectionInput } from "./session-projector.js";
+import { OodaTranscriptSource, oodaMessage } from "./ooda-transcript-reader.js";
+import type { CanonicalEvent } from "@unblocklabs/ooda-sdk";
 
 export function extractionSessions(databasePath: string, agentId: string, chatTypes: ChatType[]): ExtractionSession[] {
   const db = new DatabaseSync(databasePath, { readOnly: true });
@@ -35,6 +37,45 @@ export function extractionSessions(databasePath: string, agentId: string, chatTy
   } finally { db.close(); }
 }
 
+export function oodaExtractionSessions(source: OodaTranscriptSource, chatTypes: ChatType[]): ExtractionSession[] {
+  return source.listSessions().flatMap(session => {
+    if (session.status === "archived") return [];
+    const branch = source.branchMetadata(session.sessionId);
+    if (!branch || branch.conversation.chatType === "internal" || !chatTypes.includes(branch.conversation.chatType)) return [];
+    const { medium, accountId, nativeChannelId, nativePeerId, conversationId, chatType } = branch.conversation;
+    return [{ sessionId: session.sessionId, sessionKey: session.sessionKey, chatType,
+      provider: medium, accountId: accountId ?? undefined, conversationId: nativeChannelId ?? nativePeerId ?? conversationId,
+      startedAt: session.createdAt, changedAt: session.updatedAt, sourceRevision: JSON.stringify([branch.rewriteGeneration, branch.maxSeq]) }];
+  });
+}
+
+export function readOodaExtractionPage(source: OodaTranscriptSource, agentName: string, session: ExtractionSession,
+  cursor: string | null, syntheticInput?: SessionProjectionInput["syntheticInput"], maxEntryBytes = 0): ExtractionPage {
+  const sessionId = session.sessionId;
+  const meta = source.reader.getSessionMeta(sessionId);
+  if (!meta || meta.archived) return { kind: "missing" };
+  const maxBytes = Math.min(1_000_000, maxEntryBytes || Infinity);
+  const page = source.reader.readVisibleDelta({ sessionId, cursor, maxMessages: 40, maxBytes, skipOversized: true });
+  if (page.status === "missing" || page.status === "unavailable") return { kind: page.status };
+  if (!page.cursor) return { kind: "unavailable" };
+  if (page.status === "reset") return { kind: "reset", cursor: page.cursor };
+  let events: CanonicalEvent[] = page.events;
+  if (page.truncated) {
+    const single = source.reader.readBranch(sessionId, { fromSeq: page.truncatedSeq, limit: 1 });
+    const event = single?.events[0];
+    if (!event || single?.rewriteGeneration !== page.rewriteGeneration || event.eventId !== page.truncatedEventId) {
+      return { kind: "unavailable" };
+    }
+    if (maxEntryBytes && Buffer.byteLength(JSON.stringify(event)) > maxEntryBytes) throw new Error("Transcript entry exceeds configured byte limit");
+    events = [...events, event];
+  }
+  const messages = events.flatMap(event => {
+    const projected = projectDecodedMessage(oodaMessage(event), { createdAt: event.occurredAt }, { ...session, agentName, syntheticInput });
+    return projected?.text ? [{ id: event.eventId, speaker: projected.speaker, role: projected.role, text: projected.text, timestamp: projected.timestamp }] : [];
+  });
+  return { kind: "page", cursor: page.cursor, hasMore: page.hasMore, messages, entryCount: events.length };
+}
+
 const pageSchema = Type.Object({ kind: Type.Literal("page"), cursor: Type.String(), hasMore: Type.Boolean(),
   requiredBytes: Type.Optional(Type.Number()), entries: Type.Array(Type.Object({ entryId: Type.String(),
     message: Type.Unknown(), createdAt: Type.Optional(Type.String()) })) });
@@ -51,13 +92,7 @@ class ExtractionHostCapacityError extends Error {
 type VisibleDeltaRequest = { agentId: string; sessionId: string; sessionKey: string;
   cursor?: string; maxMessages: number; maxBytes: number };
 
-export async function readHostVisibleDelta(params: VisibleDeltaRequest): Promise<unknown> {
-  // Keep host owner/admission state on its own thread. The SDK already offloads storage reads.
-  const sdkPath = "openclaw/plugin-sdk/session-transcript-runtime";
-  const sdk = await import(sdkPath) as { readSessionTranscriptVisibleMessageDelta?: (params: VisibleDeltaRequest) => Promise<unknown> };
-  if (!sdk.readSessionTranscriptVisibleMessageDelta) throw new Error("Host visible transcript API unavailable");
-  return sdk.readSessionTranscriptVisibleMessageDelta(params);
-}
+export type ReadVisibleDelta = (params: VisibleDeltaRequest) => Promise<unknown>;
 
 export type ExtractionPage = { kind: "page"; cursor: string; hasMore: boolean; messages: ExtractionMessage[]; entryCount: number } |
   { kind: "reset"; cursor: string } | { kind: "missing" } | { kind: "unavailable" };
@@ -80,14 +115,14 @@ export async function readExtractionPage(agentId: string, agentName: string, ses
   signal?: AbortSignal, syntheticInput?: SessionProjectionInput["syntheticInput"],
   { maxEntryBytes = 0, decoded = !read }: { maxEntryBytes?: number; decoded?: boolean } = {}): Promise<ExtractionPage> {
   signal?.throwIfAborted();
-  const readDelta = read ?? readHostVisibleDelta;
+  if (!read) throw new Error("Host visible transcript API unavailable");
   const entryLimit = maxEntryBytes || Infinity;
   let maxBytes = Math.min(1_000_000, entryLimit);
   let result: unknown;
   for (;;) {
     signal?.throwIfAborted();
     try {
-      result = await abortable(readDelta({ agentId, sessionId: session.sessionId,
+      result = await abortable(read({ agentId, sessionId: session.sessionId,
         sessionKey: session.sessionKey, ...(cursor ? { cursor } : {}), maxMessages: 40, maxBytes }), signal);
     } catch (error) {
       signal?.throwIfAborted();

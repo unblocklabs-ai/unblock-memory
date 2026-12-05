@@ -244,8 +244,9 @@ export type CaptainsLogPassOptions = {
   agentId: string;
   /** The live OpenClaw agent database, not the plugin work database. */
   databasePath: string;
+  transcriptSource?: StewardExcerptInput["transcriptSource"];
+  ignoreDueAt?: boolean;
   workspaceDir: string;
-  workStore: WorkStore;
   runner: Pick<StewardRunner, "complete">;
   owner: string;
   timezone?: string;
@@ -275,14 +276,15 @@ export type CaptainsLogPassOptions = {
   baselineMinInteractions?: number;
   /** Remaining salience weights and thresholds; the top-level thresholds above take precedence. */
   salience?: EmotionalSalienceOptions;
-  /** Preview without acquiring a lease, creating a file, or moving the schedule or watermark. */
-  dryRun?: boolean;
   signal?: AbortSignal;
   leaseMs?: number;
   heartbeatMs?: number;
   syntheticInput?: SyntheticInputFilterConfig;
   now?: () => number;
-};
+} & (
+  | { workStore: WorkStore; dryRun?: boolean; previewDb?: never }
+  | { workStore?: never; dryRun: true; previewDb: DatabaseSync | undefined }
+);
 
 /** A Captain's Log entry as just appended, with its durable ledger id. */
 type AppendedCaptainsLogEntry = Omit<CapturedEntry, "salienceSignals"> & { id: string };
@@ -339,7 +341,7 @@ export type CaptainsLogExcerptRead = {
 };
 
 /** Pure, structured-cloneable excerpt read: runs on the steward transcript worker (see `runStewardExcerptRead`). */
-export function readCaptainsLogExcerpts(input: StewardExcerptInput): CaptainsLogExcerptRead {
+export function readCaptainsLogExcerpts(input: StewardExcerptInput, ooda?: import("./ooda-transcript-reader.js").OodaTranscriptSource): CaptainsLogExcerptRead {
   const { databasePath, agentId, excludeChatTypes, from, to, cursor } = input;
   return readActiveSessionWindows<CaptainsLogExcerptRead>({ databasePath, agentId, excludeChatTypes, from, to, cursor, identity: true }, { excerpts: [] }, (windows, reader) => {
     const excerpts: CaptainsLogExcerpt[] = [];
@@ -388,7 +390,7 @@ export function readCaptainsLogExcerpts(input: StewardExcerptInput): CaptainsLog
       }
     }
     return { excerpts, ...(Number.isFinite(resumeAtMs) ? { resumeAtMs } : {}) };
-  }, { excerpts: [], sourceUnavailable: true });
+  }, { excerpts: [], sourceUnavailable: true }, ooda);
 }
 
 function dailyStamp(time: number, timezone: string): { day: string; time: string } {
@@ -662,6 +664,7 @@ function applyCapture(watermark: CaptainsLogWatermark, capture: Capture, lastEnt
 /** Scheduled pass (or read-only preview). Only a live WorkStore attempt may append or move the watermark. */
 export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promise<CaptainsLogPassResult> {
   const { agentId, workStore, dryRun, workspaceDir, now = Date.now } = options;
+  const db = workStore?.db ?? options.previewDb;
   const startedAt = now();
   const interval = options.intervalMinutes ?? 180, lookback = options.lookbackMinutes ?? 190;
   for (const [name, value, min] of [["intervalMinutes", interval, 1], ["lookbackMinutes", lookback, 0],
@@ -679,42 +682,45 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
   const leaseMs = options.leaseMs ?? DEFAULTS.steward.leaseMs;
   const key = { kind: CAPTAINS_LOG_KIND, scope: agentId, mode: "run" } as const;
   let claim: WorkClaim | undefined;
-  const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs: options.heartbeatMs, now });
-  const { signal } = fence;
+  const fence = workStore && !dryRun ? createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs: options.heartbeatMs, now }) : undefined;
+  const signal = fence?.signal ?? options.signal ?? new AbortController().signal;
   let sessions = 0, usage: StewardUsage | undefined, nextDueAt: number | undefined, distillationError: string | undefined;
   const recoveredEntryIds: string[] = [];
   const result = (outcome: PassOutcome): CaptainsLogPassResult =>
     ({ sessions, ...(usage ? { usage } : {}), ...(nextDueAt !== undefined ? { nextDueAt } : {}),
       ...(distillationError && outcome.status !== "failed" && outcome.status !== "aborted" ? { distillationError } : {}),
       ...(recoveredEntryIds.length ? { recoveredEntryIds } : {}), ...outcome });
-  const acquireClaim = (at: number) => workStore.claim({ ...key, owner: options.owner, leaseMs, now: at });
-  const unavailable = () => {
+  const acquireClaim = (at: number) => workStore?.claim({ ...key, owner: options.owner, leaseMs, now: at, ignoreDueAt: options.ignoreDueAt });
+  const unavailable = (workStore: WorkStore) => {
     const miss = claimMissStatus(workStore, key);
     nextDueAt = miss.dueAt;
     return result({ status: miss.status });
   };
   try {
-    if (!dryRun) {
+    if (workStore && !dryRun) {
       workStore.enqueue({ ...key, dueAt: 0, now: startedAt });
       claim = acquireClaim(startedAt);
-      if (!claim) return unavailable();
-      fence.startHeartbeat(claim);
+      if (!claim) return unavailable(workStore);
+      fence?.startHeartbeat(claim);
       ensureCaptainsLogSchema(workStore.db);
     }
 
-    const readWatermark = () => recoverWatermark(workspaceDir, claim?.artifactJson ??
-      (dryRun ? workStore.get(key.kind, key.scope)?.artifactJson : null) ?? null);
+    const readWatermark = () => {
+      const preview = dryRun && db && tableExists(db, "work_items")
+        ? db.prepare("SELECT artifact_json FROM work_items WHERE kind=? AND scope=?").get(key.kind, key.scope)?.artifact_json : null;
+      return recoverWatermark(workspaceDir, claim?.artifactJson ?? (typeof preview === "string" ? preview : null));
+    };
     const usageJson = () => usage ? JSON.stringify(usage) : undefined;
     const finish = (captured?: CaptainsLogWatermark, publish?: (db: DatabaseSync) => void, dueAt = targetDueAt) => {
       signal.throwIfAborted();
-      if (!claim) return;
+      if (!claim || !workStore) return;
       const held = claim;
       workStore.commitWithDomain(held, { nextDueAt: dueAt, keepArtifact: true, usageJson: usageJson(), now: now() }, db => {
         publish?.(db);
         if (captured) workStore.stageArtifact(held, { stage: "watermark", artifactJson: JSON.stringify(captured), now: now() });
       });
       claim = undefined;
-      fence.stopHeartbeat();
+      fence?.stopHeartbeat();
       nextDueAt = dueAt;
     };
     const lockPath = join(realpathSync(workspaceDir), ".unblock-memory-captains-log.lock");
@@ -722,7 +728,7 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
     const recover = claim ? await waitForPublicationLock(lockPath, signal) : undefined;
     try {
       snapshot = readWatermark();
-      while (claim && snapshot.recovered) {
+      while (workStore && claim && snapshot.recovered) {
         // Commit the recovered rows before a fresh receipt can replace their only durable copy.
         const { watermark, recovered } = snapshot;
         // The previous attempt may have stopped after writing bytes but before its fsync.
@@ -731,8 +737,8 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
         finish(watermark, db => persistEntries(db, agentId, recovered), at);
         recoveredEntryIds.push(...(recovered.entries ?? []).map((_, ordinal) => entryId(agentId, recovered, ordinal)));
         claim = acquireClaim(at);
-        if (!claim) return unavailable();
-        fence.startHeartbeat(claim);
+        if (!claim) return unavailable(workStore);
+        fence?.startHeartbeat(claim);
         snapshot = readWatermark();
       }
     } finally { recover?.(); }
@@ -745,14 +751,14 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
     // A window a missing source could not read (`resumeAtMs`) still opens the next one, even before any capture.
     const windowStart = Math.max(0, Math.min(lookbackStart, watermark.lastCapturedAtMs > 0 ? watermark.lastCapturedAtMs : Infinity,
       watermark.resumeAtMs ?? Infinity));
-    const input: StewardExcerptInput = { databasePath: options.databasePath, agentId, excludeChatTypes: options.excludeChatTypes,
+    const input: StewardExcerptInput = { databasePath: options.databasePath, transcriptSource: options.transcriptSource, agentId, excludeChatTypes: options.excludeChatTypes,
       syntheticInput: options.syntheticInput, from: windowStart, to: startedAt, cursor: watermark.sessionMaxSeq,
       partial: watermark.sessionPartial, maxSessions: options.maxSessionsPerRun ?? 0, maxCharsPerSession: options.maxCharsPerSession ?? 0 };
     // Off the gateway thread: window queries and full-history decompression would otherwise stall it for seconds.
     const read = await runStewardExcerptRead("captains-log", input, signal, () => readCaptainsLogExcerpts(input));
     const { excerpts } = read;
     sessions = excerpts.length;
-    if (includeSalience && sessions) annotateSalience(workStore.db, excerpts, salience);
+    if (db && includeSalience && sessions) annotateSalience(db, excerpts, salience);
     if (!sessions) {
       // An empty but incomplete read (a stale index, a cap) still holds capture time at what it owes until repair; a
       // missing transcript source captures nothing, but persists the first window it missed (capture time unchanged).
@@ -780,7 +786,7 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
     for (const [audienceKey, bucket] of groups) {
       // A scoped distillation never sees the shared file or another audience's excerpts. Legacy unscoped excerpts
       // can still enter the daily file, but cannot feed any expectation mirror or decision.
-      let existing = redactSecrets(audienceKey ? listCaptainsLogEntries(workStore.db, { agentId, day: stamp.day, audienceKey })
+      let existing = redactSecrets(audienceKey ? (db ? listCaptainsLogEntries(db, { agentId, day: stamp.day, audienceKey }) : [])
         .sort((a, b) => a.capturedAtMs - b.capturedAtMs || a.ordinal - b.ordinal)
         .map(({ topic, summary }) => `${topic}: ${summary}`).join("\n") : rawExisting);
       if (maxExisting > 0 && existing.length > maxExisting) existing = existing.slice(-maxExisting).replace(/^[\uDC00-\uDFFF]/u, "");
@@ -817,7 +823,7 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
     const bullets = entries.map(({ topic, summary, blocked }) => `- **${blocked ? "[BLOCKED] " : ""}${topic}:** ${summary}`);
     const section = `${LOG_HEADING}${stamp.time})\n\n${bullets.join("\n")}\n`;
     const markdown = `\n\n${section}`;
-    if (!claim) return result({ status: "preview", filePath, markdown });
+    if (!claim || !workStore) return result({ status: "preview", filePath, markdown });
     // Files and SQLite cannot commit atomically together. Stage the fingerprint and redacted ledger delta
     // before appending so the exact Markdown section can prove which entries and sequences to commit on retry.
     const digest = hash(section);
@@ -838,12 +844,12 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
       // Grade payloads stay in the private ledger; the CLI result carries only the scalar scores.
       entries: published.map(({ salienceSignals: _signals, ...entry }, ordinal) => ({ ...entry, id: entryId(agentId, receipt, ordinal) })) });
   } catch (error) {
-    return options.signal?.aborted ? release("aborted") : release("failed", fence.lost(error)
+    return options.signal?.aborted ? release("aborted") : release("failed", fence?.lost(error)
       ? "fence_lost" : redactSecrets(error instanceof Error ? error.message : String(error)));
-  } finally { fence.stopHeartbeat(); }
+  } finally { fence?.stopHeartbeat(); }
 
   function release(status: "aborted" | "failed", reason = "aborted"): CaptainsLogPassResult {
-    if (claim) {
+    if (claim && workStore) {
       const retryAt = status === "failed" ? retryDueAt() : targetDueAt;
       if (releaseFencedClaim(workStore, claim, { error: reason, retryAt, usageJson: usage ? JSON.stringify(usage) : undefined, now: now() })) {
         nextDueAt = retryAt;

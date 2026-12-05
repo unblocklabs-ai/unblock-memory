@@ -1,4 +1,5 @@
 import type { TranscriptReadLimits } from "./agent-transcript.js";
+import { DatabaseSync } from "node:sqlite";
 import type { UnblockMemoryConfig } from "./config.js";
 import { type InsideOutSource, type InsideOutSourcePaths, type UserTurnClassifier } from "./inside-out-sources.js";
 import { emotionBaselineHistory, type SentimentDriftOptions } from "./emotion-baselines.js";
@@ -18,13 +19,8 @@ export declare function humanIdentity(source: InsideOutSource, message: NonNulla
     sender: string;
     human: string;
 };
-/**
- * Grading's exact {@link UserTurnDecision} for a user turn under the configured synthetic-input policy (provenance and
- * `display` carriers on the message or event, `extraPrefixes`, bare control replies, decorated prompts). {@link interactions}
- * and the streaming source reader both use it, so a streamed transcript retains exactly what grading reads.
- */
-export declare function userTurnClassifier(syntheticInput?: SyntheticInputFilterConfig): UserTurnClassifier;
-export declare function interactions(source: InsideOutSource, budget: number, cached: (id: string) => boolean, after: number, syntheticInput?: SyntheticInputFilterConfig, purged?: (sessionId: string, messageId: string) => boolean): Generator<{
+export declare function userTurnClassifier(syntheticInput?: SyntheticInputFilterConfig, strip?: (text: string) => string): UserTurnClassifier;
+export declare function interactions(source: InsideOutSource, budget: number, cached: (id: string) => boolean, after: number, syntheticInput?: SyntheticInputFilterConfig, purged?: (sessionId: string, messageId: string) => boolean, strip?: (text: string) => string): Generator<{
     id: string;
     messageId: string;
     assistantId: string;
@@ -58,10 +54,7 @@ type InsideOutRunResult = {
     errors: string[];
     baselineError?: string;
 };
-type InsideOutRunOptions = {
-    agentId: string;
-    databasePath: string;
-    sessionsDir?: string;
+type InsideOutRunOptions = InsideOutSourcePaths & {
     storePath: string;
     config: UnblockMemoryConfig;
     signal?: AbortSignal;
@@ -372,7 +365,7 @@ export declare function reportInsideOutBaselineOverview(path: string, options?: 
         flagged: import("./emotion-baselines.js").SentimentDriftReport[];
     };
 };
-export declare function reportInsideOut(path: string, options?: {
+export declare function reportInsideOut(path: string | DatabaseSync, options?: {
     summary?: boolean;
     sender?: string;
     sessionId?: string;

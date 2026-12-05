@@ -405,8 +405,8 @@ entries read-only, or syncs now.
 | `fleetCommons.endpoint` | Unset | HTTPS feed URL, or HTTP to `localhost`, `127.0.0.1` or `[::1]`. No embedded credentials. |
 | `fleetCommons.feedPath` | Unset | Absolute path to a local JSON feed file (takes precedence over `endpoint`) |
 | `fleetCommons.apiKey` / `apiKeyFile` | Unset | Bearer token for `endpoint`, inline or from an absolute file path; never sent to a local feed |
-| `fleetCommons.syncIntervalMinutes` | `15` | `> 0` minutes between background syncs |
-| `fleetCommons.timeoutMs` | `10000` | `1..2147483647` ms per feed read or request |
+| `fleetCommons.syncIntervalMinutes` | `15` | Minutes between background syncs; `0` disables timers and startup pulls |
+| `fleetCommons.timeoutMs` | `10000` | Feed read or request deadline in ms; `0` disables the deadline |
 | `fleetCommons.maxEntries` | `0` | Non-negative safe integer. Entries kept after validation, most severe then most recently updated first (`0` = unlimited). |
 | `fleetCommons.maxFeedBytes` | `5242880` | `>= 0` feed bytes streamed before JSON parsing; a larger feed fails the sync and keeps the last good cache (`0` = unlimited) |
 | `fleetCommons.maxTitleChars` | `1024` | Maximum single-line title length in UTF-16 code units (`0` = unlimited) |

@@ -366,7 +366,7 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
             ((input.family === "cron_wrapper" || input.family === "heartbeat_control") && surface !== "cron" && surface !== "heartbeat"))
             return;
         const hostContext = context;
-        const identity = derivedAudienceContext(hostContext, agentId, sessionKey);
+        const identity = { ...derivedAudienceContext(hostContext, agentId, sessionKey), conversationId: context.ooda?.conversationId };
         const origin = trustedWhispererOrigin(hostContext);
         origin.threadId ??= nonBlank(hostContext.threadId);
         const chatType = nonBlank(hostContext.chatType)?.toLowerCase() ?? chatTypeFromSessionKey(sessionKey);

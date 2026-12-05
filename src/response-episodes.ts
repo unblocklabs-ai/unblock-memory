@@ -10,13 +10,15 @@ import { jsonHash } from "./json-hash.js";
 import { detachString, record } from "./guards.js";
 import { readTableColumns } from "./memory-database.js";
 import { createWorkerTracker, openWorkerReader, resolveWorkerSpec, type WorkerTracker } from "./worker-threads.js";
+import { oodaTranscriptEvent, visibleOodaEvent, type OodaBranch, type OodaTranscriptSource } from "./ooda-transcript-reader.js";
+import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 
 // Loaded by `response-episodes-worker` under plain Node: keep this module's import graph free of `openclaw`.
 
 export const RESPONSE_EXTRACTOR_VERSION = 8;
 const DISCOVERY_PAGE_SIZE = 101;
 type Row = { seq: number; eventJson: string; createdAt: number };
-export type ResponseSession = { sessionId: string; accountId: string; chatType: string; conversationId: string };
+export type ResponseSession = { sessionId: string; accountId: string; chatType: string; conversationId: string; provider?: string };
 type Text = { seq: number; role: "user" | "assistant"; text: string };
 export type ResponseEpisode = {
   id: string;
@@ -78,7 +80,7 @@ function classifyEvent(e: ReturnType<typeof decodeResponseRow>, session: Respons
     const senderId = meta?.senderId;
     if (m.provenance !== undefined || !isHumanSender(meta) ||
         typeof senderId !== "string" || !isApprovedSender(config.senderIds, senderId) ||
-        transport?.channel !== "slack" || transport.conversationRef !== session.conversationId) {
+        transport?.channel !== (session.provider ?? "slack") || transport?.conversationRef !== session.conversationId) {
       return FILTERED;
     }
     const raw = typeof meta?.upstreamUserText === "string" ? meta.upstreamUserText : messageText(m)?.text;
@@ -388,8 +390,69 @@ export type ResponseTranscriptRequest =
   | { op: "candidates"; config: ResponseAuditConfig; since: number; after: string }
   | { op: "admit"; input: ResponseSession | string; config: ResponseAuditConfig; since?: number; previousRevision?: string }
   | { op: "read"; input: ResponseSession | string; config: ResponseAuditConfig; previousRevision?: string };
-export type ResponseTranscriptWorkerData = { databasePath: string; agentId: string };
+export type ResponseTranscriptWorkerData = TranscriptSourceDescriptor;
 type Reader = ReturnType<typeof openWorkerReader<ResponseTranscriptRequest, ResponseSessions | ResponseRead | CandidatePage | ResponseAdmission>>;
+
+export class OodaResponseTranscriptReader {
+  constructor(private readonly source: OodaTranscriptSource) {}
+
+  #session(branch: OodaBranch, config: ResponseAuditConfig): ResponseSession | undefined {
+    const { conversation, session } = branch;
+    if (!config.chatTypes.includes(conversation.chatType)) return;
+    return { sessionId: session.sessionId, accountId: conversation.accountId ?? "", chatType: conversation.chatType,
+      conversationId: conversation.conversationId, provider: conversation.medium };
+  }
+
+  candidates(config: ResponseAuditConfig, since: number, after: string): CandidatePage {
+    const page: ResponseSession[] = [];
+    for (const session of this.source.listSessions().sort((a, b) => a.sessionId < b.sessionId ? -1 : 1)) {
+      if (session.sessionId <= after || session.updatedAt < since) continue;
+      const branch = this.source.branchMetadata(session.sessionId);
+      const input = branch && this.#session(branch, config);
+      if (input) page.push(input);
+      if (page.length === DISCOVERY_PAGE_SIZE) return { page, next: input!.sessionId };
+    }
+    return { page, next: undefined };
+  }
+
+  async sessions(config: ResponseAuditConfig, now: number, after: string): Promise<ResponseSessions> {
+    const sessions: ResponseSession[] = [], oversizedSessionIds = new Set<string>();
+    const since = responseLookbackStart(config.lookbackDays, now);
+    for (;;) {
+      const { page, next } = this.candidates(config, since, after);
+      for (const session of page) {
+        const result = await this.admit(session, config, since);
+        if (result.value) sessions.push(session);
+        if (result.unavailable === "oversized") oversizedSessionIds.add(session.sessionId);
+        if (config.maxSessionsPerPass && sessions.length > config.maxSessionsPerPass) return { sessions, oversizedSessionIds };
+      }
+      if (!next) return { sessions, oversizedSessionIds };
+      after = next;
+    }
+  }
+
+  async admit(input: ResponseSession | string, config: ResponseAuditConfig, since?: number, previousRevision?: string): Promise<ResponseAdmission> {
+    const branch = this.source.branchMetadata(typeof input === "string" ? input : input.sessionId);
+    const session = branch && this.#session(branch, config);
+    if (!session || !branch) return { value: null };
+    if (typeof input !== "string" && JSON.stringify(input) !== JSON.stringify(session)) return { value: undefined, unavailable: "stale" };
+    if (branch.session.status === "archived") return { value: undefined, unavailable: "cold" };
+    const limits = responseEpisodeLimits(config);
+    const revision = jsonHash(["ooda", RESPONSE_EXTRACTOR_VERSION, session, branch.rewriteGeneration, branch.maxSeq, config]);
+    if (since === undefined && revision === previousRevision) return { value: { unchanged: true, revision } };
+    let approved = since === undefined;
+    const extractor = responseEpisodeExtractor(session, config);
+    const status = await this.source.scanBranch(branch, event => {
+      if (!visibleOodaEvent(event) && event.kind !== "compaction") return;
+      const decoded = oodaTranscriptEvent(event, branch.conversation);
+      approved ||= event.occurredAt >= since! && approvedSenderEvent(decoded, config);
+      extractor.add({ seq: event.seq, createdAt: event.occurredAt, eventJson: "" }, decoded);
+    }, { maxEvents: limits.maxSessionEvents, maxBytes: limits.maxSessionBytes });
+    if (status !== "ready") return { value: undefined, unavailable: status };
+    if (!approved) return { value: null };
+    return { value: revision === previousRevision ? { unchanged: true, revision } : { ...extractor.finish(), revision } };
+  }
+}
 
 /** Tracker for audits run outside a runtime (CLI, tests); each runtime drains its own. */
 const defaultResponseTranscriptWorkers = createWorkerTracker();
@@ -405,13 +468,16 @@ export class ResponseTranscriptSource {
   readonly #signal?: AbortSignal;
   readonly #workers: WorkerTracker;
   readonly #reuse: boolean;
+  readonly #source?: TranscriptSourceDescriptor;
   #reader?: Reader;
-  constructor(databasePath: string, agentId: string, options: { signal?: AbortSignal; workers?: WorkerTracker; reuse?: boolean } = {}) {
+  constructor(databasePath: string, agentId: string, options: { signal?: AbortSignal; workers?: WorkerTracker; reuse?: boolean;
+    transcriptSource?: TranscriptSourceDescriptor } = {}) {
     this.#databasePath = databasePath;
     this.#agentId = agentId;
     this.#signal = options.signal;
     this.#workers = options.workers ?? defaultResponseTranscriptWorkers;
     this.#reuse = options.reuse ?? false;
+    this.#source = options.transcriptSource;
   }
   sessions(config: ResponseAuditConfig, now: number, after = ""): Promise<ResponseSessions> {
     return this.#run({ op: "sessions", config, now, after }) as Promise<ResponseSessions>;
@@ -430,7 +496,7 @@ export class ResponseTranscriptSource {
   async #run(request: ResponseTranscriptRequest) {
     this.#signal?.throwIfAborted();
     this.#workers.admit();
-    const workerData: ResponseTranscriptWorkerData = { databasePath: this.#databasePath, agentId: this.#agentId };
+    const workerData: ResponseTranscriptWorkerData = this.#source ?? { kind: "openclaw", dbPath: this.#databasePath, agentId: this.#agentId };
     const reader: Reader = this.#reader ?? openWorkerReader(resolveWorkerSpec(new URL("./response-episodes-worker.ts", import.meta.url)),
       { workerData, signal: this.#signal, tracker: this.#workers, closeOnFence: this.#reuse });
     if (this.#reuse) this.#reader = reader;

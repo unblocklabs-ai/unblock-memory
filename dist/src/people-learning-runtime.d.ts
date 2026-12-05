@@ -6,8 +6,6 @@ type PeopleLearningLimits = Pick<Parameters<typeof inventoryPeople>[0], "maxSess
     legacyBacklogMaxBytes?: number;
     cachedResponseLookbackDays?: number;
 };
-/** Whether automatic external analysis is approved for People Learning receipts (else receipts record `not_approved`). */
-export declare function isPeopleLearningAnalysisApproved(config: UnblockMemoryConfig): boolean;
 export type PeopleManifestEnsureResult = {
     kind: ReviewKind;
     runId?: string;

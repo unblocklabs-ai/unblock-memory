@@ -1,7 +1,7 @@
 import type { ResponseEpisode } from "./response-episodes.js";
 export type ResponseHuman = {
     key: string;
-    provider: "slack";
+    provider: string;
     accountScope: string;
     senderId: string;
     personId: string | null;

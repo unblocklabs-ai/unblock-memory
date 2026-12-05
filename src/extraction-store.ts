@@ -121,13 +121,18 @@ function recordKeys(paths: readonly string[] | undefined): string[][] | undefine
   return paths?.filter(path => /^[a-f0-9-]+\/[1-9]\d*$/.test(path)).map(path => path.split("/"));
 }
 
-function selectRecords(db: DatabaseSync, sessionId?: string, paths?: readonly string[]): ExtractedRecord[] {
+type ExtractionReportCursor = { observedAt: number; id: string } | { sessionId: string };
+function selectRecords(db: DatabaseSync, sessionId?: string, paths?: readonly string[],
+  page?: { limit: number; after?: { observedAt: number; id: string } }): ExtractedRecord[] {
   const keys = recordKeys(paths);
   if (keys && !keys.length) return [];
   return db.prepare(`SELECT m.*,s.metadata FROM extracted_memories m JOIN extraction_sessions s USING(session_id)
     WHERE status='active' ${sessionId === undefined ? "" : "AND session_id=?"}
     ${keys ? `AND (m.id,m.revision) IN (VALUES ${keys.map(() => "(?,?)").join(",")})` : ""}
-    ORDER BY observed_at,id`).all(...(sessionId === undefined ? [] : [sessionId]), ...(keys?.flat() ?? []))
+    ${page?.after ? "AND (m.observed_at,m.id)>(?,?)" : ""}
+    ORDER BY m.observed_at,m.id${page ? " LIMIT ?" : ""}`)
+    .all(...(sessionId === undefined ? [] : [sessionId]), ...(keys?.flat() ?? []),
+      ...(page?.after ? [page.after.observedAt, page.after.id] : []), ...(page ? [page.limit] : []))
     .map(r => ({ id: String(r.id), revision: Number(r.revision), text: String(r.text), sessionId: String(r.session_id),
       observedAt: Number(r.observed_at), evidence: JSON.parse(String(r.evidence)), metadata: JSON.parse(String(r.metadata)), judgment: JSON.parse(String(r.judgment)) }));
 }
@@ -164,6 +169,47 @@ export function readExtractedRevision(source: string | DatabaseSync): string | u
 
 /** A synthetic generation key preserves the full revision without changing the snapshot/storage format. */
 export const extractedRevisionGenerationKey = (revision: string) => `unblock-extracted#factSet=${revision}`;
+
+export function parseExtractionReportCursor(cursor: string) {
+  let after: ExtractionReportCursor | undefined;
+  try {
+    const value: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+    if (value && typeof value === "object") {
+      if ("sessionId" in value && typeof value.sessionId === "string") after = { sessionId: value.sessionId };
+      else if ("id" in value && typeof value.id === "string" && "observedAt" in value &&
+        typeof value.observedAt === "number" && Number.isSafeInteger(value.observedAt)) after = { observedAt: value.observedAt, id: value.id };
+    }
+  } catch { /* Invalid encoding or JSON. */ }
+  if (!after) throw new Error("Invalid extract report continuation cursor");
+  return after;
+}
+
+export function extractionReport(db: DatabaseSync, limit = 0, cursor?: string) {
+  const after = cursor === undefined ? undefined : parseExtractionReportCursor(cursor);
+  if (!tableExists(db, "extracted_memories") || !tableExists(db, "extraction_sessions")) return { status: "not_run" };
+  const encode = (next: ExtractionReportCursor) => Buffer.from(JSON.stringify(next)).toString("base64url");
+  const probe = (size: number) => Math.min(Number.MAX_SAFE_INTEGER, size + 1);
+  db.exec("BEGIN");
+  try {
+    const sessionAfter = after && "sessionId" in after ? after.sessionId : undefined;
+    const memories = sessionAfter !== undefined ? [] : selectRecords(db, undefined, undefined,
+      { limit: limit ? probe(limit) : -1, after: after && "observedAt" in after ? after : undefined });
+    if (limit && memories.length > limit) {
+      memories.pop();
+      const { observedAt, id } = memories.at(-1)!;
+      return { memories, sessions: [], next: encode({ observedAt, id }) };
+    }
+    const remaining = limit - memories.length;
+    const sessions = db.prepare(`SELECT session_id,updated_at,error,cursor IS NOT NULL AS checkpointed FROM extraction_sessions
+      ${sessionAfter !== undefined ? "WHERE session_id>?" : ""} ORDER BY session_id LIMIT ?`)
+      .all(...(sessionAfter !== undefined ? [sessionAfter] : []), limit ? probe(remaining) : -1);
+    if (!limit || sessions.length <= remaining) return { memories, sessions };
+    sessions.pop();
+    const session = sessions.at(-1);
+    // If memories used the entire page, resume immediately before the first session.
+    return { memories, sessions, next: encode({ sessionId: session ? String(session.session_id) : "" }) };
+  } finally { db.exec("ROLLBACK"); }
+}
 
 function withReadOnly<T>(path: string, busyTimeoutMs: number | undefined, empty: T, read: (db: DatabaseSync) => T): T {
   if (!existsSync(path)) return empty;
@@ -202,6 +248,7 @@ export class ExtractionStore {
         PRIMARY KEY(id,revision)
       ) STRICT;
       CREATE UNIQUE INDEX IF NOT EXISTS extracted_current ON extracted_memories(id) WHERE status='active';
+      CREATE INDEX IF NOT EXISTS extracted_report ON extracted_memories(observed_at,id) WHERE status='active';
       CREATE UNIQUE INDEX IF NOT EXISTS extracted_duplicate ON extracted_memories(session_id,digest) WHERE status='active';
       CREATE TABLE IF NOT EXISTS extraction_fact_set (
         id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL

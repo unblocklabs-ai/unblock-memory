@@ -1,5 +1,4 @@
 import { Type, type Static } from "typebox";
-import type { OpenClawConfig } from "openclaw/plugin-sdk/plugin-entry";
 import type { UnblockMemoryConfig } from "./config.js";
 import type { PeopleManifestEnsureResult } from "./people-learning-runtime.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
@@ -127,9 +126,9 @@ export type PeopleShadowArtifact = {
 };
 /** Host context that lets a publish pass create missing manifests itself (no People Learning cron needed). */
 export type PeopleInventoryContext = {
-    cfg: OpenClawConfig;
     config: UnblockMemoryConfig;
-    stateRoot?: string;
+    bootstrapDossiers?: boolean;
+    ensure(signal?: AbortSignal): Promise<PeopleManifestEnsureResult[]>;
 };
 export type PeopleShadowPassOptions = {
     /** `"shadow"` (default when omitted) is strictly read-only outside work_items; `"publish"` applies verified proposals. */

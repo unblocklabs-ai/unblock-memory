@@ -9,6 +9,13 @@ import { ExtractionStore } from "./extraction-store.js";
 import { dateOption } from "./date-option.js";
 import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
 import { afterStartupJitter } from "./startup-jitter.js";
+const readDelta = async (request) => {
+    const sdkPath = "openclaw/plugin-sdk/session-transcript-runtime";
+    const sdk = await import(sdkPath);
+    if (!sdk.readSessionTranscriptVisibleMessageDelta)
+        throw new Error("Host visible transcript API unavailable");
+    return sdk.readSessionTranscriptVisibleMessageDelta(request);
+};
 /** Bounded, content-free failure summary for logs: error class/code and the first message line, never prompts or transcripts. */
 function extractionFailureLog(agentId, error) {
     const value = error instanceof Error ? error : undefined;
@@ -44,7 +51,7 @@ export function registerExtraction(api, config, runtime, deps) {
         signal.throwIfAborted();
         let extractionFailed = true;
         try {
-            const result = await execute({ ...opts, signal, since, scheduled, sessionId });
+            const result = await execute({ ...opts, signal, since, scheduled, sessionId, readDelta });
             extractionFailed = false;
             return result;
         }

@@ -4,9 +4,6 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { noul } from "@unblocklabs/decisions";
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
-import { listAgentIds } from "openclaw/plugin-sdk/agent-runtime";
-import { resolveAgentWorkspaceDir } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
-import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
 import type { MemoryAnalysisSummary, MemoryClusterDetail, MemoryClusterList, MemoryClusterSort } from "./analysis.js";
 import type { UnblockMemoryConfig } from "./config.js";
 import { decideWithModel, resolveDecisionCredential } from "./decision-client.js";
@@ -19,7 +16,7 @@ import {
 } from "./fleet-organism.js";
 import type { SkillCatalogEntry } from "./manager.js";
 import { CRYSTAL_TIERS, listCrystals, MemoryCrystalsStore, summarizeCrystals } from "./memory-crystals.js";
-import { hasMemoryTable, MEMORY_DATABASE, tableExists } from "./memory-database.js";
+import { hasMemoryTable, openMemoryPreview, tableExists } from "./memory-database.js";
 import { OUTCOME_LEDGER_KIND, runOutcomeLedgerPass, summarizeOutcomeMetrics, type OutcomeLedgerPassResult } from "./outcome-ledger.js";
 import { responseCohort } from "./response-audit.js";
 import { resolveTimezone } from "./session-projector.js";
@@ -56,6 +53,7 @@ import {
 } from "./steward-skills.js";
 import { WorkFenceLostError, WorkStore } from "./work-store.js";
 import { afterStartupJitter } from "./startup-jitter.js";
+import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 
 /* ═════════════════════════ Background semaphore ═════════════════════════ */
 
@@ -117,7 +115,7 @@ export type StewardMemoryAccess = {
   skillCatalog?(params: { cfg: OpenClawConfig; agentId: string }): Promise<SkillCatalogEntry[]>;
 };
 
-type StewardRuntimeOptions = {
+export type StewardRuntimeOptions = {
   config: StewardConfig;
   /** Full plugin config (needed by publish-mode People Learning inventory and Captain's Log). */
   pluginConfig?: UnblockMemoryConfig;
@@ -132,7 +130,12 @@ type StewardRuntimeOptions = {
   transcriptDbForAgent?(cfg: OpenClawConfig, agentId: string): string;
   workspaceDirForAgent?(cfg: OpenClawConfig, agentId: string): string;
   listAgents?(cfg: OpenClawConfig): string[];
+  transcriptSource?: TranscriptSourceDescriptor;
+  timezone?: string;
+  peopleInventory?(cfg: OpenClawConfig, agentId: string): PeopleInventoryContext | undefined;
   shutdownGraceMs?: number;
+  /** The owning host closes (rather than replacing) its service only after all admitted work settles. */
+  drainOnStop?: boolean;
   /** Window for the staggered first tick after `gateway_start` (default `startup.jitterMaxMs`; `0` starts at once). */
   startupJitterMaxMs?: number;
   /** Test seam for the post-Captain's-Log d1.2 expectation check (defaults to `@unblocklabs/decisions`). */
@@ -246,7 +249,7 @@ function msOption(value: string, flag: string): number {
 /** One Expectations pass, shared by the background tick and `memory-steward expectations --run`. */
 function expectationsPassOptions(
   config: StewardConfig["expectations"],
-  base: Pick<ExpectationsPassOptions, "agentId" | "workStore" | "owner" | "timezone" | "signal" | "syntheticInput">,
+  base: Pick<ExpectationsPassOptions, "agentId" | "workStore" | "owner" | "timezone" | "signal" | "syntheticInput" | "transcriptSource" | "ignoreDueAt">,
   runner: Pick<StewardRunner, "complete"> | undefined,
   databasePath: () => string,
 ): ExpectationsPassOptions {
@@ -271,12 +274,12 @@ function expectationsPassOptions(
 }
 
 /** One Captain's Log pass, shared by the background tick and the `captains-log` CLI. */
-function captainsLogPassOptions(
+function captainsLogPassOptions<T extends Pick<CaptainsLogPassOptions, "agentId" | "syntheticInput" | "databasePath" | "workspaceDir" |
+  "runner" | "owner" | "timezone" | "signal" | "transcriptSource" | "ignoreDueAt">>(
   config: StewardConfig["captainsLog"],
-  base: Pick<CaptainsLogPassOptions, "agentId" | "syntheticInput" | "databasePath" | "workspaceDir" | "workStore" | "runner" |
-    "owner" | "timezone" | "signal" | "dryRun">,
+  base: T,
   pluginConfig: UnblockMemoryConfig | undefined,
-): CaptainsLogPassOptions {
+) {
   return {
     ...base,
     intervalMinutes: config.intervalMinutes,
@@ -473,7 +476,7 @@ const skillsCorpusConfigured = (pluginConfig: UnblockMemoryConfig | undefined) =
   !pluginConfig || pluginConfig.corpora.some(corpus => corpus.kind === "skills");
 
 /** Configured skills sources (root + glob) for one agent: the only places `skill-apply` may write a `SKILL.md`. */
-function skillSources(pluginConfig: UnblockMemoryConfig | undefined, workspaceDir: string): SkillSource[] | undefined {
+export function skillSources(pluginConfig: UnblockMemoryConfig | undefined, workspaceDir: string): SkillSource[] | undefined {
   if (!pluginConfig) return undefined;
   const skillCorpora = pluginConfig.corpora.filter(corpus => corpus.kind === "skills");
   return resolveSources(workspaceDir, skillCorpora).map(({ root, pattern }) => ({ root, pattern }));
@@ -484,13 +487,10 @@ class StewardShutdownError extends Error {
   constructor() { super("gateway stopping"); }
 }
 
-export function registerStewardRuntime(api: OpenClawPluginApi, options: StewardRuntimeOptions) {
-  const dbPathForAgent = options.dbPathForAgent ?? ((agentId: string) => join(agentStateDir(agentId), MEMORY_DATABASE));
-  const transcriptDbForAgent = options.transcriptDbForAgent ?? agentTranscriptDatabase;
-  const workspaceDirForAgent = options.workspaceDirForAgent ?? resolveAgentWorkspaceDir;
-  const listAgents = options.listAgents ?? listAgentIds;
-  const openWorkStore = options.openWorkStore ?? ((dbPath: string) => new WorkStore(dbPath));
-  registerStewardCli(api, options, dbPathForAgent, openWorkStore, transcriptDbForAgent, workspaceDirForAgent);
+type Paths = Required<Pick<StewardRuntimeOptions, "dbPathForAgent" | "transcriptDbForAgent" | "workspaceDirForAgent" | "listAgents" | "openWorkStore">>;
+export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on" | "logger" | "registrationMode">,
+  options: StewardRuntimeOptions & Paths) {
+  const { dbPathForAgent, transcriptDbForAgent, workspaceDirForAgent, listAgents, openWorkStore } = options;
 
   const owner = `steward:${process.pid}:${randomUUID()}`;
   const openStores = new Set<WorkStore>();
@@ -513,7 +513,7 @@ export function registerStewardRuntime(api: OpenClawPluginApi, options: StewardR
   // Never draft proposals that no `skill-apply` could ever land: without a skills corpus there is no allowed root.
   const skillsCorpusReady = skillsCorpusConfigured(options.pluginConfig);
   // Same cohort Response Audit writes, so outcomes never mix verdicts from another judge configuration.
-  const outcomeCohort = options.pluginConfig?.responseAudit.enabled
+  const outcomeCohort = options.pluginConfig
     ? responseCohort(options.pluginConfig.responseAudit, options.pluginConfig.decisionModel.model, options.pluginConfig.decisionModel.endpoint)
     : undefined;
 
@@ -529,32 +529,43 @@ export function registerStewardRuntime(api: OpenClawPluginApi, options: StewardR
     { name: SKILLS_WORK_KIND, enabled: skills.enabled && skillsCorpusReady, interval: skills.intervalMinutes, durable: true },
   ] as const;
 
+  const captureLog = async (agentId: string, runner: Pick<StewardRunner, "complete">, signal: AbortSignal, manual: boolean,
+    store: { workStore: WorkStore } | { dryRun: true; previewDb: DatabaseSync | undefined }) => {
+    const result = await runCaptainsLogPass(captainsLogPassOptions(options.config.captainsLog, {
+      ...store, agentId, owner, signal, ignoreDueAt: manual, syntheticInput: options.pluginConfig?.syntheticInput,
+      databasePath: transcriptDbForAgent(api.config, agentId), transcriptSource: options.transcriptSource,
+      workspaceDir: workspaceDirForAgent(api.config, agentId), runner,
+      timezone: resolveTimezone(options.timezone ?? api.config?.agents?.defaults?.userTimezone?.trim()),
+    }, options.pluginConfig));
+    lastCaptainsLogResults.set(agentId, result);
+    if (result.distillationError) api.logger.warn(`unblock-memory steward captains_log (${agentId}): ${result.distillationError}`);
+    return result;
+  };
   const runPass = async (name: typeof passes[number]["name"], agentId: string, store: WorkStore, dbPath: string,
-    runner: Pick<StewardRunner, "complete"> | undefined, signal: AbortSignal) => {
-    const timezone = resolveTimezone(api.config?.agents?.defaults?.userTimezone?.trim());
+    runner: Pick<StewardRunner, "complete"> | undefined, signal: AbortSignal, manual = false) => {
+    const timezone = resolveTimezone(options.timezone ?? api.config?.agents?.defaults?.userTimezone?.trim());
     const syntheticInput = options.pluginConfig?.syntheticInput;
-    const common = { agentId, workStore: store, owner, signal };
+    const transcriptSource = options.transcriptSource;
+    const common = { agentId, workStore: store, owner, signal, ignoreDueAt: manual };
     switch (name) {
       case OUTCOME_LEDGER_KIND:
-        lastOutcomeLedgerResults.set(agentId, await runOutcomeLedgerPass({
-          ...common, intervalMinutes: outcomeLedger.intervalMinutes, lookbackMs: outcomeLedger.lookbackMs,
+        return save(lastOutcomeLedgerResults, await runOutcomeLedgerPass({
+          ...common, transcriptSource, intervalMinutes: outcomeLedger.intervalMinutes, lookbackMs: outcomeLedger.lookbackMs,
           maxRowsPerPass: outcomeLedger.maxRowsPerPass, publicationChunkSize: outcomeLedger.publicationChunkSize,
           matchWindowMs: outcomeLedger.matchWindowMs, retentionDays: outcomeLedger.retentionDays,
           ...(outcomeLedger.lateEvidenceRescanMs === undefined ? {} : { lateEvidenceRescanMs: outcomeLedger.lateEvidenceRescanMs }),
           ...(options.pluginConfig ? { baselineMinInteractions: options.pluginConfig.insideOut.baselineMinInteractions } : {}),
           ...(outcomeCohort ? { responseCohort: outcomeCohort } : {}),
         }));
-        break;
       case EXPECTATIONS_KIND:
-        lastExpectationsResults.set(agentId, await runExpectationsPass(expectationsPassOptions(
-          expectations, { ...common, timezone, syntheticInput }, runner, () => transcriptDbForAgent(api.config, agentId),
+        return save(lastExpectationsResults, await runExpectationsPass(expectationsPassOptions(
+          expectations, { ...common, timezone, syntheticInput, transcriptSource }, runner, () => transcriptDbForAgent(api.config, agentId),
         )));
-        break;
       case PEOPLE_SHADOW_KIND:
         if (!runner) break;
-        lastResults.set(agentId, await runPeopleShadowPass({
+        return save(lastResults, await runPeopleShadowPass({
           ...common, dbPath, runner, mode: options.config.peopleShadow.mode,
-          ...(options.pluginConfig ? { inventoryContext: { cfg: api.config, config: options.pluginConfig } satisfies PeopleInventoryContext } : {}),
+          inventoryContext: options.peopleInventory?.(api.config, agentId),
           minConfidence: options.config.peopleShadow.minConfidence, maxHandles: options.config.peopleShadow.maxHandles,
           maxExcerptChars: options.config.peopleShadow.maxExcerptChars, maxExportBytes: options.config.peopleShadow.maxExportBytes,
           ...(options.config.peopleShadow.includeInteractionLearning === undefined ? {}
@@ -564,16 +575,10 @@ export function registerStewardRuntime(api: OpenClawPluginApi, options: StewardR
           includeResponseAudit: options.config.peopleShadow.includeResponseAudit, maxItems: options.config.peopleShadow.maxItemsPerRun,
           timeoutMs: options.config.peopleShadow.timeoutMs, maxStrikes: options.config.work.maxStrikes,
         }));
-        break;
       case CAPTAINS_LOG_KIND: {
         try {
-          if (options.config.captainsLog.enabled && runner) {
-            const result = await runCaptainsLogPass(captainsLogPassOptions(options.config.captainsLog, {
-              ...common, syntheticInput, databasePath: transcriptDbForAgent(api.config, agentId),
-              workspaceDir: workspaceDirForAgent(api.config, agentId), runner, timezone,
-            }, options.pluginConfig));
-            lastCaptainsLogResults.set(agentId, result);
-            if (result.distillationError) api.logger.warn(`unblock-memory steward captains_log (${agentId}): ${result.distillationError}`);
+          if ((manual || options.config.captainsLog.enabled) && runner) {
+            return await captureLog(agentId, runner, signal, manual, { workStore: store });
           }
         } finally {
           const resolution = await drainCaptainsLogFollowUp(options, { store, agentId, owner, signal,
@@ -585,47 +590,41 @@ export function registerStewardRuntime(api: OpenClawPluginApi, options: StewardR
       case CRYSTALS_KIND: {
         const memory = options.memory?.();
         if (!memory) break;
-        if (!workDue(store, CRYSTALS_KIND, agentId)) {
-          lastCrystalsResults.set(agentId, crystalsNotDue(store, agentId));
-          break;
-        }
+        if (!manual && !workDue(store, CRYSTALS_KIND, agentId)) return save(lastCrystalsResults, crystalsNotDue(store, agentId));
         const { manager, error } = await memory.getMemorySearchManager({ cfg: api.config, agentId });
         if (!manager) throw new Error(error ?? "memory manager unavailable");
-        lastCrystalsResults.set(agentId, await runCrystalsPass(crystalsPassOptions(crystals, common,
+        return save(lastCrystalsResults, await runCrystalsPass(crystalsPassOptions(crystals, common,
           runner, manager, memory.analysisExecutable === true, options.pluginConfig)));
-        break;
       }
       case OVERNIGHT_KIND: {
         if (!runner) break;
         const memory = options.memory?.();
         let manager: StewardMemoryManager | null = null;
         const quiet = withinQuietHours(overnightLocalParts(Date.now(), timezone).hour, overnight.quietHoursStartHour, overnight.quietHoursEndHour);
-        if (memory?.deepThought && (overnight.voltaireEnabled || overnight.preAnswerEnabled) && quiet &&
-            workDue(store, OVERNIGHT_KIND, agentId)) {
+        if (memory?.deepThought && (overnight.voltaireEnabled || overnight.preAnswerEnabled) && (manual || quiet &&
+            workDue(store, OVERNIGHT_KIND, agentId))) {
           try { manager = (await memory.getMemorySearchManager({ cfg: api.config, agentId })).manager; }
           catch { manager = null; } // Post-mortems still run without the index.
         }
         const deepThought = manager ? memory?.deepThought?.(agentId, api.config) : undefined;
-        lastOvernightResults.set(agentId, await runOvernightThinkingPass(overnightPassOptions(overnight,
-          { ...common, timezone, syntheticInput }, runner,
+        return save(lastOvernightResults, await runOvernightThinkingPass(overnightPassOptions(overnight,
+          { ...common, timezone, syntheticInput, ignoreQuietHours: manual }, runner,
           manager ? { manager, cfg: api.config, ...(deepThought ? { deepThought } : {}) } : undefined,
           () => workspaceDirForAgent(api.config, agentId))));
-        break;
       }
       case SKILLS_WORK_KIND: {
         const memory = options.memory?.();
-        if (!runner || !memory?.skillCatalog) break;
-        if (!workDue(store, SKILLS_WORK_KIND, agentId)) {
-          lastSkillsResults.set(agentId, skillsNotDue(store, agentId));
-          break;
-        }
+        if (!runner || !memory?.skillCatalog || !skillsCorpusReady) break;
+        if (!manual && !workDue(store, SKILLS_WORK_KIND, agentId)) return save(lastSkillsResults, skillsNotDue(store, agentId));
         const catalog = await memory.skillCatalog({ cfg: api.config, agentId });
         const decision = await skillReplayDecision(options.pluginConfig);
         const sources = skillSources(options.pluginConfig, workspaceDirForAgent(api.config, agentId));
-        lastSkillsResults.set(agentId, await runStewardSkillsPass(skillsPassOptions(skills, common, runner, catalog, decision, sources)));
-        break;
+        return save(lastSkillsResults, await runStewardSkillsPass(skillsPassOptions(skills, common, runner, catalog, decision, sources)));
       }
     }
+    return { status: "unavailable" };
+
+    function save<T>(results: Map<string, T>, result: T): T { results.set(agentId, result); return result; }
   };
 
   // Independent clocks; a busy lane never owns the scheduler. The semaphore controls only executing work.
@@ -769,7 +768,8 @@ export function registerStewardRuntime(api: OpenClawPluginApi, options: StewardR
     if (active.size) {
       const pending = Promise.all([...active.values()].map(task => task.promise));
       let graceTimer: NodeJS.Timeout | undefined;
-      await Promise.race([
+      if (options.drainOnStop) await pending;
+      else await Promise.race([
         pending.catch(() => undefined),
         new Promise<void>(resolve => { graceTimer = setTimeout(resolve, options.shutdownGraceMs ?? DEFAULTS.steward.shutdownGraceMs); graceTimer.unref?.(); }),
       ]);
@@ -809,6 +809,27 @@ export function registerStewardRuntime(api: OpenClawPluginApi, options: StewardR
     owner,
     tick,
     stop,
+    async runNow(agentId: string, signal: AbortSignal, kind?: string, dryRun = false) {
+      if (dryRun) {
+        if (kind !== CAPTAINS_LOG_KIND) throw new Error("Dry run requires kind=captains_log");
+        signal.throwIfAborted();
+        const runner = options.createRunner();
+        if (!runner) return { status: "unavailable" };
+        using previewDb = openMemoryPreview(dbPathForAgent(agentId));
+        return await captureLog(agentId, runner, signal, true, { dryRun: true, previewDb });
+      }
+      const selected = kind === undefined ? passes : passes.filter(pass => pass.name === kind);
+      if (!selected.length) throw new Error("Unknown Steward work kind");
+      const results: Record<string, unknown> = {};
+      const runner = options.createRunner();
+      for (const pass of selected) {
+        signal.throwIfAborted();
+        const dbPath = dbPathForAgent(agentId), store = openWorkStore(dbPath);
+        try { results[pass.name] = await runPass(pass.name, agentId, store, dbPath, runner, signal, true); }
+        finally { store.close(); }
+      }
+      return kind ? results[kind] : results;
+    },
     lastResults: () => new Map(lastResults),
     lastCaptainsLogResults: () => new Map(lastCaptainsLogResults),
     lastOutcomeLedgerResults: () => new Map(lastOutcomeLedgerResults),
@@ -832,16 +853,16 @@ function summarize(items: readonly { kind: string; status: string }[]) {
   return byKind;
 }
 
-function registerStewardCli(
+export function registerStewardCli(
   api: OpenClawPluginApi,
-  options: StewardRuntimeOptions,
+  options: StewardRuntimeOptions & Paths,
   dbPathForAgent: (agentId: string) => string,
   openWorkStore: (dbPath: string) => WorkStore,
   transcriptDbForAgent: (cfg: OpenClawConfig, agentId: string) => string,
   workspaceDirForAgent: (cfg: OpenClawConfig, agentId: string) => string,
 ) {
   const knownAgent = (cfg: OpenClawConfig, agentId: string) => {
-    if (!(options.listAgents ?? listAgentIds)(cfg).includes(agentId)) throw new Error("Unknown steward agent");
+    if (!options.listAgents(cfg).includes(agentId)) throw new Error("Unknown steward agent");
     return dbPathForAgent(agentId);
   };
   const withStore = <T>(dbPath: string, fn: (store: WorkStore) => T): T => {
@@ -896,22 +917,27 @@ function registerStewardCli(
         const dbPath = knownAgent(cfg, opts.agent);
         const runner = options.createRunner();
         if (!runner) { console.log(JSON.stringify({ status: "disabled" })); process.exitCode = 1; return; }
-        const store = openWorkStore(dbPath);
         const owner = `steward-cli:${process.pid}:${randomUUID()}`;
+        const base = {
+          agentId: opts.agent,
+          syntheticInput: options.pluginConfig?.syntheticInput,
+          databasePath: transcriptDbForAgent(cfg, opts.agent),
+          workspaceDir: workspaceDirForAgent(cfg, opts.agent),
+          runner,
+          owner,
+          timezone: resolveTimezone(cfg.agents?.defaults?.userTimezone?.trim()),
+        };
+        if (opts.dryRun) {
+          using previewDb = openMemoryPreview(dbPath);
+          const result = await runCaptainsLogPass(captainsLogPassOptions(options.config.captainsLog,
+            { ...base, dryRun: true, previewDb }, options.pluginConfig));
+          console.log(JSON.stringify(result, null, 2));
+          return;
+        }
+        const store = openWorkStore(dbPath);
         try {
-          const result = await runCaptainsLogPass(captainsLogPassOptions(options.config.captainsLog, {
-            agentId: opts.agent,
-            syntheticInput: options.pluginConfig?.syntheticInput,
-            databasePath: transcriptDbForAgent(cfg, opts.agent),
-            workspaceDir: workspaceDirForAgent(cfg, opts.agent),
-            workStore: store,
-            runner,
-            owner,
-            timezone: resolveTimezone(cfg.agents?.defaults?.userTimezone?.trim()),
-            dryRun: Boolean(opts.dryRun),
-          }, options.pluginConfig));
-          // A dry run never appends, so it never resolves or mirrors anything either.
-          const resolution = opts.dryRun ? undefined : await drainCaptainsLogFollowUp(options, { store, agentId: opts.agent, owner,
+          const result = await runCaptainsLogPass(captainsLogPassOptions(options.config.captainsLog, { ...base, workStore: store }, options.pluginConfig));
+          const resolution = await drainCaptainsLogFollowUp(options, { store, agentId: opts.agent, owner,
             warn: message => console.warn(message) });
           console.log(JSON.stringify(resolution ? { ...result, expectationsResolution: resolution } : result, null, 2));
         } finally { store.close(); }

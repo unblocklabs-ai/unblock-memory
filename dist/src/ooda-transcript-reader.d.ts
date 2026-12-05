@@ -1,14 +1,38 @@
 import type { ActiveBranchSnapshot, CanonicalEvent, PublicOodaTranscriptReader } from "@unblocklabs/ooda-sdk";
 import type { OodaTranscriptSourceDescriptor } from "./transcript-source.js";
 export type OodaBranch = Omit<ActiveBranchSnapshot, "events">;
-/** The public core reader owns all OODA database access and snapshot semantics. */
 export declare class OodaTranscriptSource {
     readonly reader: PublicOodaTranscriptReader;
+    private readonly dbPath;
     private constructor();
     static open({ moduleUrl, dbPath }: OodaTranscriptSourceDescriptor): Promise<OodaTranscriptSource>;
     listSessions(): import("@unblocklabs/ooda-sdk").SessionRecord[];
     branchMetadata(sessionId: string): OodaBranch | null;
-    isCurrent(branch: OodaBranch): boolean;
+    isCurrent(branch: OodaBranch, allowArchived?: boolean): boolean;
+    /** Full active prefix, including tool calls and compactions omitted from readVisibleDelta. */
+    scanBranch(branch: OodaBranch, visit: (event: CanonicalEvent) => void | false, { maxBytes, maxEvents, signal, afterSeq, allowArchived }?: {
+        maxBytes?: number;
+        maxEvents?: number;
+        signal?: AbortSignal;
+        afterSeq?: number;
+        allowArchived?: boolean;
+    }): "oversized" | "unreadable" | "stale" | "ready";
+    /** Exact owed activity without reading any payload, including archived branches. */
+    windowActivity(branch: OodaBranch, afterSeq: number, from: number, through: number): {
+        latestSeq: number;
+        earliestAt: number;
+        latestAt: number;
+    } | null | undefined;
+    /** One active metadata traversal; hydrate one matching event at a time (including an oversized single event). */
+    scanWindow(branch: OodaBranch, visit: (event: CanonicalEvent) => void | false, { from, through, maxSeq, keepUserContext, maxBytes, maxEvents, signal }: {
+        from: number;
+        through: number;
+        maxSeq?: number;
+        keepUserContext?: boolean;
+        maxBytes?: number;
+        maxEvents?: number;
+        signal?: AbortSignal;
+    }): "oversized" | "unreadable" | "stale" | "ready";
     /** Stream only visible messages within the captured prefix. A forward append does not invalidate that prefix. */
     scanVisible(branch: OodaBranch, visit: (event: CanonicalEvent) => void, { maxBytes, maxEvents, signal }?: {
         maxBytes?: number;
@@ -69,4 +93,46 @@ export declare function oodaMessageEvent(event: CanonicalEvent): {
         senderId: string | null;
         senderName: string | null;
     };
+};
+/** Supply transport fields from the durable conversation, not from model-authored content. */
+export declare function oodaTranscriptEvent(event: CanonicalEvent, conversation: OodaBranch["conversation"]): {
+    type: string;
+    timestamp: string;
+    message: {
+        __openclaw: {
+            runTerminal?: boolean | undefined;
+            transport: {
+                channel: string;
+                conversationRef: string;
+                threadId: string | undefined;
+            };
+            senderIdentity?: {
+                id: string;
+                senderKind: string;
+            } | {
+                senderKind: string;
+            } | undefined;
+            senderId?: string | undefined;
+            senderName?: string | null | undefined;
+        };
+        stopReason?: string | undefined;
+        senderId: string | undefined;
+        channel: string | undefined;
+        model: string | undefined;
+        provenance?: {
+            kind: string;
+            sourceTool: string | null | undefined;
+        } | undefined;
+        toolName?: unknown;
+        toolCallId?: unknown;
+        content: unknown;
+        role: string;
+        timestamp: number;
+        senderName: string | null;
+    };
+    id: string;
+    seq: number;
+    observedAt: number;
+    runId: string | null;
+    kind: import("@unblocklabs/ooda-sdk").CanonicalEventKind;
 };

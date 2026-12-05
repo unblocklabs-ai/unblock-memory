@@ -2,7 +2,8 @@
 import { statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { parentPort, workerData } from "node:worker_threads";
-import { isCronSessionKey, isSqliteBusy, owedActivityProbe, sameSweepFile, UNSEEN_SEQUENCE, type TranscriptWorkerJob } from "./steward-transcript.js";
+import { isCronSessionKey, isSqliteBusy, owedActivityProbe, readActiveSessionWindows, sameSweepFile, UNSEEN_SEQUENCE, type TranscriptWorkerJob } from "./steward-transcript.js";
+import { OodaTranscriptSource } from "./ooda-transcript-reader.js";
 
 /** Apply the page reader's exact owed-activity rule and compare watched generations in one SQLite snapshot. */
 function scanSweepSnapshot({ input: options, file }: Extract<TranscriptWorkerJob, { pass: "sweep-snapshot" }>): Set<string> | undefined {
@@ -46,9 +47,18 @@ function scanSweepSnapshot({ input: options, file }: Extract<TranscriptWorkerJob
 
 const job = workerData as TranscriptWorkerJob;
 try {
-  const value = job.pass === "sweep-snapshot" ? scanSweepSnapshot(job) : job.pass === "captains-log"
-    ? (await import("./steward-captains-log.js")).readCaptainsLogExcerpts(job.input)
-    : (await import("./steward-expectations.js")).readExpectationExcerpts(job.input);
+  const descriptor = job.input.transcriptSource;
+  using ooda = descriptor?.kind === "ooda" ? await OodaTranscriptSource.open(descriptor) : undefined;
+  const value = job.pass === "sweep-snapshot" ? ooda ? readActiveSessionWindows<Set<string> | undefined>({
+    ...job.input, cursor: job.input.consumed, agentId: descriptor!.agentId,
+  }, undefined, (windows, _reader, generations) => {
+    const changed = new Set(windows.filter(window => !job.input.automation.test(window.sessionKey) &&
+      !isCronSessionKey(window.sessionKey, job.input.syntheticInput)).map(window => window.sessionId));
+    for (const [id, generation] of job.input.generations) if (generations.get(id) !== generation) changed.add(id);
+    return changed;
+  }, undefined, ooda) : scanSweepSnapshot(job) : job.pass === "captains-log"
+    ? (await import("./steward-captains-log.js")).readCaptainsLogExcerpts(job.input, ooda)
+    : (await import("./steward-expectations.js")).readExpectationExcerpts(job.input, ooda);
   parentPort!.postMessage({ ok: true, value });
 } catch (error) {
   parentPort!.postMessage({ ok: false, error: error instanceof Error ? error.message : String(error) });

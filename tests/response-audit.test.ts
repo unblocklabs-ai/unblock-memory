@@ -541,6 +541,28 @@ test("transcript changes during inference reject stale judgments", async t => {
   assert.equal(result.coverage?.stale, 1); assert.equal(result.coverage?.evaluated, 0);
 });
 
+test("an unlimited audit cannot publish after another run takes its expired lease", async t => {
+  const { db, options } = await fixture(t);
+  t.after(() => db.close());
+  let successor: string | undefined;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    if (!successor) {
+      using state = new DatabaseSync(options.storePath);
+      state.exec("UPDATE response_lease SET expires=0");
+      const store = new ResponseAuditStore(options.storePath);
+      try { successor = store.acquire(Date.now()); } finally { store.close(); }
+      assert.ok(successor);
+    }
+    return Response.json(payload(JSON.parse(String(init.body))));
+  });
+  const result = await auditResponses({ ...options, config: { ...options.config,
+    responseAudit: { ...options.config.responseAudit, deadlineMs: 0 } } });
+  assert.equal(result.status, "unavailable");
+  using state = new DatabaseSync(options.storePath, { readOnly: true });
+  assert.equal(state.prepare("SELECT token FROM response_lease").get()?.token, successor);
+  assert.equal(state.prepare("SELECT count(*) n FROM response_results WHERE status='ok'").get()?.n, 0);
+});
+
 test("cancellation settles even with an uncooperative provider and releases the audit lease", { timeout: 2000 }, async t => {
   const { db, options } = await fixture(t); t.after(() => db.close());
   const controller = new AbortController();

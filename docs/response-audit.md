@@ -59,7 +59,8 @@ approved senders or decision model credentials. Set it false to omit polarity, a
 frustration and intensity questions while retaining quality/repair judgments.
 `intervalMinutes` controls their shared cadence; no second sentiment timer is needed.
 For example, `720` means every 12 hours; `0` means manual-only. `maxEpisodes`
-defaults to 20 per run (maximum 100), so one scheduled run may not clear a backlog.
+defaults to 20 per run; `0` leaves it unlimited. `deadlineMs` defaults to
+120000 ms; `0` removes the whole-pass deadline without disabling cancellation.
 The Gateway checks a durable per-agent due time on startup and every minute (no
 agent-turn cron or separate launchd job). First enablement waits one interval;
 restarts preserve the due time and an overdue schedule gets one bounded catch-up,

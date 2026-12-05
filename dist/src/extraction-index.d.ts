@@ -24,7 +24,7 @@ export declare function extractedHit(record: ExtractedRecord, score: number): Co
  * the collection is embedded (incremental, and repairs interruptions between publication and embedding). Every update
  * or withdrawal owes `removed` purge debt and is securely purged (FTS blocks included) before this resolves.
  */
-export declare function syncExtractedIndex(store: Parameters<typeof syncProjectedOwingPurge>[0], records: ExtractedRecord[], signal?: AbortSignal): Promise<{
+export declare function syncExtractedIndex(store: Parameters<typeof syncProjectedOwingPurge>[0], records: ExtractedRecord[], signal?: AbortSignal, embed?: boolean): Promise<{
     upserted: number;
     unchanged: number;
     retracted: number;
@@ -32,4 +32,4 @@ export declare function syncExtractedIndex(store: Parameters<typeof syncProjecte
     generation: number;
 }>;
 /** The receipt lives with the index: rebuilding it or changing its collection invalidates prior acknowledgement. */
-export declare function publishExtractedIndex(store: Parameters<typeof syncProjectedOwingPurge>[0] & Pick<QMDStore, "getCollectionGeneration">, revision: string | undefined, records: () => ExtractedRecord[], signal?: AbortSignal): Promise<boolean>;
+export declare function publishExtractedIndex(store: Parameters<typeof syncProjectedOwingPurge>[0] & Pick<QMDStore, "getCollectionGeneration">, revision: string | undefined, records: () => ExtractedRecord[], signal?: AbortSignal, embed?: boolean): Promise<boolean>;

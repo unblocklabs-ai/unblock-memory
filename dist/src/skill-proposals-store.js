@@ -700,6 +700,20 @@ function acquireApplyLock(dir, waitMs, staleMs) {
         sleepSync(Math.min(delay, remaining));
     }
 }
+async function waitForApplyLock(dir, waitMs, staleMs, signal) {
+    const path = join(dir, APPLY_LOCK_NAME), attempt = fileLockAttempt(path, staleMs);
+    const deadline = waitMs > 0 ? performance.now() + waitMs : Infinity;
+    for (let delay = 5;; delay = Math.min(delay * 2, 100)) {
+        signal.throwIfAborted();
+        const release = attempt();
+        if (release)
+            return release;
+        const remaining = deadline - performance.now();
+        if (remaining <= 0)
+            throw new SkillProposalError("locked", `Another skill apply holds ${path}`);
+        await delayAsync(Math.min(delay, remaining), undefined, { signal });
+    }
+}
 /** A `description_update` must carry exactly the description its content declares, or the reviewed text is not what lands. */
 function assertDescriptionRoundTrip(proposal) {
     if (proposal.kind !== "description_update")
@@ -750,7 +764,7 @@ function planApply(current, target) {
  * recording that), the row is marked `applied` without writing. `dryRun` previews the diff without locking, writing or
  * changing state.
  */
-export function applyApprovedProposal(db, input) {
+function prepareApply(db, input) {
     if (!input.dryRun && db.isTransaction)
         throw new Error("Skill apply must own its publication transaction");
     if (!hasTable(db))
@@ -764,7 +778,7 @@ export function applyApprovedProposal(db, input) {
     let target = targetOf(initial, input);
     if (input.dryRun) {
         const plan = planApply(initial, target);
-        return { status: "preview", proposal: initial, targetPath: target, diff: plan.diff, bytesWritten: 0 };
+        return { preview: { status: "preview", proposal: initial, targetPath: target, diff: plan.diff, bytesWritten: 0 } };
     }
     if (initial.kind === "new_skill") {
         const created = creatableDirectories(target, input.allowedSources);
@@ -776,9 +790,37 @@ export function applyApprovedProposal(db, input) {
             target = targetOf(initial, input);
         }
     }
-    // Lock order is always file lock, then SQLite write lock, so two appliers can never deadlock on each other.
-    const release = acquireApplyLock(dirname(target), lockWaitMs, lockStaleMs);
+    return { target, lockWaitMs, lockStaleMs };
+}
+export function applyApprovedProposal(db, input) {
+    const plan = prepareApply(db, input);
+    if (plan.preview)
+        return plan.preview;
+    const release = acquireApplyLock(dirname(plan.target), plan.lockWaitMs, plan.lockStaleMs);
     try {
+        return applyUnderLock(db, input, plan.target);
+    }
+    finally {
+        release();
+    }
+}
+export async function applyApprovedProposalAsync(db, input, signal) {
+    signal.throwIfAborted();
+    const plan = prepareApply(db, input);
+    if (plan.preview)
+        return plan.preview;
+    const release = await waitForApplyLock(dirname(plan.target), plan.lockWaitMs, plan.lockStaleMs, signal);
+    try {
+        signal.throwIfAborted();
+        return applyUnderLock(db, input, plan.target);
+    }
+    finally {
+        release();
+    }
+}
+function applyUnderLock(db, input, target) {
+    // Lock order is always file lock, then SQLite write lock, so two appliers can never deadlock on each other.
+    {
         const current = approvedProposal(db, input);
         if (targetOf(current, input) !== target)
             throw new SkillProposalError("conflict", `Skill proposal ${input.id} target changed during apply`);
@@ -820,9 +862,6 @@ export function applyApprovedProposal(db, input) {
             }
             throw error;
         }
-    }
-    finally {
-        release();
     }
 }
 /* ───────────────────────────── Reads ───────────────────────────── */

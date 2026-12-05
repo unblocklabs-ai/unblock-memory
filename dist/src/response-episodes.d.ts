@@ -1,5 +1,7 @@
 import { type ResponseAuditConfig } from "./response-config.js";
 import { type WorkerTracker } from "./worker-threads.js";
+import { type OodaTranscriptSource } from "./ooda-transcript-reader.js";
+import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 export declare const RESPONSE_EXTRACTOR_VERSION = 8;
 type Row = {
     seq: number;
@@ -11,6 +13,7 @@ export type ResponseSession = {
     accountId: string;
     chatType: string;
     conversationId: string;
+    provider?: string;
 };
 type Text = {
     seq: number;
@@ -109,10 +112,15 @@ export type ResponseTranscriptRequest = {
     config: ResponseAuditConfig;
     previousRevision?: string;
 };
-export type ResponseTranscriptWorkerData = {
-    databasePath: string;
-    agentId: string;
-};
+export type ResponseTranscriptWorkerData = TranscriptSourceDescriptor;
+export declare class OodaResponseTranscriptReader {
+    #private;
+    private readonly source;
+    constructor(source: OodaTranscriptSource);
+    candidates(config: ResponseAuditConfig, since: number, after: string): CandidatePage;
+    sessions(config: ResponseAuditConfig, now: number, after: string): Promise<ResponseSessions>;
+    admit(input: ResponseSession | string, config: ResponseAuditConfig, since?: number, previousRevision?: string): Promise<ResponseAdmission>;
+}
 /**
  * Response Audit's transcript access off the gateway event loop: candidate discovery and each session read run on a
  * `worker_threads` worker with its own read-only SQLite connection. A scoped audit reuses it through discovery,
@@ -124,6 +132,7 @@ export declare class ResponseTranscriptSource {
         signal?: AbortSignal;
         workers?: WorkerTracker;
         reuse?: boolean;
+        transcriptSource?: TranscriptSourceDescriptor;
     });
     sessions(config: ResponseAuditConfig, now: number, after?: string): Promise<ResponseSessions>;
     candidates(config: ResponseAuditConfig, since: number, after: string): Promise<CandidatePage>;

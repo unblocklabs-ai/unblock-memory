@@ -393,6 +393,15 @@ export class PeopleStore {
             const existingPerson = this.#personRow(personId);
             if (existingPerson.status !== "active")
                 return { personId, created: false, active: false };
+            // A historical sighting isn't a directory update: it may establish
+            // first contact, but cannot replace current identity metadata.
+            if (!directorySync && (now < (existing.last_seen_at ?? "") || now < (existing.last_synced_at ?? ""))) {
+                if (now < existing.first_seen_at) {
+                    this.#db.prepare("UPDATE person_identities SET first_seen_at=? WHERE provider=? AND account_scope=? AND external_id=?")
+                        .run(now, provider, accountScope, externalId);
+                }
+                return { personId, created: false, active: true };
+            }
         }
         if (!existing) {
             const displayName = optional(input.displayName) ?? optional(input.realName) ?? externalId;
@@ -435,20 +444,20 @@ export class PeopleStore {
           last_synced_at = COALESCE(?, last_synced_at)
         WHERE provider = ? AND account_scope = ? AND external_id = ?
       `)
-                .run(optional(input.displayName), optional(input.realName), optional(input.handle), optional(input.avatarUrl), optional(input.title), input.isBot === undefined ? null : Number(input.isBot), input.isDeactivated === undefined ? null : Number(input.isDeactivated), now, input.syncedAt ?? null, provider, accountScope, externalId);
+                .run(optional(input.displayName), optional(input.realName), optional(input.handle), optional(input.avatarUrl), optional(input.title), input.isBot === undefined ? null : Number(input.isBot), input.isDeactivated === undefined ? null : Number(input.isDeactivated), existing.last_seen_at && existing.last_seen_at > now ? existing.last_seen_at : now, input.syncedAt ?? null, provider, accountScope, externalId);
             const displayName = [optional(input.displayName), optional(input.realName)]
                 .find(name => name !== null && name !== externalId);
             if (displayName) {
                 // Repair generated ID placeholders without renaming an established person.
                 this.#db.prepare(`
-          UPDATE people SET display_name = ?, updated_at = ?
+          UPDATE people SET display_name = ?, updated_at = max(updated_at,?)
           WHERE id = ? AND display_name = ? AND preferred_name IS NULL
         `).run(displayName, now, personId, externalId);
             }
             if (!directorySync) {
                 this.#db
-                    .prepare("UPDATE people SET last_seen_at = ?, updated_at = ? WHERE id = ?")
-                    .run(now, now, personId);
+                    .prepare("UPDATE people SET last_seen_at = max(coalesce(last_seen_at,?),?), updated_at = max(updated_at,?) WHERE id = ?")
+                    .run(now, now, now, personId);
             }
         }
         if (input.isDeactivated === true) {

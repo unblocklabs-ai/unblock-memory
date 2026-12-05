@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 import { type WorkStore } from "./work-store.js";
 export declare const OUTCOME_LEDGER_KIND = "outcome_ledger";
 export declare class OutcomeLedgerStore {
@@ -33,6 +34,8 @@ export type OutcomeLedgerPassOptions = {
     recipeHash?: string;
     /** When supplied, only consider episodes from the configured Response Audit cohort. */
     responseCohort?: string;
+    transcriptSource?: TranscriptSourceDescriptor;
+    ignoreDueAt?: boolean;
     signal?: AbortSignal;
     now?: () => number;
 };

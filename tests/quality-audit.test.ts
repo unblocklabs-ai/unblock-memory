@@ -163,6 +163,10 @@ test("multi-chunk pages preserve UTF-16 slices without repeatedly materializing 
   const second = await auditQualityPage({ ...f.params, after: first.next, limit: 20 });
   assert.equal(second.done, true);
   assert.deepEqual(requested, chunks);
+  const unlimited = await auditQualityPage({ ...f.params, limit: 0 });
+  assert.equal(unlimited.done, true);
+  assert.equal(unlimited.scanned, 25);
+  assert.equal(unlimited.cached, 25);
   assert.deepEqual(packSizes, [6, 6, 6, 2, 5]);
 });
 

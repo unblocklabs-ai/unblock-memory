@@ -47,8 +47,8 @@ const oodaSearchParameters = Type.Object({
     ...searchParameters.properties,
     bm25Query: Type.Optional(searchParameters.properties.bm25Query),
     vectorQuery: Type.Optional(searchParameters.properties.vectorQuery),
-    query: Type.Optional(Type.String({ pattern: "\\S", description: "Shorthand for both retrieval queries." })),
-    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Alias for maxResults." })),
+    query: Type.Optional(Type.String({ pattern: "\\S", description: "Fallback for both retrieval lanes when no complete bm25Query/vectorQuery pair is supplied." })),
+    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Alias used only when maxResults is unset." })),
     sessionFilter: Type.Optional(Type.Object({
         ...searchParameters.properties.sessionFilter.properties,
         chatType: Type.Optional(Type.Enum(["channel", "group", "direct", "internal"], { type: "string" })),
@@ -63,6 +63,11 @@ const getParameters = Type.Object({
         revision: Type.String({ pattern: "\\S" }),
     }, { additionalProperties: false, description: "Use nextCursor from a truncated read, without from." })),
     lines: Type.Optional(Type.Integer({ minimum: 1, maximum: DEFAULTS.memoryWhisperer.memoryGetMaxLines, description: `Requested lines; default ${DEFAULTS.memoryWhisperer.memoryGetDefaultLines}, also bounded by ${DEFAULTS.memoryWhisperer.memoryGetMaxChars} content characters.` })),
+}, { additionalProperties: false });
+const oodaGetParameters = Type.Object({
+    ...getParameters.properties,
+    path: Type.Optional(Type.String({ pattern: "\\S", description: "The exact source path returned by memory_search. Takes precedence over docid." })),
+    docid: Type.Optional(Type.String({ pattern: "\\S", description: "QMD document ID (at least six hex digits), used only when path is absent." })),
 }, { additionalProperties: false });
 const syncSessionsParameters = Type.Object({
     force: Type.Optional(Type.Boolean()),
@@ -212,7 +217,7 @@ export function createSearchTool(runtime, ctx, decisionModel, retrieval, diagnos
         name: "memory_search",
         label: "Memory Search",
         description: "Search this agent's memory corpora with BM25 and vector queries. The configured decision endpoint (Codex LB by default) receives the semantic query and candidate passages to rank usefulness. If judging is unavailable, returns unjudged retrieval leads without applying minUsefulness. Supply keywords in bm25Query and the information needed in vectorQuery." +
-            (host === "ooda" ? " Alternatively, supply query for both lanes." : "") +
+            (host === "ooda" ? " Only the query pair or a single query is needed; corpora and sessionFilter are optional. A complete pair takes precedence." : "") +
             " Skills are excluded. Inspect source context with memory_get. Empty results or errors do not prove absence of a fact.",
         parameters,
         async execute(toolCallId, params, signal) {
@@ -229,14 +234,11 @@ export function createSearchTool(runtime, ctx, decisionModel, retrieval, diagnos
                 const input = host === "ooda" ? Value.Parse(oodaSearchParameters, params)
                     : { ...Value.Parse(searchParameters, params), query: undefined, limit: undefined };
                 const { bm25Query, vectorQuery, query, limit, corpora, sessionFilter, maxResults: requestedResults, minUsefulness, } = input;
-                const lex = query ?? bm25Query, vec = query ?? vectorQuery;
-                if (lex === undefined || vec === undefined || (query !== undefined && (bm25Query !== undefined || vectorQuery !== undefined))) {
-                    throw new Error("Provide query or both bm25Query and vectorQuery, not both forms");
-                }
-                if (limit !== undefined && requestedResults !== undefined)
-                    throw new Error("Provide limit or maxResults, not both");
+                const lex = nonBlank(bm25Query), vec = nonBlank(vectorQuery), shorthand = nonBlank(query);
+                const queries = lex && vec ? { lex, vec } : shorthand ? { lex: shorthand, vec: shorthand } : undefined;
+                if (!queries)
+                    throw new Error("Provide query or both bm25Query and vectorQuery");
                 const maxResults = Math.min(requestedResults ?? limit ?? retrieval.defaultResults, retrieval.maxResults || Infinity);
-                const queries = { lex: lex.trim(), vec: vec.trim() };
                 const normalizedCorpora = corpora?.map((corpus) => corpus.trim());
                 request.corpora = normalizedCorpora?.length && !normalizedCorpora.includes("all")
                     ? normalizedCorpora
@@ -325,7 +327,7 @@ export function createSearchTool(runtime, ctx, decisionModel, retrieval, diagnos
         },
     };
 }
-export function createGetTool(runtime, ctx, recallLedger, fallback) {
+export function createGetTool(runtime, ctx, recallLedger, fallback, host = "openclaw") {
     const active = getContext(ctx);
     if (!active)
         return null;
@@ -333,14 +335,19 @@ export function createGetTool(runtime, ctx, recallLedger, fallback) {
         name: "memory_get",
         label: "Memory Get",
         description: `Read an exact indexed qmd:// source path. Defaults to ${DEFAULTS.memoryWhisperer.memoryGetDefaultLines} lines and at most ${DEFAULTS.memoryWhisperer.memoryGetMaxChars} content characters. Continue with nextFrom as from or nextCursor as cursor. On stale_cursor, restart the read.`,
-        parameters: getParameters,
+        parameters: host === "ooda" ? oodaGetParameters : getParameters,
         async execute(toolCallId, params, signal) {
             signal?.throwIfAborted();
             const readAtMs = Date.now();
-            const { path: untrimmedPath, from, lines, cursor } = Value.Parse(getParameters, params);
-            if (from !== undefined && cursor !== undefined)
+            const input = host === "ooda" ? Value.Parse(oodaGetParameters, params) : { ...Value.Parse(getParameters, params), docid: undefined };
+            const { lines, cursor } = input;
+            if (host === "openclaw" && input.from !== undefined && cursor !== undefined)
                 throw new Error("Provide from and cursor separately, not together");
-            const path = untrimmedPath.trim();
+            const from = cursor ? undefined : input.from;
+            const sourcePath = nonBlank(input.path);
+            const path = sourcePath ?? nonBlank(input.docid);
+            if (!path)
+                throw new Error("Provide the path returned by memory_search or a QMD docid");
             const startLine = cursor?.line ?? from;
             const eventKey = `get:${toolEventScope(active)}:${nonBlank(toolCallId) ?? randomUUID()}`;
             const recordRead = (result) => {
@@ -370,6 +377,7 @@ export function createGetTool(runtime, ctx, recallLedger, fallback) {
             try {
                 const result = await manager.readFile({
                     relPath: path,
+                    ...(sourcePath ? {} : { docid: true }),
                     from,
                     lines,
                     ...(cursor ? { cursor } : {}),

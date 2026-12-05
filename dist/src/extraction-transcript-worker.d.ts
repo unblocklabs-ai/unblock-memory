@@ -1,5 +1,5 @@
 import { prepareExtractionChunk, type ExtractionChunkInput } from "./extraction-chunk.js";
-import { extractionSessions, readExtractionPage } from "./extraction-source.js";
+import { extractionSessions, oodaExtractionSessions, readExtractionPage } from "./extraction-source.js";
 type Source = {
     agentId: string;
     agentName: string;
@@ -10,6 +10,9 @@ type Source = {
 export type ExtractionTranscriptRequest = {
     op: "catalog";
     args: Parameters<typeof extractionSessions>;
+} | {
+    op: "ooda-catalog";
+    chatTypes: Parameters<typeof oodaExtractionSessions>[1];
 } | (Source & ({
     op: "chunk";
     input: ExtractionChunkInput;

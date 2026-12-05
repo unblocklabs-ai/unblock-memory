@@ -1,12 +1,24 @@
 /** One audit's ordered transcript requests on one read-only connection. */
 import { lstatSync } from "node:fs";
 import { parentPort, workerData } from "node:worker_threads";
-import { ResponseTranscriptReader, type ResponseTranscriptRequest, type ResponseTranscriptWorkerData } from "./response-episodes.js";
+import { OodaResponseTranscriptReader, ResponseTranscriptReader, type ResponseTranscriptRequest, type ResponseTranscriptWorkerData } from "./response-episodes.js";
 import { serveWorkerReader } from "./worker-threads.js";
+import { OodaTranscriptSource } from "./ooda-transcript-reader.js";
 
-const { databasePath, agentId } = workerData as ResponseTranscriptWorkerData;
+const descriptor = workerData as ResponseTranscriptWorkerData;
+const { dbPath: databasePath, agentId } = descriptor;
 let reader: ResponseTranscriptReader | undefined, identity: string | undefined;
-serveWorkerReader(parentPort!, (request: ResponseTranscriptRequest) => {
+let ooda: OodaResponseTranscriptReader | undefined;
+serveWorkerReader(parentPort!, async (request: ResponseTranscriptRequest) => {
+  if (descriptor.kind === "ooda") {
+    ooda ??= new OodaResponseTranscriptReader(await OodaTranscriptSource.open(descriptor));
+    switch (request.op) {
+      case "sessions": return ooda.sessions(request.config, request.now, request.after);
+      case "candidates": return ooda.candidates(request.config, request.since, request.after);
+      case "admit": return ooda.admit(request.input, request.config, request.since, request.previousRevision);
+      case "read": return (await ooda.admit(request.input, request.config, undefined, request.previousRevision)).value;
+    }
+  }
   const stat = lstatSync(databasePath, { bigint: true });
   if (!stat.isFile()) throw new Error("Response Audit transcript database must be a regular file, not a symlink");
   const current = `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;

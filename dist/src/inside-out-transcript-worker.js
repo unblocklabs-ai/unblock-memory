@@ -7,7 +7,9 @@ import { DEFAULTS } from "./defaults.js";
 import { serveWorkerReader } from "./worker-threads.js";
 const { paths, storePath } = workerData;
 const errors = [];
-const options = { ...paths, classifyUserTurn: userTurnClassifier(paths.syntheticInput) };
+const strip = paths.reasoningModule
+    ? (await import(paths.reasoningModule)).stripReasoningTagsFromText : undefined;
+const options = { ...paths, classifyUserTurn: userTurnClassifier(paths.syntheticInput, strip) };
 let sources = readInsideOutSources(options, errors);
 let source;
 let nextInteraction;
@@ -62,7 +64,7 @@ serveWorkerReader(parentPort, async (request) => {
         return true;
     };
     cached = 0;
-    nextInteraction = interactions(transcript, request.budget, skip, request.after, paths.syntheticInput, purgedMessageReader(db));
+    nextInteraction = interactions(transcript, request.budget, skip, request.after, paths.syntheticInput, purgedMessageReader(db), strip);
     return { kind: "loaded", sessionId: transcript.sessionId,
         lastSeq: transcript.lastSeq ?? transcript.events.reduce((last, event) => Math.max(last, event.seq), 0) };
 });

@@ -63,6 +63,8 @@ export type ExpectationsPassOptions = {
     runner?: Pick<StewardRunner, "complete">;
     /** The live OpenClaw agent database (`openclaw-agent.sqlite`). Required for session extraction and sweeps. */
     databasePath?: string;
+    transcriptSource?: StewardExcerptInput["transcriptSource"];
+    ignoreDueAt?: boolean;
     timezone?: string;
     intervalMinutes?: number;
     /** Session window per pass; `0` = all history. */
@@ -170,7 +172,7 @@ export type ExpectationExcerptRead = {
  * was considered, or a character budget left messages unread. Pure and structured-cloneable: runs on the steward
  * transcript worker (see `runStewardExcerptRead`).
  */
-export declare function readExpectationExcerpts(input: StewardExcerptInput): ExpectationExcerptRead;
+export declare function readExpectationExcerpts(input: StewardExcerptInput, ooda?: import("./ooda-transcript-reader.js").OodaTranscriptSource): ExpectationExcerptRead;
 /** Scheduled Expectations pass. Only a live WorkStore attempt may write expectations or move the watermark. */
 export declare function runExpectationsPass(options: ExpectationsPassOptions): Promise<ExpectationsPassResult>;
 /** A just-appended Captain's Log entry (`id` is its `captains_log_entries` row). */

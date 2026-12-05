@@ -1,7 +1,7 @@
 import type { ChatType, ConversationRecord, OodaHostContext, TurnLane } from "@unblocklabs/ooda-sdk";
 import { homedir } from "node:os";
 import { statSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_CORPORA, HOST_PROMPT_HOOK_TIMEOUT_MS, resolveConfig, WHISPERER_NAMES } from "./config.js";
 import { nonBlank, record } from "./guards.js";
@@ -16,20 +16,31 @@ const chatTypes = ["channel", "group", "direct", "internal"] as const;
 const bundledSkills = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../skills" : "../../skills", import.meta.url));
 type Scope = "all" | "audience" | "thread";
 
-function path(value: string) { return resolve(value.startsWith("~/") ? join(homedir(), value.slice(2)) : value); }
+export function resolveOodaPath(value: string, base: string) {
+  return resolve(base, value === "~" ? homedir() : value.startsWith("~/") ? join(homedir(), value.slice(2)) : value);
+}
 
 function parseScope(value: unknown): Scope | undefined {
   if (value === undefined || value === "all" || value === "audience" || value === "thread") return value;
   throw new Error("Invalid Unblock Memory OODA sessionRecall scope");
 }
 
-function parseLegacy(value: unknown): LegacyImport | undefined {
+function resolveStorePath(value: string, base: string, containsStore: (path: string) => boolean) {
+  if (!isAbsolute(value) && value !== "~" && !value.startsWith("~/")) {
+    const legacy = resolve(process.cwd(), value);
+    if (containsStore(legacy)) return legacy;
+  }
+  return resolveOodaPath(value, base);
+}
+
+function parseLegacy(value: unknown, base: string): LegacyImport | undefined {
   if (value === undefined) return;
   const legacy = record(value);
   const indexPath = nonBlank(legacy?.indexPath), collections: unknown = legacy?.collections ?? [];
   if (!indexPath || !Array.isArray(collections) || !collections.every((entry): entry is string =>
     typeof entry === "string" && /^[\w.-]+$/u.test(entry))) throw new Error("Invalid Unblock Memory OODA legacyImport");
-  return { indexPath: path(indexPath), collections: [...new Set(collections)] };
+  return { indexPath: resolveStorePath(indexPath, base, path => !!statSync(path, { throwIfNoEntry: false })?.isFile()),
+    collections: [...new Set(collections)] };
 }
 
 function audience(conversation: ConversationRecord) {
@@ -44,7 +55,10 @@ function sameFile(left: string, right: string) {
   return !!a && !!b && a.dev === b.dev && a.ino === b.ino;
 }
 
-export function resolveOodaConfig(host: OodaHostContext, raw = host.pluginConfig) {
+type ConfigHost = Pick<OodaHostContext, "configPath" | "agentId" | "workspace" | "stateDir" | "timezone" | "pluginConfig"> & {
+  transcripts: Pick<OodaHostContext["transcripts"], "agentId" | "dbPath" | "readerModuleUrl" | "getConversation">;
+};
+export function resolveOodaConfig(host: ConfigHost, raw = host.pluginConfig) {
   const { stateDir: configuredState, indexFile, syncIntervalMs, wakeDeadlineMs = HOST_PROMPT_HOOK_TIMEOUT_MS, embeddings, lanes: laneConfig,
     legacyImport: legacy, sessionRecall, ...full } = raw;
   if (typeof wakeDeadlineMs !== "number" || !Number.isSafeInteger(wakeDeadlineMs) || wakeDeadlineMs < 0) {
@@ -54,7 +68,8 @@ export function resolveOodaConfig(host: OodaHostContext, raw = host.pluginConfig
   if (!Array.isArray(configuredLanes) || !configuredLanes.every((lane): lane is TurnLane => lanes.some(valid => valid === lane))) {
     throw new Error("Invalid Unblock Memory OODA lanes");
   }
-  const legacyImport = parseLegacy(legacy);
+  const base = dirname(host.configPath || ".");
+  const legacyImport = parseLegacy(legacy, base);
   const recall = record(sessionRecall), defaultScope = parseScope(recall?.scope) ?? "all";
   const overrides = new Map(chatTypes.map(type => [type, parseScope(record(recall?.scopeByChatType)?.[type])]));
   const allowed = recall?.chatTypes;
@@ -85,9 +100,11 @@ export function resolveOodaConfig(host: OodaHostContext, raw = host.pluginConfig
     };
   };
 
-  const stateDir = path(nonBlank(configuredState) ?? join(host.stateDir, "unblock-memory"));
   const configuredIndex = nonBlank(indexFile) ?? "qmd.sqlite";
-  const indexPath = configuredIndex.startsWith("~/") || isAbsolute(configuredIndex) ? path(configuredIndex) : resolve(stateDir, configuredIndex);
+  const stateDir = resolveStorePath(nonBlank(configuredState) ?? join(host.stateDir, "unblock-memory"), base,
+    path => [join(path, MEMORY_DATABASE), ...(!isAbsolute(configuredIndex) && !configuredIndex.startsWith("~/") ? [resolve(path, configuredIndex)] : [])]
+      .some(file => !!statSync(file, { throwIfNoEntry: false })?.isFile()));
+  const indexPath = configuredIndex.startsWith("~/") || isAbsolute(configuredIndex) ? resolveOodaPath(configuredIndex, base) : resolve(stateDir, configuredIndex);
   const env = { host: "ooda", agentId: host.agentId, workspaceDir: host.workspace,
     stateDir, indexPath, dbPath: join(stateDir, MEMORY_DATABASE), timezone: host.timezone,
     transcriptSource: { kind: "ooda", agentId: host.transcripts.agentId, dbPath: host.transcripts.dbPath,
@@ -106,8 +123,31 @@ export function resolveOodaConfig(host: OodaHostContext, raw = host.pluginConfig
   const memory = record(full.memoryWhisperer);
   const people = record(full.people);
   const triggers = full.whispererTriggers;
+  const steward = record(full.steward);
+  const extraction = record(full.extraction);
+  const session = Array.isArray(corpora) ? corpora.map(record).find(c => c?.kind === "sessions") : undefined;
+  const extractionTypes = session ? (Array.isArray(session.chatTypes) ? session.chatTypes : chatTypes).filter(type => type !== "internal") : [];
+  const withPaths = (value: unknown, keys: string[]) => {
+    const options = record(value);
+    if (!options) return value;
+    return { ...options, ...Object.fromEntries(keys.flatMap(key =>
+      typeof options[key] === "string" && options[key].trim() ? [[key, resolveOodaPath(options[key], base)]] : [])) };
+  };
   const config = resolveConfig({
     ...full, corpora,
+    analysis: withPaths(full.analysis, ["executable"]),
+    decisionModel: withPaths(full.decisionModel, ["apiKeyFile"]),
+    fleetCommons: withPaths(full.fleetCommons, ["apiKeyFile", "feedPath"]),
+    steward: steward || full.steward === undefined ? {
+      enabled: false, ...record(withPaths(steward, ["apiKeyFile"])),
+      captainsLog: steward?.captainsLog === undefined || record(steward.captainsLog)
+        ? { excludeChatTypes: [], ...record(steward?.captainsLog) } : steward.captainsLog,
+      expectations: steward?.expectations === undefined || record(steward.expectations)
+        ? { excludeChatTypes: [], ...record(steward?.expectations) } : steward.expectations,
+    } : full.steward,
+    extraction: extraction || full.extraction === undefined ? { chatTypes: extractionTypes, ...extraction } : full.extraction,
+    responseAudit: full.responseAudit === undefined || record(full.responseAudit)
+      ? { senderIds: ["*"], chatTypes: ["direct", "group", "channel"], ...record(full.responseAudit) } : full.responseAudit,
     memoryWhisperer: full.memoryWhisperer === undefined || memory ? {
       enabled: true,
       ...(memory?.enabled !== false && Array.isArray(corpora) ? { corpora: [...corpora.flatMap(value => {

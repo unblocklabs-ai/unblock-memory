@@ -103,6 +103,7 @@ const SKILL_EMBED_RETRY_MS = 60_000;
 
 type MemoryReadParams = {
   relPath: string;
+  docid?: boolean;
   from?: number;
   lines?: number;
   cursor?: MemoryReadCursor;
@@ -986,7 +987,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       const store = await this.#getAnalysisStore();
       const changed = await publishExtractedIndex(store,
         revision === undefined ? undefined : JSON.stringify([revision, [...extraction.chatTypes].sort()]),
-        () => this.#currentExtracted(), signal);
+        () => this.#currentExtracted(), signal, this.#embeddings);
       if (changed) await this.#refreshIndexStatus(store);
     }, "sync_extracted", signal), signal);
   }
@@ -1003,7 +1004,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       // close() aborts an in-flight feed request instead of waiting out its timeout.
       const lifetime = this.#reviewLifetime.signal;
       return syncFleetCommons({
-        config, storePath: this.#curationPath, signal: signal ? AbortSignal.any([signal, lifetime]) : lifetime,
+        config, storePath: this.#curationPath, embed: this.#embeddings, signal: signal ? AbortSignal.any([signal, lifetime]) : lifetime,
         commit: apply => this.#serializeIndexWrites(() => this.#enqueue(async () => {
           const store = await this.#getStore();
           // Purge-capable: a withdrawn entry is acknowledged only after its verified purge.
@@ -2167,9 +2168,23 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   readFile(params: MemoryReadParams): Promise<MemoryReadResult>;
   async readFile(params: MemoryReadParams): Promise<MemoryReadResult> {
     return this.#runFenced(async () => {
-      const { relPath, from, lines, cursor } = params;
+      const { from, lines, cursor } = params;
+      let relPath = params.relPath;
       const notFound = (): MemoryReadResult => cursor ? staleReadCursor(relPath) :
         { status: "not_found", text: "", path: relPath };
+      if (params.docid) {
+        if (!this.#oodaAgentId || !/^#?[a-f\d]{6,64}$/iu.test(relPath)) return notFound();
+        await this.#operationChain;
+        params.signal?.throwIfAborted();
+        const prefix = relPath.replace(/^#/u, "").toLowerCase();
+        const { internal: { db } } = await this.#getAnalysisStore();
+        const matches = db.prepare(`SELECT 'qmd://' || collection || '/' || path AS filepath
+          FROM documents WHERE active=1 AND hash GLOB ? LIMIT 2`).all<{ filepath: string }>(`${prefix}*`);
+        if (matches.length > 1) throw new Error("Ambiguous QMD docid; use a longer docid or the exact path");
+        if (!matches.length) return notFound();
+        // Resolve to a path, then apply the exact same freshness/corpus policy as an ordinary read.
+        relPath = matches[0]!.filepath;
+      }
       if (relPath.startsWith(EXTRACTED_PREFIX)) {
         const record = this.#currentExtracted([relPath]).find(r => relPath === extractedUri(r));
         return record ? buildReadResult({ content: `${record.text}\nObserved: ${new Date(record.observedAt).toISOString()}\nSource: ${extractedHit(record, 1).citation}`,

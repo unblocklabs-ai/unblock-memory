@@ -1,10 +1,10 @@
 import { DEFAULTS } from "./defaults.js";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import { jsonResult } from "openclaw/plugin-sdk/agent-runtime";
+import { jsonResult } from "./tool-result.js";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { UnblockMemoryConfig } from "./config.js";
-import type { QmdMemoryRuntime } from "./runtime.js";
+import type { QmdMemoryRuntime } from "./qmd-runtime.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
 import { getContext } from "./tool-context.js";
 import { resolveDecisionCredential } from "./decision-client.js";
@@ -54,8 +54,9 @@ async function runReview(
   } catch { return jsonResult(unavailable); }
 }
 
-export function registerReviewTools(api: OpenClawPluginApi, runtime: QmdMemoryRuntime, config: UnblockMemoryConfig, diagnostics: WhispererDiagnostics) {
-  api.registerTool(ctx => {
+export function registerReviewTools(api: Pick<OpenClawPluginApi, "registerTool" | "config">, runtime: QmdMemoryRuntime,
+  config: UnblockMemoryConfig, diagnostics: WhispererDiagnostics, includeDiagnostics = true) {
+  if (includeDiagnostics) api.registerTool(ctx => {
     const active = getContext(ctx);
     if (!active) return null;
     return {

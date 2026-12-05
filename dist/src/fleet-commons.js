@@ -10,6 +10,8 @@ import { isRecord, nonBlank } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
 import { syncProjectedOwingPurge } from "./qmd-purge-debt.js";
 import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase, tableExists } from "./memory-database.js";
+import { createDisposableLongSignal } from "./long-timer.js";
+import { loadQmdEmbedding } from "./extraction-index.js";
 export const FLEET_COMMONS_COLLECTION = "unblock-fleet";
 export const FLEET_COMMONS_PREFIX = `qmd://${FLEET_COMMONS_COLLECTION}/`;
 const FLEET_COMMONS_CATEGORIES = ["tool_pitfall", "api_workaround", "platform_outage", "procedure"];
@@ -34,12 +36,11 @@ export function resolveFleetCommonsConfig(value = undefined) {
         throw new Error("fleetCommons.enabled must be a boolean");
     if (typeof allowExpired !== "boolean")
         throw new Error("fleetCommons.allowExpired must be a boolean");
-    if (typeof syncIntervalMinutes !== "number" || !Number.isFinite(syncIntervalMinutes) || syncIntervalMinutes <= 0) {
-        throw new Error("fleetCommons.syncIntervalMinutes must be positive and finite");
+    if (typeof syncIntervalMinutes !== "number" || !Number.isFinite(syncIntervalMinutes * 60_000) || syncIntervalMinutes < 0) {
+        throw new Error("fleetCommons.syncIntervalMinutes must be non-negative and finite");
     }
-    // Node timers overflow at 2^31 ms and silently fire after 1 ms instead.
-    if (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2 ** 31 - 1) {
-        throw new Error("fleetCommons.timeoutMs must be a positive integer supported by Node timers");
+    if (typeof timeoutMs !== "number" || !Number.isSafeInteger(timeoutMs) || timeoutMs < 0) {
+        throw new Error("fleetCommons.timeoutMs must be a non-negative integer");
     }
     if (typeof maxEntries !== "number" || !Number.isSafeInteger(maxEntries) || maxEntries < 0) {
         throw new Error("fleetCommons.maxEntries must be a non-negative integer");
@@ -469,9 +470,19 @@ function parseFeed(text) {
     }
     return feedEntries(value);
 }
-async function readFeed({ config, fetchImpl = fetch, signal: callerSignal }, db, blocked) {
-    const timeout = AbortSignal.timeout(config.timeoutMs);
-    const signal = callerSignal ? AbortSignal.any([timeout, callerSignal]) : timeout;
+async function readFeed(options, db, blocked) {
+    const { config, signal: callerSignal } = options;
+    const deadline = config.timeoutMs ? createDisposableLongSignal(config.timeoutMs) : undefined;
+    const signal = deadline ? callerSignal ? AbortSignal.any([deadline.signal, callerSignal]) : deadline.signal
+        : callerSignal ?? AbortSignal.any([]);
+    try {
+        return await readFeedWithSignal(options, db, blocked, signal);
+    }
+    finally {
+        deadline?.dispose();
+    }
+}
+async function readFeedWithSignal({ config, fetchImpl = fetch }, db, blocked, signal) {
     signal.throwIfAborted();
     if (config.feedPath) {
         const stream = Readable.toWeb(createReadStream(config.feedPath, { signal }));
@@ -689,6 +700,11 @@ async function commitSync(options, db, prepared, store, origin, generation) {
     const digestOf = (entries) => jsonHash(entries.map(({ expiresAt, ...entry }) => ({ ...entry, expiresAt: expiresAt ?? null })));
     const collection = (await store.listCollections?.())?.find(candidate => candidate.name === FLEET_COMMONS_COLLECTION);
     const register = Boolean(store.addCollection) && !collection?.projected;
+    let embeddingDebt = false;
+    if ((options.embed ?? true) && !register && readMeta(db, "feed_digest") !== undefined) {
+        const { getHashesNeedingEmbedding } = await loadQmdEmbedding();
+        embeddingDebt = getHashesNeedingEmbedding(store.internal.db, FLEET_COMMONS_COLLECTION, store.internal.llm?.embedModelName) > 0;
+    }
     options.signal?.throwIfAborted();
     const commit = immediateTransaction(db, () => {
         // Our fetch took place before acquiring the lock. Never overwrite a cache committed in that interval.
@@ -701,7 +717,7 @@ async function commitSync(options, db, prepared, store, origin, generation) {
         const digest = digestOf(entries);
         if (digest !== digestOf(current))
             replaceEntries(db, entries, now);
-        const project = digest !== readMeta(db, "feed_digest") || register ||
+        const project = digest !== readMeta(db, "feed_digest") || register || embeddingDebt ||
             (Boolean(store.listCollections) && collection?.active_count !== entries.length);
         // Invalidate the acknowledgement even for a same-digest repair: QMD commits rows before embedding.
         if (project)
@@ -728,7 +744,7 @@ async function commitSync(options, db, prepared, store, origin, generation) {
         });
         // Owes and runs the verified `removed` purge BEFORE `feed_digest` acknowledges the withdrawal below.
         await syncProjectedOwingPurge(store, FLEET_COMMONS_COLLECTION, documents, {
-            embed: true, chunkStrategy: "semantic", cleanup: true, ...(options.signal ? { signal: options.signal } : {}),
+            embed: options.embed ?? true, chunkStrategy: "semantic", cleanup: true, ...(options.signal ? { signal: options.signal } : {}),
         });
         options.signal?.throwIfAborted();
     }

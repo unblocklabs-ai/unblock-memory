@@ -5,7 +5,7 @@ import { abortable } from "./abortable.js";
 import { extractionProposalLimits, LEGACY_EXTRACTION_PROPOSAL_LIMITS } from "./extraction-config.js";
 import { extractWithDecisionModel, validateExtractedMemories, EXTRACTION_VERSION, } from "./extraction-model.js";
 import { buildCompleteRevision, ExtractionLeaseLostError, extractionPolicyFingerprint, ExtractionStore, } from "./extraction-store.js";
-import { bindExtractionPageReader, readHostVisibleDelta } from "./extraction-source.js";
+import { bindExtractionPageReader } from "./extraction-source.js";
 import { checkpointFence, prepareExtractionChunk } from "./extraction-chunk.js";
 import { openWorkerReader, ReaderWorkerFailure, resolveWorkerSpec, serveWorkerReader } from "./worker-threads.js";
 import { resolveDecisionCredential } from "./decision-client.js";
@@ -220,7 +220,10 @@ export async function runExtraction(params) {
     } }, DEFAULTS.extraction.heartbeatMs);
     heartbeat.unref();
     let processed = 0, acceptedCount = 0, rejectedCount = 0, unchanged = 0, failed = 0;
-    const channel = new MessageChannel();
+    const descriptor = params.transcriptSource;
+    const ooda = descriptor?.kind === "ooda" ? descriptor : undefined;
+    const databasePath = params.databasePath ?? descriptor?.dbPath;
+    const channel = ooda ? undefined : new MessageChannel();
     let background;
     const extract = params.extract ?? extractWithDecisionModel;
     const validate = params.validate ?? validateExtractedMemories;
@@ -236,16 +239,21 @@ export async function runExtraction(params) {
     });
     const policyFingerprint = extractionRunFingerprint(legacyFingerprint, config);
     try {
-        if (!params.readPage || params.databasePath !== undefined) {
+        if (ooda) {
+            background = openWorkerReader(resolveWorkerSpec(new URL("./extraction-transcript-worker.ts", import.meta.url)), { signal, workerData: { transcriptSource: ooda } });
+        }
+        else if (!params.readPage || databasePath !== undefined) {
             serveWorkerReader(channel.port1, (request) => {
                 signal.throwIfAborted();
-                return abortable(readHostVisibleDelta(request), signal);
+                if (!params.readDelta)
+                    throw new Error("Host visible transcript API unavailable");
+                return abortable(params.readDelta(request), signal);
             });
             background = openWorkerReader(resolveWorkerSpec(new URL("./extraction-transcript-worker.ts", import.meta.url)), { signal, workerData: { host: channel.port2 }, transferList: [channel.port2] });
         }
-        const args = params.databasePath === undefined
-            ? undefined : [params.databasePath, params.agentId, config.chatTypes];
-        const sessions = args ? await background.request({ op: "catalog", args }) : params.sessions?.() ?? [];
+        const sessions = ooda ? await background.request({ op: "ooda-catalog", chatTypes: config.chatTypes })
+            : databasePath !== undefined ? await background.request({ op: "catalog", args: [databasePath, params.agentId, config.chatTypes] })
+                : params.sessions?.() ?? [];
         const visible = new Set(sessions.map(s => s.sessionId));
         for (const { session_id } of store.db.prepare("SELECT DISTINCT session_id FROM extracted_memories WHERE status='active'").all()) {
             if (!visible.has(String(session_id)))
@@ -309,11 +317,11 @@ export async function runExtraction(params) {
         return { status: "completed", processed, accepted: acceptedCount, rejected: rejectedCount, unchanged, failed };
     }
     finally {
-        channel.port1.close();
+        channel?.port1.close();
         if (background)
             await background.close();
         else
-            channel.port2.close();
+            channel?.port2.close();
         clearInterval(heartbeat);
         try {
             store.release(owner);

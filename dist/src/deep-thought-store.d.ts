@@ -109,6 +109,7 @@ export declare function filterCurrentExtractedSyntheses(dbPath: string, matches:
  */
 export type DeepThoughtAudienceIdentity = {
     agentId: string;
+    conversationId?: string;
     sessionKey?: string;
     /** Channel/provider id (e.g. `slack`). Case-folded: the tool side is host-normalized, the hook side is raw. */
     provider?: string;

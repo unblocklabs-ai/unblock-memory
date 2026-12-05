@@ -21,6 +21,7 @@ import { assessResponseStages } from "./response-stages.js";
 import { ResponsePeople } from "./response-identity.js";
 import { jsonHash } from "./json-hash.js";
 import type { WorkerTracker } from "./worker-threads.js";
+import { createDisposableLongSignal } from "./long-timer.js";
 
 export function responseCohort(config: UnblockMemoryConfig["responseAudit"], model = DEFAULT_DECISION_MODEL, endpoint?: string) {
   return responseRubricVersion(model, endpoint) + ":" + jsonHash({
@@ -67,6 +68,7 @@ function refundCancelledAttempt(store: CancellableAuditStore, cohort: string, e:
 
 export type ResponseAuditOptions = {
   agentId: string; databasePath: string; storePath: string; indexPath: string;
+  transcriptSource?: import("./transcript-source.js").TranscriptSourceDescriptor;
   config: UnblockMemoryConfig; sources: readonly ResolvedSource[];
   signal?: AbortSignal; dryRun?: boolean;
   peoplePath?: string;
@@ -78,15 +80,14 @@ export type ResponseAuditOptions = {
 export async function auditResponses(options: ResponseAuditOptions) {
   const { config, agentId } = options;
   if (!config.responseAudit.enabled || !config.decisionModel.enabled) return { status: "disabled" as const };
-  const signal = AbortSignal.any([AbortSignal.timeout(DEFAULTS.responseAudit.deadlineMs), ...(options.signal ? [options.signal] : [])]);
+  const deadlineMs = config.responseAudit.deadlineMs ?? DEFAULTS.responseAudit.deadlineMs;
+  const deadline = deadlineMs ? createDisposableLongSignal(deadlineMs) : undefined;
+  const fence = new AbortController();
+  const signal = AbortSignal.any([fence.signal, ...(deadline ? [deadline.signal] : []), ...(options.signal ? [options.signal] : [])]);
   const cohort = responseCohort(config.responseAudit, config.decisionModel.model, config.decisionModel.endpoint);
   let key: string | undefined;
-  if (!options.dryRun) {
-    try { key = await abortable(resolveDecisionCredential(config.decisionModel), signal); }
-    catch { return { status: "unavailable" as const, reason: "Credentials unavailable or audit cancelled" }; }
-    if (!key) return { status: "unavailable" as const, reason: "Decision model API key not configured" };
-  }
   let store: CancellableAuditStore | undefined, lease: string | undefined;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
   let people: ResponsePeople | undefined;
   let transcriptReader: ResponseTranscriptSource | undefined;
   const now = Date.now();
@@ -100,18 +101,27 @@ export async function auditResponses(options: ResponseAuditOptions) {
   try {
     signal.throwIfAborted();
     if (!options.dryRun) {
+      try { key = await abortable(resolveDecisionCredential(config.decisionModel), signal); }
+      catch { return { status: "unavailable" as const, reason: "Credentials unavailable or audit cancelled" }; }
+      if (!key) return { status: "unavailable" as const, reason: "Decision model API key not configured" };
       store = new CancellableAuditStore(options.storePath);
-      lease = store.acquire(now);
+      lease = store.acquire(Date.now());
       if (!lease) return { status: "already_running" as const };
+      const token = lease;
+      heartbeat = setInterval(() => {
+        try { store!.renew(token); }
+        catch (error) { fence.abort(error); }
+      }, Math.max(1, Math.floor(DEFAULTS.responseAudit.leaseMs / 3))).unref();
     }
     // The first store open may have imported people into the shared database.
     people = new ResponsePeople(options.peoplePath);
     // Discovery and every transcript read run off the gateway thread; abort terminates the in-flight read.
-    const reader = transcriptReader = new ResponseTranscriptSource(options.databasePath, agentId, { signal, workers: options.workers, reuse: true });
+    const reader = transcriptReader = new ResponseTranscriptSource(options.databasePath, agentId,
+      { signal, workers: options.workers, reuse: true, transcriptSource: options.transcriptSource });
     const since = responseLookbackStart(config.responseAudit.lookbackDays, now);
     const maxEpisodes = config.responseAudit.maxEpisodes || Infinity;
     const maxSessions = config.responseAudit.maxSessionsPerPass || Infinity;
-    store?.reviews.refresh(cohort, since);
+    store?.refreshReviews(cohort, since);
     const cursor = store?.cursor(cohort) ?? "";
     const tracked = (store?.activeSessions(cohort, since) ?? []).filter(id => id > cursor);
     let trackedIndex = 0;
@@ -203,14 +213,18 @@ export async function auditResponses(options: ResponseAuditOptions) {
     store?.scan(cohort, coverage, Date.now());
     return { status: options.dryRun ? "dry_run" as const : "ok" as const, cohort, coverage };
   } catch {
-    store?.scan(cohort, { ...coverage, interrupted: true }, Date.now());
+    if (lease) {
+      try { store?.scan(cohort, { ...coverage, interrupted: true }, Date.now()); }
+      catch { /* Another owner or a busy store: do not publish an unfenced receipt. */ }
+    }
     return { status: "unavailable" as const, reason: "Response audit failed or was cancelled", cohort, coverage };
   } finally {
+    deadline?.dispose();
+    clearInterval(heartbeat);
     try { await transcriptReader?.close(); }
     finally {
-      if (lease) store?.release(lease);
-      store?.close();
-      people?.close();
+      try { if (lease) store?.release(lease); }
+      finally { try { store?.close(); } finally { people?.close(); } }
     }
   }
 }

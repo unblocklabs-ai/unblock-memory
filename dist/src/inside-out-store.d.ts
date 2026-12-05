@@ -51,6 +51,14 @@ export declare function refreshInsideOutBaselinesAsync(path: string, options?: B
     comparisons: number;
 }>;
 /** Operator erasure for one person; see purgeEmotionProfile. */
+export declare function previewInsideOutPurge(db: DatabaseSync, personId: string, grades: boolean): {
+    captainsLogEntries: number;
+    outcomes: number;
+    baselines: number;
+    assessments: number;
+    grades: number;
+    status: string;
+};
 export declare function purgeInsideOutPerson(path: string, personId: string, options?: {
     grades?: boolean;
 }): {

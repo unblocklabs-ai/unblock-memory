@@ -66,18 +66,18 @@ function resolveCorpusApproval(config, label, corpora) {
         throw new Error(`enabled ${label} requires explicit corpora`);
     return { enabled, corpora: [...new Set(selected)] };
 }
-function resolveQualityAudit(value, corpora) {
-    if (value === undefined)
+function resolveQualityAudit(value, corpora, defaultApproval) {
+    if (value === undefined && !defaultApproval)
         return { ...DEFAULT_QUALITY_AUDIT };
-    const config = checkedConfig(value, ["enabled", "corpora", "minNoise"], "qualityAudit", "");
+    const config = { ...defaultApproval, ...checkedConfig(value === undefined ? {} : value, ["enabled", "corpora", "minNoise"], "qualityAudit", "") };
     const approval = resolveCorpusApproval(config, "qualityAudit", corpora);
     const minNoise = probability(config.minNoise ?? DEFAULT_QUALITY_AUDIT.minNoise, "qualityAudit.minNoise");
     return { ...approval, minNoise };
 }
-function resolveEvidenceReview(value, corpora) {
-    if (value === undefined)
+function resolveEvidenceReview(value, corpora, defaultApproval) {
+    if (value === undefined && !defaultApproval)
         return { enabled: false, corpora: [] };
-    const config = checkedConfig(value, ["enabled", "corpora"], "evidenceReview", "");
+    const config = { ...defaultApproval, ...checkedConfig(value === undefined ? {} : value, ["enabled", "corpora"], "evidenceReview", "") };
     try {
         return resolveCorpusApproval(config, "evidenceReview", corpora);
     }
@@ -559,7 +559,9 @@ export function resolveConfig(value, host = "openclaw", importedCorpora = []) {
     };
     const people = resolvePeople(config.people);
     const peoplePrimer = resolvePeoplePrimer(config.peoplePrimer, corpora, people.enabled);
-    const evidenceReview = resolveEvidenceReview(config.evidenceReview, corpora);
+    const reviewCorpora = corpora.filter(corpus => corpus.kind !== "skills").map(corpus => corpus.name);
+    const approval = host === "ooda" ? { enabled: reviewCorpora.length > 0, corpora: reviewCorpora } : undefined;
+    const evidenceReview = resolveEvidenceReview(config.evidenceReview, corpora, approval);
     if (config.keepEmbeddingModelWarm !== undefined &&
         typeof config.keepEmbeddingModelWarm !== "boolean") {
         throw new Error("unblock-memory keepEmbeddingModelWarm must be a boolean");
@@ -623,7 +625,7 @@ export function resolveConfig(value, host = "openclaw", importedCorpora = []) {
         myTurn: resolveMyTurn(config.myTurn, host === "ooda"),
         extraction,
         fleetCommons,
-        qualityAudit: resolveQualityAudit(config.qualityAudit, corpora),
+        qualityAudit: resolveQualityAudit(config.qualityAudit, corpora, approval),
         evidenceReview,
         responseAudit: resolveResponseAudit(config.responseAudit, corpora),
         insideOut: resolveInsideOut(config.insideOut),

@@ -44,9 +44,13 @@ const INCOMPLETE_NON_MEMORY_STAGE = incompleteStageExists(true);
 /** Operator-only tables: not a memory corpus and never injected into agent prompts. */
 export class ResponseAuditStore {
   readonly #db: DatabaseSync;
+  readonly #owned: boolean;
+  #lease?: string;
   readonly reviews: ResponseReviews;
-  constructor(path: string) {
-    this.#db = openMemoryDatabase(path);
+  constructor(path: string | DatabaseSync) {
+    this.#owned = typeof path === "string";
+    this.#db = typeof path === "string" ? openMemoryDatabase(path) : path;
+    if (!this.#owned) { this.reviews = new ResponseReviews(this.#db, true); return; }
     try {
       this.reviews = immediateTransaction(this.#db, () => {
         const version = this.#db.prepare("SELECT version FROM memory_schema WHERE component='responses'").get()?.version;
@@ -95,15 +99,31 @@ export class ResponseAuditStore {
     const result = this.#db.prepare(`INSERT INTO response_lease VALUES(1,?,?)
       ON CONFLICT(id) DO UPDATE SET token=excluded.token,expires=excluded.expires WHERE response_lease.expires < ?`)
       .run(token, now + DEFAULTS.responseAudit.leaseMs, now);
-    return result.changes ? token : undefined;
+    if (!result.changes) return;
+    this.#lease = token;
+    return token;
+  }
+  renew(token: string, now = Date.now()) {
+    if (!this.#db.prepare("UPDATE response_lease SET expires=? WHERE token=? AND expires>=?")
+      .run(now + DEFAULTS.responseAudit.leaseMs, token, now).changes) throw new Error("Response audit lease lost");
   }
   release(token: string) { this.#db.prepare("DELETE FROM response_lease WHERE token=?").run(token); }
+  #write<T>(fn: () => T): T {
+    if (this.#db.isTransaction) return fn();
+    return immediateTransaction(this.#db, () => {
+      if (this.#lease && !this.#db.prepare("SELECT 1 FROM response_lease WHERE token=? AND expires>=?").get(this.#lease, Date.now())) {
+        throw new Error("Response audit lease lost");
+      }
+      return fn();
+    });
+  }
+  refreshReviews(cohort: string, since: number) { return this.#write(() => this.reviews.refresh(cohort, since)); }
   activeSessions(cohort: string, since: number) {
     return this.#db.prepare(`SELECT DISTINCT session_id FROM response_results
       WHERE cohort=? AND active=1 AND episode_at>=? ORDER BY session_id`).all(cohort, since).map(row => String(row.session_id));
   }
   observe(cohort: string, sessionId: string, episodes: readonly ResponseEpisode[]) {
-    immediateTransaction(this.#db, () => {
+    this.#write(() => {
       this.#db.prepare("UPDATE response_results SET active=0 WHERE cohort=? AND session_id=?").run(cohort, sessionId);
       const insert = this.#db.prepare(`INSERT INTO response_results(cohort,id,session_id,input_hash,episode_at,active,status)
         VALUES(?,?,?,?,?,1,'pending') ON CONFLICT(cohort,id) DO UPDATE SET active=1,
@@ -132,25 +152,25 @@ export class ResponseAuditStore {
     return row && typeof row.result === "string" ? JSON.parse(row.result) as ResponseResult : undefined;
   }
   attempted(cohort: string, e: ResponseEpisode, now: number) {
-    this.#db.prepare(`UPDATE response_results SET attempts=attempts+1,attempted_at=?,
+    this.#write(() => this.#db.prepare(`UPDATE response_results SET attempts=attempts+1,attempted_at=?,
       status=CASE WHEN status='ok' THEN 'ok' ELSE 'failed' END
       WHERE cohort=? AND id=? AND input_hash=?`)
-      .run(now, cohort, e.id, e.inputHash);
+      .run(now, cohort, e.id, e.inputHash));
   }
   stale(cohort: string, e: ResponseEpisode) {
     // Snapshot races are not provider failures and must not exhaust their retry budget.
-    this.#db.prepare(`UPDATE response_results SET attempts=MAX(0,attempts-1),attempted_at=NULL,
+    this.#write(() => this.#db.prepare(`UPDATE response_results SET attempts=MAX(0,attempts-1),attempted_at=NULL,
       status=CASE WHEN status='ok' THEN 'ok' ELSE 'pending' END
       WHERE cohort=? AND id=? AND input_hash=? AND active=1
       AND (status='failed' OR (status='ok' AND json_extract(result,'$.memory.status')='unavailable'))`)
-      .run(cohort, e.id, e.inputHash);
+      .run(cohort, e.id, e.inputHash));
   }
   /**
    * Cancellation is not a provider failure: refund the episode attempt and the stage attempts still in flight
    * when it fired, in one transaction on this connection. Stages that already settled keep their attempt.
    */
   refundCancelled(cohort: string, e: ResponseEpisode, inFlightStageKeys: readonly string[]) {
-    immediateTransaction(this.#db, () => {
+    this.#write(() => {
       this.stale(cohort, e);
       const refund = this.#db.prepare(`UPDATE response_stages SET attempts=MAX(0,attempts-1),attempted_at=NULL,status='pending'
         WHERE key=? AND status='failed'`);
@@ -160,7 +180,7 @@ export class ResponseAuditStore {
   save(cohort: string, e: ResponseEpisode, result: ResponseResult, now: number) {
     result = { ...result, human: result.human ?? new ResponsePeople().resolve(e) };
     const memoryUnavailable = result.memory.status === "unavailable" ? 1 : 0;
-    immediateTransaction(this.#db, () => {
+    this.#write(() => {
       const changed = this.#db.prepare(`UPDATE response_results SET
         attempts=CASE WHEN ?=1 AND (status!='ok' OR COALESCE(json_extract(result,'$.memory.status'),'')!='unavailable') THEN 1 ELSE attempts END,
         attempted_at=CASE WHEN ?=1 THEN ? ELSE attempted_at END,
@@ -171,18 +191,18 @@ export class ResponseAuditStore {
   }
   cursor(cohort: string) { return String(this.#db.prepare("SELECT cursor FROM response_cursors WHERE cohort=?").get(cohort)?.cursor ?? ""); }
   advance(cohort: string, cursor: string) {
-    this.#db.prepare("INSERT INTO response_cursors VALUES(?,?) ON CONFLICT(cohort) DO UPDATE SET cursor=excluded.cursor").run(cohort, cursor);
+    this.#write(() => this.#db.prepare("INSERT INTO response_cursors VALUES(?,?) ON CONFLICT(cohort) DO UPDATE SET cursor=excluded.cursor").run(cohort, cursor));
   }
   checkpoint(cohort: string, session: string) {
     const row = this.#db.prepare("SELECT revision,coverage FROM response_checkpoints WHERE cohort=? AND session_id=?").get(cohort, session);
     return row ? { revision: String(row.revision), coverage: JSON.parse(String(row.coverage)) as ReturnType<typeof import("./response-episodes.js").responseEpisodes>["coverage"] } : undefined;
   }
   checkpointSave(cohort: string, session: string, revision: string, coverage: object) {
-    this.#db.prepare("INSERT INTO response_checkpoints VALUES(?,?,?,?) ON CONFLICT(cohort,session_id) DO UPDATE SET revision=excluded.revision,coverage=excluded.coverage")
-      .run(cohort, session, revision, JSON.stringify(coverage));
+    this.#write(() => this.#db.prepare("INSERT INTO response_checkpoints VALUES(?,?,?,?) ON CONFLICT(cohort,session_id) DO UPDATE SET revision=excluded.revision,coverage=excluded.coverage")
+      .run(cohort, session, revision, JSON.stringify(coverage)));
   }
   checkpointForget(cohort: string, session: string) {
-    this.#db.prepare("DELETE FROM response_checkpoints WHERE cohort=? AND session_id=?").run(cohort, session);
+    this.#write(() => this.#db.prepare("DELETE FROM response_checkpoints WHERE cohort=? AND session_id=?").run(cohort, session));
   }
   sessionWork(cohort: string, session: string, since: number, now: number) {
     const row = this.#db.prepare(`SELECT COUNT(*) total,SUM(CASE WHEN ${RESULT_UNSETTLED}
@@ -209,7 +229,7 @@ export class ResponseAuditStore {
     key: string,
     contract?: ResponseStageContracts[K],
   ): ResponseStages[K] | undefined {
-    return immediateTransaction(this.#db, () => {
+    return this.#write(() => {
       this.#db.prepare("INSERT OR IGNORE INTO response_stages(key,stage) VALUES(?,?)").run(key, stage);
       this.#db.prepare(`INSERT INTO response_stage_links VALUES(?,?,?,?,?) ON CONFLICT(cohort,episode_id,stage)
         DO UPDATE SET input_hash=excluded.input_hash,key=excluded.key`).run(cohort, e.id, e.inputHash, stage, key);
@@ -233,7 +253,7 @@ export class ResponseAuditStore {
     });
   }
   stageBegin(keys: string[], now: number) {
-    immediateTransaction(this.#db, () => {
+    this.#write(() => {
       for (const key of keys) {
         const changed = this.#db.prepare(`UPDATE response_stages SET attempts=attempts+1,attempted_at=?,status='failed'
           WHERE key=? AND status!='ok' AND ${RETRY_WINDOW_OPEN}`)
@@ -245,7 +265,7 @@ export class ResponseAuditStore {
   /** Hook: these begun stage attempts finished with their own failure (subclasses track in-flight work). */
   stageSettled(_keys: readonly string[]): void {}
   stageSave<K extends keyof ResponseStages>(key: string, result: ResponseStages[K], now: number) {
-    this.#db.prepare("UPDATE response_stages SET status='ok',result=?,assessed_at=? WHERE key=?").run(JSON.stringify(result), now, key);
+    this.#write(() => this.#db.prepare("UPDATE response_stages SET status='ok',result=?,assessed_at=? WHERE key=?").run(JSON.stringify(result), now, key));
   }
   retryFailed(cohort: string) {
     return immediateTransaction(this.#db, () => {
@@ -267,8 +287,8 @@ export class ResponseAuditStore {
     });
   }
   scan(cohort: string, coverage: object, now: number) {
-    this.#db.prepare("INSERT INTO response_scans VALUES(?,?,?) ON CONFLICT(cohort) DO UPDATE SET observed_at=excluded.observed_at,coverage=excluded.coverage")
-      .run(cohort, now, JSON.stringify(coverage));
+    this.#write(() => this.#db.prepare("INSERT INTO response_scans VALUES(?,?,?) ON CONFLICT(cohort) DO UPDATE SET observed_at=excluded.observed_at,coverage=excluded.coverage")
+      .run(cohort, now, JSON.stringify(coverage)));
   }
   report(cohort: string, since: number, id?: string, options: ResponseReportOptions = {}) {
     const { until = Number.MAX_SAFE_INTEGER, bucket = "week", maxRows = 0 } = options;
@@ -330,7 +350,7 @@ export class ResponseAuditStore {
         "No feedback is not success. Compare like task types and judge versions; score movement alone is not proof of improvement.",
         "Evidence references describe the assessed snapshot; transcript rewrites are reconciled on the next in-scope scan."] };
   }
-  close() { this.#db.close(); }
+  close() { if (this.#owned) this.#db.close(); }
 }
 
 type ReportGroup = ReturnType<typeof createReportGroup>;

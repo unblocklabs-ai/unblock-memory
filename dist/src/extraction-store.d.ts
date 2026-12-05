@@ -38,6 +38,12 @@ export declare function extractionPolicyFingerprint(params: {
     validatorModel?: string;
 }): string;
 export declare function buildCompleteRevision(sourceRevision: string, policyFingerprint: string): string;
+type ExtractionReportCursor = {
+    observedAt: number;
+    id: string;
+} | {
+    sessionId: string;
+};
 export type ExtractedKey = Pick<ExtractedRecord, "id" | "revision" | "metadata">;
 /**
  * Search hot path: one read-only connection, no DDL and no writable open. A store the worker never initialized
@@ -55,6 +61,23 @@ export declare function readExtractedKeys(path: string, options?: {
 export declare function readExtractedRevision(source: string | DatabaseSync): string | undefined;
 /** A synthetic generation key preserves the full revision without changing the snapshot/storage format. */
 export declare const extractedRevisionGenerationKey: (revision: string) => string;
+export declare function parseExtractionReportCursor(cursor: string): ExtractionReportCursor;
+export declare function extractionReport(db: DatabaseSync, limit?: number, cursor?: string): {
+    status: string;
+    memories?: undefined;
+    sessions?: undefined;
+    next?: undefined;
+} | {
+    memories: ExtractedRecord[];
+    sessions: Record<string, import("node:sqlite").SQLOutputValue>[];
+    status?: undefined;
+    next?: undefined;
+} | {
+    memories: ExtractedRecord[];
+    sessions: Record<string, import("node:sqlite").SQLOutputValue>[];
+    next: string;
+    status?: undefined;
+};
 export declare class ExtractionStore {
     readonly db: DatabaseSync;
     constructor(path: string);

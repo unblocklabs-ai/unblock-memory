@@ -92,6 +92,7 @@ type FleetCommonsProjectionStore = Pick<QMDStore, "syncProjectedCollection" | "i
 export type FleetCommonsSyncOptions = Pick<FleetCommonsHygieneOptions, "forbiddenTerms"> & {
     config: FleetCommonsConfig;
     storePath: string;
+    embed?: boolean;
     fetchImpl?: typeof fetch;
     signal?: AbortSignal;
 } & ({

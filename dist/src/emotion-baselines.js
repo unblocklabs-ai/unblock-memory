@@ -667,6 +667,21 @@ export function baselineFingerprint(db, options) {
  * the emotion values other ledgers derived from those grades: Captain's Log salience grounded on a purged message
  * (the log text stays) and Inside Out signals on Outcome Ledger rows in a purged session (verdicts stay).
  */
+export function previewEmotionPurge(db, personId, grades, effectivePerson) {
+    const count = (table, where) => tableExists(db, table)
+        ? Number(db.prepare(`SELECT count(*) n FROM ${table} WHERE ${where}`).get(personId)?.n) : 0;
+    const matching = `FROM inside_out e WHERE ${effectivePerson}=?`;
+    const purged = grades && tableExists(db, "inside_out")
+        ? db.prepare(`SELECT DISTINCT session_id,message_id ${matching}`).all(personId)
+            .map(row => [String(row.session_id), String(row.message_id)])
+        : [];
+    const assessments = tableExists(db, "inside_out_deviations") ? Number(db.prepare(`SELECT count(*) n FROM inside_out_deviations WHERE person_id=?${purged.length
+        ? ` OR (interaction_id,rubric) IN (SELECT interaction_id,rubric ${matching})` : ""}`)
+        .get(personId, ...(purged.length ? [personId] : []))?.n) : 0;
+    return { baselines: count("person_emotion_baselines", "person_id=?"), assessments,
+        grades: purged.length ? Number(db.prepare(`SELECT count(*) n ${matching}`).get(personId)?.n) : 0,
+        ...scrubDerivedEmotion(db, purged, true) };
+}
 export function purgeEmotionProfile(db, personId, options = {}) {
     const counts = { baselines: 0, assessments: 0, grades: 0, captainsLogEntries: 0, outcomes: 0 };
     if (!tableExists(db, "inside_out"))
@@ -733,26 +748,27 @@ export function purgedMessageReader(db) {
 const CAPTAINS_LOG_SALIENCE = ["salience_score", "emotional_intensity", "relative_salience", "salience_signals_json"];
 const OUTCOME_EMOTION_SIGNALS = ["insideOutValence", "insideOutIntensity", "insideOutDelta", "sharpDrop"];
 /** Removes derived emotion values that cite purged `(session_id, message_id)` grades; runs inside the purge transaction. */
-function scrubDerivedEmotion(db, purged) {
+function scrubDerivedEmotion(db, purged, preview = false) {
     const scrubbed = { captainsLogEntries: 0, outcomes: 0 };
+    if (!purged.length)
+        return scrubbed;
+    const affected = (table, set, where, values) => preview
+        ? Number(db.prepare(`SELECT count(*) n FROM ${table} WHERE ${where}`).get(values)?.n)
+        : Number(db.prepare(`UPDATE ${table} SET ${set} WHERE ${where}`).run(values).changes);
     const pairs = JSON.stringify(purged), sessions = JSON.stringify([...new Set(purged.map(([session]) => session))]);
     const logColumns = readTableColumns(db, "captains_log_entries");
     if (logColumns.has("salience_signals_json")) {
         const columns = CAPTAINS_LOG_SALIENCE.filter(column => logColumns.has(column));
-        scrubbed.captainsLogEntries = Number(db.prepare(`UPDATE captains_log_entries SET ${columns.map(c => `${c}=NULL`).join(",")}
-      WHERE json_valid(salience_signals_json) AND EXISTS (
+        scrubbed.captainsLogEntries = affected("captains_log_entries", columns.map(c => `${c}=NULL`).join(","), `json_valid(salience_signals_json) AND EXISTS (
         SELECT 1 FROM json_each(salience_signals_json,'$.signals') s JOIN json_each(?) p
-        ON json_extract(s.value,'$.sessionId')=json_extract(p.value,'$[0]') AND json_extract(s.value,'$.messageId')=json_extract(p.value,'$[1]'))`)
-            .run(pairs).changes);
+        ON json_extract(s.value,'$.sessionId')=json_extract(p.value,'$[0]') AND json_extract(s.value,'$.messageId')=json_extract(p.value,'$[1]'))`, pairs);
     }
     const outcomeColumns = readTableColumns(db, "memory_outcomes");
     if (["session_id", "signals_json"].every(column => outcomeColumns.has(column))) {
         // Outcome rows record the session, not the graded message: scrub every Inside Out reading in a purged session.
         const paths = OUTCOME_EMOTION_SIGNALS.map(key => `'$.${key}'`).join(",");
-        scrubbed.outcomes = Number(db.prepare(`UPDATE memory_outcomes SET signals_json=json_remove(signals_json,${paths})
-      WHERE session_id IN (SELECT value FROM json_each(?)) AND json_valid(signals_json)
-        AND (${OUTCOME_EMOTION_SIGNALS.map(key => `json_type(signals_json,'$.${key}') IS NOT NULL`).join(" OR ")})`)
-            .run(sessions).changes);
+        scrubbed.outcomes = affected("memory_outcomes", `signals_json=json_remove(signals_json,${paths})`, `session_id IN (SELECT value FROM json_each(?)) AND json_valid(signals_json)
+        AND (${OUTCOME_EMOTION_SIGNALS.map(key => `json_type(signals_json,'$.${key}') IS NOT NULL`).join(" OR ")})`, sessions);
     }
     return scrubbed;
 }

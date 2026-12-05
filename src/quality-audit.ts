@@ -118,26 +118,23 @@ export async function auditQualityPage(params: {
   };
   check();
   if (!sources.size) return result("ok", true);
-  const limit = Math.max(1, Math.min(20, Math.floor(params.limit ?? 10)));
-  const rows = db.prepare(`SELECT d.id AS document_id, cv.seq, d.collection, d.path,
+  const limit = params.limit ?? 10;
+  const readPage = db.prepare(`SELECT d.id AS document_id, cv.seq, d.collection, d.path,
       d.hash, cv.pos, cv.chunk_len
     FROM documents d JOIN content c ON c.hash = d.hash JOIN content_vectors cv ON cv.hash = d.hash
     WHERE d.active = 1 AND d.collection IN (${[...sources].map(() => "?").join(",")})
       AND (d.id > ? OR (d.id = ? AND cv.seq > ?))
-    ORDER BY d.id, cv.seq LIMIT ?`).all<Omit<ChunkRow, "doc">>(
-    ...sources.keys(), params.after?.documentId ?? 0, params.after?.documentId ?? 0, params.after?.seq ?? -1, limit + 1,
-  );
+    ORDER BY d.id, cv.seq LIMIT ?`);
   const current = db.prepare(`SELECT 1 FROM documents d JOIN content_vectors cv ON cv.hash = d.hash
     WHERE d.id = ? AND d.active = 1 AND d.collection = ? AND d.path = ? AND d.hash = ?
       AND cv.seq = ? AND cv.pos = ? AND cv.chunk_len = ?`);
   /** The indexed occurrence still matches what was captured (re-checked after every yield). */
   const isCurrent = (row: ChunkRow) =>
     Boolean(current.get(row.document_id, row.collection, row.path, row.hash, row.seq, row.pos, row.chunk_len));
-  const page = rows.slice(0, limit);
-  const bodies = new Map<string, string>();
   const readBody = db.prepare("SELECT doc FROM content WHERE hash = ?");
-  try {
+  const auditBatch = async (page: Omit<ChunkRow, "doc">[]) => {
     check();
+    const bodies = new Map<string, string>();
     const batch = page.map(metadata => {
       let doc = bodies.get(metadata.hash);
       if (doc === undefined) {
@@ -199,7 +196,21 @@ export async function auditQualityPage(params: {
       if (group.examples.length < 3) group.examples.push(task);
       groups.set(key, group);
     }
-    return result("ok", rows.length <= limit);
+  };
+  try {
+    // Bound memory and model concurrency per batch, not total rows per call.
+    let remaining = limit || Infinity;
+    while (remaining > 0) {
+      check();
+      const size = Math.min(remaining, DEFAULTS.quality.judgeBatchSize * 4);
+      const rows = readPage.all<Omit<ChunkRow, "doc">>(
+        ...sources.keys(), next?.documentId ?? 0, next?.documentId ?? 0, next?.seq ?? -1, size + 1,
+      );
+      if (rows.length) await auditBatch(rows.slice(0, size));
+      if (rows.length <= size) return result("ok", true);
+      remaining -= size;
+    }
+    return result("ok", false);
   } catch {
     // Cursor remains at the last completed occurrence; retry unfinished work safely.
     return { ...result("partial", false), error: "Audit interrupted or judgment unavailable; retry from next (or the beginning when absent)." };

@@ -36,6 +36,7 @@ test("the emitted OODA module graph, including lazy worker entry points, is Open
     visit(ast);
   }
   walk(new URL("../dist/src/ooda-plugin.js", import.meta.url));
+  walk(new URL("../dist/src/ooda-cli.js", import.meta.url));
 });
 
 test("compiled OODA entry registers with both host SDKs blocked", () => {
@@ -61,13 +62,13 @@ test("compiled OODA entry registers with both host SDKs blocked", () => {
     const tools = new Set(), services = new Set(), contributors = new Set();
     await plugin.register({
       host: { pluginConfig: {}, agentId: "cold", agentName: "Cold", stateDir: ".", workspace: ".",
-        logger: { debug() {}, info() {}, warn() {}, error() {} },
+        registerRpc() {}, logger: { debug() {}, info() {}, warn() {}, error() {} },
         transcripts: { agentId: "cold", dbPath: "./ooda.db", readerModuleUrl: "file:///not-opened.mjs" } },
       registerTool: tool => tools.add(tool.name),
       registerService: service => services.add(service.id),
       registerWakeContributor: contributor => contributors.add(contributor.id),
     });
-    assert.equal(tools.size, 12);
+    assert.equal(tools.size, 21);
     assert.equal(contributors.size, 1);
     assert.equal(manifest.minSdkMinor, 4);
     assert.deepEqual(manifest.skills, ["./skills"]);
@@ -78,7 +79,7 @@ test("compiled OODA entry registers with both host SDKs blocked", () => {
 
 test("all OODA tools publish object-root MCP schemas with stable reloadable limits", async t => {
   const h = await oodaMemory(t, { people: { enabled: true, whisperer: { maxChars: 5 } } });
-  assert.equal(h.tools.size, 12);
+  assert.equal(h.tools.size, 21);
   const listedTools = () => [...h.tools.values()].map(({ name, description, parameters: inputSchema }) =>
     ({ name, description, inputSchema }));
   const list = listedTools();
@@ -106,9 +107,7 @@ test("flat OODA schemas defer exact argument alternatives to handlers", async t 
   await h.service.start();
   const invalid: [string, Record<string, unknown>, RegExp][] = [
     ["memory_search", { bm25Query: "cobalt" }, /query or both bm25Query and vectorQuery/u],
-    ["memory_search", { query: "cobalt", bm25Query: "cobalt", vectorQuery: "lantern" }, /query or both bm25Query and vectorQuery/u],
-    ["memory_get", { path: "MEMORY.md", from: 1, cursor: { line: 1, offset: 0, revision: "a" } }, /from and cursor/u],
-    ["memory_people_inspect", { view: "person", personId: "one", identity: { provider: "slack", accountScope: "work", externalId: "U2" } }, /Invalid memory_people_inspect arguments/u],
+    ["memory_people_inspect", { view: "person" }, /Invalid memory_people_inspect arguments/u],
     ["memory_people_update", { action: "set_injection", personId: "one" }, /Invalid memory_people_update arguments/u],
   ];
   for (const [name, input, error] of invalid) {

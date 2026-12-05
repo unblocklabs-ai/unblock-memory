@@ -1,3 +1,55 @@
+var __addDisposableResource = (this && this.__addDisposableResource) || function (env, value, async) {
+    if (value !== null && value !== void 0) {
+        if (typeof value !== "object" && typeof value !== "function") throw new TypeError("Object expected.");
+        var dispose, inner;
+        if (async) {
+            if (!Symbol.asyncDispose) throw new TypeError("Symbol.asyncDispose is not defined.");
+            dispose = value[Symbol.asyncDispose];
+        }
+        if (dispose === void 0) {
+            if (!Symbol.dispose) throw new TypeError("Symbol.dispose is not defined.");
+            dispose = value[Symbol.dispose];
+            if (async) inner = dispose;
+        }
+        if (typeof dispose !== "function") throw new TypeError("Object not disposable.");
+        if (inner) dispose = function() { try { inner.call(this); } catch (e) { return Promise.reject(e); } };
+        env.stack.push({ value: value, dispose: dispose, async: async });
+    }
+    else if (async) {
+        env.stack.push({ async: true });
+    }
+    return value;
+};
+var __disposeResources = (this && this.__disposeResources) || (function (SuppressedError) {
+    return function (env) {
+        function fail(e) {
+            env.error = env.hasError ? new SuppressedError(e, env.error, "An error was suppressed during disposal.") : e;
+            env.hasError = true;
+        }
+        var r, s = 0;
+        function next() {
+            while (r = env.stack.pop()) {
+                try {
+                    if (!r.async && s === 1) return s = 0, env.stack.push(r), Promise.resolve().then(next);
+                    if (r.dispose) {
+                        var result = r.dispose.call(r.value);
+                        if (r.async) return s |= 2, Promise.resolve(result).then(next, function(e) { fail(e); return next(); });
+                    }
+                    else s |= 1;
+                }
+                catch (e) {
+                    fail(e);
+                }
+            }
+            if (s === 1) return env.hasError ? Promise.reject(env.error) : Promise.resolve();
+            if (env.hasError) throw env.error;
+        }
+        return next();
+    };
+})(typeof SuppressedError === "function" ? SuppressedError : function (error, suppressed, message) {
+    var e = new Error(message);
+    return e.name = "SuppressedError", e.error = error, e.suppressed = suppressed, e;
+});
 import { DEFAULTS } from "./defaults.js";
 import { LEGACY_SYSTEMONE_ENDPOINT, noul, parseDecisionResponse, score } from "@unblocklabs/decisions";
 import { randomUUID } from "node:crypto";
@@ -9,12 +61,12 @@ import { INSIDE_OUT_PRECLASSIFIED, openInsideOutTranscriptReader, ungraded } fro
 import { INSIDE_OUT_EMOTIONS, PURGED_GRADE, deviationReader, purgedMessageReader, detectSentimentDrift, emotionBaselineHistory, insideOutValenceSql, intensityProfiles, intensityReader, summarizeSentimentDrift, } from "./emotion-baselines.js";
 import { PERSON_MATCH, openInsideOutStore, refreshInsideOutBaselinesAsync } from "./inside-out-store.js";
 import { jsonHash } from "./json-hash.js";
-import { stripReasoningTagsFromText } from "openclaw/plugin-sdk/text-chunking";
 import { conversationUserText } from "./response-text.js";
 import { humanEvidenceText } from "./synthetic-input.js";
 import { readTableColumns, tableExists } from "./memory-database.js";
 import { WorkFenceLostError, WorkStore, safeDeadline, startWorkHeartbeat } from "./work-store.js";
 import { LEASE_MS, HEARTBEAT_MS } from "./inside-out-config.js";
+import { OodaTranscriptSource } from "./ooda-transcript-reader.js";
 export { linkInsideOutPeople, purgeInsideOutPerson, refreshInsideOutBaselines, refreshInsideOutBaselinesAsync } from "./inside-out-store.js";
 const RUBRIC = "emotion-presence-v2";
 /** One fenced `mode='run'` singleton per agent store replaces the old process-local lock. */
@@ -86,8 +138,8 @@ export function humanIdentity(source, message) {
     return { channel, sender, human };
 }
 /** A message's gradeable text, or `undefined` for a bare control reply that grading skips without touching history. */
-function gradeableText(text) {
-    const stripped = stripReasoningTagsFromText(text).trim();
+function gradeableText(text, strip) {
+    const stripped = strip(text).trim();
     return ["NO_REPLY", "HEARTBEAT_OK", "NO_HEARTBEAT"].includes(stripped) ? undefined : stripped;
 }
 const HOST_PREFIX = /^(?:\[cron:|\[OpenClaw heartbeat poll\]|\[Inter-session message\]|\[Subagent Context\]|<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>)/;
@@ -96,9 +148,12 @@ const HOST_PREFIX = /^(?:\[cron:|\[OpenClaw heartbeat poll\]|\[Inter-session mes
  * `display` carriers on the message or event, `extraPrefixes`, bare control replies, decorated prompts). {@link interactions}
  * and the streaming source reader both use it, so a streamed transcript retains exactly what grading reads.
  */
-export function userTurnClassifier(syntheticInput) {
+const stripOodaReasoning = (text) => text
+    .replace(/<\s*(think|thinking|thought|analysis)\s*>[\s\S]*?<\/\s*\1\s*>/giu, "")
+    .replace(/<\/?\s*final\s*>/giu, "");
+export function userTurnClassifier(syntheticInput, strip = stripOodaReasoning) {
     return (message, event, raw) => {
-        const text = gradeableText(raw);
+        const text = gradeableText(raw, strip);
         if (text === undefined)
             return { action: "skip" };
         // The same classifier Captain's Log uses, so both agree on what the human actually wrote. Every provenance location is
@@ -118,9 +173,9 @@ export function userTurnClassifier(syntheticInput) {
         return visible ? { action: "keep", text: visible.text } : { action: "reset", threaded: true };
     };
 }
-export function* interactions(source, budget, cached, after, syntheticInput, purged = () => false) {
+export function* interactions(source, budget, cached, after, syntheticInput, purged = () => false, strip = stripOodaReasoning) {
     let history = [], thread;
-    const classify = userTurnClassifier(syntheticInput);
+    const classify = userTurnClassifier(syntheticInput, strip);
     const at = (e) => e.message?.role === "user" && typeof e.message.timestamp === "number"
         ? e.message.timestamp : Date.parse(e.timestamp ?? "");
     const events = source.events.filter(e => e.type === "message" || e.type === "reset");
@@ -142,7 +197,7 @@ export function* interactions(source, budget, cached, after, syntheticInput, pur
         if (!m || !parsed || ungraded(m, parsed.role !== "user"))
             continue;
         // User turns are decided only by the shared classifier (which applies `gradeableText` itself).
-        let text = parsed.role === "user" ? "" : gradeableText(parsed.text);
+        let text = parsed.role === "user" ? "" : gradeableText(parsed.text, strip);
         if (text === undefined)
             continue;
         if (parsed.role === "user") {
@@ -221,8 +276,7 @@ export async function repairInsideOutIdentities(options) {
         const rows = db.prepare("SELECT message_id FROM inside_out WHERE source=? AND person_id IS NULL");
         const update = db.prepare(`UPDATE inside_out SET channel=?,sender_id=?,human_key=?
       WHERE source=? AND message_id=? AND person_id IS NULL AND (channel<>? OR sender_id<>? OR human_key<>?)`);
-        const { agentId, databasePath, sessionsDir, sessionId, limits, syntheticInput } = options;
-        transcriptReader = openInsideOutTranscriptReader({ agentId, databasePath, sessionsDir, sessionId, limits, syntheticInput }, options.storePath, options.signal);
+        transcriptReader = openInsideOutTranscriptReader(options, options.storePath, options.signal);
         for await (const reader of transcriptReader.sources(errors)) {
             if (!sources.has(reader.source))
                 continue;
@@ -356,6 +410,13 @@ async function reviewSource(reader, transcriptReader, context, retryPass) {
     const { sessionId, lastSeq } = loaded;
     if (scopedSessionId && scopedSessionId !== sessionId)
         return;
+    const current = () => {
+        if (!context.ooda)
+            return true;
+        const live = context.ooda.reader.getSessionMeta(sessionId);
+        return !!live && !live.archived && live.rewriteGeneration === reader.revision && live.maxSeq >= lastSeq;
+    };
+    const stale = () => { result.errors.push(sourceDiagnostic(reader.source, "stale")); };
     result.sources++;
     for (;;) {
         signal?.throwIfAborted();
@@ -368,6 +429,10 @@ async function reviewSource(reader, transcriptReader, context, retryPass) {
             break;
         if (budgetExhausted())
             return;
+        if (!current()) {
+            stale();
+            return;
+        }
         // Recheck retry eligibility immediately before inference so purged grades are never re-sent to the decision model.
         if (retryPass && !statements.retryable.get(interaction.id, rubric, ...retryableGradeArgs(retry, retryPass.retryCutoff, config.insideOut.maxContextTokens))) {
             continue;
@@ -378,8 +443,13 @@ async function reviewSource(reader, transcriptReader, context, retryPass) {
         // This history was retained across earlier awaits; its previous purge checks may no longer be current.
         interaction.state.history = interaction.state.history.filter(message => !statements.purged(sessionId, message.id));
         const { probabilities, intensity, error, model } = await gradeInteraction(interaction, { apiKey, config, signal });
+        signal?.throwIfAborted();
         // Fenced on the lease attempt: a pass that lost its lease (hot replacement, expiry) can never publish late.
-        const saved = work.withFence(claim, () => statements.purged(sessionId, interaction.messageId) ? undefined : statements.save.run(interaction.id, rubric, sessionId, interaction.messageId, interaction.assistantId, interaction.human, interaction.sender, interaction.channel, reader.source, interaction.targetAt, Date.now(), model, Number(interaction.trimmed), ...probabilities, error, statements.person?.get(interaction.channel, interaction.human, interaction.sender)?.person_id ?? null, intensity?.score ?? null, intensity ? JSON.stringify(intensity.probabilities) : null, intensity ? INTENSITY_RUBRIC : null, error ? null : insideOutValence(probabilities), PURGED_GRADE));
+        const saved = work.withFence(claim, () => !current() ? null : statements.purged(sessionId, interaction.messageId) ? undefined : statements.save.run(interaction.id, rubric, sessionId, interaction.messageId, interaction.assistantId, interaction.human, interaction.sender, interaction.channel, reader.source, interaction.targetAt, Date.now(), model, Number(interaction.trimmed), ...probabilities, error, statements.person?.get(interaction.channel, interaction.human, interaction.sender)?.person_id ?? null, intensity?.score ?? null, intensity ? JSON.stringify(intensity.probabilities) : null, intensity ? INTENSITY_RUBRIC : null, error ? null : insideOutValence(probabilities), PURGED_GRADE));
+        if (saved === null) {
+            stale();
+            return;
+        }
         if (saved && Number(saved.changes) > 0) {
             if (error)
                 result.failed++;
@@ -390,7 +460,13 @@ async function reviewSource(reader, transcriptReader, context, retryPass) {
     // Only exhausted snapshots advance: partial passes resume using the existing per-interaction cache.
     if (!retryPass) {
         signal?.throwIfAborted();
-        work.withFence(claim, () => statements.finish.run(reader.source, rubric, sessionId, reader.signature, reader.revision, lastSeq));
+        work.withFence(claim, () => {
+            if (!current()) {
+                stale();
+                return;
+            }
+            statements.finish.run(reader.source, rubric, sessionId, reader.signature, reader.revision, lastSeq);
+        });
     }
 }
 /**
@@ -418,40 +494,44 @@ export async function runInsideOut(options) {
     const signal = options.signal ? AbortSignal.any([options.signal, fence.signal]) : fence.signal;
     const result = { reviewed: 0, cached: 0, failed: 0, sources: 0, skippedSources: 0, errors: [] };
     try {
-        work = new WorkStore(store);
-        work.enqueue({ kind: INSIDE_OUT_WORK_KIND, scope: INSIDE_OUT_WORK_SCOPE, mode: "run", dueAt: 0 });
-        claim = work.claim({ kind: INSIDE_OUT_WORK_KIND, scope: INSIDE_OUT_WORK_SCOPE, mode: "run", owner, leaseMs,
-            ignoreDueAt: options.manual === true });
-        if (!claim) {
-            if (options.manual)
-                throw new Error("Inside Out is already running for this agent");
-            const row = work.get(INSIDE_OUT_WORK_KIND, INSIDE_OUT_WORK_SCOPE);
-            return { status: "skipped", reason: row?.status === "running" ? "already_running" : "not_due" };
-        }
-        const held = claim;
-        owned.add(work);
-        activeWork.set(owner, owned);
-        heartbeat = startWorkHeartbeat(work, held, { intervalMs: options.heartbeatMs ?? config.insideOut.heartbeatMs ?? HEARTBEAT_MS, leaseMs,
-            onFenceLost: error => fence.abort(error) });
-        const rubric = insideOutRubric(config.decisionModel.endpoint);
-        const context = {
-            apiKey,
-            config,
-            rubric,
-            work,
-            claim: held,
-            signal,
-            retry: options.retry,
-            sessionId: options.sessionId,
-            result,
-            statements: {
-                person: tableExists(store, "person_identities")
-                    ? store.prepare(`SELECT (${PERSON_MATCH}) person_id FROM (SELECT ? channel,? human_key,? sender_id) e`)
-                    : undefined,
-                purged: purgedMessageReader(store),
-                retryable: store.prepare(`SELECT 1 FROM inside_out WHERE interaction_id=? AND rubric=? AND ${RETRYABLE_GRADE}`),
-                // Never let a late errored write replace a successful grade, and never revive a purge tombstone.
-                save: store.prepare(`INSERT INTO inside_out (
+        const env_1 = { stack: [], error: void 0, hasError: false };
+        try {
+            work = new WorkStore(store);
+            work.enqueue({ kind: INSIDE_OUT_WORK_KIND, scope: INSIDE_OUT_WORK_SCOPE, mode: "run", dueAt: 0 });
+            claim = work.claim({ kind: INSIDE_OUT_WORK_KIND, scope: INSIDE_OUT_WORK_SCOPE, mode: "run", owner, leaseMs,
+                ignoreDueAt: options.manual === true });
+            if (!claim) {
+                if (options.manual)
+                    throw new Error("Inside Out is already running for this agent");
+                const row = work.get(INSIDE_OUT_WORK_KIND, INSIDE_OUT_WORK_SCOPE);
+                return { status: "skipped", reason: row?.status === "running" ? "already_running" : "not_due" };
+            }
+            const held = claim;
+            owned.add(work);
+            activeWork.set(owner, owned);
+            heartbeat = startWorkHeartbeat(work, held, { intervalMs: options.heartbeatMs ?? config.insideOut.heartbeatMs ?? HEARTBEAT_MS, leaseMs,
+                onFenceLost: error => fence.abort(error) });
+            const rubric = insideOutRubric(config.decisionModel.endpoint);
+            const ooda = __addDisposableResource(env_1, options.transcriptSource?.kind === "ooda" ? await OodaTranscriptSource.open(options.transcriptSource) : undefined, false);
+            const context = {
+                apiKey,
+                config,
+                rubric,
+                work,
+                claim: held,
+                signal,
+                retry: options.retry,
+                sessionId: options.sessionId,
+                ooda,
+                result,
+                statements: {
+                    person: tableExists(store, "person_identities")
+                        ? store.prepare(`SELECT (${PERSON_MATCH}) person_id FROM (SELECT ? channel,? human_key,? sender_id) e`)
+                        : undefined,
+                    purged: purgedMessageReader(store),
+                    retryable: store.prepare(`SELECT 1 FROM inside_out WHERE interaction_id=? AND rubric=? AND ${RETRYABLE_GRADE}`),
+                    // Never let a late errored write replace a successful grade, and never revive a purge tombstone.
+                    save: store.prepare(`INSERT INTO inside_out (
           interaction_id,rubric,session_id,message_id,assistant_id,human_key,sender_id,channel,source,
           target_at,reviewed_at,model,context_trimmed,joy,sadness,fear,anger,disgust,surprise,error,person_id,
           intensity,intensity_probs_json,intensity_rubric,valence
@@ -481,43 +561,51 @@ export async function runInsideOut(options) {
           intensity_rubric=excluded.intensity_rubric,
           valence=excluded.valence
         WHERE inside_out.error IS NOT ? AND (excluded.error IS NULL OR inside_out.error IS NOT NULL)`),
-                checkpoint: store.prepare("SELECT * FROM inside_out_checkpoints WHERE source=? AND rubric=?"),
-                finish: store.prepare(`INSERT OR REPLACE INTO inside_out_checkpoints
+                    checkpoint: store.prepare("SELECT * FROM inside_out_checkpoints WHERE source=? AND rubric=?"),
+                    finish: store.prepare(`INSERT OR REPLACE INTO inside_out_checkpoints
           (source,rubric,session_id,signature,revision,last_seq) VALUES(?,?,?,?,?,?)`),
-            },
-        };
-        const budgetExhausted = () => exhausted(config, result);
-        // Discover unseen work across all sources first. Failures never rewind the forward cursor.
-        const { agentId, databasePath, sessionsDir, sessionId, limits } = options;
-        transcriptReader = openInsideOutTranscriptReader({ agentId, databasePath, sessionsDir, sessionId, limits,
-            syntheticInput: config.syntheticInput }, storePath, signal);
-        for await (const reader of transcriptReader.sources(result.errors)) {
-            await reviewSource(reader, transcriptReader, context);
-            if (budgetExhausted())
-                break;
-        }
-        if (!budgetExhausted()) {
-            const retryCutoff = Date.now() - DEFAULTS.insideOut.retryFloorMs;
-            const pending = loadRetryTargets(store, rubric, { retry: options.retry, sessionId: options.sessionId, retryCutoff,
-                maxContextTokens: config.insideOut.maxContextTokens });
-            if (pending.size) {
-                for await (const reader of transcriptReader.sources(result.errors)) {
-                    signal.throwIfAborted();
-                    const retryIds = pending.get(reader.source);
-                    if (!retryIds)
-                        continue;
-                    await reviewSource(reader, transcriptReader, context, { retryIds, retryCutoff });
-                    if (budgetExhausted())
-                        break;
+                },
+            };
+            const budgetExhausted = () => exhausted(config, result);
+            // Discover unseen work across all sources first. Failures never rewind the forward cursor.
+            const { agentId, databasePath, transcriptSource, reasoningModule, sessionsDir, sessionId, limits } = options;
+            transcriptReader = openInsideOutTranscriptReader({ agentId, databasePath, transcriptSource, reasoningModule, sessionsDir, sessionId,
+                limits, syntheticInput: config.syntheticInput }, storePath, signal);
+            for await (const reader of transcriptReader.sources(result.errors)) {
+                await reviewSource(reader, transcriptReader, context);
+                if (budgetExhausted())
+                    break;
+            }
+            if (!budgetExhausted()) {
+                const retryCutoff = Date.now() - DEFAULTS.insideOut.retryFloorMs;
+                const pending = loadRetryTargets(store, rubric, { retry: options.retry, sessionId: options.sessionId, retryCutoff,
+                    maxContextTokens: config.insideOut.maxContextTokens });
+                if (pending.size) {
+                    for await (const reader of transcriptReader.sources(result.errors)) {
+                        signal.throwIfAborted();
+                        const retryIds = pending.get(reader.source);
+                        if (!retryIds)
+                            continue;
+                        await reviewSource(reader, transcriptReader, context, { retryIds, retryCutoff });
+                        if (budgetExhausted())
+                            break;
+                    }
                 }
             }
+            signal.throwIfAborted();
+            heartbeat.stop();
+            // Manual passes keep the gateway's schedule (the row's due time as of commit); scheduled passes re-arm one
+            // interval after they started.
+            work.commitWithDomain(held, options.manual ? { preserveDueAt: true } : { nextDueAt: safeDeadline(startedAt, intervalMs, "nextDueAt") }, () => undefined);
+            claim = undefined;
         }
-        signal.throwIfAborted();
-        heartbeat.stop();
-        // Manual passes keep the gateway's schedule (the row's due time as of commit); scheduled passes re-arm one
-        // interval after they started.
-        work.commitWithDomain(held, options.manual ? { preserveDueAt: true } : { nextDueAt: safeDeadline(startedAt, intervalMs, "nextDueAt") }, () => undefined);
-        claim = undefined;
+        catch (e_1) {
+            env_1.error = e_1;
+            env_1.hasError = true;
+        }
+        finally {
+            __disposeResources(env_1);
+        }
     }
     catch (error) {
         heartbeat?.stop();
@@ -607,9 +695,9 @@ export function reportInsideOut(path, options = {}) {
     const min = options.min ?? 0;
     if (!Number.isFinite(min) || min < 0 || min > 1)
         throw new Error("Minimum probability must be between 0 and 1");
-    if (!existsSync(path))
+    if (typeof path === "string" && !existsSync(path))
         return [];
-    const db = new DatabaseSync(path, { readOnly: true });
+    const db = typeof path === "string" ? new DatabaseSync(path, { readOnly: true }) : path;
     try {
         if (!tableExists(db, "inside_out"))
             return [];
@@ -636,6 +724,7 @@ export function reportInsideOut(path, options = {}) {
       GROUP BY human_key,channel,rubric,model,bucket ORDER BY bucket,human_key`).all(...params);
     }
     finally {
-        db.close();
+        if (typeof path === "string")
+            db.close();
     }
 }

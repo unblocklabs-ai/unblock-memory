@@ -32,6 +32,7 @@ export type ResponseAuditConfig = {
     maxEpisodes: number;
     maxSessionsPerPass: number;
     intervalMinutes: number;
+    deadlineMs?: number;
     memoryCorpora: string[];
 } & Partial<typeof episodeLimits & typeof memoryLimits>;
 export declare function responseEpisodeLimits(config: Partial<typeof episodeLimits>): {

@@ -36,6 +36,28 @@ export function requireRegularFile(path: string): void {
   if (file && !file.isFile()) throw new Error("Memory database must be a regular file, not a symlink");
 }
 
+/** Preview an existing store without migrations or creating SQLite sidecars. */
+export function openMemoryPreview(path: string): DatabaseSync | undefined {
+  const file = lstatSync(path, { throwIfNoEntry: false });
+  if (!file) return;
+  if (!file.isFile()) throw new Error("Memory database must be a regular file, not a symlink");
+  const sidecar = (suffix: string) => lstatSync(path + suffix, { throwIfNoEntry: false });
+  const wal = sidecar("-wal");
+  if ((wal && !sidecar("-shm")) || sidecar("-journal")) throw new Error("Memory preview requires SQLite recovery");
+  const url = pathToFileURL(path);
+  url.search = wal ? "readonly_shm=1" : "immutable=1";
+  const db = new DatabaseSync(url.href, { readOnly: true });
+  try {
+    db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${DEFAULTS.sqlite.mainBusyTimeoutMs}`);
+    db.prepare("PRAGMA schema_version").get();
+    const live = lstatSync(path, { throwIfNoEntry: false });
+    if (!live || live.dev !== file.dev || live.ino !== file.ino || (!wal && (live.ctimeMs !== file.ctimeMs || sidecar("-wal")))) {
+      throw new Error("Memory database changed during preview open; retry the preview");
+    }
+    return db;
+  } catch (error) { db.close(); throw error; }
+}
+
 function enableWal(db: DatabaseSync, busyTimeoutMs: number): void {
   // Switching journal modes can return SQLITE_BUSY without invoking busy_timeout.
   const deadline = Date.now() + busyTimeoutMs;

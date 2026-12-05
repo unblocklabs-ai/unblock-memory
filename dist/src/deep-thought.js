@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import { jsonResult } from "openclaw/plugin-sdk/agent-runtime";
+import { jsonResult } from "./tool-result.js";
 import { abortable } from "./abortable.js";
 import { createDisposableLongSignal, setLongTimeout } from "./long-timer.js";
 import { resolveDecisionCredential } from "./decision-client.js";
@@ -225,6 +225,20 @@ export function cancelAllDeepThoughtJobs() {
             job.controller.abort(new DOMException("Gateway stopping", "AbortError"));
     }
     jobs.clear();
+}
+export async function drainDeepThoughtJobs(runtime) {
+    const jobs = jobRegistry();
+    const pending = [];
+    for (const [id, job] of jobs) {
+        if (job.runtime !== runtime)
+            continue;
+        jobs.delete(id);
+        clearAnyTimer(job.cleanupTimer);
+        if (!job.outcome)
+            job.controller.abort(new DOMException("Memory service stopping", "AbortError"));
+        pending.push(job.promise);
+    }
+    await Promise.allSettled(pending);
 }
 function clip(text, max) {
     if (max <= 0 || text.length <= max)
@@ -626,7 +640,7 @@ async function runDeepThought(active, params, deps, signal) {
     // Disposed on every exit (failed admission, cache hit, busy, job settle) so no deadline timer chain outlives the call.
     const deadline = timeoutMs > 0 ? createDisposableLongSignal(timeoutMs) : undefined;
     const timeoutSignal = deadline?.signal;
-    const runSignal = timeoutSignal ? AbortSignal.any([jobController.signal, timeoutSignal]) : jobController.signal;
+    const runSignal = AbortSignal.any([jobController.signal, ...(timeoutSignal ? [timeoutSignal] : []), ...(deps.lifetime ? [deps.lifetime] : [])]);
     // Verified-answer cache: generations are captured BEFORE the run, so anything indexed mid-run makes the saved row stale.
     // A cold index can make capturing them slow; that wait counts against syncWaitMs. When it does not settle in time,
     // the cache lookup is skipped and the job (which still awaits the snapshot before its run) is handed off.
@@ -646,7 +660,7 @@ async function runDeepThought(active, params, deps, signal) {
     const jobs = jobRegistry();
     const generationsReady = audienceKey ? captureGenerations(deps, approvedCorpora) : Promise.resolve(undefined);
     // A stalled lookup can never hold admission past the caller's cancellation or the job deadline.
-    const admission = AbortSignal.any([...(signal ? [signal] : []), ...(timeoutSignal ? [timeoutSignal] : [])]);
+    const admission = signal ? AbortSignal.any([signal, runSignal]) : runSignal;
     let timely;
     try {
         timely = await settleWithin(abortable(generationsReady, admission), syncWaitMs);
@@ -910,8 +924,8 @@ export async function runDeepThoughtInvestigation(deps, request) {
     }, request.signal);
 }
 /** Tool factory: `api.registerTool((ctx) => createDeepThoughtTool(ctx, deps), { names: ["deep_thought"] })`. */
-export function createDeepThoughtTool(ctx, deps) {
-    if (!deps?.config.enabled)
+export function createDeepThoughtTool(ctx, getDeps) {
+    if (!getDeps || (typeof getDeps !== "function" && !getDeps.config.enabled))
         return null;
     const active = getContext(ctx);
     if (!active)
@@ -923,6 +937,9 @@ export function createDeepThoughtTool(ctx, deps) {
         parameters: deepThoughtParameters,
         async execute(_toolCallId, raw, signal) {
             const params = Value.Parse(deepThoughtParameters, raw);
+            const deps = typeof getDeps === "function" ? getDeps() : getDeps;
+            if (!deps.config.enabled)
+                return jsonResult({ status: "unavailable", error: "Deep Thought is disabled" });
             const outcome = await runDeepThought(active, params, deps, signal);
             return jsonResult(outcome);
         },

@@ -7,6 +7,7 @@ export type ResponseAuditOptions = {
     databasePath: string;
     storePath: string;
     indexPath: string;
+    transcriptSource?: import("./transcript-source.js").TranscriptSourceDescriptor;
     config: UnblockMemoryConfig;
     sources: readonly ResolvedSource[];
     signal?: AbortSignal;

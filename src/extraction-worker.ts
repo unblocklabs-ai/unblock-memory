@@ -18,12 +18,13 @@ import {
   ExtractionStore,
   type ExtractionSession,
 } from "./extraction-store.js";
-import { bindExtractionPageReader, readExtractionPage, readHostVisibleDelta, type extractionSessions } from "./extraction-source.js";
+import { bindExtractionPageReader, readExtractionPage, type ReadVisibleDelta } from "./extraction-source.js";
 import { checkpointFence, prepareExtractionChunk, type ExtractionChunkInput } from "./extraction-chunk.js";
 import type { ExtractionTranscriptRequest, ExtractionTranscriptResult } from "./extraction-transcript-worker.js";
 import { openWorkerReader, ReaderWorkerFailure, resolveWorkerSpec, serveWorkerReader } from "./worker-threads.js";
 import { resolveDecisionCredential } from "./decision-client.js";
 import { jsonHash } from "./json-hash.js";
+import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 
 type ValidationJudgment = Awaited<ReturnType<typeof validateExtractedMemories>>[number];
 type AcceptedCandidate = {
@@ -265,9 +266,11 @@ export function extractionRunFingerprint(legacyFingerprint: string, config: Extr
 
 export async function runExtraction(params: { config: UnblockMemoryConfig; storePath: string; agentId: string;
   agentName: string; signal: AbortSignal;
-  since?: number; sessionId?: string; scheduled?: boolean; version?: string; readPage?: typeof readExtractionPage;
+  since?: number; sessionId?: string; scheduled?: boolean; version?: string; readPage?: typeof readExtractionPage; readDelta?: ReadVisibleDelta;
   extract?: typeof extractWithDecisionModel; validate?: typeof validateExtractedMemories } &
-  ({ sessions: () => ExtractionSession[]; databasePath?: never } | { databasePath: string; sessions?: never })) {
+  ({ sessions: () => ExtractionSession[]; databasePath?: never; transcriptSource?: never }
+    | { databasePath: string; sessions?: never; transcriptSource?: never }
+    | { transcriptSource: TranscriptSourceDescriptor; databasePath?: never; sessions?: never })) {
   const config = params.config.extraction;
   if (!config.enabled) return { status: "disabled" as const };
   params.signal.throwIfAborted();
@@ -286,7 +289,10 @@ export async function runExtraction(params: { config: UnblockMemoryConfig; store
   const heartbeat = setInterval(() => { try { store.renew(owner); } catch (error) { leaseAbort.abort(error); } }, DEFAULTS.extraction.heartbeatMs);
   heartbeat.unref();
   let processed = 0, acceptedCount = 0, rejectedCount = 0, unchanged = 0, failed = 0;
-  const channel = new MessageChannel();
+  const descriptor = params.transcriptSource;
+  const ooda = descriptor?.kind === "ooda" ? descriptor : undefined;
+  const databasePath = params.databasePath ?? descriptor?.dbPath;
+  const channel = ooda ? undefined : new MessageChannel();
   let background: ReturnType<typeof openWorkerReader<ExtractionTranscriptRequest, ExtractionTranscriptResult>> | undefined;
   const extract = params.extract ?? extractWithDecisionModel;
   const validate = params.validate ?? validateExtractedMemories;
@@ -302,17 +308,21 @@ export async function runExtraction(params: { config: UnblockMemoryConfig; store
   });
   const policyFingerprint = extractionRunFingerprint(legacyFingerprint, config);
   try {
-    if (!params.readPage || params.databasePath !== undefined) {
-      serveWorkerReader(channel.port1, (request: Parameters<typeof readHostVisibleDelta>[0]) => {
+    if (ooda) {
+      background = openWorkerReader(resolveWorkerSpec(new URL("./extraction-transcript-worker.ts", import.meta.url)),
+        { signal, workerData: { transcriptSource: ooda } });
+    } else if (!params.readPage || databasePath !== undefined) {
+      serveWorkerReader(channel!.port1, (request: Parameters<ReadVisibleDelta>[0]) => {
         signal.throwIfAborted();
-        return abortable(readHostVisibleDelta(request), signal);
+        if (!params.readDelta) throw new Error("Host visible transcript API unavailable");
+        return abortable(params.readDelta(request), signal);
       });
       background = openWorkerReader(resolveWorkerSpec(new URL("./extraction-transcript-worker.ts", import.meta.url)),
-        { signal, workerData: { host: channel.port2 }, transferList: [channel.port2] });
+        { signal, workerData: { host: channel!.port2 }, transferList: [channel!.port2] });
     }
-    const args: Parameters<typeof extractionSessions> | undefined = params.databasePath === undefined
-      ? undefined : [params.databasePath, params.agentId, config.chatTypes];
-    const sessions = args ? await background!.request({ op: "catalog", args }) as ExtractionSession[] : params.sessions?.() ?? [];
+    const sessions = ooda ? await background!.request({ op: "ooda-catalog", chatTypes: config.chatTypes }) as ExtractionSession[]
+      : databasePath !== undefined ? await background!.request({ op: "catalog", args: [databasePath, params.agentId, config.chatTypes] }) as ExtractionSession[]
+      : params.sessions?.() ?? [];
     const visible = new Set(sessions.map(s => s.sessionId));
     for (const { session_id } of store.db.prepare("SELECT DISTINCT session_id FROM extracted_memories WHERE status='active'").all()) {
       if (!visible.has(String(session_id))) store.reset(String(session_id), null, owner);
@@ -368,9 +378,9 @@ export async function runExtraction(params: { config: UnblockMemoryConfig; store
     }
     return { status: "completed" as const, processed, accepted: acceptedCount, rejected: rejectedCount, unchanged, failed };
   } finally {
-    channel.port1.close();
+    channel?.port1.close();
     if (background) await background.close();
-    else channel.port2.close();
+    else channel?.port2.close();
     clearInterval(heartbeat);
     try { store.release(owner); } finally { store.close(); }
   }

@@ -62,8 +62,9 @@ Read the **returned** path, substituting its actual source/line values:
 { "path": "qmd://source-RETURNED_ID/memory/example.md", "from": 12, "lines": 40 }
 ```
 
-`memory_get` reads the indexed snapshot, not arbitrary filesystem paths or QMD
-docids. It accepts exact configured `qmd://` paths, excludes skills, defaults to
+`memory_get` reads the indexed snapshot, not arbitrary filesystem paths. Use an
+exact configured `qmd://` path. On OODA only, a QMD `docid` works when `path` is
+absent and follows the same read policy. The tool excludes skills, defaults to
 120 lines and bounds content to 12,000 characters. `from` is 1-based; requested
 `lines` is 1–1,000. `status: "ok"` can still have `truncated: true`: use
 `nextFrom` as `from`, or pass `nextCursor` as `cursor` without `from` when a

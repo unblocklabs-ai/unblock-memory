@@ -1,6 +1,7 @@
 import type { PeopleStore, PersonDossier } from "./people-store.js";
 import { reviewWindow } from "./people-learning-time.js";
 import { type PeopleLearningStore } from "./people-learning-store.js";
+import { type OodaTranscriptSource } from "./ooda-transcript-reader.js";
 export type ReviewKind = "nightly" | "weekly";
 type ReviewGap = {
     id: string;
@@ -79,5 +80,5 @@ export declare function inventoryPeople(options: {
     maxSessionBytes?: number;
     checkAbort?: () => void;
     onCreate?: (file: string) => void;
-}): ReviewManifest;
+}, ooda?: OodaTranscriptSource): ReviewManifest;
 export {};

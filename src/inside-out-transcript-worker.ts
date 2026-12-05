@@ -21,7 +21,9 @@ export type InsideOutTranscriptReply =
 
 const { paths, storePath } = workerData as { paths: InsideOutSourcePaths; storePath: string };
 const errors: string[] = [];
-const options = { ...paths, classifyUserTurn: userTurnClassifier(paths.syntheticInput) };
+const strip: ((text: string) => string) | undefined = paths.reasoningModule
+  ? (await import(paths.reasoningModule)).stripReasoningTagsFromText : undefined;
+const options = { ...paths, classifyUserTurn: userTurnClassifier(paths.syntheticInput, strip) };
 let sources = readInsideOutSources(options, errors);
 let source: (InsideOutSourceRef & { read: () => InsideOutSource }) | undefined;
 let nextInteraction: ReturnType<typeof interactions> | undefined;
@@ -70,7 +72,7 @@ serveWorkerReader(parentPort!, async (request: InsideOutTranscriptRequest): Prom
     return true;
   };
   cached = 0;
-  nextInteraction = interactions(transcript, request.budget, skip, request.after, paths.syntheticInput, purgedMessageReader(db));
+  nextInteraction = interactions(transcript, request.budget, skip, request.after, paths.syntheticInput, purgedMessageReader(db), strip);
   return { kind: "loaded", sessionId: transcript.sessionId,
     lastSeq: transcript.lastSeq ?? transcript.events.reduce((last, event) => Math.max(last, event.seq), 0) };
 });

@@ -185,16 +185,8 @@ type ApplyInput = {
      */
     lockStaleMs?: number;
 };
-/**
- * Apply one operator-approved proposal: confine the target to the configured skills sources, then — under a cross-process
- * lock on the target's directory held from the approval re-check through the `applied` receipt — re-read the approval,
- * verify the live file still matches `base_sha256` (or, for `new_skill`, does not exist yet), write it completely (temp +
- * fsync + rename, or an atomic no-clobber link for `new_skill`), fsync the directory, and only then mark it `applied`.
- * Crash-safe: when the live file already holds exactly the proposed bytes (an earlier apply wrote it but died before
- * recording that), the row is marked `applied` without writing. `dryRun` previews the diff without locking, writing or
- * changing state.
- */
 export declare function applyApprovedProposal(db: DatabaseSync, input: ApplyInput): ApplySkillProposalResult;
+export declare function applyApprovedProposalAsync(db: DatabaseSync, input: ApplyInput, signal: AbortSignal): Promise<ApplySkillProposalResult>;
 /** Newest first. Missing table → `[]`; never creates anything. */
 export declare function listSkillProposals(db: DatabaseSync, filter: SkillProposalFilter): SkillProposal[];
 export declare function getSkillProposal(db: DatabaseSync, id: string, agentId: string): SkillProposal | undefined;

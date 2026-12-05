@@ -2,7 +2,8 @@ import type { UnblockMemoryConfig } from "./config.js";
 import { type ExtractionProposalLimits } from "./extraction-config.js";
 import { extractWithDecisionModel, validateExtractedMemories } from "./extraction-model.js";
 import { type ExtractionSession } from "./extraction-store.js";
-import { readExtractionPage } from "./extraction-source.js";
+import { readExtractionPage, type ReadVisibleDelta } from "./extraction-source.js";
+import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 /**
  * Extends the legacy fingerprint only with settings that differ from their legacy values, so an unchanged node keeps
  * its cursor while a changed proposal limit or validator state budget reopens previously judged deltas.
@@ -19,13 +20,20 @@ export declare function runExtraction(params: {
     scheduled?: boolean;
     version?: string;
     readPage?: typeof readExtractionPage;
+    readDelta?: ReadVisibleDelta;
     extract?: typeof extractWithDecisionModel;
     validate?: typeof validateExtractedMemories;
 } & ({
     sessions: () => ExtractionSession[];
     databasePath?: never;
+    transcriptSource?: never;
 } | {
     databasePath: string;
+    sessions?: never;
+    transcriptSource?: never;
+} | {
+    transcriptSource: TranscriptSourceDescriptor;
+    databasePath?: never;
     sessions?: never;
 })): Promise<{
     status: "disabled";

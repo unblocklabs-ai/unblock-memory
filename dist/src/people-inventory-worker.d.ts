@@ -1,5 +1,6 @@
 import { inventoryPeople, type ReviewManifest } from "./people-learning-inventory.js";
-import { PeopleStore } from "./people-store.js";
+import { PeopleStore } from "./people-database.js";
+import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 export type PeopleInventoryRequest = Omit<Parameters<typeof inventoryPeople>[0], "people" | "exportRoot" | "checkAbort" | "onCreate"> & {
     root: string;
     storePath: string;
@@ -9,8 +10,9 @@ export type PeopleInventoryRequest = Omit<Parameters<typeof inventoryPeople>[0],
     workspaceOwners: string[];
     legacyBacklogMaxBytes?: number;
     control: SharedArrayBuffer;
+    transcriptSource?: TranscriptSourceDescriptor;
 };
-declare function runInventory(request: PeopleInventoryRequest): {
+declare function runInventory(request: PeopleInventoryRequest): Promise<{
     manifestFile: string;
     backlog: {
         id: string;
@@ -56,6 +58,6 @@ declare function runInventory(request: PeopleInventoryRequest): {
     } | undefined;
     status: string;
     coverage: unknown;
-};
-export type PeopleInventoryResult = ReturnType<typeof runInventory>;
+}>;
+export type PeopleInventoryResult = Awaited<ReturnType<typeof runInventory>>;
 export {};

@@ -2,6 +2,8 @@ import { DatabaseSync } from "node:sqlite";
 import { AgentTranscriptReader } from "./agent-transcript.js";
 import type { ChatType } from "./config.js";
 import { classifySyntheticInput, type SyntheticInputFilterConfig } from "./synthetic-input.js";
+import { type OodaTranscriptSource } from "./ooda-transcript-reader.js";
+import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 /**
  * Transcript mechanics shared by the Captain's Log and Expectations Steward passes. Audience admission, per-pass filters
  * and malformed-event errors, session caps and message projection stay with each pass.
@@ -70,7 +72,8 @@ export declare function owedActivityProbe(db: DatabaseSync): (sessionId: string,
  * certified-empty read: callers must not advance capture or sweep marks on it. A cold-archived session whose hot rows were deleted is still listed (its read
  * is `unavailable`) whenever its archive may hold unseen sequences in `[from, to]`, so it holds capture time.
  */
-export declare function readActiveSessionWindows<T>(options: {
+type WindowReader = Pick<AgentTranscriptReader, "forEachActiveEvent">;
+type WindowOptions = {
     databasePath: string;
     agentId: string;
     excludeChatTypes?: readonly ChatType[];
@@ -78,8 +81,9 @@ export declare function readActiveSessionWindows<T>(options: {
     to: number;
     identity?: boolean;
     cursor?: Readonly<Record<string, number>>;
-}, empty: T, read: (windows: readonly ActiveSessionWindow[], reader: AgentTranscriptReader, generations: SessionGenerations) => T, missing?: T): T;
-export type SweepSnapshotInput = Pick<StewardExcerptInput, "databasePath" | "excludeChatTypes" | "syntheticInput" | "from" | "to"> & {
+};
+export declare function readActiveSessionWindows<T>(options: WindowOptions, empty: T, read: (windows: readonly ActiveSessionWindow[], reader: WindowReader, generations: SessionGenerations) => T, missing?: T, ooda?: OodaTranscriptSource): T;
+export type SweepSnapshotInput = Pick<StewardExcerptInput, "databasePath" | "transcriptSource" | "excludeChatTypes" | "syntheticInput" | "from" | "to"> & {
     generations: ReadonlyMap<string, string>;
     consumed: Readonly<Record<string, number>>;
     automation: RegExp;
@@ -104,6 +108,7 @@ export type StewardExcerptInput = {
     agentId: string;
     excludeChatTypes?: readonly ChatType[];
     syntheticInput?: SyntheticInputFilterConfig;
+    transcriptSource?: TranscriptSourceDescriptor;
     from: number;
     to: number;
     cursor: Readonly<Record<string, number>>;
@@ -180,7 +185,7 @@ export declare function partialContentHash(redacted: string): string;
  * disqualifies the session, and the earliest uncollected eligible message is reported as `overflowAt`. (Active
  * branches are root-to-leaf paths, so active order is sequence order — the order the budget consumes.)
  */
-export declare function readSessionCandidates(reader: AgentTranscriptReader, sessionId: string, options: {
+export declare function readSessionCandidates(reader: WindowReader, sessionId: string, options: {
     seenSeq: number;
     from: number;
     to: number;

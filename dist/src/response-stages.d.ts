@@ -47,7 +47,7 @@ export declare function assessResponseStages(store: ResponseAuditStore, cohort: 
     quality: {
         taskType: {
             type: "choice";
-            choice: "action" | "question" | "other" | "artifact" | "discussion";
+            choice: "question" | "action" | "other" | "artifact" | "discussion";
             confidence: number;
             probabilities: {
                 [x: string]: number;

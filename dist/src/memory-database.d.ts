@@ -7,6 +7,8 @@ export declare const MEMORY_DATABASE = "unblock-memory.sqlite";
 export declare const HOT_PATH_BUSY_TIMEOUT_MS: number;
 /** Refuses a symlink (or other non-regular entry) so a repointed link cannot open another agent's database. */
 export declare function requireRegularFile(path: string): void;
+/** Preview an existing store without migrations or creating SQLite sidecars. */
+export declare function openMemoryPreview(path: string): DatabaseSync | undefined;
 /** Separate domain stores share settings, not a monolithic data-access API. */
 export declare function openMemoryDatabase(path: string, { busyTimeoutMs }?: {
     busyTimeoutMs?: number | undefined;

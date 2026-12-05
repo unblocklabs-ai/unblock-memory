@@ -1,7 +1,7 @@
 import { DEFAULTS } from "./defaults.js";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import { jsonResult } from "openclaw/plugin-sdk/agent-runtime";
+import { jsonResult } from "./tool-result.js";
 import { getContext } from "./tool-context.js";
 import { resolveDecisionCredential } from "./decision-client.js";
 import { safetyStatus } from "./safety-whisperer.js";
@@ -40,42 +40,43 @@ async function runReview(runtime, active, decisionModel, signal, review, unavail
         return jsonResult(unavailable);
     }
 }
-export function registerReviewTools(api, runtime, config, diagnostics) {
-    api.registerTool(ctx => {
-        const active = getContext(ctx);
-        if (!active)
-            return null;
-        return {
-            name: "memory_diagnostics", label: "Memory Diagnostics",
-            description: "Read content-free manual-search and whisperer telemetry, configuration state, projection version and index readiness. Does not call decision model.",
-            parameters: noParameters,
-            async execute(_id, params) {
-                Value.Parse(noParameters, params);
-                let credential = "disabled";
-                if (config.decisionModel.enabled) {
+export function registerReviewTools(api, runtime, config, diagnostics, includeDiagnostics = true) {
+    if (includeDiagnostics)
+        api.registerTool(ctx => {
+            const active = getContext(ctx);
+            if (!active)
+                return null;
+            return {
+                name: "memory_diagnostics", label: "Memory Diagnostics",
+                description: "Read content-free manual-search and whisperer telemetry, configuration state, projection version and index readiness. Does not call decision model.",
+                parameters: noParameters,
+                async execute(_id, params) {
+                    Value.Parse(noParameters, params);
+                    let credential = "disabled";
+                    if (config.decisionModel.enabled) {
+                        try {
+                            credential = await resolveDecisionCredential(config.decisionModel) ? "available" : "missing";
+                        }
+                        catch {
+                            credential = "unreadable";
+                        }
+                    }
+                    const result = { status: "ok", credential,
+                        enabled: { skill: config.skillWhisperer.enabled, memory: config.memoryWhisperer.enabled && config.decisionModel.enabled,
+                            complementaryHints: config.memoryWhisperer.complementaryHints, qualityAudit: config.qualityAudit.enabled, evidenceReview: config.evidenceReview.enabled,
+                            safety: config.safetyWhisperer.enabled, myTurn: config.myTurn.enabled && config.decisionModel.enabled },
+                        safety: safetyStatus(api.config, config),
+                        whisperers: diagnostics.snapshot(active.agentId) };
                     try {
-                        credential = await resolveDecisionCredential(config.decisionModel) ? "available" : "missing";
+                        const { manager } = await runtime.getMemorySearchManager(active);
+                        return jsonResult({ ...result, index: manager ? await manager.diagnostics() : { status: "unavailable" } });
                     }
                     catch {
-                        credential = "unreadable";
+                        return jsonResult({ ...result, index: { status: "unavailable" } });
                     }
-                }
-                const result = { status: "ok", credential,
-                    enabled: { skill: config.skillWhisperer.enabled, memory: config.memoryWhisperer.enabled && config.decisionModel.enabled,
-                        complementaryHints: config.memoryWhisperer.complementaryHints, qualityAudit: config.qualityAudit.enabled, evidenceReview: config.evidenceReview.enabled,
-                        safety: config.safetyWhisperer.enabled, myTurn: config.myTurn.enabled && config.decisionModel.enabled },
-                    safety: safetyStatus(api.config, config),
-                    whisperers: diagnostics.snapshot(active.agentId) };
-                try {
-                    const { manager } = await runtime.getMemorySearchManager(active);
-                    return jsonResult({ ...result, index: manager ? await manager.diagnostics() : { status: "unavailable" } });
-                }
-                catch {
-                    return jsonResult({ ...result, index: { status: "unavailable" } });
-                }
-            },
-        };
-    }, { names: ["memory_diagnostics"] });
+                },
+            };
+        }, { names: ["memory_diagnostics"] });
     api.registerTool(ctx => {
         const active = getContext(ctx);
         if (!active)

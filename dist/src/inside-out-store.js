@@ -2,7 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import { existsSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import { immediateTransaction, openMemoryDatabase, readTableColumns, tableExists } from "./memory-database.js";
-import { INSIDE_OUT_VALENCE_SQL, PURGED_GRADE, baselineFingerprints, baselineInputSnapshot, purgeEmotionProfile, refreshEmotionBaselines } from "./emotion-baselines.js";
+import { INSIDE_OUT_VALENCE_SQL, PURGED_GRADE, baselineFingerprints, baselineInputSnapshot, previewEmotionPurge, purgeEmotionProfile, refreshEmotionBaselines } from "./emotion-baselines.js";
 // Imported by the baseline worker with plain Node resolution: host SDK aliases do not
 // reach worker threads, so this module and its imports must stay free of `openclaw`.
 const SCHEMA = `CREATE TABLE IF NOT EXISTS inside_out (
@@ -222,6 +222,12 @@ export function refreshInsideOutBaselinesAsync(path, options = {}, signal) {
     return job;
 }
 /** Operator erasure for one person; see purgeEmotionProfile. */
+export function previewInsideOutPurge(db, personId, grades) {
+    const linked = readTableColumns(db, "inside_out").has("person_id") ? "e.person_id" : "NULL";
+    const effective = tableExists(db, "person_identities")
+        ? `CASE WHEN e.error IS NOT '${PURGED_GRADE}' THEN (${PERSON_MATCH}) ELSE ${linked} END` : linked;
+    return { status: "preview", ...previewEmotionPurge(db, personId, grades, effective) };
+}
 export function purgeInsideOutPerson(path, personId, options = {}) {
     if (!personId.trim())
         throw new Error("A PeopleSQL person ID is required");

@@ -55,7 +55,7 @@ function fixture(t: TestContext) {
   });
   const database = () => (db ??= createAgentDatabase(databasePath));
   const { runner, prompts } = provider();
-  const run = (overrides: Partial<CaptainsLogPassOptions> = {}) => runCaptainsLogPass({
+  const run = (overrides: Partial<Omit<CaptainsLogPassOptions, "workStore" | "previewDb">> = {}) => runCaptainsLogPass({
     agentId: "main", owner: "test-owner", databasePath, workspaceDir, timezone: "America/New_York",
     workStore: store, runner, now: () => time, ...overrides,
   });

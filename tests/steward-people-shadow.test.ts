@@ -24,7 +24,8 @@ import {
 } from "../src/steward-people-shadow.js";
 import { resolveStewardConfig } from "../src/steward-config.js";
 import type { StewardCompleteRequest, StewardCompleteResult, StewardRunner } from "../src/steward-runner.js";
-import { activeBackgroundStewards, registerStewardRuntime, tryAcquireBackgroundSlot } from "../src/steward-runtime.js";
+import { activeBackgroundStewards, tryAcquireBackgroundSlot } from "../src/steward-runtime.js";
+import { registerStewardRuntime } from "../src/openclaw-steward-runtime.js";
 import { WorkStore } from "../src/work-store.js";
 
 type CompleteRunner = Pick<StewardRunner, "complete">;
@@ -798,11 +799,11 @@ test("shadow mode stays strictly read-only even with inventoryContext; publish m
   const workspace = join(f.root, "workspace");
   mkdirSync(workspace, { recursive: true });
   const { resolveConfig } = await import("../src/config.js");
-  const inventoryContext = {
-    cfg: { agents: { defaults: { workspace, userTimezone: "UTC" }, entries: { main: { workspace } } } },
-    config: resolveConfig({ people: { enabled: true, whisperer: { enabled: true } } }),
-    stateRoot: f.root,
-  };
+  const cfg = { agents: { defaults: { workspace, userTimezone: "UTC" }, entries: { main: { workspace } } } };
+  const config = resolveConfig({ people: { enabled: true, whisperer: { enabled: true } } });
+  const { ensurePeopleLearningManifests } = await import("../src/people-learning-runtime.js");
+  const inventoryContext = { config, ensure: (signal?: AbortSignal) =>
+    ensurePeopleLearningManifests({ cfg, config, stateRoot: f.root, agentId: "main", signal }) };
   const audit = installWriteAudit(f.dbPath);
   t.after(audit.close);
   const before = audit.snapshot();
@@ -912,11 +913,12 @@ test("scheduled publish honors opt-outs: a disabled agent or review kind adjudic
   const workspace = join(f.root, "workspace");
   mkdirSync(workspace, { recursive: true });
   const { resolveConfig } = await import("../src/config.js");
-  const context = (learning: Record<string, unknown>) => ({
-    cfg: { agents: { defaults: { workspace, userTimezone: "UTC" }, entries: { main: { workspace } } } },
-    config: resolveConfig({ people: { enabled: true, whisperer: { enabled: true }, learning } }),
-    stateRoot: f.root,
-  });
+  const cfg = { agents: { defaults: { workspace, userTimezone: "UTC" }, entries: { main: { workspace } } } };
+  const { ensurePeopleLearningManifests } = await import("../src/people-learning-runtime.js");
+  const context = (learning: Record<string, unknown>) => {
+    const config = resolveConfig({ people: { enabled: true, whisperer: { enabled: true }, learning } });
+    return { config, ensure: (signal?: AbortSignal) => ensurePeopleLearningManifests({ cfg, config, stateRoot: f.root, agentId: "main", signal }) };
+  };
   const store = new WorkStore(f.dbPath);
   t.after(() => store.close());
   const { runner, prompts } = scriptedRunner((_prompt, handles) =>
