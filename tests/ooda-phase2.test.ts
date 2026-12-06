@@ -171,6 +171,25 @@ test("confirmed human commits and Slack directory feed the real People tools and
   const safety = requests.find(request => request.questions?.scenario_0)?.state?.[0];
   assert.equal(record(safety)?.currentRequest, clean);
   assert.doesNotMatch(JSON.stringify([myTurn, safety]), /BUNDLED TEXT MUST NOT/);
+  await t.test("child completion bypasses retrieval before reading the transcript but still runs enabled Safety", async () => {
+    const retrieval = h.contributors.find(contributor => contributor.id === "unblock-memory-whisperers");
+    const safety = h.contributors.find(contributor => contributor.id === "unblock-memory-safety");
+    assert.ok(retrieval);
+    assert.equal(record(retrieval)?.kind, "retrieval");
+    assert.ok(safety);
+    assert.equal(record(safety)?.kind, undefined);
+    const internal = {
+      ...h.wakeContext("", { runId: "child-completion", prompt: "Resume after the child completes." }),
+      internalWake: "child_completion",
+    };
+    assert.equal(await retrieval.contribute({
+      ...internal,
+      get recentEvents() { return assert.fail("Internal wake touched retrieval inputs"); },
+    }), null);
+    const block = (await safety.contribute(internal))?.contextBlocks?.join("\n") ?? "";
+    assert.match(block, /<safety>Consider the safety advisory\.<\/safety>/);
+    assert.doesNotMatch(block, /<(memory|skills|people|my_turn|expectations)>/);
+  });
   assert.equal(record((await h.call("memory_diagnostics")).people)?.slackDirectory, true);
   assert.equal(h.contributors[0]?.deadlineMs, 15_000);
   blockSafety = signal => new Promise((_resolve, reject) => {

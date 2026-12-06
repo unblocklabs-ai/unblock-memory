@@ -127,17 +127,22 @@ export async function oodaMemory(t: TestContext, pluginConfig: Record<string, un
     assert.equal(receipt.failed, 0, JSON.stringify(receipt));
     return receipt;
   }
-  async function wake(cleanUserText: string, overrides: Partial<WakeContext> = {}) {
-    assert.equal(contributors.length, 1);
-    return contributors[0]!.contribute({ ...main.context, prompt: "BUNDLED TEXT MUST NOT BECOME THE REQUEST", cleanUserText,
+  function wakeContext(cleanUserText: string, overrides: Partial<WakeContext> = {}): WakeContext {
+    return { ...main.context, prompt: "BUNDLED TEXT MUST NOT BECOME THE REQUEST", cleanUserText,
       recentEvents: publicReader.readBranch(main.context.sessionId)?.events ?? [], deadlineMs: 5_000, contextStrategy: "append",
-      ...overrides });
+      ...overrides };
+  }
+  async function wake(cleanUserText: string, overrides: Partial<WakeContext> = {}) {
+    const ctx = wakeContext(cleanUserText, overrides);
+    const results = await Promise.all(contributors.map(contributor => contributor.contribute(ctx)));
+    const contextBlocks = results.flatMap(result => result?.contextBlocks ?? []);
+    return contextBlocks.length ? { contextBlocks } : null;
   }
   async function rpc(name: string, params: Record<string, unknown> = {}, signal: AbortSignal = new AbortController().signal): Promise<unknown> {
     const handler = rpcs.get(name);
     assert.ok(handler, name);
     return handler(params, { signal });
   }
-  return { root, workspace, dbPath, writer, publicReader, host, tools, registry, service: runningService, main, call, sync, wake, rpc, rpcs,
+  return { root, workspace, dbPath, writer, publicReader, host, tools, registry, service: runningService, main, call, sync, wake, wakeContext, rpc, rpcs,
     listeners, capabilities, transforms, contributors, commit, state: join(root, "unblock-memory") };
 }

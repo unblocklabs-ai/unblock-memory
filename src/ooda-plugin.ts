@@ -1,5 +1,5 @@
 import type { JsonSchemaObject, OodaHostContext, OodaPluginApi, OodaPluginDefinition, OodaTool, ToolCallContext,
-  ToolResultTransformInput, WakeContext } from "@unblocklabs/ooda-sdk";
+  ToolResultTransformInput, WakeContext, WakeContributor } from "@unblocklabs/ooda-sdk";
 import type { OpenClawPluginApi, OpenClawPluginToolFactory } from "openclaw/plugin-sdk/plugin-entry";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import manifest from "../ooda.plugin.json" with { type: "json" };
@@ -230,8 +230,11 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
       { ...config.expectationsWhisperer, allAudiences: id => !settings.scopeFor(id) }) : undefined,
     safety: registerSafetyWhisperer(hooks, config, diagnostics, "ooda"),
   };
-  const build = createWhispererPrompt(host.logger, whisperers, config.whispererTriggers,
-    observeTurn, undefined, () => promptDecisionCredential(config.decisionModel));
+  const credentialForBuild = () => promptDecisionCredential(config.decisionModel);
+  const buildWhisperers = createWhispererPrompt(host.logger, whisperers, config.whispererTriggers,
+    observeTurn, undefined, credentialForBuild);
+  const buildSafety = whisperers.safety && createWhispererPrompt(host.logger, { safety: whisperers.safety },
+    config.whispererTriggers, undefined, undefined, credentialForBuild);
 
   const peopleInventory = createOodaPeopleInventory(settings);
   const steward = createStewardRuntime({ ...hooks, registrationMode: "full" }, { config: config.steward, pluginConfig: config, timezone: env.timezone,
@@ -371,8 +374,12 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
       { toolName, params, result, toolCallId: ctx.toolCallId }, context)).catch(warn));
   }
 
-  function contribute(ctx: WakeContext) {
-    if (ctx.agentId !== env.agentId || signal.aborted || !settings.lanes.includes(ctx.lane)) return Promise.resolve(null);
+  function contribute(ctx: WakeContext, kind: "retrieval" | "safety") {
+    // Older hosts may call retrieval contributors even on internal wakes.
+    const internalWake = Boolean((ctx as WakeContext & { internalWake?: unknown }).internalWake);
+    if (internalWake !== (kind === "safety")) return Promise.resolve(null);
+    const build = internalWake ? buildSafety : buildWhisperers;
+    if (!build || ctx.agentId !== env.agentId || signal.aborted || !settings.lanes.includes(ctx.lane)) return Promise.resolve(null);
     // OODA core races the result against its own deadline. Reserve part of that budget to finalize and return.
     const deadline = ctx.deadlineMs > 0 ? createDisposableLongSignal(Math.floor(ctx.deadlineMs * 0.95)) : undefined;
     const work = new AbortController();
@@ -381,10 +388,11 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     const principal = ctx.principal;
     const visible = ctx.recentEvents.filter(event => event.eventId !== ctx.ingressEventId &&
       visibleOodaEvent(event) && (event.kind === "user" || event.kind === "assistant"));
-    const prompt = ctx.cleanUserText ?? ctx.prompt;
+    const cleanUserText = internalWake ? undefined : ctx.cleanUserText;
+    const prompt = cleanUserText ?? ctx.prompt;
     const messages: unknown[] = visible.map(oodaMessage);
-    if (principal.isBot === false && principal.userId && ctx.cleanUserText !== undefined) {
-      messages.push({ role: "user", content: ctx.cleanUserText, __openclaw: {
+    if (principal.isBot === false && principal.userId && cleanUserText !== undefined) {
+      messages.push({ role: "user", content: cleanUserText, __openclaw: {
         senderId: principal.userId, senderIdentity: { id: principal.userId, senderKind: "human" },
       } });
     }
@@ -393,9 +401,9 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
       messageProvider: principal.medium, accountId: principal.accountId, senderId: principal.userId,
       chatId: principal.channelId, chatType: principal.chatType, threadId: principal.threadId, workspaceDir: env.workspaceDir,
       ooda: ctx, abortSignal,
-      ...(surface === "user" && principal.isBot === false ? { inputProvenance: { kind: "external_user" as const } } : {}),
+      ...(!internalWake && surface === "user" && principal.isBot === false ? { inputProvenance: { kind: "external_user" as const } } : {}),
     };
-    return track(build(surface, { prompt, messages, currentUserMessage: ctx.cleanUserText, currentUserMessageId: ctx.ingressEventId },
+    return track(build(surface, { prompt, messages, currentUserMessage: cleanUserText, currentUserMessageId: ctx.ingressEventId },
       context, deadline?.signal)
       .then(result => result?.appendContext ? { contextBlocks: [result.appendContext] } : null)
       .finally(() => {
@@ -472,11 +480,25 @@ function register(api: OodaPluginApi): void {
     });
   }
   host.registerRpc(oodaCancelMethod, params => Promise.resolve(current?.cancel(params) ?? { cancelled: false }));
-  api.registerWakeContributor({
+  const retrievalContributor = {
     id: "unblock-memory-whisperers",
+    kind: "retrieval",
     get deadlineMs() { return settings.wakeDeadlineMs; },
-    contribute: ctx => current?.contribute(ctx) ?? Promise.resolve(null),
-  });
+    contribute: ctx => current?.contribute(ctx, "retrieval") ?? Promise.resolve(null),
+  } satisfies WakeContributor & { readonly kind: "retrieval" };
+  api.registerWakeContributor(retrievalContributor);
+  // Human wakes keep the existing combined prompt; only internal wakes use this unmarked contributor.
+  let safetyRegistered = false;
+  function registerInternalSafety() {
+    if (safetyRegistered || !settings.config.safetyWhisperer.enabled) return;
+    api.registerWakeContributor({
+      id: "unblock-memory-safety",
+      get deadlineMs() { return settings.wakeDeadlineMs; },
+      contribute: ctx => current?.contribute(ctx, "safety") ?? Promise.resolve(null),
+    });
+    safetyRegistered = true;
+  }
+  registerInternalSafety();
   const registerTransform = api.registerToolResultTransform?.bind(api);
   let unsubscribeTransform: (() => void) | undefined;
   api.registerService({
@@ -498,6 +520,7 @@ function register(api: OodaPluginApi): void {
         await stop();
         prepared = undefined;
         settings = replacement;
+        registerInternalSafety();
         if (desiredRunning) start();
       });
     },

@@ -805,7 +805,8 @@ test("compiled plugin and CLI cold-load with all OpenClaw imports blocked", asyn
     } });
     const plugin = await import("@unblocklabs/unblock-memory/ooda");
     await import("@unblocklabs/unblock-memory/cli");
-    assert.equal(plugin.default.manifest.version, "0.27.0");
+    const { default: pkg } = await import("@unblocklabs/unblock-memory/package.json", { with: { type: "json" } });
+    assert.equal(plugin.default.manifest.version, pkg.version);
     console.log("host-free");
   `], { cwd: new URL("..", import.meta.url) });
   assert.equal(stdout.trim(), "host-free");

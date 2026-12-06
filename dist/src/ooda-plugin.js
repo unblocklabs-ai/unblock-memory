@@ -218,7 +218,9 @@ function instance(host, settings, diagnostics) {
         expectations: config.expectationsWhisperer.enabled ? createExpectationsWhisperer(hooks, dbPathForAgent, { ...config.expectationsWhisperer, allAudiences: id => !settings.scopeFor(id) }) : undefined,
         safety: registerSafetyWhisperer(hooks, config, diagnostics, "ooda"),
     };
-    const build = createWhispererPrompt(host.logger, whisperers, config.whispererTriggers, observeTurn, undefined, () => promptDecisionCredential(config.decisionModel));
+    const credentialForBuild = () => promptDecisionCredential(config.decisionModel);
+    const buildWhisperers = createWhispererPrompt(host.logger, whisperers, config.whispererTriggers, observeTurn, undefined, credentialForBuild);
+    const buildSafety = whisperers.safety && createWhispererPrompt(host.logger, { safety: whisperers.safety }, config.whispererTriggers, undefined, undefined, credentialForBuild);
     const peopleInventory = createOodaPeopleInventory(settings);
     const steward = createStewardRuntime({ ...hooks, registrationMode: "full" }, { config: config.steward, pluginConfig: config, timezone: env.timezone,
         drainOnStop: true,
@@ -379,8 +381,13 @@ function instance(host, settings, diagnostics) {
         // The result transform does O(1) work. Path resolution/frontmatter, persistence and telemetry are deferred.
         void track(nextTurn(undefined, { signal: abortSignal }).then(() => emit("after_tool_call", { toolName, params, result, toolCallId: ctx.toolCallId }, context)).catch(warn));
     }
-    function contribute(ctx) {
-        if (ctx.agentId !== env.agentId || signal.aborted || !settings.lanes.includes(ctx.lane))
+    function contribute(ctx, kind) {
+        // Older hosts may call retrieval contributors even on internal wakes.
+        const internalWake = Boolean(ctx.internalWake);
+        if (internalWake !== (kind === "safety"))
+            return Promise.resolve(null);
+        const build = internalWake ? buildSafety : buildWhisperers;
+        if (!build || ctx.agentId !== env.agentId || signal.aborted || !settings.lanes.includes(ctx.lane))
             return Promise.resolve(null);
         // OODA core races the result against its own deadline. Reserve part of that budget to finalize and return.
         const deadline = ctx.deadlineMs > 0 ? createDisposableLongSignal(Math.floor(ctx.deadlineMs * 0.95)) : undefined;
@@ -390,10 +397,11 @@ function instance(host, settings, diagnostics) {
         const principal = ctx.principal;
         const visible = ctx.recentEvents.filter(event => event.eventId !== ctx.ingressEventId &&
             visibleOodaEvent(event) && (event.kind === "user" || event.kind === "assistant"));
-        const prompt = ctx.cleanUserText ?? ctx.prompt;
+        const cleanUserText = internalWake ? undefined : ctx.cleanUserText;
+        const prompt = cleanUserText ?? ctx.prompt;
         const messages = visible.map(oodaMessage);
-        if (principal.isBot === false && principal.userId && ctx.cleanUserText !== undefined) {
-            messages.push({ role: "user", content: ctx.cleanUserText, __openclaw: {
+        if (principal.isBot === false && principal.userId && cleanUserText !== undefined) {
+            messages.push({ role: "user", content: cleanUserText, __openclaw: {
                     senderId: principal.userId, senderIdentity: { id: principal.userId, senderKind: "human" },
                 } });
         }
@@ -402,9 +410,9 @@ function instance(host, settings, diagnostics) {
             messageProvider: principal.medium, accountId: principal.accountId, senderId: principal.userId,
             chatId: principal.channelId, chatType: principal.chatType, threadId: principal.threadId, workspaceDir: env.workspaceDir,
             ooda: ctx, abortSignal,
-            ...(surface === "user" && principal.isBot === false ? { inputProvenance: { kind: "external_user" } } : {}),
+            ...(!internalWake && surface === "user" && principal.isBot === false ? { inputProvenance: { kind: "external_user" } } : {}),
         };
-        return track(build(surface, { prompt, messages, currentUserMessage: ctx.cleanUserText, currentUserMessageId: ctx.ingressEventId }, context, deadline?.signal)
+        return track(build(surface, { prompt, messages, currentUserMessage: cleanUserText, currentUserMessageId: ctx.ingressEventId }, context, deadline?.signal)
             .then(result => result?.appendContext ? { contextBlocks: [result.appendContext] } : null)
             .finally(() => {
             deadline?.dispose();
@@ -482,11 +490,26 @@ function register(api) {
         });
     }
     host.registerRpc(oodaCancelMethod, params => Promise.resolve(current?.cancel(params) ?? { cancelled: false }));
-    api.registerWakeContributor({
+    const retrievalContributor = {
         id: "unblock-memory-whisperers",
+        kind: "retrieval",
         get deadlineMs() { return settings.wakeDeadlineMs; },
-        contribute: ctx => current?.contribute(ctx) ?? Promise.resolve(null),
-    });
+        contribute: ctx => current?.contribute(ctx, "retrieval") ?? Promise.resolve(null),
+    };
+    api.registerWakeContributor(retrievalContributor);
+    // Human wakes keep the existing combined prompt; only internal wakes use this unmarked contributor.
+    let safetyRegistered = false;
+    function registerInternalSafety() {
+        if (safetyRegistered || !settings.config.safetyWhisperer.enabled)
+            return;
+        api.registerWakeContributor({
+            id: "unblock-memory-safety",
+            get deadlineMs() { return settings.wakeDeadlineMs; },
+            contribute: ctx => current?.contribute(ctx, "safety") ?? Promise.resolve(null),
+        });
+        safetyRegistered = true;
+    }
+    registerInternalSafety();
     const registerTransform = api.registerToolResultTransform?.bind(api);
     let unsubscribeTransform;
     api.registerService({
@@ -508,6 +531,7 @@ function register(api) {
                 await stop();
                 prepared = undefined;
                 settings = replacement;
+                registerInternalSafety();
                 if (desiredRunning)
                     start();
             });
