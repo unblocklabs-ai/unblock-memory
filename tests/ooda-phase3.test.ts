@@ -13,6 +13,8 @@ import { validateToolArguments } from "@earendil-works/pi-ai/utils/validation";
 import { eventually, oodaMemory } from "./fixtures/ooda-memory.js";
 import { MEMORY_DATABASE } from "../src/memory-database.js";
 import { WorkStore } from "../src/work-store.js";
+import { QmdMemoryRuntime } from "../src/qmd-runtime.js";
+import { QmdMemoryManager } from "../src/manager.js";
 import { record } from "../src/guards.js";
 import { ResponseTranscriptSource } from "../src/response-episodes.js";
 import { resolveOodaConfig } from "../src/ooda-config.js";
@@ -254,6 +256,15 @@ test("OODA workers extract and publish facts, reconstruct episodes, grade feelin
   await delay(5);
   const feedback = h.commit(h.main.context.sessionKey, principal, "Thanks, the lantern is right where you said.");
   h.writer.appendEvent(sessionId, { kind: "assistant", role: "assistant", payload: { text: "Glad you found it." } });
+  // Identity writes are coalesced independently of transcript commits. Audit after the identity it should link exists.
+  await eventually(() => h.call("memory_people_inspect", { view: "people" }), ({ people }) =>
+    Array.isArray(people) && people.some(person => {
+      const identities = record(person)?.identities;
+      return Array.isArray(identities) && identities.some(identity => {
+        const found = record(identity);
+        return found?.provider === principal.medium && found.accountScope === principal.accountId && found.externalId === principal.userId;
+      });
+    }));
   const setup = resolveOodaConfig(h.host);
   const reader = new ResponseTranscriptSource(h.dbPath, "bill", { transcriptSource: setup.env.transcriptSource });
   const reconstructed = await reader.admit(sessionId, setup.config.responseAudit);
@@ -587,7 +598,81 @@ test("skill apply yields during a contended lock, aborts, then applies after an 
   assert.equal(readFileSync(target, "utf8"), content);
 });
 
-test("a failed retirement does not lose the desired running state during reload", async t => {
+test("commit sync retries without an interval after a foreign lease or a failed start", async t => {
+  for (const trigger of ["foreign lease", "failed start"] as const) await t.test(trigger, async t => {
+    const h = await oodaMemory(t);
+    mkdirSync(h.state, { recursive: true });
+    const store = new WorkStore(join(h.state, MEMORY_DATABASE));
+    t.after(() => store.close());
+    let claim: ReturnType<WorkStore["claim"]>;
+    if (trigger === "foreign lease") {
+      const key = { kind: "session_sync", scope: "bill", mode: "run" } as const;
+      store.enqueue({ ...key, dueAt: 0 });
+      claim = store.claim({ ...key, owner: "another daemon", leaseMs: 60_000 });
+      assert.ok(claim);
+    }
+    const attempted = latch();
+    const start = QmdMemoryRuntime.prototype.beginSessionSync;
+    t.mock.method(QmdMemoryRuntime.prototype, "beginSessionSync", async function (this: QmdMemoryRuntime, ...args: Parameters<typeof start>) {
+      if (trigger === "failed start") {
+        attempted.resolve();
+        throw new Error("transient sync admission failure");
+      }
+      const admitted = await start.apply(this, args);
+      assert.equal(admitted.status, "already_running");
+      attempted.resolve();
+      return admitted;
+    }, { times: 1 });
+    await h.service.start();
+    const committed = h.commit(h.main.context.sessionKey, h.main.context.principal, "Remember the heliotrope pendulum.");
+    try { await Promise.race([attempted.promise, delay(2_000, undefined, { ref: false }).then(() => assert.fail("no sync admission attempt"))]); }
+    finally { if (claim) store.commitWithDomain(claim, {}, () => {}); }
+    await eventually(() => h.call("memory_sync_status"), receipt => receipt.status === "completed");
+    const result = await h.call("memory_search", { query: "heliotrope pendulum" }, committed.context);
+    assert.match(JSON.stringify(result.results), /heliotrope pendulum/u, "the automatic retry indexed the owed commit");
+  });
+});
+
+test("a failed admitted sync retries the owed OODA commit with no periodic interval", async t => {
+  const h = await oodaMemory(t, { syncIntervalMs: 0 });
+  await h.service.start();
+  await eventually(() => h.call("memory_sync_status"), receipt => receipt.status === "completed");
+  const starts: number[] = [];
+  const sync = QmdMemoryManager.prototype.syncSessions;
+  t.mock.method(QmdMemoryManager.prototype, "syncSessions", async function (this: QmdMemoryManager, ...args: Parameters<typeof sync>) {
+    starts.push(performance.now());
+    if (starts.length <= 2) throw new Error("transient session index failure");
+    return sync.apply(this, args);
+  });
+  const committed = h.commit(h.main.context.sessionKey, h.main.context.principal, "Remember the indigo metronome.");
+  await eventually(() => h.call("memory_sync_status"), receipt => receipt.status === "failed" && receipt.error === "transient session index failure");
+  await eventually(() => h.call("memory_sync_status"), receipt => receipt.status === "completed" && receipt.failed === 0);
+  assert.equal(starts.length, 3);
+  assert.ok(starts[1]! - starts[0]! >= 250, "the retry waits for the initial backoff");
+  assert.ok(starts[2]! - starts[1]! >= 500, "consecutive failures increase the backoff");
+  const result = await h.call("memory_search", { query: "indigo metronome" }, committed.context);
+  assert.match(JSON.stringify(result.results), /indigo metronome/u);
+});
+
+test("a throwing OODA disposer does not skip later cleanup or strand the replacement", async t => {
+  const h = await oodaMemory(t);
+  const subscribe = h.host.transcripts.onCommitted.bind(h.host.transcripts);
+  t.mock.method(h.host.transcripts, "onCommitted", (listener: Parameters<typeof subscribe>[0]) => {
+    const unsubscribe = subscribe(listener);
+    return () => { unsubscribe(); throw new Error("first disposer failed"); };
+  }, { times: 1 });
+  let retired = 0;
+  h.host.onEphemeralSessionEnded = () => () => { retired++; };
+  await h.service.start();
+  await h.sync();
+  await h.service.onConfigReload!({ ...h.host.pluginConfig, wakeDeadlineMs: 17 });
+  assert.equal(retired, 1, "a later disposer ran");
+  assert.equal(h.listeners.size, 1, "only the replacement owns the transcript listener");
+  assert.equal(h.contributors[0]?.deadlineMs, 17);
+  assert.equal(record(await h.rpc("sync.status"))?.status, "completed");
+});
+
+test("a completed runtime retirement still installs settings after People cleanup fails", async t => {
   const h = await oodaMemory(t);
   await h.service.start();
   await h.sync();
@@ -599,11 +684,26 @@ test("a failed retirement does not lose the desired running state during reload"
     throw new Error("injected People drain failure");
   }, { times: 1 });
   assert.ok(h.service.onConfigReload);
-  await assert.rejects(async () => h.service.onConfigReload!(h.host.pluginConfig), /injected People drain failure/);
+  await h.service.onConfigReload({ ...h.host.pluginConfig, wakeDeadlineMs: 17 });
+  assert.equal(h.contributors[0]?.deadlineMs, 17);
   failure.mock.restore();
-  await h.service.onConfigReload(h.host.pluginConfig);
   assert.ok(record(await h.rpc("sync.status"))?.status);
   await h.sync();
+});
+
+test("a failed QMD retirement fences OODA's next generation", async t => {
+  const h = await oodaMemory(t);
+  await h.service.start();
+  await h.sync();
+  const close = QmdMemoryManager.prototype.close;
+  t.mock.method(QmdMemoryManager.prototype, "close", async function (this: QmdMemoryManager) {
+    await close.call(this);
+    throw new Error("QMD ownership unconfirmed");
+  }, { times: 1 });
+  await assert.rejects(async () => h.service.onConfigReload!({ ...h.host.pluginConfig, wakeDeadlineMs: 17 }), /QMD ownership unconfirmed/u);
+  await assert.rejects(async () => h.service.start(), /QMD ownership unconfirmed/u);
+  await assert.rejects(h.rpc("sync.status"), /not running/u);
+  assert.equal(h.listeners.size, 0, "neither the retired generation nor a new generation admits commits");
 });
 
 test("People publishing honors both opt-outs and reuses a weekly manifest; backfill dates don't overwrite newer sightings", async t => {

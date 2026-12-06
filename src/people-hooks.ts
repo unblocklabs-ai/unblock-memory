@@ -1,11 +1,11 @@
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { UnblockMemoryConfig } from "./config.js";
-import type { PeopleStore } from "./people-database.js";
+import type { Person, PeopleStore } from "./people-database.js";
 import type { PeopleStorePool as PeopleStores } from "./people-store-pool.js";
 import { nonBlank } from "./guards.js";
 import { HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
-import { PEOPLE_PREFERENCES_HEADER, renderPeopleDossier } from "./people-background.js";
-import type { WhispererPrompt } from "./whisperer-prompt.js";
+import { PEOPLE_PREFERENCES_HEADER, renderPeopleDossierSnapshot } from "./people-background.js";
+import type { WhispererContribution, WhispererPrompt } from "./whisperer-prompt.js";
 
 const MAX_CORRELATION_ENTRIES = 1000;
 const MAX_PENDING_PER_IDENTITY = 16;
@@ -178,17 +178,34 @@ function peopleContext(contribution: string): { appendContext: string } {
   return { appendContext: `<people>${text}</people>` };
 }
 
-function peopleReceipt(store: PeopleStore, personId: string, threadKey: string, runId: string,
-  now: number, maxChars: number) {
-  const receiptKey = JSON.stringify([threadKey, runId]);
-  const previous = store.getWhisperReceipt(receiptKey, personId);
-  if (previous) return previous.runId === runId ? peopleContext(previous.contribution) : undefined;
-  const verified = store.getVerifiedDossier(personId);
-  if (!verified) return;
-  const contribution = renderPeopleDossier(verified.dossier, now, store.agentLessonMaxTtlMs, maxChars);
-  if (!contribution) return;
-  const receipt = store.recordWhisperReceipt({ threadKey: receiptKey, personId, runId, contribution });
-  return receipt.runId === runId ? peopleContext(receipt.contribution) : undefined;
+function peopleReceipt(store: PeopleStore, find: () => Person | undefined, threadKey: string, runId: string,
+  maxChars: number, busyTimeoutMs: number): WhispererContribution | undefined {
+  return store.withBusyTimeout(busyTimeoutMs, () => {
+    const person = find();
+    if (!person || person.status !== "active" || !person.injectionEnabled) return;
+    const personId = person.id;
+    const receiptKey = JSON.stringify([threadKey, runId]);
+    const receipt = store.getWhisperReceipt(receiptKey, personId);
+    const prepared = (() => {
+      if (receipt) return;
+      const verified = store.getVerifiedDossier(personId);
+      if (!verified) return;
+      const snapshot = renderPeopleDossierSnapshot(verified.dossier, Date.now(), store.agentLessonMaxTtlMs, maxChars);
+      if (!snapshot.contribution) return;
+      return { threadKey: receiptKey, personId, runId, dossierRevision: verified.dossierRevision, ...snapshot };
+    })();
+    const selected = receipt ?? prepared;
+    const current = (snapshot: Parameters<PeopleStore["isWhisperReceiptCurrent"]>[1]) => snapshot.runId === runId &&
+      (!maxChars || snapshot.contribution.length <= maxChars) && store.isWhisperReceiptCurrent(personId, snapshot);
+    if (!selected || !current(selected)) return;
+    const hint = peopleContext(selected.contribution);
+    return Object.defineProperty(hint, "finalize", { value: () => store.withBusyTimeout(busyTimeoutMs, () => {
+      const canDeliver: typeof current = snapshot => find()?.id === personId && current(snapshot);
+      const delivered = prepared ? store.deliverWhisperReceipt(prepared, canDeliver)
+        : receipt && canDeliver(receipt) ? receipt : undefined;
+      return delivered && peopleContext(delivered.contribution);
+    }) });
+  });
 }
 
 export function createOodaPeopleWhisperer(stores: PeopleStores, config: UnblockMemoryConfig["people"]): WhispererPrompt {
@@ -198,18 +215,8 @@ export function createOodaPeopleWhisperer(stores: PeopleStores, config: UnblockM
         principal.isBot !== false || !principal.accountId || !principal.userId) return;
     const store = stores.get(agentId, { busyTimeoutMs: HOT_PATH_BUSY_TIMEOUT_MS });
     const find = () => store.findPersonByIdentity(principal.medium, principal.accountId!, principal.userId!);
-    return store.withBusyTimeout(HOT_PATH_BUSY_TIMEOUT_MS, () => {
-      const person = find();
-      if (!person || person.status !== "active" || !person.injectionEnabled || !store.getVerifiedDossier(person.id)) return;
-      const revision = store.getDossierRevision(person.id);
-      const hint = peopleReceipt(store, person.id, JSON.stringify([ooda.conversationId, principal.threadId]), runId,
-        Date.now(), config.whisperer.maxChars);
-      return hint && { ...hint, finalize: () => {
-        const live = find();
-        if (live?.id === person.id && live.status === "active" && live.injectionEnabled &&
-            store.getDossierRevision(live.id) === revision && store.isDossierVerified(live.id)) return hint;
-      } };
-    });
+    return peopleReceipt(store, find, JSON.stringify([ooda.conversationId, principal.threadId]), runId,
+      config.whisperer.maxChars, HOT_PATH_BUSY_TIMEOUT_MS);
   };
 }
 
@@ -333,13 +340,8 @@ export function registerPeopleHooks(
 
     try {
       const store = stores.get(agentId, { busyTimeoutMs });
-      return store.withBusyTimeout(busyTimeoutMs, () => {
-        const person = store.findPersonByIdentity("slack", accountScope, externalId);
-        if (!person || person.status !== "active" || !person.injectionEnabled) return;
-        // Refresh on every user turn, including reused/compacted Slack threads.
-        // A retry of this exact run replays the same snapshot.
-        return peopleReceipt(store, person.id, threadKey, runId, now, config.whisperer.maxChars);
-      });
+      return peopleReceipt(store, () => store.findPersonByIdentity("slack", accountScope, externalId),
+        threadKey, runId, config.whisperer.maxChars, busyTimeoutMs);
     } catch (error) {
       api.logger.warn(`unblock-memory people whisperer lookup failed: ${String(error)}`);
       return;

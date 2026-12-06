@@ -90,8 +90,8 @@ export declare function canonicalCorpora(corpora: readonly string[]): string[];
  * the same generation. An empty snapshot on either side never verifies.
  */
 export declare function derivedObservationGenerationsFresh(recorded: Readonly<Record<string, number>>, current: Readonly<Record<string, number>> | undefined): boolean;
-/** The fact set can advance before QMD's collection generation does. Legacy syntheses have no matching stamp. */
-export declare function filterCurrentExtractedSyntheses(dbPath: string, matches: readonly DerivedObservationMatch[]): DerivedObservationMatch[];
+/** A replacement supersedes the selected row even when none of its dependencies moved. */
+export declare function filterCurrentDerivedObservations(dbPath: string, matches: readonly DerivedObservationMatch[]): DerivedObservationMatch[];
 /**
  * Caller identity fields that isolate cached `deep_thought` answers. Only fields the host derives from the SAME run
  * parameter on both surfaces are used, so the `deep_thought` tool (writer) and the `before_prompt_build` Memory

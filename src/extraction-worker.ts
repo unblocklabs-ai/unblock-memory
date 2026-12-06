@@ -110,7 +110,7 @@ async function processSession(params: {
   since?: number;
   version: string;
   policyFingerprint: string;
-  apiKey: string;
+  apiKey?: string;
   signal: AbortSignal;
   leaseAbort: AbortController;
   source: {
@@ -125,33 +125,36 @@ async function processSession(params: {
     version, policyFingerprint, apiKey, signal, leaseAbort, source, extract, validate,
   } = params;
   const extractionConfig = config.extraction;
-  // Verify a cursor against the source before an intentional rewind discards it, so a rewritten or deleted
-  // session still withdraws its stale observations instead of replaying as a fresh source.
-  const rewindFrom = store.rewindCursor(session, since, policyFingerprint);
-  if (rewindFrom !== null) {
-    const fence = checkpointFence(rewindFrom);
-    let kind = "reset"; // A malformed bookmark is a reset.
-    let readError = "source_unavailable";
-    if (fence !== undefined) {
-      try {
-        const page = await source.verify(fence);
-        signal.throwIfAborted();
-        kind = page.kind;
-      } catch (error) {
-        signal.throwIfAborted();
-        if (error instanceof ReaderWorkerFailure) throw error;
-        readError = capacityFailure(error) ?? readError;
-        kind = "unavailable";
-      }
+  const verifyAnchors = async (anchors: readonly string[], verifiedFence?: string) => {
+    for (const cursor of anchors) {
+      const fence = checkpointFence(cursor);
+      if (fence === undefined) return false;
+      if (fence === verifiedFence) continue;
+      const page = await source.verify(fence);
       signal.throwIfAborted();
+      if (page.kind === "unavailable") throw new Error("Source unavailable");
+      if (page.kind !== "page") return false;
     }
-    if (kind === "unavailable") {
-      // Keep the stored cursor so the next run verifies it again before rewinding.
-      store.error(session.sessionId, readError, owner);
-      return { processed: 1, accepted: 0, rejected: 0, unchanged: 0, failed: 1 };
-    }
-    // Withdraw first; the rewind below then replays the rewritten source from its start.
-    if (kind !== "page") store.reset(session.sessionId, null, owner, policyFingerprint);
+    return true;
+  };
+  const proof = store.fencesToVerify(session.sessionId, !!apiKey, since, policyFingerprint);
+  let matches: boolean;
+  try {
+    matches = proof !== null && await verifyAnchors(proof.beforeRead);
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof ReaderWorkerFailure) throw error;
+    // Unavailability is not a rewrite; keep the proof for retry.
+    store.error(session.sessionId, capacityFailure(error) ?? "source_unavailable", owner);
+    return { processed: 1, accepted: 0, rejected: 0, unchanged: 0, failed: 1 };
+  }
+  if (!matches) {
+    // Withdraw even without inference credentials; restart from the rewritten source.
+    store.reset(session.sessionId, null, owner, policyFingerprint);
+  }
+  if (!apiKey) {
+    if (matches) store.markVerified(session.sessionId, owner);
+    return { processed: 0, accepted: 0, rejected: 0, unchanged: 0, failed: 0 };
   }
   const checkpoint = store.checkpoint(session, owner, since, policyFingerprint);
   const expectedCompleteRevision = session.sourceRevision === undefined
@@ -175,9 +178,18 @@ async function processSession(params: {
     if (handleResetOrMissing(store, session.sessionId, page, owner, policyFingerprint)) {
       return { processed: 1, accepted: 0, rejected: 0, unchanged: 0, failed: 0 };
     }
+    const replayAnchors = matches ? (proof?.retained ?? []).filter(fence => fence !== checkpoint.cursor) : [];
+    const replayMatches = async (verifiedFence?: string) => {
+      if (await verifyAnchors(replayAnchors, verifiedFence)) return true;
+      store.reset(session.sessionId, null, owner, policyFingerprint);
+      return false;
+    };
     // Skipped source rows are not extraction evidence. Keep the last content checkpoint
     // and record the exhausted revision so a synthetic-only window is not rescanned.
     if (!page.newIds.length) {
+      if (replayAnchors.length && !await replayMatches()) {
+        return { processed: 1, accepted: 0, rejected: 0, unchanged: 0, failed: 0 };
+      }
       store.completeEmpty({
         sessionId: session.sessionId,
         expected: checkpoint.cursor,
@@ -213,6 +225,11 @@ async function processSession(params: {
       return { processed: 1, accepted: 0, rejected, unchanged: 0, failed: 0 };
     }
     if (check.kind === "unavailable") throw new Error("Source changed during extraction");
+    // The rewind can start on a different branch after the first anchor check. Verify the
+    // inherited proof after verifying this chunk, before committing new facts or retiring anchors.
+    if (replayAnchors.length && !await replayMatches(page.fence)) {
+      return { processed: 1, accepted: 0, rejected, unchanged: 0, failed: 0 };
+    }
 
     stage = "commit";
     const written = store.commit({
@@ -223,6 +240,7 @@ async function processSession(params: {
       accepted,
       owner,
       version,
+      replayedFences: page.exhausted ? replayAnchors : undefined,
       completeRevision: page.exhausted ? expectedCompleteRevision : undefined,
       policyFingerprint,
     });
@@ -324,26 +342,32 @@ export async function runExtraction(params: { config: UnblockMemoryConfig; store
       : databasePath !== undefined ? await background!.request({ op: "catalog", args: [databasePath, params.agentId, config.chatTypes] }) as ExtractionSession[]
       : params.sessions?.() ?? [];
     const visible = new Set(sessions.map(s => s.sessionId));
-    for (const { session_id } of store.db.prepare("SELECT DISTINCT session_id FROM extracted_memories WHERE status='active'").all()) {
-      if (!visible.has(String(session_id))) store.reset(String(session_id), null, owner);
-    }
+    const active = new Set(store.db.prepare("SELECT DISTINCT session_id FROM extracted_memories WHERE status='active'").all()
+      .map(({ session_id }) => String(session_id)));
+    for (const sessionId of active) if (!visible.has(sessionId)) store.reset(sessionId, null, owner);
     if (params.sessionId && !visible.has(params.sessionId)) throw new Error("Unknown or unapproved extraction session");
-    const apiKey = initialKey ?? await credential(signal);
+    let apiKey = initialKey;
+    let credentialFailure: { error: unknown } | undefined;
+    if (!apiKey) {
+      try { apiKey = await credential(signal); }
+      catch (error) { credentialFailure = { error }; }
+    }
     signal.throwIfAborted();
-    if (!apiKey) return { status: "unavailable" as const, reason: missingCredential };
     // Oldest last-checked first: bounded runs must not starve later sessions.
     const checked = new Map(store.db.prepare("SELECT session_id,updated_at FROM extraction_sessions").all()
       .map(r => [String(r.session_id), Number(r.updated_at)]));
     sessions.sort((a, b) => (checked.get(a.sessionId) ?? 0) - (checked.get(b.sessionId) ?? 0));
     // Keep a bounded pass fair; an unlimited pass revisits only sessions that committed a partial chunk.
     const unlimited = config.maxBatches === 0 || config.maxBatches === Infinity;
+    let attempted = 0;
     for (let pending = sessions; pending.length;) {
       const next: ExtractionSession[] = [];
       for (const session of pending) {
         signal.throwIfAborted();
         if (params.sessionId && params.sessionId !== session.sessionId) continue;
+        if (!apiKey && !active.has(session.sessionId)) continue;
         if (!checked.has(session.sessionId) && (session.changedAt ?? Infinity) < (params.since ?? store.liveSince())) continue;
-        if (!unlimited && processed >= config.maxBatches) break;
+        if (!unlimited && attempted >= config.maxBatches) break;
         const scope = { agentId: params.agentId, agentName: params.agentName, session, syntheticInput: params.config.syntheticInput,
           maxEntryBytes: config.maxEntryBytes };
         const fetchPage = params.readPage && bindExtractionPageReader({ ...scope, signal, readPage: params.readPage });
@@ -367,6 +391,7 @@ export async function runExtraction(params: { config: UnblockMemoryConfig; store
           extract,
           validate,
         });
+        attempted += apiKey ? outcome.processed : 1;
         processed += outcome.processed;
         acceptedCount += outcome.accepted;
         rejectedCount += outcome.rejected;
@@ -376,6 +401,8 @@ export async function runExtraction(params: { config: UnblockMemoryConfig; store
       }
       pending = next;
     }
+    if (credentialFailure) throw credentialFailure.error;
+    if (!apiKey) return { status: "unavailable" as const, reason: missingCredential };
     return { status: "completed" as const, processed, accepted: acceptedCount, rejected: rejectedCount, unchanged, failed };
   } finally {
     channel?.port1.close();

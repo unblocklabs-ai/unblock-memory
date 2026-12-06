@@ -119,7 +119,8 @@ test("People receipts are index-seeked by window yet keep first-injection (min) 
     ["straddle", "t1", base - 10 * day], ["straddle", "t2", base + 10],
     ["inside", "t3", base + 20], ["inside", "t4", base + 30],
   ];
-  for (const [runId, thread] of receipts) people.recordWhisperReceipt({ runId, personId, threadKey: thread, contribution: "c" });
+  for (const [runId, thread] of receipts) people.recordWhisperReceipt({ runId, personId, threadKey: thread, contribution: "c",
+    dossierRevision: "revision", validUntil: null });
   people.close();
   const setTime = db.prepare("UPDATE person_whisper_receipts SET injected_at=? WHERE thread_key=?");
   for (const [, thread, at] of receipts) setTime.run(new Date(at).toISOString(), thread);
@@ -163,7 +164,7 @@ test("joins delivered memory, opened skills and People receipts; deduplicates tu
   const personId = people.upsertIdentity({ provider: "slack", accountScope: "workspace", externalId: "sender" }).person.id;
   for (const runId of ["good", "bad", "unlinked"]) {
     people.recordWhisperReceipt({ runId, personId, threadKey: JSON.stringify(["slack:workspace:C1:thread", runId]),
-      contribution: "private contribution must not be copied" });
+      contribution: "private contribution must not be copied", dossierRevision: "revision", validUntil: null });
   }
   people.close();
   const setReceiptTime = db.prepare("UPDATE person_whisper_receipts SET injected_at=? WHERE run_id=?");

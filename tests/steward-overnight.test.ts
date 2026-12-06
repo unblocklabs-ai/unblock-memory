@@ -245,16 +245,18 @@ test("Voltaire: a real truth shift records an immutable shift, a core_memories a
 
 test("Voltaire: low-confidence shifts are skipped (and DM audiences never reach the shared daily log)", async t => {
   const f = fixture(t);
-  f.observe(QUESTION, "Bek loves Adidas.", 3);
+  const prior = f.observe(QUESTION, "Bek loves Adidas.", 3);
   const dailyLogDir = join(f.root, "daily");
   const { runner } = fakeRunner({ voltaire: () => ({ shifted: true, shiftType: "updated", confidence: "low",
     priorTruth: "Bek loves Adidas.", newTruth: "Bek maybe likes Nike?", summary: "Thin evidence." }) });
   const probe = investigator(() => ({ answer: "Bek might like Nike." }));
   const low = await runOvernightThinkingPass(f.options({ runner, investigate: probe.investigate, postmortemsEnabled: false,
-    preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 4 }), dailyLogDir, saveDerivedObservations: false }));
+    preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 4 }), dailyLogDir }));
   assert.equal(low.voltaire.compared, 1);
   assert.equal(low.voltaire.lowConfidence, 1);
   assert.equal(low.voltaire.shifts, 0);
+  assert.equal(low.savedObservations, 0);
+  assert.equal(new DeepThoughtStore(f.workStore.db).getDerivedObservation(prior.id)?.status, "fresh");
   assert.deepEqual(listVoltaireShifts(f.dbPath), []);
 
   // Opting in to low confidence records it, but an audience never seen as a shared channel stays out of the daily log.
@@ -268,6 +270,29 @@ test("Voltaire: low-confidence shifts are skipped (and DM audiences never reach 
     "the shift points at the observation the pass persisted");
   assert.equal(recorded.voltaire.dailyLogNotes, 0);
   assert.equal(existsSync(dailyLogDir), false);
+});
+
+test("Voltaire: a Deep Thought save during comparison fences both the replacement and the shift", async t => {
+  const f = fixture(t);
+  f.observe(QUESTION, "Bek loves Adidas.", 3);
+  const concurrent = new DeepThoughtStore(f.dbPath);
+  t.after(() => concurrent.close());
+  let newerId: string | undefined;
+  const { runner, calls } = fakeRunner({ voltaire: () => {
+    newerId = concurrent.saveDerivedObservation({ agentId: AGENT, question: QUESTION, audienceKey: AUDIENCE,
+      corpora: ["notes"], collectionGenerations: { notes: 5 }, answer: "Bek wears Asics now.", confidence: "high",
+      citations: [{ source: "notes:people/bek.md", quote: "Bek wears Asics now." }], nowMs: START + 1 }).id;
+    return SHIFTED;
+  } });
+  const probe = investigator(() => ({ answer: "Bek only wears Yeezys now.", collectionGenerations: { notes: 4 } }));
+  const result = await runOvernightThinkingPass(f.options({ runner, investigate: probe.investigate, postmortemsEnabled: false,
+    preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 4 }) }));
+  assert.equal(calls[0]?.payload.priorAnswer, "Bek loves Adidas.");
+  assert.equal(result.status, "completed");
+  assert.equal(result.voltaire.compared, 1);
+  assert.equal(result.savedObservations, 0);
+  assert.deepEqual(listVoltaireShifts(f.dbPath), []);
+  assert.deepEqual(concurrent.listDerivedObservations({ agentId: AGENT, status: "fresh" }).map(row => row.id), [newerId]);
 });
 
 test("Voltaire: a failed comparison never publishes the replacement observation", async t => {
@@ -698,7 +723,7 @@ test("Voltaire: the new observation supersedes the prior one only inside the fen
     return { answer: "Bek only wears Yeezys now.", collectionGenerations: { notes: 4 } };
   });
   const result = await runOvernightThinkingPass(f.options({ runner, investigate: probe.investigate, postmortemsEnabled: false,
-    preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 5 }), dailyLogCorpora: ["notes"] }));
+    preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 4 }), dailyLogCorpora: ["notes"] }));
   assert.equal(result.voltaire.shifts, 1);
   assert.equal(result.savedObservations, 1);
   assert.deepEqual(statuses, ["fresh"]);
@@ -707,6 +732,25 @@ test("Voltaire: the new observation supersedes the prior one only inside the fen
   const saved = store.getDerivedObservation(shift!.newObservationId!)!;
   assert.equal(saved.status, "fresh");
   assert.deepEqual(saved.collectionGenerations, { notes: 4 }, "the investigation's own pre-run snapshot keys the saved answer");
+});
+
+test("Voltaire: dependency changes during comparison drop the replacement, shift and anchors together", async t => {
+  const f = fixture(t);
+  ensureMemoryCrystalsSchema(f.workStore.db);
+  const prior = f.observe(QUESTION, "Bek loves Adidas.", 3);
+  f.recallQuery(QUESTION, START - 3 * DAY);
+  let generation = 4;
+  const { runner } = fakeRunner({ voltaire: () => { generation++; return SHIFTED; } });
+  const probe = investigator(() => ({ answer: "Bek only wears Yeezys now.", collectionGenerations: { notes: generation } }));
+  const result = await runOvernightThinkingPass(f.options({ runner, investigate: probe.investigate, postmortemsEnabled: false,
+    preAnswerEnabled: false, getCollectionGenerations: async () => ({ notes: generation }), dailyLogCorpora: ["notes"] }));
+  assert.equal(result.voltaire.compared, 1);
+  assert.equal(result.savedObservations, 0);
+  assert.equal(result.voltaire.anchors, 0);
+  assert.deepEqual(listVoltaireShifts(f.dbPath), []);
+  const observations = new DeepThoughtStore(f.workStore.db).listDerivedObservations({ agentId: AGENT });
+  assert.deepEqual(observations.map(item => [item.id, item.status]), [[prior.id, "fresh"]]);
+  assert.equal(f.workStore.db.prepare("SELECT count(*) AS n FROM core_memories").get()?.n, 0);
 });
 
 test("Voltaire: focused derived_observations are skipped, so a focus never produces a repeated false shift", async t => {

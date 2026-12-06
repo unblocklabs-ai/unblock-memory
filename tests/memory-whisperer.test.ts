@@ -1690,32 +1690,74 @@ function deliveryHarness(options: {
   };
 }
 
-test("a crystal retired while a sibling is pending is dropped at final delivery and replay", async t => {
-  const path = join(await tempDir(t, "crystal-whisperer-delivery-"), "unblock-memory.sqlite");
-  const writer = new MemoryCrystalsStore(path);
-  t.after(() => writer.close());
-  writer.upsertCrystal({ id: "deploy", agentId: "bill", title: "Deploy this release", summary: "Deploy this release after approval.",
-    audienceKey: "workspace", corpora: ["memory"], inputDigest: "r1",
-    members: ["a", "b"].map(docHash => ({ corpus: "memory", sourcePath: `memory/${docHash}.md`, docHash,
-      chunkPos: 0, chunkLen: 30, quoteSha256: "0".repeat(64), observedMs: Date.now() })) });
+for (const change of ["retirement", "corpora refresh", "member refresh"] as const) {
+  test(`a crystal's ${change} while a sibling is pending invalidates delivery and replay`, async t => {
+    const path = join(await tempDir(t, "crystal-whisperer-delivery-"), "unblock-memory.sqlite");
+    const writer = new MemoryCrystalsStore(path);
+    t.after(() => writer.close());
+    const input = { id: "deploy", agentId: "bill", title: "Deploy this release", summary: "Deploy this release after approval.",
+      audienceKey: "workspace", corpora: ["memory"], inputDigest: "r1",
+      members: ["a", "b"].map(docHash => ({ corpus: "memory", sourcePath: `memory/${docHash}.md`, docHash,
+        chunkPos: 0, chunkLen: 30, quoteSha256: "0".repeat(64), observedMs: Date.now() })) };
+    writer.upsertCrystal(input);
+    const sibling = deferred<void>();
+    t.after(() => sibling.resolve());
+    const h = deliveryHarness({
+      searchCandidates: async () => [],
+      whisperer: { crystals: { dbPathForAgent: () => path, minSharedTokens: 1, recordHits() {} } },
+      skill: async run => { if (run === "held-crystal") await sibling.promise; return { appendContext: "<skills/>" }; },
+    });
+    const live = { runId: "live-crystal", sessionId: "live-crystal" };
+    assert.match((await h.ask(live))?.appendContext ?? "", /memory_crystal:deploy/u);
+    const settled = h.memorySettled();
+    const pending = h.ask({ runId: "held-crystal", sessionId: "held-crystal" });
+    await settled;
+    if (change === "retirement") writer.retireCrystal("deploy", "bill");
+    else {
+      const evidence = change === "corpora refresh" ? { corpora: ["memory", "not-admitted"] } : {
+        members: input.members.map(member => ({ ...member, sourcePath: `moved/${member.sourcePath}` })),
+      };
+      // The writer's digest may return to its old value, e.g. an identical quote moved to a different document.
+      writer.upsertCrystal({ ...input, inputDigest: "intermediate evidence" });
+      const result = writer.upsertCrystal({ ...input, ...evidence });
+      assert.equal(result.action, "refreshed");
+      assert.equal(result.crystal.revision, 1, "refresh does not change the rendered revision");
+    }
+    sibling.resolve();
+    for (const result of await Promise.all([pending, h.ask(live)])) {
+      assert.match(result?.appendContext ?? "", /<skills\/>/u);
+      assert.doesNotMatch(result?.appendContext ?? "", /memory_crystal:deploy/u);
+    }
+    const next = (await h.ask({ runId: "next-crystal", sessionId: "next-crystal" }))?.appendContext ?? "";
+    if (change === "member refresh") assert.match(next, /memory_crystal:deploy/u);
+    else assert.doesNotMatch(next, /memory_crystal:deploy/u);
+  });
+}
+
+test("a superseded synthesis cannot survive handoff or replay even when its dependencies still match", async t => {
+  const fx = derivedFixture(t);
+  const context = { runId: "held-synthesis", sessionId: "held-synthesis", sessionKey: "key", senderId: "U-me" };
+  const old = { ...LAUNCH_OBS, question: event.prompt };
+  const saved = fx.store.saveDerivedObservation(old);
   const sibling = deferred<void>();
   t.after(() => sibling.resolve());
-  const h = deliveryHarness({
-    searchCandidates: async () => [],
-    whisperer: { crystals: { dbPathForAgent: () => path, minSharedTokens: 1, recordHits() {} } },
-    skill: async run => { if (run === "held-crystal") await sibling.promise; return { appendContext: "<skills/>" }; },
+  const h = deliveryHarness({ searchCandidates: async () => [],
+    currentCollectionGenerations: () => ({ "memory-main": 3 }),
+    whisperer: { derivedObservations: fx.derivedObservations },
+    skill: async run => { if (run === context.runId) await sibling.promise; return { appendContext: "<skills/>" }; },
   });
-  const live = { runId: "live-crystal", sessionId: "live-crystal" };
-  assert.match((await h.ask(live))?.appendContext ?? "", /memory_crystal:deploy/u);
+  assert.match((await h.ask({ ...context, runId: "control", sessionId: "control" }))?.appendContext ?? "", /launch moved to Friday/u);
   const settled = h.memorySettled();
-  const pending = h.ask({ runId: "held-crystal", sessionId: "held-crystal" });
+  const pending = h.ask(context);
   await settled;
-  writer.retireCrystal("deploy", "bill");
+  fx.store.saveDerivedObservation({ ...old, answer: "The launch moved to Monday instead." });
+  assert.equal(fx.store.getDerivedObservation(saved.id)?.status, "superseded");
   sibling.resolve();
-  for (const result of await Promise.all([pending, h.ask(live)])) {
+  for (const result of [await pending, await h.ask(context)]) {
     assert.match(result?.appendContext ?? "", /<skills\/>/u);
-    assert.doesNotMatch(result?.appendContext ?? "", /memory_crystal:deploy/u);
+    assert.doesNotMatch(result?.appendContext ?? "", /launch moved to Friday/u);
   }
+  assert.match((await h.ask({ ...context, runId: "next", sessionId: "next" }))?.appendContext ?? "", /moved to Monday/u);
 });
 
 test("session retractions and extracted withdrawals cannot leak through judging, a held sibling, or replay", async t => {

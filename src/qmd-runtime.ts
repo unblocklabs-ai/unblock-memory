@@ -33,6 +33,10 @@ export type SessionSyncStartResult =
   | { status: "already_running"; startedAt: string }
   | { status: "unavailable"; error: string };
 
+type SessionSyncOutcome = "completed" | "failed" | "interrupted";
+type SessionSyncAdmission = Exclude<SessionSyncStartResult, { status: "started" }> |
+  { status: "started"; startedAt: string; completion: Promise<SessionSyncOutcome> };
+
 /** One fenced `mode='run'` WorkStore row per agent (`scope = agentId`) serializes syncs across processes. */
 const SESSION_SYNC_WORK_KIND = "session_sync";
 
@@ -66,7 +70,13 @@ type FleetCommonsScheduleHooks = {
   signal?: AbortSignal;
 };
 type FleetCommonsSchedule = { controller: AbortController; hooks: FleetCommonsScheduleHooks };
-type ManagerEntry = { manager: QmdMemoryManager; ready?: Promise<void>; started?: boolean };
+type ManagerEntry = { status: "open"; manager: QmdMemoryManager; withdrawn: AbortController; ready?: Promise<void>; started?: boolean };
+type ManagerSlot = ManagerEntry | { status: "closing"; done: Promise<void> } | { status: "failed"; error: unknown };
+
+function managerCloseBlockedReason(slot: ManagerSlot | undefined): string | undefined {
+  if (slot?.status === "closing") return "memory manager is closing";
+  if (slot?.status === "failed") return `memory manager close failed: ${slot.error instanceof Error ? slot.error.message : String(slot.error)}`;
+}
 
 export type MemoryRuntimeHost = {
   stateRoot(): string;
@@ -88,9 +98,8 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
   readonly #onError?: (error: unknown) => void;
   readonly #recallLedgerEnabled: boolean;
   readonly #candidatesPerLane?: number;
-  readonly #managers = new Map<string, ManagerEntry>();
-  readonly #closingManagers = new Map<string, Promise<void>>();
-  readonly #activeSessionSyncs = new Map<string, Promise<void>>();
+  readonly #managers = new Map<string, ManagerSlot>();
+  readonly #activeSessionSyncs = new Map<string, Promise<SessionSyncOutcome>>();
   readonly #pendingSessionSyncStarts = new Set<Promise<unknown>>();
   /** Lease owner for this runtime's session syncs; `close()` (gateway_stop) releases it with 0 strikes. */
   readonly #workOwner = `session-sync:${process.pid}:${randomUUID()}`;
@@ -136,7 +145,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
       this.#fleetCommonsRun = (async () => {
         for (const [agentId, entry] of [...this.#managers]) {
           if (scheduleController.signal.aborted || this.#shutdownStarted) return;
-          if (entry.started && this.#managers.get(agentId) === entry) {
+          if (entry.status === "open" && entry.started && this.#managers.get(agentId) === entry) {
             await this.#syncFleetCommonsFor(agentId, entry.manager, schedule);
           }
         }
@@ -343,31 +352,31 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
       if (blocked) {
         return { manager: null, error: blocked };
       }
-      const closing = this.#closingManagers.get(params.agentId);
-      if (closing) {
-        await closing.catch(() => undefined);
+      let entry = this.#managers.get(params.agentId);
+      if (entry?.status === "closing") {
+        await entry.done.catch(() => undefined);
         continue;
       }
-      let entry = this.#managers.get(params.agentId);
+      if (entry?.status === "failed") return { manager: null, error: managerCloseBlockedReason(entry) };
       try {
         if (!entry) {
-          entry = { manager: this.#createManager(params.cfg, params.agentId) };
+          entry = { status: "open", manager: this.#createManager(params.cfg, params.agentId), withdrawn: new AbortController() };
           this.#managers.set(params.agentId, entry);
         }
         if (startMemory) {
           entry.ready ??= this.#startManager(params.agentId, entry);
-          await entry.ready;
+          await abortable(entry.ready, entry.withdrawn.signal);
         }
         const blockedAfter = this.#admissionBlockedReason();
         if (blockedAfter) {
           return { manager: null, error: blockedAfter };
         }
-        if (this.#managers.get(params.agentId) !== entry) {
-          continue;
+        if (this.#managers.get(params.agentId) !== entry || entry.withdrawn.signal.aborted) {
+          // Never re-enter a closing slot after selecting a manager: close may be draining this very caller.
+          return { manager: null, error: "memory manager is closing" };
         }
         return { manager: entry.manager };
       } catch (error) {
-        if (this.#managers.get(params.agentId) === entry) this.#managers.delete(params.agentId);
         return { manager: null, error: error instanceof Error ? error.message : String(error) };
       }
     }
@@ -377,11 +386,20 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     return { backend: "builtin" as const };
   }
 
-  startSessionSync(
+  async startSessionSync(
     params: { cfg: OpenClawConfig; agentId: string },
     force = false,
   ): Promise<SessionSyncStartResult> {
-    const blocked = this.#admissionBlockedReason();
+    const admission = await this.beginSessionSync(params, force);
+    return admission.status === "started" ? { status: "started", startedAt: admission.startedAt } : admission;
+  }
+
+  /** Admission with the exact attempt's completion, even if a later attempt has already taken its slot. */
+  beginSessionSync(
+    params: { cfg: OpenClawConfig; agentId: string },
+    force = false,
+  ): Promise<SessionSyncAdmission> {
+    const blocked = this.#admissionBlockedReason() ?? managerCloseBlockedReason(this.#managers.get(params.agentId));
     if (blocked) {
       return Promise.resolve({
         status: "unavailable",
@@ -406,7 +424,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
   async #startSessionSync(
     params: { cfg: OpenClawConfig; agentId: string },
     force: boolean,
-  ): Promise<SessionSyncStartResult> {
+  ): Promise<SessionSyncAdmission> {
     const { work, state, directory } = this.#openSessionWork(params.agentId);
     let handedOff = false;
     try {
@@ -428,7 +446,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
         return { status: "already_running", startedAt: row ? runningStatus(row, state.readReceipt()).startedAt : new Date().toISOString() };
       }
       const startedAt = new Date(claimedAt).toISOString();
-      const blocked = this.#admissionBlockedReason();
+      const blocked = this.#admissionBlockedReason() ?? managerCloseBlockedReason(this.#managers.get(params.agentId));
       if (blocked) {
         work.fail(claim, { error: blocked, retryAt: 0 });
         return { status: "unavailable", error: blocked };
@@ -444,7 +462,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
         }
       };
       run.then(cleanupRun, cleanupRun);
-      return { status: "started", startedAt };
+      return { status: "started", startedAt, completion: run };
     } finally {
       if (!handedOff) work.close();
     }
@@ -454,7 +472,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     params: { cfg: OpenClawConfig; agentId: string },
     force: boolean,
     run: SessionSyncRun,
-  ): Promise<void> {
+  ): Promise<SessionSyncOutcome> {
     const { work, state, claim, startedAt } = run;
     const abort = new AbortController();
     this.#runningSyncs.add(abort);
@@ -482,7 +500,9 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
         : undefined;
       if (!result) {
         abort.signal.throwIfAborted();
-        // A first-use embed may still be running. Shutdown drains this sync before it closes that manager.
+        // A sync joining after withdrawal must not wait on the close that is draining that very sync.
+        const blocked = managerCloseBlockedReason(this.#managers.get(params.agentId));
+        if (blocked) throw new Error(blocked);
         const { manager, error } = await abortable(this.getMemorySearchManager(params), abort.signal);
         if (!manager) throw new Error(error ?? "memory unavailable");
         result = await manager.syncSessions(force, writePhase, {
@@ -501,20 +521,25 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
       work.commitWithDomain(claim, { nextDueAt: 0 }, () => state.writeReceipt(completed));
       // SQLite now owns a certified manifest: retire the Markdown-transport sidecars and plaintext projections, unless
       // a still-failing (cold, unreadable) window still has a usable legacy disk projection.
-      const legacyDir = this.#legacySessionStateDir(params.agentId);
-      if (legacyDir && state.revision() > 0 && legacySessionArtifactsRetirable(legacyDir, state.readManifest())) {
-        removeLegacySessionSyncArtifacts(legacyDir);
-      }
+      try {
+        const legacyDir = this.#legacySessionStateDir(params.agentId);
+        if (legacyDir && state.revision() > 0 && legacySessionArtifactsRetirable(legacyDir, state.readManifest())) {
+          removeLegacySessionSyncArtifacts(legacyDir);
+        }
+      } catch (error) { this.#reportError(error); }
+      return result.failed === 0 ? "completed" : "failed";
     } catch (error) {
       // Cancelled by gateway_stop or reclaimed elsewhere: do not record a failed attempt here.
-      if (error instanceof WorkFenceLostError || abort.signal.aborted) return;
+      if (error instanceof WorkFenceLostError || abort.signal.aborted) return "interrupted";
       const message = error instanceof Error ? error.message : String(error);
       try {
         work.withFence(claim, () => state.writeReceipt({ status: "failed", startedAt, completedAt: new Date().toISOString(), error: message }));
         work.fail(claim, { error: message, retryAt: 0 });
-      } catch {
+      } catch (failure) {
         // Fence lost while failing: the next status read reports the interruption.
+        if (failure instanceof WorkFenceLostError) return "interrupted";
       }
+      return "failed";
     } finally {
       heartbeat.stop();
       // Even when QMD cannot cancel a native embed, keep renewing the lease until it drains.
@@ -551,7 +576,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
   }
 
   /** Wait for an accepted local run; commit notifications can coalesce behind its real completion. */
-  waitForSessionSync(agentId: string): Promise<void> | undefined {
+  waitForSessionSync(agentId: string): Promise<SessionSyncOutcome> | undefined {
     return this.#activeSessionSyncs.get(this.#stateDir(agentId));
   }
 
@@ -571,12 +596,16 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
 
   #hasWorkToDrain(): boolean {
     return this.#pendingSessionSyncStarts.size > 0 || this.#activeSessionSyncs.size > 0 ||
-      this.#managers.size > 0 || this.#closingManagers.size > 0;
+      [...this.#managers.values()].some(slot => slot.status !== "failed");
   }
 
   #closeManagerBatch(): Promise<PromiseSettledResult<void>[]> | undefined {
-    const agentIds = new Set([...this.#managers.keys(), ...this.#closingManagers.keys()]);
-    if (agentIds.size) return Promise.allSettled([...agentIds].map(agentId => this.closeMemorySearchManager({ agentId })));
+    const agentIds = [...this.#managers].filter(([, slot]) => slot.status !== "failed").map(([agentId]) => agentId);
+    if (agentIds.length) return Promise.allSettled(agentIds.map(agentId => this.closeMemorySearchManager({ agentId })));
+  }
+
+  #managerCloseFailures() {
+    return [...this.#managers.values()].flatMap(slot => slot.status === "failed" ? [slot] : []);
   }
 
   prepareReload(
@@ -599,21 +628,16 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
       drain: () => {
         if (!drainPromise) {
           drainPromise = (async () => {
-            const errors: unknown[] = [];
-            if (resumed) return { errors };
+            if (resumed) return { errors: [] };
             do {
-              await this.#drainSessionSyncs();
-              if (resumed) break;
+              // Withdraw manager readiness before waiting for any sync that may be awaiting it.
               const batch = this.#closeManagerBatch();
-              if (batch) {
-                for (const outcome of await batch) {
-                  if (outcome.status === "rejected") errors.push(outcome.reason);
-                }
-              }
+              await this.#drainSessionSyncs();
+              await batch;
             } while (!resumed && this.#hasWorkToDrain());
             // A settled sync's snapshot thread may still be terminating: retired means none of them is still live.
             if (!resumed) await Promise.all([this.#sessionSyncWorkers.drain(), this.responseTranscriptWorkers.drain()]);
-            return { errors };
+            return { errors: this.#managerCloseFailures().map(slot => slot.error) };
           })();
         }
         return drainPromise;
@@ -630,52 +654,48 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
 
   async closeMemorySearchManager(params: { agentId: string }): Promise<void> {
     const { agentId } = params;
-    const activeSync = this.#activeSessionSyncs.get(this.#stateDir(agentId));
-    if (activeSync) await activeSync.catch(() => undefined);
-    const previousClose = this.#closingManagers.get(agentId);
     const entry = this.#managers.get(agentId);
-    this.#managers.delete(agentId);
-    if (!previousClose && !entry) return;
+    if (entry?.status === "closing") return entry.done;
+    if (entry?.status === "failed") throw entry.error;
+    const activeSync = this.#activeSessionSyncs.get(this.#stateDir(agentId));
+    if (!activeSync && !entry) return;
 
-    const closing = (async () => {
-      let closeError: unknown;
-      if (previousClose) {
-        try {
-          await previousClose;
-        } catch (error) {
-          closeError = error;
-        }
-      }
+    const done = this.#retireManager(agentId, async () => {
+      await activeSync?.catch(() => undefined);
       if (entry) {
-        // close() signals cancellation synchronously; readiness can itself be waiting on an embed.
-        const [closed] = await Promise.allSettled([entry.manager.close(), entry.ready]);
-        if (closed.status === "rejected") closeError ??= closed.reason;
+        // Signal manager cancellation before waiting for startup, which may still be awaiting the watcher.
+        const [closed] = await Promise.allSettled([Promise.resolve().then(() => entry.manager.close()), entry.ready]);
+        if (closed.status === "rejected") throw closed.reason;
       }
-      if (closeError !== undefined) throw closeError;
-    })();
+    });
+    entry?.withdrawn.abort(new Error("memory manager is closing"));
+    return done;
+  }
 
-    this.#closingManagers.set(agentId, closing);
-    try {
-      await closing;
-    } finally {
-      if (this.#closingManagers.get(agentId) === closing) {
-        this.#closingManagers.delete(agentId);
-      }
-    }
+  #retireManager(agentId: string, cleanup: () => Promise<void>): Promise<void> {
+    const done = Promise.resolve().then(cleanup).then(
+      () => {
+        this.#managers.delete(agentId);
+      },
+      (error: unknown) => {
+        // An unsuccessful close cannot prove a replacement would be the sole owner of its index.
+        this.#managers.set(agentId, { status: "failed", error });
+        throw error;
+      },
+    );
+    this.#managers.set(agentId, { status: "closing", done });
+    return done;
   }
 
   async closeAllMemorySearchManagers(): Promise<void> {
     this.#closeAllFences += 1;
     this.#fenceWorkers();
     this.stopSessionSyncSchedule();
-    let failure: PromiseRejectedResult | undefined;
     try {
       while (this.#hasWorkToDrain()) {
-        await this.#drainSessionSyncs();
         const batch = this.#closeManagerBatch();
-        if (!batch) continue;
-        const settled = await batch;
-        failure ??= settled.find(outcome => outcome.status === "rejected");
+        await this.#drainSessionSyncs();
+        await batch;
       }
       // An aborted sync (or audit read) settles at once but its thread is still terminating: stop only once it exited.
       await Promise.all([this.#sessionSyncWorkers.drain(), this.responseTranscriptWorkers.drain()]);
@@ -683,7 +703,8 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
       this.#closeAllFences = Math.max(0, this.#closeAllFences - 1);
       this.#fenceWorkers();
     }
-    if (failure) throw failure.reason;
+    const [failure] = this.#managerCloseFailures();
+    if (failure) throw failure.error;
   }
 
   async close(): Promise<void> {
@@ -730,7 +751,8 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     const direct = resolveConfiguredSkillPath(workspaceDir, path, sources);
     if (direct) return direct;
     // A read can pin a configured alias even when its name lost catalog deduplication.
-    const aliases = this.#managers.get(params.agentId)?.manager.skillAliases(path) ?? [];
+    const entry = this.#managers.get(params.agentId);
+    const aliases = entry?.status === "open" ? entry.manager.skillAliases(path) : [];
     if (aliases.some(alias => resolveConfiguredSkillPath(workspaceDir, alias, sources) === path)) return path;
   }
 
@@ -766,8 +788,8 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     try {
       await manager.start();
     } catch (error) {
-      // Release a failed startup before the cache can admit a replacement.
-      await manager.close().catch(() => undefined);
+      // Startup cleanup owns retirement here; neither this readiness promise nor its waiting sync can be drained by it.
+      if (this.#managers.get(agentId) === entry) await this.#retireManager(agentId, () => manager.close());
       throw error;
     }
     entry.started = true;

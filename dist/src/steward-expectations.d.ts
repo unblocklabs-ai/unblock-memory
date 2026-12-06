@@ -45,7 +45,7 @@ export type ExpectationExtraction = Static<typeof EXPECTATION_EXTRACTION_SCHEMA>
 declare const EXPECTATION_SWEEP_SCHEMA: Type.TObject<{
     judgments: Type.TArray<Type.TObject<{
         ref: Type.TString;
-        verdict: Type.TUnion<[Type.TLiteral<"still_open">, Type.TLiteral<"kept">, Type.TLiteral<"broken">, Type.TLiteral<"right">, Type.TLiteral<"wrong">, Type.TLiteral<"expired">]>;
+        verdict: Type.TUnion<[Type.TLiteral<"no_evidence">, Type.TLiteral<"still_open">, Type.TLiteral<"kept">, Type.TLiteral<"broken">, Type.TLiteral<"right">, Type.TLiteral<"wrong">, Type.TLiteral<"expired">]>;
         surpriseScore: Type.TNumber;
         resolutionNote: Type.TString;
         sessionRefs: Type.TArray<Type.TString>;

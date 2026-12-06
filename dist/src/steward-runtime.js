@@ -380,6 +380,7 @@ function overnightPassOptions(config, base, runner, memory, workspaceDir) {
         timeoutMs: config.timeoutMs,
         // Shifts anchor through the default writer: Memory Crystals' shared `recordCoreMemory` on its `core_memories` table.
         ...(manager ? { getCollectionGenerations: (corpora) => manager.getCollectionGenerations(corpora) } : {}),
+        ...(manager?.currentCollectionGenerations ? { getPublicationGenerations: manager.currentCollectionGenerations.bind(manager) } : {}),
         ...(manager && deepThought && cfg ? { investigate: overnightInvestigate(deepThought, cfg, base.agentId, manager) } : {}),
         ...(config.writeDailyLogNotes ? { dailyLogDir: join(workspaceDir(), "memory") } : {}),
     };

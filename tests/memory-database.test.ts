@@ -30,7 +30,8 @@ async function legacyFixture(root: string) {
   const people = new PeopleStore(join(root, "people.sqlite"), peopleOptions);
   const person = people.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U123", displayName: "Bek" }).person;
   people.replaceDossier(person.id, "test", { schemaVersion: 1, blurb: "Bek is the CEO.", sections: [] });
-  people.recordWhisperReceipt({ threadKey: "thread", personId: person.id, runId: "run", contribution: "CEO" });
+  people.recordWhisperReceipt({ threadKey: "thread", personId: person.id, runId: "run", contribution: "CEO",
+    dossierRevision: "revision", validUntil: null });
   people.close();
   const response = new ResponseAuditStore(join(root, "response-audit.sqlite"));
   response.claimScheduled(1000, 720_000);
@@ -51,6 +52,8 @@ async function legacyFixture(root: string) {
   audit.close();
   for (const file of ["curation.sqlite", "people.sqlite", "response-audit.sqlite"]) {
     const db = new DatabaseSync(join(root, file));
+    if (file === "people.sqlite") db.exec(`ALTER TABLE person_whisper_receipts DROP COLUMN dossier_revision;
+      ALTER TABLE person_whisper_receipts DROP COLUMN valid_until;`);
     db.exec(`DROP TABLE memory_schema; PRAGMA user_version=${file === "people.sqlite" ? 4 : 0}`);
     db.close();
   }
@@ -199,7 +202,7 @@ test("consolidates PeopleSQL versions 1–3 before applying their existing upgra
     const path = join(root, MEMORY_DATABASE), store = new PeopleStore(path, peopleOptions);
     assert.equal(store.getDossier(person.id)?.dossier.blurb, "Bek is the CEO."); store.close();
     const db = openMemoryDatabase(path);
-    assert.equal(db.prepare("SELECT version FROM memory_schema WHERE component='people'").get()?.version, 4);
+    assert.equal(db.prepare("SELECT version FROM memory_schema WHERE component='people'").get()?.version, 5);
     assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 0); db.close();
     const old = new DatabaseSync(join(root, "people.sqlite"), { readOnly: true });
     assert.equal(old.prepare("PRAGMA user_version").get()?.user_version, version); old.close();

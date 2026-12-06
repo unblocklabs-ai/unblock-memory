@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { writeFile } from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
@@ -10,6 +11,7 @@ import { registerUnblockMemory } from "../src/plugin.js";
 import type { QmdMemoryRuntime } from "../src/runtime.js";
 import { QmdMemoryManager } from "../src/manager.js";
 import { resolveSource, resolveSessionSource } from "../src/sources.js";
+import { PROJECTOR_VERSION } from "../src/session-sync.js";
 import { computeBrightnessMap } from "../src/memory-brightness.js";
 import type { RetrievalTimings } from "../src/retrieval-timing.js";
 import { DEFAULT_MAX_CONCURRENT_JUDGMENTS, memoryPassageId, searchMemory, type MemoryCandidateManager, type RecallCandidateTrace } from "../src/memory-search.js";
@@ -128,10 +130,17 @@ test("explicit two-query search retrieves, scopes, deduplicates and judges real 
   ];
   qmd.internal.ensureVecTable(2);
   const model = qmd.internal.llm!.embedModelName;
-  for (const [index, doc] of docs.entries()) {
+  const projected: SessionManifest["sessions"] = {};
+  for (const doc of docs) {
     // Sessions are projected: only file memory exists on disk.
     if (doc.collection === files.collection) await writeFile(join(files.root, doc.path), doc.text);
-    const hash = `search-e2e-${index}`;
+    const hash = createHash("sha256").update(doc.text).digest("hex");
+    if (doc.collection === sessions.collection) {
+      const chatType = doc.path === "channel.md" ? "channel" : "direct";
+      projected[chatType] = { sessionId: chatType, provider: "slack", chatType, startedAt: 0, documentPath: doc.path,
+        projectionHash: hash, sourceGeneration: "", maxSeq: 1, activeEventCount: 1, sizeBytes: Buffer.byteLength(doc.text),
+        projectorVersion: PROJECTOR_VERSION };
+    }
     qmd.internal.insertContent(hash, doc.text, "2026-10-10");
     qmd.internal.insertDocument(doc.collection, doc.path, "Evidence", hash, "2026-10-10", "2026-10-10");
     qmd.internal.insertEmbedding(hash, 0, 0, new Float32Array(doc.vector), model, "2026-10-10", 1, undefined, doc.text.length);
@@ -143,8 +152,7 @@ test("explicit two-query search retrieves, scopes, deduplicates and judges real 
   });
   const statePath = join(root, MEMORY_DATABASE);
   const sqlite = sqliteSessionState(statePath, "bill");
-  sqlite.state.writeManifest({ version: 1, sessions: Object.fromEntries(["channel", "direct"].map(chatType =>
-    [chatType, { sessionId: chatType, provider: "slack", chatType, startedAt: 0, documentPath: `${chatType}.md` }])) } as unknown as SessionManifest);
+  sqlite.state.writeManifest({ version: 1, sessions: projected });
   sqlite.close();
   const manager = new QmdMemoryManager({ dbPath: qmd.dbPath, workspaceDir: root, sources: [files, sessions],
     storeFactory: async () => qmd, sessions: { agentId: "bill", agentName: "Bill", chatTypes: ["channel", "direct"],

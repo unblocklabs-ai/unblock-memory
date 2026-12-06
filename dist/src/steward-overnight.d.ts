@@ -124,6 +124,8 @@ export type OvernightThinkingPassOptions = {
     investigate?: OvernightInvestigate;
     /** Current QMD collection generations for exactly these corpora. Without it, unchanged knowledge cannot be proven. */
     getCollectionGenerations?: (corpora: readonly string[]) => Promise<Record<string, number>> | Record<string, number>;
+    /** When available, read live dependencies synchronously inside the publication fence. */
+    getPublicationGenerations?: (corpora: readonly string[]) => Record<string, number> | undefined;
     /** Calendar / meeting titles coming up inside `lookaheadMinutes` (Phase C). */
     upcomingTopics?: OvernightUpcomingTopics;
     voltaireEnabled?: boolean;

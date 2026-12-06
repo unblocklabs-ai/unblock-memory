@@ -106,16 +106,33 @@ function generationsMatch(recorded, current) {
 export function derivedObservationGenerationsFresh(recorded, current) {
     return current !== undefined && Object.keys(current).length > 0 && generationsMatch(recorded, current);
 }
-/** The fact set can advance before QMD's collection generation does. Legacy syntheses have no matching stamp. */
-export function filterCurrentExtractedSyntheses(dbPath, matches) {
-    if (!matches.some(({ observation }) => observation.corpora.includes("extracted")))
-        return [...matches];
-    let revision;
+/** A replacement supersedes the selected row even when none of its dependencies moved. */
+export function filterCurrentDerivedObservations(dbPath, matches) {
+    if (!matches.length)
+        return [];
+    const db = openReadOnly(dbPath);
+    if (!db)
+        return [];
     try {
-        revision = readExtractedRevision(dbPath);
+        db.exec("BEGIN");
+        // The fact set can also advance before QMD's collection generation does.
+        let revision;
+        if (matches.some(({ observation }) => observation.corpora.includes("extracted"))) {
+            try {
+                revision = readExtractedRevision(db);
+            }
+            catch { /* only extracted syntheses fail closed */ }
+        }
+        const fresh = db.prepare("SELECT 1 FROM derived_observations WHERE id=? AND agent_id=? AND status='fresh'");
+        return matches.filter(({ observation }) => extractionRevisionMatches(observation, revision) &&
+            fresh.get(observation.id, observation.agentId));
     }
-    catch { /* only extracted syntheses fail closed */ }
-    return matches.filter(({ observation }) => extractionRevisionMatches(observation, revision));
+    catch {
+        return [];
+    }
+    finally {
+        db.close();
+    }
 }
 function extractionRevisionMatches(observation, revision) {
     return !observation.corpora.includes("extracted") ||

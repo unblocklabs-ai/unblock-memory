@@ -102,6 +102,16 @@ export const PERSON_DOSSIER_WRITE_SCHEMA = Type.Object({
 
 export type PersonDossier = Static<typeof PERSON_DOSSIER_SCHEMA>;
 
+type WhisperSnapshot = {
+  runId: string;
+  contribution: string;
+  /** Legacy receipts have no proof and cannot be replayed. */
+  dossierRevision: string | null;
+  validUntil: number | null;
+};
+type WhisperReceipt = WhisperSnapshot & { injectedAt: string };
+type WhisperReceiptInput = WhisperSnapshot & { threadKey: string; personId: string; dossierRevision: string };
+
 export class DossierConflictError extends Error {
   constructor() { super("Dossier or person changed during review; inspect again before retrying"); }
 }
@@ -863,25 +873,29 @@ export class PeopleStore {
 
   isDossierVerified(personId: string): boolean {
     // Absence is unverified. An inventory read must never initialize this optional write-side table.
-    if (!this.#dossierVerificationReady && !tableExists(this.#db, "person_dossier_verification")) return false;
-    this.#dossierVerificationReady = true;
+    if (!this.#hasDossierVerification()) return false;
     const row = this.#db
       .prepare(`SELECT 1 ${VERIFIED_DOSSIER_SQL}`)
       .get(personId);
     return row !== undefined;
   }
 
-  getVerifiedDossier(personId: string): { dossier: PersonDossier; reviewedAt: string } | undefined {
-    this.#ensureDossierVerification();
+  getVerifiedDossier(personId: string): { dossier: PersonDossier; reviewedAt: string; dossierRevision: string } | undefined {
+    if (!this.#hasDossierVerification()) return;
     const row = this.#db
-      .prepare(`SELECT d.dossier_json, d.reviewed_at ${VERIFIED_DOSSIER_SQL}`)
-      .get(personId) as { dossier_json: string; reviewed_at: string } | undefined;
+      .prepare(`SELECT d.dossier_json, d.reviewed_at, v.revision ${VERIFIED_DOSSIER_SQL}`)
+      .get(personId) as { dossier_json: string; reviewed_at: string; revision: string } | undefined;
     return row
       ? {
           dossier: parseDossierJson(row.dossier_json),
           reviewedAt: row.reviewed_at,
+          dossierRevision: row.revision,
         }
       : undefined;
+  }
+
+  #hasDossierVerification(): boolean {
+    return this.#dossierVerificationReady ||= tableExists(this.#db, "person_dossier_verification");
   }
 
   recordDossierVerification(personId: string, revision: string | null, verification: string): void {
@@ -1023,26 +1037,41 @@ export class PeopleStore {
   getWhisperReceipt(
     threadKey: string,
     personId: string,
-  ): { runId: string; contribution: string; injectedAt: string } | undefined {
+  ): WhisperReceipt | undefined {
     const row = this.#db
       .prepare(`
-      SELECT run_id, contribution, injected_at FROM person_whisper_receipts
+      SELECT run_id, contribution, injected_at, dossier_revision, valid_until FROM person_whisper_receipts
       WHERE thread_key = ? AND person_id = ?
     `)
       .get(threadKey, personId) as
-      | { run_id: string; contribution: string; injected_at: string }
+      | { run_id: string; contribution: string; injected_at: string; dossier_revision: string | null; valid_until: number | null }
       | undefined;
     return row
-      ? { runId: row.run_id, contribution: row.contribution, injectedAt: row.injected_at }
+      ? { runId: row.run_id, contribution: row.contribution, injectedAt: row.injected_at,
+          dossierRevision: row.dossier_revision, validUntil: row.valid_until }
       : undefined;
   }
 
-  recordWhisperReceipt(input: {
-    threadKey: string;
-    personId: string;
-    runId: string;
-    contribution: string;
-  }): { runId: string; contribution: string; injectedAt: string } {
+  isWhisperReceiptCurrent(personId: string, receipt: WhisperSnapshot): boolean {
+    if (receipt.dossierRevision === null || !this.#hasDossierVerification()) return false;
+    const current = this.#db.prepare(`SELECT 1 ${VERIFIED_DOSSIER_SQL} AND v.revision = ?
+      AND EXISTS (SELECT 1 FROM people WHERE id = d.person_id AND status = 'active' AND injection_enabled = 1)`)
+      .get(personId, receipt.dossierRevision);
+    return current !== undefined && (receipt.validUntil === null || receipt.validUntil > Date.now());
+  }
+
+  /** Replays the winning receipt or records the prepared snapshot only if it can be delivered now. */
+  deliverWhisperReceipt(input: WhisperReceiptInput, canDeliver: (snapshot: WhisperSnapshot) => boolean): WhisperReceipt | undefined {
+    const replay = this.getWhisperReceipt(input.threadKey, input.personId);
+    if (replay) return canDeliver(replay) ? replay : undefined;
+    return immediateTransaction(this.#db, () => {
+      const existing = this.getWhisperReceipt(input.threadKey, input.personId);
+      if (!canDeliver(existing ?? input)) return;
+      return existing ?? this.recordWhisperReceipt(input);
+    });
+  }
+
+  recordWhisperReceipt(input: WhisperReceiptInput): WhisperReceipt {
     const threadKey = required(input.threadKey, "threadKey");
     const runId = required(input.runId, "runId");
     const contribution = required(input.contribution, "contribution");
@@ -1050,10 +1079,10 @@ export class PeopleStore {
     this.#db
       .prepare(`
       INSERT OR IGNORE INTO person_whisper_receipts
-        (thread_key, person_id, run_id, contribution, injected_at)
-      VALUES (?, ?, ?, ?, ?)
+        (thread_key, person_id, run_id, contribution, injected_at, dossier_revision, valid_until)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
     `)
-      .run(threadKey, input.personId, runId, contribution, injectedAt);
+      .run(threadKey, input.personId, runId, contribution, injectedAt, input.dossierRevision, input.validUntil);
     return this.getWhisperReceipt(threadKey, input.personId)!;
   }
 
@@ -1360,16 +1389,13 @@ export class PeopleStore {
 
   #migrate(): void {
     // Already current: never take the write lock (a hot-path open must not queue behind a writer just to confirm this).
-    if (this.#db.prepare("SELECT version FROM memory_schema WHERE component='people'").get()?.version === 4) return;
+    if (this.#db.prepare("SELECT version FROM memory_schema WHERE component='people'").get()?.version === 5) return;
     return immediateTransaction(this.#db, () => {
       // Re-read under the write lock so concurrent first opens cannot both migrate.
       const version = this.#db.prepare("SELECT version FROM memory_schema WHERE component='people'").get()?.version
         ?? this.#db.prepare("PRAGMA user_version").get()?.user_version ?? 0;
-      if (![0, 1, 2, 3, 4].includes(Number(version))) throw new Error(`unsupported PeopleSQL schema version: ${version}`);
-      if (version === 4) {
-        this.#db.prepare("INSERT OR IGNORE INTO memory_schema VALUES ('people',4)").run();
-        return;
-      }
+      if (![0, 1, 2, 3, 4, 5].includes(Number(version))) throw new Error(`unsupported PeopleSQL schema version: ${version}`);
+      if (version === 5) return;
       if (version === 2) {
         this.#db.exec(`
           DROP TABLE person_evidence_receipts;
@@ -1463,7 +1489,7 @@ export class PeopleStore {
         CREATE INDEX people_todos_status_seen ON people_todos(status, last_seen_at);
         `);
       }
-      this.#db.exec(`
+      if (Number(version) < 4) this.#db.exec(`
         CREATE TABLE person_dossier_changes (
           id TEXT PRIMARY KEY,
           person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
@@ -1476,7 +1502,12 @@ export class PeopleStore {
 
         CREATE INDEX person_dossier_changes_person_changed
           ON person_dossier_changes(person_id, changed_at DESC);
-        INSERT INTO memory_schema VALUES ('people',4)
+      `);
+      // Keep legacy receipts for the outcome ledger, but leave their unknown revisions unbound.
+      this.#db.exec(`
+        ALTER TABLE person_whisper_receipts ADD COLUMN dossier_revision TEXT;
+        ALTER TABLE person_whisper_receipts ADD COLUMN valid_until INTEGER;
+        INSERT INTO memory_schema VALUES ('people',5)
           ON CONFLICT(component) DO UPDATE SET version=excluded.version;
       `);
     });

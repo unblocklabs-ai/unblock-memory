@@ -89,12 +89,11 @@ export declare class ExtractionStore {
     readCheckpoint(sessionId: string): (Checkpoint & {
         error: string | null;
     }) | undefined;
-    /**
-     * The stored cursor that `checkpoint()` would discard by rewinding (a broader backfill or a policy change), or
-     * null when it would resume. The caller must verify this cursor against the source first: once discarded, a
-     * rewritten or deleted session reads as a fresh page and its stale observations would stay active.
-     */
-    rewindCursor(session: ExtractionSession, since?: number, policyFingerprint?: string): string | null;
+    /** Active facts survive replay, so their source proofs must survive rewinding the scan. */
+    fencesToVerify(sessionId: string, scan: boolean, since?: number, policyFingerprint?: string): {
+        retained: string[];
+        beforeRead: string[];
+    } | null;
     checkpoint(session: ExtractionSession, owner: string, since?: number, policyFingerprint?: string): Checkpoint;
     records(sessionId?: string, paths?: readonly string[]): ExtractedRecord[];
     reset(sessionId: string, cursor: string | null, owner: string, policyFingerprint?: string): void;
@@ -118,9 +117,11 @@ export declare class ExtractionStore {
         }[];
         owner: string;
         version: string;
+        replayedFences?: readonly string[];
         completeRevision?: string;
         policyFingerprint?: string;
     }): number;
+    markVerified(sessionId: string, owner: string): void;
     error(sessionId: string, code: string, owner: string): void;
     report(): {
         memories: ExtractedRecord[];

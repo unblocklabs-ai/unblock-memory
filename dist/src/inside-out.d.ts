@@ -45,6 +45,8 @@ export declare function repairInsideOutIdentities(options: InsideOutSourcePaths 
     repaired: number;
     errors: string[];
 }>;
+type InsideOutInteraction = ReturnType<typeof interactions> extends Generator<infer T> ? T : never;
+export declare const interactionInputHash: (interaction: InsideOutInteraction) => string;
 type InsideOutRunResult = {
     reviewed: number;
     cached: number;

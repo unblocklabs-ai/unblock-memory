@@ -54,6 +54,12 @@ const emptyResult = () => ({
 
 const delay = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
+function latch() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 async function waitFor(check: () => boolean | Promise<boolean>, label: string, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!await check()) {
@@ -143,7 +149,6 @@ test("closes failed startup attempts before retrying and preserves the startup e
   t.mock.method(QmdMemoryManager.prototype, "close", async function (this: QmdMemoryManager) {
     closed.push(this);
     await originalClose.call(this);
-    if (closed.length === 1) throw new Error("cleanup failed too");
   });
   t.after(() => runtime.closeAllMemorySearchManagers());
 
@@ -159,6 +164,34 @@ test("closes failed startup attempts before retrying and preserves the startup e
   assert.equal(new Set(closed).size, 3);
   assert.equal(closed.length, 3);
   assert.equal(watcherClose.mock.callCount(), 3);
+});
+
+test("failed startup publishes a closing slot and cannot replace a manager whose cleanup failed", async t => {
+  const root = await tempDir(t, "unblock-memory-startup-cleanup-");
+  const runtime = new QmdMemoryRuntime([], { stateRoot: root });
+  const startup = t.mock.method(QmdMemoryManager.prototype, "start", async () => { throw new Error("startup failed"); });
+  const cleanup = new Error("startup cleanup failed");
+  const entered = latch(), release = latch();
+  const close = t.mock.method(QmdMemoryManager.prototype, "close", async () => {
+    entered.resolve();
+    await release.promise;
+    throw cleanup;
+  });
+  t.after(async () => { release.resolve(); await runtime.close().catch(() => undefined); });
+
+  const lookup = runtime.getMemorySearchManager(active);
+  await entered.promise;
+  const concurrent = runtime.getMemorySearchManager(active);
+  const explicitClose = assert.rejects(runtime.closeMemorySearchManager(active), error => error === cleanup);
+  release.resolve();
+  assert.deepEqual(await lookup, { manager: null, error: "startup cleanup failed" });
+  await explicitClose;
+  const blocked = { manager: null, error: "memory manager close failed: startup cleanup failed" };
+  assert.deepEqual(await concurrent, blocked);
+  assert.deepEqual(await runtime.getMemorySearchManager(active), blocked);
+  await assert.rejects(runtime.closeAllMemorySearchManagers(), error => error === cleanup);
+  assert.equal(startup.mock.callCount(), 1);
+  assert.equal(close.mock.callCount(), 1);
 });
 
 test("a failed old startup does not evict its replacement after close", async t => {
@@ -178,11 +211,60 @@ test("a failed old startup does not evict its replacement after close", async t 
   await Promise.resolve();
   assert.equal(attempts, 1, "replacement must wait for the closing fence before starting");
   failStartup(new Error("old startup failed"));
-  assert.deepEqual(await oldLookup, { manager: null, error: "old startup failed" });
+  assert.deepEqual(await oldLookup, { manager: null, error: "memory manager is closing" });
   await oldClose;
   const replacement = await replacementLookup;
   assert.ok(replacement.manager);
   assert.equal((await runtime.getMemorySearchManager(active)).manager, replacement.manager);
+});
+
+test("per-agent close settles when an admitted sync loses its manager immediately after readiness", async t => {
+  const root = await tempDir(t, "unblock-memory-withdraw-ready-");
+  const runtime = new QmdMemoryRuntime(sessionCorpora, { stateRoot: root });
+  const ready = latch();
+  t.mock.method(QmdMemoryManager.prototype, "start", () => ready.promise);
+  t.mock.method(QmdMemoryManager.prototype, "syncSessions", async () => assert.fail("a withdrawn manager cannot sync"));
+  t.after(() => runtime.close());
+
+  assert.equal((await runtime.startSessionSync(active, true)).status, "started");
+  ready.resolve();
+  // Let manager.start(), the readiness race, and abortable() settle, then withdraw before #getManager resumes.
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  const closing = runtime.closeMemorySearchManager(active);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([closing, new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("close waited on a sync that was waiting on close")), 1_000);
+    })]);
+    const status = await runtime.sessionSyncStatus(active.agentId);
+    assert.equal(status.status, "failed");
+    assert.match(status.error, /memory manager is closing/);
+  } finally { clearTimeout(timer); }
+});
+
+for (const retirement of ["stop", "reload"] as const) test(`${retirement} releases a session sync waiting for Chokidar readiness`, async t => {
+  const root = await tempDir(t, "unblock-memory-watcher-stop-");
+  const runtime = new QmdMemoryRuntime([...sessionCorpora, { name: "memory", kind: "files", paths: ["MEMORY.md"] }],
+    { stateRoot: root });
+  const params = { cfg: { agents: { defaults: { workspace: root } } }, agentId: "main" };
+  // Withhold the platform events, but let real Chokidar close and remove its listeners.
+  t.mock.method(FSWatcher.prototype, "add", function (this: FSWatcher) { return this; });
+  t.mock.method(QmdMemoryManager.prototype, "sync", async () => {});
+
+  assert.equal((await runtime.startSessionSync(params, true)).status, "started");
+  const startup = runtime.getMemorySearchManager(params);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const stopped = retirement === "stop" ? runtime.close() : runtime.prepareReload({ retireRuntime: true, retiringEmbeddingProviders: [] })
+    .drain().then(result => assert.deepEqual(result?.errors, []));
+  let timeout: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([stopped, new Promise<never>((_, reject) => {
+      timeout = setTimeout(() => reject(new Error("retirement did not settle")), 1000);
+    })]);
+  } finally { clearTimeout(timeout); }
+  assert.equal((await startup).manager, null, "a closing generation must never publish readiness");
 });
 
 test("schedules configured agents after the interval, retries failures, and stops cleanly", async (t) => {
@@ -764,16 +846,28 @@ test("gateway_stop fences publication immediately and releases the drained sessi
   } finally { await restarted.close(); }
 });
 
-test("concurrent closeMemorySearchManager and getMemorySearchManager serialize cleanly", async (t) => {
+test("per-agent close withdraws admission before draining an accepted session sync", async (t) => {
+  const stateRoot = await tempDir(t, "unblock-memory-runtime-agent-close-");
   const events: string[] = [];
   let releaseClose!: () => void;
   const closeGate = new Promise<void>((resolve) => { releaseClose = resolve; });
   let closeStarted!: () => void;
   const closeEntered = new Promise<void>((resolve) => { closeStarted = resolve; });
   let instanceCount = 0;
+  let releaseSync!: () => void;
+  const syncGate = new Promise<void>(resolve => { releaseSync = resolve; });
+  let syncStarted!: () => void;
+  const syncEntered = new Promise<void>(resolve => { syncStarted = resolve; });
 
   t.mock.method(QmdMemoryManager.prototype, "start", async () => {
     events.push(`start:${++instanceCount}`);
+  });
+  t.mock.method(QmdMemoryManager.prototype, "syncSessions", async () => {
+    events.push("sync:start");
+    syncStarted();
+    await syncGate;
+    events.push("sync:end");
+    return emptyResult();
   });
   t.mock.method(QmdMemoryManager.prototype, "close", async () => {
     const id = instanceCount;
@@ -785,24 +879,31 @@ test("concurrent closeMemorySearchManager and getMemorySearchManager serialize c
     events.push(`close:end:${id}`);
   });
 
-  const runtime = new QmdMemoryRuntime([]);
-  t.after(() => runtime.closeAllMemorySearchManagers());
+  const runtime = new QmdMemoryRuntime(sessionCorpora, { stateRoot });
+  t.after(async () => { releaseSync(); releaseClose(); await runtime.close(); });
 
   const first = await runtime.getMemorySearchManager(active);
   assert.ok(first.manager);
+  assert.equal((await runtime.startSessionSync(active, true)).status, "started");
+  await syncEntered;
   const closing = runtime.closeMemorySearchManager(active);
-  await closeEntered;
-
   const replacementLookup = runtime.getMemorySearchManager(active);
-  await delay(20);
-  assert.deepEqual(events, ["start:1", "close:start:1"]);
+  let admitted = false;
+  void replacementLookup.then(() => { admitted = true; });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(admitted, false, "cannot admit the draining manager or a replacement");
+  assert.deepEqual(await runtime.startSessionSync(active, true), { status: "unavailable", error: "memory manager is closing" });
+  assert.deepEqual(events, ["start:1", "sync:start"]);
+  releaseSync();
+  await closeEntered;
+  assert.equal(admitted, false, "admission remains withdrawn until manager cleanup finishes");
 
   releaseClose();
   await closing;
   const second = await replacementLookup;
   assert.ok(second.manager);
   assert.notEqual(second.manager, first.manager);
-  assert.deepEqual(events, ["start:1", "close:start:1", "close:end:1", "start:2"]);
+  assert.deepEqual(events, ["start:1", "sync:start", "sync:end", "close:start:1", "close:end:1", "start:2"]);
   assert.equal((await runtime.getMemorySearchManager(active)).manager, second.manager);
 });
 
@@ -832,18 +933,21 @@ test("a fenced-out attempt (lease taken over) never publishes and the next sync 
     }),
   });
 
-  assert.equal((await runtime.startSessionSync(active, true)).status, "started");
+  const first = await runtime.beginSessionSync(active, true);
+  assert.equal(first.status, "started");
   await waitFor(() => runs === 1, "first run entered");
   // Another process interrupts and supersedes this attempt (bumps the fencing attempt).
   const owner = sessionSyncRow(stateDir)!.owner!;
   withWork(stateDir, work => work.interruptOwner(owner));
   releaseSync();
-  await waitFor(async () => (await runtime.sessionSyncStatus(active.agentId)).status === "failed", "fenced run");
+  assert.equal(await first.completion, "interrupted");
+  assert.equal((await runtime.sessionSyncStatus(active.agentId)).status, "failed");
   assert.ok(persistError instanceof WorkFenceLostError);
   assert.equal(withWork(stateDir, (_work, state) => state.revision()), 0, "no manifest from the fenced attempt");
 
-  assert.equal((await runtime.startSessionSync(active, true)).status, "started");
-  await waitFor(async () => (await runtime.sessionSyncStatus(active.agentId)).status === "completed", "recovered run");
+  const recovered = await runtime.beginSessionSync(active, true);
+  assert.equal(recovered.status, "started");
+  assert.equal(await recovered.completion, "completed");
   assert.equal(withWork(stateDir, (_work, state) => state.revision()), 1);
 });
 
@@ -948,7 +1052,7 @@ test("legacy sidecars retire after a certified partial sync unless a failing win
 test("prepareReload fences admissions, drains managers/syncs with error reporting, and resumes only if retained", async (t) => {
   const stateRoot = await tempDir(t, "unblock-memory-runtime-prepare-reload-");
   const runtime = new QmdMemoryRuntime(sessionCorpora, { stateRoot });
-  t.after(() => runtime.close());
+  t.after(() => runtime.close().catch(() => undefined));
 
   let starts = 0;
   let closes = 0;
@@ -993,17 +1097,21 @@ test("prepareReload fences admissions, drains managers/syncs with error reportin
   assert.ok(drained && drained.errors.length === 1);
   assert.match(String(drained.errors[0]), /manager close boom/);
 
-  // Resuming a retained runtime reopens admission cleanly and creates a fresh manager.
+  // Resume reopens admission only where an earlier manager's cleanup succeeded.
   reload.resume();
   reload.resume(); // Idempotent.
-  const resumed = await runtime.getMemorySearchManager(active);
+  const blocked = await runtime.getMemorySearchManager(active);
+  assert.equal(blocked.manager, null);
+  assert.match(blocked.error ?? "", /manager close boom/);
+  assert.equal((await runtime.startSessionSync(active, true)).status, "unavailable");
+  const resumed = await runtime.getMemorySearchManager({ ...active, agentId: "other" });
   assert.ok(resumed.manager);
   assert.notEqual(resumed.manager, initial.manager);
   assert.equal(starts, 2);
 
   // Permanent close() prevents a later resume() from reopening admission.
   const secondReload = runtime.prepareReload({ retireRuntime: true, retiringEmbeddingProviders: [] });
-  await runtime.close();
+  await assert.rejects(runtime.close(), /manager close boom/);
   secondReload.resume();
   assert.deepEqual(await runtime.getMemorySearchManager(active), {
     manager: null,

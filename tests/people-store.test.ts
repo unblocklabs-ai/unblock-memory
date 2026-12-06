@@ -57,7 +57,7 @@ async function temporaryPath(t: AfterContext, name = "people.sqlite"): Promise<s
   return join(root, name);
 }
 
-test("creates version-4 people tables with component metadata and secure SQLite settings", async t => {
+test("creates people tables with component metadata and secure SQLite settings", async t => {
   const path = await temporaryPath(t);
   const store = new PeopleStore(path, options);
   store.close();
@@ -85,7 +85,7 @@ test("creates version-4 people tables with component metadata and secure SQLite 
     ]);
     assert.equal(
       db.prepare("SELECT version FROM memory_schema WHERE component='people'").get()?.version,
-      4,
+      5,
     );
     assert.equal(
       (db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode,
@@ -1065,6 +1065,8 @@ test("stores one durable whisper receipt per thread and person", async t => {
       personId: first.id,
       runId: "run-1",
       contribution: "first contribution",
+      dossierRevision: "first revision",
+      validUntil: 123,
     });
     assert.equal(receipt.runId, "run-1");
     assert.deepEqual(store.getWhisperReceipt("slack:workspace-a:C1:1.0", first.id), receipt);
@@ -1074,6 +1076,8 @@ test("stores one durable whisper receipt per thread and person", async t => {
         personId: first.id,
         runId: "run-2",
         contribution: "replacement",
+        dossierRevision: "second revision",
+        validUntil: null,
       }),
       receipt,
     );
@@ -1083,6 +1087,8 @@ test("stores one durable whisper receipt per thread and person", async t => {
         personId: second.id,
         runId: "run-3",
         contribution: "second person",
+        dossierRevision: "third revision",
+        validUntil: null,
       }).runId,
       "run-3",
     );
@@ -1091,7 +1097,7 @@ test("stores one durable whisper receipt per thread and person", async t => {
   }
 });
 
-test("migrates version 1 people directly to version 4 agent-owned semantics", async t => {
+test("migrates version 1 people directly to current agent-owned semantics", async t => {
   const path = await temporaryPath(t);
   const db = new DatabaseSync(path);
   db.exec(`
@@ -1135,7 +1141,7 @@ test("migrates version 1 people directly to version 4 agent-owned semantics", as
       assert.equal(columns.includes("refinement_enabled"), false);
       assert.equal(
         migrated.prepare("SELECT version FROM memory_schema WHERE component='people'").get()?.version,
-        4,
+        5,
       );
     } finally {
       migrated.close();
@@ -1145,7 +1151,7 @@ test("migrates version 1 people directly to version 4 agent-owned semantics", as
   }
 });
 
-test("migrates version 2 by dropping only obsolete evidence receipts", async t => {
+test("migrates version 2 without losing dossiers or historical whisper receipts", async t => {
   const path = await temporaryPath(t);
   const initial = new PeopleStore(path, options);
   const person = initial.upsertIdentity({
@@ -1165,12 +1171,16 @@ test("migrates version 2 by dropping only obsolete evidence receipts", async t =
     personId: person.id,
     runId: "run-1",
     contribution: dossier.blurb,
+    dossierRevision: "revision",
+    validUntil: 123,
   });
   initial.close();
 
   const version2 = new DatabaseSync(path);
   version2.exec(`
     DROP TABLE person_dossier_changes;
+    ALTER TABLE person_whisper_receipts DROP COLUMN dossier_revision;
+    ALTER TABLE person_whisper_receipts DROP COLUMN valid_until;
     CREATE TABLE person_evidence_receipts (
       person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
       source TEXT NOT NULL,
@@ -1191,7 +1201,7 @@ test("migrates version 2 by dropping only obsolete evidence receipts", async t =
     assert.deepEqual(migrated.getDossier(person.id)?.dossier, dossier);
     assert.deepEqual(
       migrated.getWhisperReceipt("slack:workspace-a:C1:1.0", person.id),
-      receipt,
+      { ...receipt, dossierRevision: null, validUntil: null },
     );
     const db = new DatabaseSync(path, { readOnly: true });
     try {
@@ -1202,7 +1212,7 @@ test("migrates version 2 by dropping only obsolete evidence receipts", async t =
       );
       assert.equal(
         db.prepare("SELECT version FROM memory_schema WHERE component='people'").get()?.version,
-        4,
+        5,
       );
     } finally {
       db.close();
@@ -1212,7 +1222,7 @@ test("migrates version 2 by dropping only obsolete evidence receipts", async t =
   }
 });
 
-test("migrates version 3 to version 4 without changing existing people data", async t => {
+test("migrates version 3 without changing existing people data", async t => {
   const path = await temporaryPath(t);
   const initial = new PeopleStore(path, options);
   const person = initial.upsertIdentity({
@@ -1230,7 +1240,9 @@ test("migrates version 3 to version 4 without changing existing people data", as
   initial.close();
 
   const version3 = new DatabaseSync(path);
-  version3.exec("DROP TABLE person_dossier_changes; DROP TABLE memory_schema; PRAGMA user_version = 3;");
+  version3.exec(`DROP TABLE person_dossier_changes; DROP TABLE memory_schema; PRAGMA user_version = 3;
+    ALTER TABLE person_whisper_receipts DROP COLUMN dossier_revision;
+    ALTER TABLE person_whisper_receipts DROP COLUMN valid_until;`);
   version3.close();
 
   const migrated = new PeopleStore(path, options);
@@ -1249,7 +1261,7 @@ test("migrates version 3 to version 4 without changing existing people data", as
     try {
       assert.equal(
         db.prepare("SELECT version FROM memory_schema WHERE component='people'").get()?.version,
-        4,
+        5,
       );
     } finally {
       db.close();

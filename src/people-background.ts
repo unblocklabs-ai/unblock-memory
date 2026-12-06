@@ -39,9 +39,16 @@ export const PEOPLE_PREFERENCES_HEADER = "\n\nInteraction preferences and lesson
 
 export function renderPeopleDossier(dossier: PersonDossier, now = Date.now(),
   agentLessonMaxTtlMs = AGENT_LESSON_MAX_TTL_MS, maxChars = 0): string {
+  return renderPeopleDossierSnapshot(dossier, now, agentLessonMaxTtlMs, maxChars).contribution;
+}
+
+/** The first expiry among claims actually rendered, not those skipped by the payload budget. */
+export function renderPeopleDossierSnapshot(dossier: PersonDossier, now: number,
+  agentLessonMaxTtlMs: number, maxChars: number): { contribution: string; validUntil: number | null } {
   const limit = maxChars || Infinity;
   let rendered = dossier.blurb.trim().slice(0, limit);
   let separator = PEOPLE_PREFERENCES_HEADER;
+  let validUntil = Infinity;
   for (const section of dossier.sections) {
     if (!isInteractionCategory(section.category)) continue;
     for (const claim of section.claims) {
@@ -50,7 +57,8 @@ export function renderPeopleDossier(dossier: PersonDossier, now = Date.now(),
       if (rendered.length + separator.length + unit.length > limit) continue;
       rendered += separator + unit;
       separator = "\n";
+      if (claim.expiresAt) validUntil = Math.min(validUntil, Date.parse(claim.expiresAt));
     }
   }
-  return rendered;
+  return { contribution: rendered, validUntil: Number.isFinite(validUntil) ? validUntil : null };
 }

@@ -2,7 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { HOT_PATH_BUSY_TIMEOUT_MS, immediateTransaction, openMemoryDatabase, requireRegularFile, tableExists } from "./memory-database.js";
+import { HOT_PATH_BUSY_TIMEOUT_MS, immediateTransaction, openMemoryDatabase, readTableColumns, requireRegularFile, tableExists } from "./memory-database.js";
 import { jsonHash } from "./json-hash.js";
 export class ExtractionLeaseLostError extends Error {
     constructor() {
@@ -60,7 +60,7 @@ function resumed(stored, context, policyFingerprint) {
     };
 }
 /**
- * What `checkpoint()` does with a stored row, decided once for it and `rewindCursor()`:
+ * What `checkpoint()` does with a stored row, shared with `fencesToVerify()`:
  * - `backfill`: a broader approved `since` rewinds the cursor and widens the window;
  * - `replay`: a policy change (or unversioned legacy progress) rewinds the cursor;
  * - `adopt-policy`: no progress to discard, so only the fingerprint moves;
@@ -87,7 +87,10 @@ function memoryDigest(normalizedText, evidence) {
 function recordKeys(paths) {
     return paths?.filter(path => /^[a-f0-9-]+\/[1-9]\d*$/.test(path)).map(path => path.split("/"));
 }
+const hasAnchorSchema = (db) => readTableColumns(db, "extraction_sessions").has("source_fences");
 function selectRecords(db, sessionId, paths, page) {
+    if (!hasAnchorSchema(db))
+        return [];
     const keys = recordKeys(paths);
     if (keys && !keys.length)
         return [];
@@ -111,7 +114,7 @@ export function readExtractedKeys(path, options = {}) {
     const keys = recordKeys(options.paths);
     if (keys && !keys.length)
         return [];
-    return withReadOnly(path, options.busyTimeoutMs, [], db => db.prepare(`SELECT m.id,m.revision,s.metadata
+    return withReadOnly(path, options.busyTimeoutMs, [], db => !hasAnchorSchema(db) ? [] : db.prepare(`SELECT m.id,m.revision,s.metadata
     FROM extracted_memories m JOIN extraction_sessions s USING(session_id) WHERE status='active'
     ${keys ? "AND (m.id,m.revision) IN (SELECT value->>0, CAST(value->>1 AS INTEGER) FROM json_each(?))" : ""}
     ORDER BY observed_at,id`).all(...(keys ? [JSON.stringify(keys)] : []))
@@ -120,7 +123,7 @@ export function readExtractedKeys(path, options = {}) {
 /** Constant-size identity of the active publication input, changed atomically with the facts. */
 export function readExtractedRevision(source) {
     const read = (db) => {
-        if (!tableExists(db, "extraction_fact_set"))
+        if (!tableExists(db, "extraction_fact_set") || !hasAnchorSchema(db))
             return;
         const revision = db.prepare("SELECT revision FROM extraction_fact_set WHERE id=1").get()?.revision;
         return typeof revision === "string" ? revision : undefined;
@@ -208,7 +211,8 @@ export class ExtractionStore {
         session_id TEXT PRIMARY KEY, metadata TEXT NOT NULL CHECK(json_valid(metadata)), cursor TEXT,
         extract_since INTEGER NOT NULL,
         context TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(context)), updated_at INTEGER NOT NULL,
-        error TEXT, complete_revision TEXT, policy_fingerprint TEXT
+        error TEXT, complete_revision TEXT, policy_fingerprint TEXT,
+        source_fences TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(source_fences))
       ) STRICT;
       CREATE TABLE IF NOT EXISTS extracted_memories (
         id TEXT NOT NULL, revision INTEGER NOT NULL, session_id TEXT NOT NULL REFERENCES extraction_sessions(session_id),
@@ -249,6 +253,17 @@ export class ExtractionStore {
             if (!this.db.prepare("SELECT 1 FROM pragma_table_info('extraction_sessions') WHERE name='policy_fingerprint'").get()) {
                 this.db.exec("ALTER TABLE extraction_sessions ADD COLUMN policy_fingerprint TEXT");
             }
+            if (!readTableColumns(this.db, "extraction_sessions").has("source_fences"))
+                immediateTransaction(this.db, () => {
+                    if (readTableColumns(this.db, "extraction_sessions").has("source_fences"))
+                        return;
+                    // A legacy scan may already have advanced on a different branch than its active facts.
+                    // Withhold those facts and replay the same approved window instead of certifying them.
+                    this.db.exec(`ALTER TABLE extraction_sessions ADD COLUMN source_fences TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(source_fences));
+          UPDATE extraction_sessions SET cursor=NULL,context='[]',complete_revision=NULL,error=NULL,updated_at=0
+            WHERE EXISTS (SELECT 1 FROM extracted_memories WHERE session_id=extraction_sessions.session_id AND status='active');
+          UPDATE extracted_memories SET status='withdrawn' WHERE status='active'`);
+                });
             this.db.prepare("INSERT OR IGNORE INTO extraction_worker(id,live_since) VALUES(1,?)").run(Date.now());
         }
         catch (error) {
@@ -284,21 +299,25 @@ export class ExtractionStore {
             error: row.error,
         };
     }
-    /**
-     * The stored cursor that `checkpoint()` would discard by rewinding (a broader backfill or a policy change), or
-     * null when it would resume. The caller must verify this cursor against the source first: once discarded, a
-     * rewritten or deleted session reads as a fresh page and its stale observations would stay active.
-     */
-    rewindCursor(session, since, policyFingerprint) {
-        const row = this.db.prepare("SELECT cursor,extract_since,complete_revision,policy_fingerprint FROM extraction_sessions WHERE session_id=?")
-            .get(session.sessionId);
+    /** Active facts survive replay, so their source proofs must survive rewinding the scan. */
+    fencesToVerify(sessionId, scan, since, policyFingerprint) {
+        const row = this.db.prepare(`SELECT cursor,extract_since,complete_revision,policy_fingerprint,source_fences,
+      EXISTS (SELECT 1 FROM extracted_memories WHERE session_id=? AND status='active') active
+      FROM extraction_sessions WHERE session_id=?`).get(sessionId, sessionId);
         if (!row)
+            return { retained: [], beforeRead: [] };
+        const retained = JSON.parse(String(row.source_fences));
+        if (row.active && !retained.length)
             return null;
+        if (!scan)
+            return { retained, beforeRead: retained };
         const stored = storedCheckpoint(row);
-        if (stored.cursor === null)
-            return null;
         const transition = checkpointTransition(stored, since, policyFingerprint);
-        return transition === "backfill" || transition === "replay" ? stored.cursor : null;
+        if (transition === "backfill" || transition === "replay") {
+            return { retained, beforeRead: [...new Set(stored.cursor === null ? retained : [...retained, stored.cursor])] };
+        }
+        // A normal chunk read will verify the current cursor itself.
+        return { retained, beforeRead: retained.filter(fence => fence !== stored.cursor) };
     }
     checkpoint(session, owner, since, policyFingerprint) {
         return immediateTransaction(this.db, () => {
@@ -338,7 +357,7 @@ export class ExtractionStore {
         immediateTransaction(this.db, () => {
             this.renew(owner);
             this.db.prepare("UPDATE extracted_memories SET status='withdrawn' WHERE session_id=? AND status='active'").run(sessionId);
-            this.db.prepare("UPDATE extraction_sessions SET cursor=?,context='[]',complete_revision=NULL,policy_fingerprint=?,error=NULL,updated_at=? WHERE session_id=?")
+            this.db.prepare("UPDATE extraction_sessions SET cursor=?,context='[]',complete_revision=NULL,source_fences='[]',policy_fingerprint=?,error=NULL,updated_at=? WHERE session_id=?")
                 .run(cursor, policyFingerprint ?? null, Date.now(), sessionId);
         });
     }
@@ -373,7 +392,7 @@ export class ExtractionStore {
         return immediateTransaction(this.db, () => {
             let written = 0;
             this.renew(params.owner);
-            const current = this.db.prepare("SELECT cursor,policy_fingerprint FROM extraction_sessions WHERE session_id=?").get(params.session.sessionId);
+            const current = this.db.prepare("SELECT cursor,policy_fingerprint,source_fences FROM extraction_sessions WHERE session_id=?").get(params.session.sessionId);
             const nextPolicy = this.assertCheckpointFenced(current, params.expected, params.policyFingerprint, params.completeRevision);
             for (const { proposal, observedAt, judgment } of params.accepted) {
                 const normalizedText = normalize(proposal.text).replace(/[.!]+$/, "");
@@ -389,15 +408,29 @@ export class ExtractionStore {
                     .run(randomUUID(), params.session.sessionId, proposal.text.trim(), digest, JSON.stringify(proposal.evidence), observedAt, JSON.stringify(judgment), params.version, Date.now());
                 written += Number(result.changes);
             }
-            this.db.prepare("UPDATE extraction_sessions SET cursor=?,context=?,updated_at=?,complete_revision=?,policy_fingerprint=?,error=NULL WHERE session_id=?")
-                .run(params.cursor, JSON.stringify(params.context), Date.now(), params.completeRevision ?? null, nextPolicy, params.session.sessionId);
+            const fences = new Set(JSON.parse(String(current.source_fences)));
+            // Retire only the forward proof or explicitly reverified anchors from a completed replay.
+            let advanced = params.expected !== null && fences.delete(params.expected);
+            for (const fence of params.replayedFences ?? [])
+                if (fences.delete(fence))
+                    advanced = true;
+            if (advanced || written)
+                fences.add(params.cursor);
+            this.db.prepare("UPDATE extraction_sessions SET cursor=?,context=?,updated_at=?,complete_revision=?,policy_fingerprint=?,source_fences=?,error=NULL WHERE session_id=?")
+                .run(params.cursor, JSON.stringify(params.context), Date.now(), params.completeRevision ?? null, nextPolicy, JSON.stringify([...fences]), params.session.sessionId);
             return written;
+        });
+    }
+    markVerified(sessionId, owner) {
+        immediateTransaction(this.db, () => {
+            this.renew(owner);
+            this.db.prepare("UPDATE extraction_sessions SET updated_at=max(updated_at+1,?) WHERE session_id=?").run(Date.now(), sessionId);
         });
     }
     error(sessionId, code, owner) {
         immediateTransaction(this.db, () => {
             this.renew(owner);
-            this.db.prepare("UPDATE extraction_sessions SET error=?,updated_at=? WHERE session_id=?").run(code, Date.now(), sessionId);
+            this.db.prepare("UPDATE extraction_sessions SET error=?,updated_at=max(updated_at+1,?) WHERE session_id=?").run(code, Date.now(), sessionId);
         });
     }
     report() {

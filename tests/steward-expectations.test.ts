@@ -10,7 +10,7 @@ import {
   type ExpectationsPassOptions, type ResolveFromCaptainsLogOptions,
 } from "../src/steward-expectations.js";
 import type { WorkStore } from "../src/work-store.js";
-import { fixture, INTERVAL, MINUTE, START } from "./helpers/steward-expectations.js";
+import { fixture, INTERVAL, MINUTE, noEvidence, START } from "./helpers/steward-expectations.js";
 
 const LOG_AUDIENCE = "channel:slack:workspace:native-public";
 const logKey = (topic: string) => `captains_log_topic:${JSON.stringify([LOG_AUDIENCE, topic])}`;
@@ -44,7 +44,7 @@ test("a failed Expectations audience retries without replaying successful extrac
     },
     sweep: prompt => {
       assert.ok(!failing || !JSON.stringify(prompt).includes("PRIVATE_B"), "failed extraction must never reach the sweep");
-      return { judgments: [] };
+      return noEvidence(prompt);
     },
   });
   f.seed("a", "PRIVATE_A We will send the weekly update.");
@@ -230,11 +230,10 @@ test("human heartbeat commitments enter the evidence, standalone runtime wakes d
 });
 
 test("due sweep resolves kept (0.1) and broken (0.9), maps prediction verdicts and leaves young items alone", async t => {
-  const f = fixture(t, { sweep: prompt => ({ judgments: [
+  const f = fixture(t, { sweep: prompt => prompt.expectations.length === 1 ? noEvidence(prompt) : ({ judgments: [
     { ref: "e1", verdict: "kept", surpriseScore: 0.1, resolutionNote: "Fix shipped and confirmed in #acme.", sessionRefs: ["s1"] },
     { ref: "e2", verdict: "broken", surpriseScore: 0.9, resolutionNote: "Deadline missed; vendor never replied.", sessionRefs: ["s1", "s42"] },
     { ref: "e3", verdict: "kept", surpriseScore: 0.3, resolutionNote: "Traffic doubled as predicted.", sessionRefs: ["s1"] },
-    { ref: "e1", verdict: "broken", surpriseScore: 1, resolutionNote: "Duplicate judgment ignored", sessionRefs: ["s1"] },
     { ref: "e9", verdict: "broken", surpriseScore: 1, resolutionNote: "Hallucinated item", sessionRefs: ["s1"] },
     ...(prompt.expectations.length > 3 ? [{ ref: "e4", verdict: "broken" as const, surpriseScore: 0.5, resolutionNote: "No evidence", sessionRefs: ["s7"] }] : []),
   ] }) });
@@ -264,9 +263,9 @@ test("due sweep resolves kept (0.1) and broken (0.9), maps prediction verdicts a
   assert.equal(byId.get(young.id)?.status, "open");
 
   f.advance(INTERVAL);
-  const quiet = await f.run();
-  assert.equal(quiet.status, "empty", "no fresh evidence → no sweep call");
-  assert.equal(f.prompts.filter(p => p.kind === "sweep").length, 1);
+  await f.run();
+  const checks = f.prompts.flatMap(p => p.kind === "sweep" ? [p.prompt.expectations.map(item => item.summary)] : []);
+  assert.deepEqual(checks.slice(1), [[ungrounded.summary]], "only the unjudged item retries without fresh evidence");
 });
 
 test("DM privacy boundary: workspace sweeps never see DMs and each DM stays in its own audience", async t => {
@@ -513,7 +512,7 @@ test("a swept Captain's Log blocker writes back to its ledger entries; group evi
 });
 
 test("maxSweepItems counts only items with new evidence; evidence-less items are marked checked, not re-scanned", async t => {
-  const f = fixture(t, { sweep: () => ({ judgments: [] }) });
+  const f = fixture(t, { sweep: noEvidence });
   // Sorted first (overdue) but in an excluded DM audience: it can never have evidence this pass.
   const dm = f.expect({ dedupKey: "dm", summary: "DM item", dueAtMs: START - 30 * MINUTE, audienceKey: "direct:slack:workspace:peer-x",
     chatType: "direct" });

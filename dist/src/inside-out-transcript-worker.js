@@ -1,8 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { parentPort, workerData } from "node:worker_threads";
-import { humanIdentity, interactions, userTurnClassifier } from "./inside-out.js";
+import { humanIdentity, interactionInputHash, interactions, userTurnClassifier } from "./inside-out.js";
 import { InsideOutTranscriptUnavailable, readInsideOutSources } from "./inside-out-sources.js";
-import { purgedMessageReader } from "./emotion-baselines.js";
+import { PURGED_GRADE, purgedMessageReader } from "./emotion-baselines.js";
 import { DEFAULTS } from "./defaults.js";
 import { serveWorkerReader } from "./worker-threads.js";
 const { paths, storePath } = workerData;
@@ -54,6 +54,20 @@ serveWorkerReader(parentPort, async (request) => {
         db = new DatabaseSync(storePath, { readOnly: true });
         db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${DEFAULTS.sqlite.readerBusyTimeoutMs}`);
     }
+    const purged = purgedMessageReader(db);
+    // Verify the rewritten branch across rubrics, but do not judge already verified same-revision
+    // grades from another rubric using this rubric's context budget.
+    const grades = request.reconcile ? db.prepare(`SELECT g.interaction_id,g.rubric,g.input_hash FROM inside_out g
+    LEFT JOIN inside_out_checkpoints c ON c.source=g.source AND c.rubric=g.rubric
+    WHERE g.source=? AND g.error IS NOT ? AND (g.rubric=? OR c.revision IS NOT ? OR g.input_hash IS NULL)
+    `).all(source.source, PURGED_GRADE, request.rubric, source.revision) : [];
+    const hashes = new Map(grades.map(row => [String(row.interaction_id), undefined]));
+    if (hashes.size) {
+        for (const interaction of interactions(transcript, request.budget, id => !hashes.has(id), 0, paths.syntheticInput, purged, strip)) {
+            hashes.set(interaction.id, interactionInputHash(interaction));
+        }
+    }
+    const staleGrades = grades.flatMap(({ interaction_id, rubric, input_hash }) => hashes.get(String(interaction_id)) === input_hash ? [] : [[String(interaction_id), String(rubric)]]);
     const existing = db.prepare("SELECT 1 FROM inside_out WHERE interaction_id=? AND rubric=?");
     const skip = (id) => {
         if (request.retryIds)
@@ -64,7 +78,7 @@ serveWorkerReader(parentPort, async (request) => {
         return true;
     };
     cached = 0;
-    nextInteraction = interactions(transcript, request.budget, skip, request.after, paths.syntheticInput, purgedMessageReader(db), strip);
-    return { kind: "loaded", sessionId: transcript.sessionId,
+    nextInteraction = interactions(transcript, request.budget, skip, request.after, paths.syntheticInput, purged, strip);
+    return { kind: "loaded", sessionId: transcript.sessionId, staleGrades,
         lastSeq: transcript.lastSeq ?? transcript.events.reduce((last, event) => Math.max(last, event.seq), 0) };
 });

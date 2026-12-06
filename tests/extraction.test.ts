@@ -1351,6 +1351,118 @@ test("an intentional rewind verifies the stored cursor first, so a rewritten sou
   });
 });
 
+test("a failed policy replay retains the evidence fence across a later source rewrite", async t => {
+  for (const credentials of ["configured", "missing", "invalid"]) await t.test(credentials, async t => {
+    const f = await fixture(t);
+    let generation = "g1";
+    const run = (cfg = config(), extract: NonNullable<Parameters<typeof runExtraction>[0]["extract"]> = async () => [proposal]) =>
+      runExtraction({ config: cfg, storePath: f.storePath, agentId: "main", agentName: "Bill",
+        sessions: () => [session], since: 0, signal: signal(), validate: acceptAll, extract,
+        readPage: async (_id, _name, _session, cursor) => {
+          if (cursor && !cursor.startsWith(generation + ":")) return { kind: "reset", cursor: generation + ":0" };
+          return page(generation + ":1", !cursor && generation === "g1" ? messages : []);
+        },
+      });
+
+    assert.equal((await run()).accepted, 1);
+    const replay = config({ extraction: { enabled: true, chatTypes: ["channel"], minSupport: 0.8 } });
+    assert.equal((await run(replay, async () => { throw new Error("provider unavailable"); })).failed, 1);
+    assert.deepEqual(readExtractedRecords(f.storePath).map(record => record.text), [proposal.text], "same-branch replay retains prior evidence");
+
+    generation = "g2";
+    const cfg = credentials === "configured" ? replay : {
+      ...replay,
+      decisionModel: { ...replay.decisionModel, enabled: credentials === "invalid", apiKey: "invalid key" },
+    };
+    const extract = t.mock.fn(async () => []);
+    if (credentials === "invalid") await assert.rejects(run(cfg, extract), { code: "invalid_credential" });
+    else assert.equal((await run(cfg, extract)).status, credentials === "configured" ? "completed" : "unavailable");
+    assert.equal(extract.mock.callCount(), 0);
+    assert.deepEqual(readExtractedRecords(f.storePath), [], "rewritten evidence is withdrawn even though replay cleared its scan cursor");
+  });
+});
+
+test("replay cannot replace the old evidence fence if the branch changes after its initial check", async t => {
+  const f = await fixture(t);
+  const fresh = { ...messages[0]!, id: "m2", text: "My favorite color is blue." };
+  const replacement: MemoryProposal = {
+    ...proposal, text: "Bek's favorite color is blue.", evidence: [{ messageId: fresh.id, quote: fresh.text }],
+  };
+  let generation = "g1";
+  let rewriteOnReplay = false;
+  const run = (version: string, extract: NonNullable<Parameters<typeof runExtraction>[0]["extract"]>) =>
+    runExtraction({ config: config(), storePath: f.storePath, agentId: "main", agentName: "Bill",
+      sessions: () => [session], since: 0, signal: signal(), version, validate: acceptAll, extract,
+      readPage: async (_id, _name, _session, cursor) => {
+        if (rewriteOnReplay && cursor === null) generation = "g2";
+        if (cursor && !cursor.startsWith(generation + ":")) return { kind: "reset", cursor: generation + ":0" };
+        return page(generation + ":1", cursor ? [] : generation === "g1" ? messages : [fresh]);
+      },
+    });
+
+  assert.equal((await run("before", async () => [proposal])).accepted, 1);
+  rewriteOnReplay = true;
+  assert.equal((await run("after", async () => [])).status, "completed");
+  assert.deepEqual(readExtractedRecords(f.storePath), [], "the finished G2 replay must not certify G1 facts");
+  assert.equal((await run("after", async () => [replacement])).accepted, 1);
+  assert.deepEqual(readExtractedRecords(f.storePath).map(record => record.text), [replacement.text]);
+});
+
+test("legacy migration withholds active facts whose scan cursor does not prove their evidence", async t => {
+  const f = await fixture(t);
+  const store = new ExtractionStore(f.storePath);
+  try {
+    const owner = store.claim(false, 0)!;
+    store.checkpoint(session, owner, 0);
+    store.commit({ session, expected: null, cursor: "g1:1", context: [], accepted: [{ proposal, observedAt: 1000, judgment: {} }],
+      owner, version: "test" });
+    store.release(owner);
+    // Before anchors existed, a replay could leave a new branch's cursor alongside old active facts.
+    store.db.exec("ALTER TABLE extraction_sessions DROP COLUMN source_fences; UPDATE extraction_sessions SET cursor='g2:1'");
+  } finally { store.close(); }
+
+  const reopened = new ExtractionStore(f.storePath);
+  try {
+    assert.deepEqual(reopened.records(), [], "migration itself must withhold the uncertified facts");
+    assert.equal(reopened.readCheckpoint(session.sessionId)?.cursor, null, "queue a replay from the start");
+    assert.equal(reopened.db.prepare("SELECT status FROM extracted_memories WHERE text=?").get(proposal.text)?.status, "withdrawn");
+  } finally { reopened.close(); }
+});
+
+test("bounded proof-only runs rotate verified sessions and reach a later rewritten branch", async t => {
+  const f = await fixture(t);
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const later = { ...session, sessionId: "s2" };
+  const seed = new ExtractionStore(f.storePath);
+  try {
+    const owner = seed.claim(false, 0)!;
+    for (const candidate of [session, later]) {
+      seed.checkpoint(candidate, owner, 0);
+      seed.commit({ session: candidate, expected: null, cursor: "g1:1", context: [],
+        accepted: [{ proposal, observedAt: 1000, judgment: {} }], owner, version: "test" });
+    }
+    seed.release(owner);
+  } finally { seed.close(); }
+  const checked: string[] = [];
+  const run = () => runExtraction({
+    config: config({ decisionModel: { enabled: false },
+      extraction: { enabled: true, chatTypes: ["channel"], maxBatches: 1 } }),
+    storePath: f.storePath, agentId: "main", agentName: "Bill", sessions: () => [session, later], signal: signal(),
+    readPage: async (_id, _name, candidate) => {
+      checked.push(candidate.sessionId);
+      return candidate.sessionId === later.sessionId ? { kind: "reset", cursor: "g2:0" } : page("g1:1", []);
+    },
+    extract: async () => assert.fail("unexpected model request"),
+  });
+  assert.equal((await run()).status, "unavailable");
+  assert.deepEqual(checked, [session.sessionId]);
+  assert.equal(readExtractedRecords(f.storePath).length, 2);
+  assert.equal((await run()).status, "unavailable");
+  assert.deepEqual(checked, [session.sessionId, later.sessionId]);
+  assert.deepEqual(readExtractedRecords(f.storePath).map(record => record.sessionId), [session.sessionId]);
+});
+
 test("a repeated no-span quote never rebinds to an unrelated speaker", async t => {
   const text = "The launch moved to Friday.";
   const bek: ExtractionMessage = { id: "bek", speaker: "Bek", role: "user", text, timestamp: 1000 };

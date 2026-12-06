@@ -8,6 +8,7 @@ export type InsideOutTranscriptRequest = {
     after: number;
     rubric: string;
     retryIds?: Set<string>;
+    reconcile?: boolean;
 } | {
     op: "next_interaction";
 } | {
@@ -22,6 +23,7 @@ export type InsideOutTranscriptReply = {
     kind: "loaded";
     sessionId: string;
     lastSeq: number;
+    staleGrades: [interactionId: string, rubric: string][];
 } | {
     kind: "unavailable";
     reason: string;

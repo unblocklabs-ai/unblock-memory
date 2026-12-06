@@ -13,3 +13,8 @@ export declare function isRenderableInteractionClaim(claim: {
 export declare function backgroundWordCount(text: string): number;
 export declare const PEOPLE_PREFERENCES_HEADER = "\n\nInteraction preferences and lessons:\n";
 export declare function renderPeopleDossier(dossier: PersonDossier, now?: number, agentLessonMaxTtlMs?: number, maxChars?: number): string;
+/** The first expiry among claims actually rendered, not those skipped by the payload budget. */
+export declare function renderPeopleDossierSnapshot(dossier: PersonDossier, now: number, agentLessonMaxTtlMs: number, maxChars: number): {
+    contribution: string;
+    validUntil: number | null;
+};

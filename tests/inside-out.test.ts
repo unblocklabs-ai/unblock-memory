@@ -189,6 +189,69 @@ test("legacy sender metadata links only unambiguous People identities without gu
   assert.equal(fetch.mock.callCount(), 6, "repair and unchanged runs never repeat inference");
 });
 
+test("a transcript rewrite retires obsolete grades across rubrics and only regrades changed context", async t => {
+  const root = await tempDir(t, "inside-out-rewrite-");
+  const databasePath = join(root, "agent.sqlite"), storePath = join(root, "unblock-memory.sqlite");
+  using db = createAgentDatabase(databasePath);
+  insertSession(db, { sessionId: "one", chatType: "direct" });
+  db.exec("INSERT INTO transcript_rewrite_watermarks VALUES ('one','g1')");
+  for (const [i, [id, message]] of [
+    ["preface", user("Background context. ".repeat(300))],
+    ["original-answer", assistant("Original answer")], ["unchanged", user("First reply")],
+    ["second-answer", assistant("Second answer")], ["retained", user("Second reply")], ["removed", user("Abandoned reply")],
+  ].entries()) {
+    db.prepare("INSERT INTO transcript_events VALUES('one',?,?,?)").run(i + 1, JSON.stringify(event(String(id), message)), (i + 1) * 1000);
+    db.prepare("INSERT INTO session_transcript_active_events VALUES('one',?,?,?)").run(i, i + 1, i);
+  }
+  const requests: { history: { text: string }[]; target: { id: string } }[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    const input = JSON.parse(String(init.body)).state[0];
+    requests.push(input);
+    const joy = input.history.some((message: { text: string }) => message.text === "Rewritten answer") ? 0.8 : 0.2;
+    return Response.json({ answers: Object.fromEntries(emotions.map(e => [e, { type: "noul", noul: joy }])) });
+  });
+  const options = { agentId: "main", databasePath, storePath, config: cfg() };
+  const alternate = { ...options, config: resolveConfig({ decisionModel: { endpoint: "https://alt.example/v1/decisions", apiKey: "fake", timeoutMs: 1000 },
+    insideOut: { enabled: true, intervalMinutes: 0 } }) };
+  await runInsideOut(options);
+  assert.deepEqual(requests.map(r => r.target.id), ["unchanged", "retained", "removed"]);
+  const firstRubric = reportInsideOut(storePath)[0]!.rubric;
+  await runInsideOut(alternate);
+  assert.deepEqual(requests.slice(3).map(r => r.target.id), ["unchanged", "retained", "removed"]);
+  const grades = (activeRubric: boolean) => reportInsideOut(storePath)
+    .filter(row => row.error === null && (row.rubric === firstRubric) === activeRubric).map(row => [row.message_id, row.joy]);
+  requests.length = 0;
+
+  db.prepare("UPDATE transcript_events SET event_json=? WHERE session_id='one' AND seq=4")
+    .run(JSON.stringify(event("second-answer", assistant("Rewritten answer"))));
+  db.exec("DELETE FROM session_transcript_active_events WHERE session_id='one' AND event_seq=6; UPDATE transcript_rewrite_watermarks SET generation='g2'");
+  await runInsideOut(options);
+  assert.deepEqual(requests.map(r => r.target.id), ["retained"]);
+  assert.ok(requests[0]?.history.some(message => message.text === "Rewritten answer"));
+  assert.deepEqual(grades(true), [["unchanged", 0.2], ["retained", 0.8]]);
+  assert.deepEqual(grades(false), [["unchanged", 0.2]], "the inactive rubric must stop reporting obsolete grades immediately");
+  requests.length = 0;
+  await runInsideOut(alternate);
+  assert.deepEqual(requests.map(r => r.target.id), ["retained"], "switching back only regrades invalidated inputs");
+  assert.deepEqual(grades(false), grades(true));
+
+  requests.length = 0;
+  db.exec("DELETE FROM session_transcript_active_events WHERE session_id='one' AND event_seq=5; UPDATE transcript_rewrite_watermarks SET generation='g3'");
+  await runInsideOut(options);
+  assert.equal(requests.length, 0, "a removal-only rewrite needs no inference");
+  assert.deepEqual(grades(true), [["unchanged", 0.2]]);
+  assert.deepEqual(grades(false), grades(true));
+
+  await runInsideOut(alternate);
+  const narrow = resolveConfig({ decisionModel: { endpoint: "https://narrow.example/v1/decisions", apiKey: "fake", timeoutMs: 1000 },
+    insideOut: { enabled: true, intervalMinutes: 0, maxContextTokens: 256 } });
+  await runInsideOut({ ...options, config: narrow });
+  assert.deepEqual(requests.map(r => r.target.id), ["unchanged"]);
+  assert.ok(requests[0]!.history.every(message => !message.text.includes("Background context")));
+  assert.deepEqual(reportInsideOut(storePath).map(row => row.message_id), ["unchanged", "unchanged", "unchanged"],
+    "a new rubric with a different context budget does not retire grades already verified on this revision");
+});
+
 test("session-scoped passes skip unchanged payloads and resume bounded appends, including delayed replies", async t => {
   const root = await tempDir(t, "inside-out-incremental-");
   const databasePath = join(root, "agent.sqlite"), storePath = join(root, "unblock-memory.sqlite");
@@ -519,6 +582,32 @@ test("legacy files keep whole messages, unknown identities, broad formatting, br
   await runInsideOut(options);
   assert.equal(requests.length, 3, "changed files review only previously unseen replies");
   assert.equal(requests[2]?.target.text, "Latest follow-up");
+});
+
+test("a changed file cannot publish a late grade or complete an obsolete source snapshot", async t => {
+  const sessionsDir = await tempDir(t, "inside-out-file-race-");
+  const storePath = join(sessionsDir, "unblock-memory.sqlite"), transcript = join(sessionsDir, "s.jsonl");
+  const write = (reply: string) => writeFile(transcript, [
+    event("a", assistant("Answer")), event("r", user(reply)),
+  ].map(e => JSON.stringify(e)).join("\n"));
+  await write("Obsolete reply");
+  const targets: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    targets.push(JSON.parse(String(init.body)).state[0].target.text);
+    if (targets.length === 1) await write("Current, rewritten reply");
+    return Response.json({ answers: Object.fromEntries(emotions.map(e => [e, { type: "noul", noul: 0.4 }])) });
+  });
+  const options = { agentId: "main", databasePath: join(sessionsDir, "absent.sqlite"), sessionsDir, storePath, config: cfg() };
+  const stale = await runInsideOut(options);
+  assert.deepEqual(targets, ["Obsolete reply"]);
+  assert.deepEqual(reportInsideOut(storePath), [], "a grade for the superseded file never becomes visible");
+  assert.deepEqual("errors" in stale && stale.errors, ["file:s.jsonl: transcript deferred (stale)"]);
+  using db = new DatabaseSync(storePath, { readOnly: true });
+  assert.deepEqual(db.prepare("SELECT * FROM inside_out_checkpoints").all(), []);
+
+  await runInsideOut(options);
+  assert.deepEqual(targets, ["Obsolete reply", "Current, rewritten reply"]);
+  assert.equal(reportInsideOut(storePath)[0]?.joy, 0.4);
 });
 
 test("opt-in, tool/automation filtering and failed-request retries through the persisted runner", async t => {
@@ -1147,7 +1236,7 @@ test("legacy Inside Out stores gain intensity columns additively: old grades kee
   linkInsideOutPeople(storePath);
   const legacy = new DatabaseSync(storePath);
   // Downgrade to the previous release's table shape, before intensity and valence existed.
-  for (const column of ["intensity", "intensity_probs_json", "intensity_rubric", "valence"]) legacy.exec(`ALTER TABLE inside_out DROP COLUMN ${column}`);
+  for (const column of ["intensity", "intensity_probs_json", "intensity_rubric", "valence", "input_hash"]) legacy.exec(`ALTER TABLE inside_out DROP COLUMN ${column}`);
   assert.deepEqual(legacy.prepare("SELECT name FROM pragma_table_info('inside_out')").all().map(row => row.name).slice(-2), ["error", "person_id"]);
   const insert = legacy.prepare(`INSERT INTO inside_out VALUES (?,'emotion-presence-v2','s',?,'a','h','u','slack','s.jsonl',1,1,'m',0,?,?,?,?,?,?,?,NULL)`);
   insert.run("ok", "ok", 0.7, 0.1, 0.2, 0.4, 0, 0, null);
@@ -1162,6 +1251,42 @@ test("legacy Inside Out stores gain intensity columns additively: old grades kee
   assert.equal(rows.get("failed")!.valence, null);
   linkInsideOutPeople(storePath);
   assert.ok(Math.abs(Number(reportInsideOut(storePath).find(row => row.interaction_id === "ok")?.valence) - 0.3) < 1e-9, "the migration is idempotent");
+});
+
+test("upgraded grades with unchanged source checkpoints are reconciled once without reviving purge tombstones", async t => {
+  const sessionsDir = await tempDir(t, "inside-out-legacy-reconcile-");
+  const storePath = join(sessionsDir, "unblock-memory.sqlite");
+  const people = new PeopleStore(storePath, { maxOpenTodos: 100, maxBlurbChars: 1000 });
+  t.after(() => people.close());
+  const erased = people.upsertIdentity({ provider: "local", accountScope: "default", externalId: "erased" }).person.id;
+  await writeFile(join(sessionsDir, "s.jsonl"), [
+    event("a", assistant("Answer")), event("erase", user("Purged reply", "erased")), event("keep", user("Current reply")),
+  ].map(e => JSON.stringify(e)).join("\n"));
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    requests.push(String(init.body));
+    return Response.json({ answers: Object.fromEntries(emotions.map(e => [e, { type: "noul", noul: 0.4 }])) });
+  });
+  const options = { agentId: "main", databasePath: join(sessionsDir, "absent.sqlite"), sessionsDir, storePath, config: cfg() };
+  await runInsideOut(options);
+  assert.equal(requests.length, 2);
+  assert.equal(purgeInsideOutPerson(storePath, erased, { grades: true }).grades, 1);
+  using db = new DatabaseSync(storePath);
+  if (db.prepare("SELECT 1 FROM pragma_table_info('inside_out_checkpoints') WHERE name='needs_reconcile'").get()) {
+    db.exec("ALTER TABLE inside_out_checkpoints DROP COLUMN needs_reconcile");
+  }
+  db.exec("ALTER TABLE inside_out DROP COLUMN input_hash; UPDATE inside_out SET joy=0.1 WHERE message_id='keep'");
+  // The old schema retained the unchanged checkpoint but no proof of the graded input.
+  requests.length = 0;
+  await runInsideOut(options);
+  assert.equal(requests.length, 1);
+  assert.match(requests[0]!, /Current reply/);
+  assert.doesNotMatch(requests[0]!, /Purged reply/);
+  assert.deepEqual(Object.fromEntries(reportInsideOut(storePath).map(row => [String(row.message_id), row.joy])),
+    { keep: 0.4, erase: null });
+  const unchanged = await runInsideOut(options);
+  assert.equal("sources" in unchanged && unchanged.sources, 0, "the upgrade reconciles once");
+  assert.equal(requests.length, 1);
 });
 
 test("Inside Out grades exactly the human text Captain's Log sees: runtime framing is stripped, synthetic turns are skipped", async t => {

@@ -26,14 +26,14 @@ import {
   DEFAULT_DERIVED_MATCH_MIN_TOKEN_OVERLAP,
   deepThoughtAudienceKey,
   derivedObservationGenerationsFresh,
-  filterCurrentExtractedSyntheses,
+  filterCurrentDerivedObservations,
   readDerivedObservationCandidates,
   type DeepThoughtAudienceIdentity,
   type DerivedObservationMatch,
 } from "./deep-thought-store.js";
 import { WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { createBrightnessWorkerPool, type BrightnessConfig } from "./memory-brightness.js";
-import { activeCrystalMatches, createCrystalLookup, recordCrystalHitsAtPath, type CrystalMatch, type CrystalTier } from "./memory-crystals.js";
+import { crystalDeliveryVersions, createCrystalLookup, recordCrystalHitsAtPath, type CrystalMatch, type CrystalTier } from "./memory-crystals.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { filterActiveFleetCitations } from "./fleet-commons.js";
 import type { WhispererTurnOutcome } from "./fallback-search.js";
@@ -846,8 +846,8 @@ export function registerMemoryWhisperer(
         return derivedObservationGenerationsFresh(observation.collectionGenerations, snapshots.get(key));
       });
       const path = derivedObservations.dbPathForAgent(agentId);
-      return filterActiveFleetCitations(path, filterCurrentExtractedSyntheses(path, fresh),
-        match => match.observation.citations.map(citation => citation.source), runtime.fleetCommonsAllowExpired);
+      return filterCurrentDerivedObservations(path, filterActiveFleetCitations(path, fresh,
+        match => match.observation.citations.map(citation => citation.source), runtime.fleetCommonsAllowExpired));
     };
     const withOptionalHints = (): WhispererContribution | undefined => {
       if (signal.aborted || !sessions.isCurrent(state)) return;
@@ -864,7 +864,11 @@ export function registerMemoryWhisperer(
         const result = sources.length ? withSources({ appendContext: renderHints([...d.encoded, ...c.encoded, ...r.encoded]) }, sources) : undefined;
         return { raw: r.emitted, derived: d.emitted, crystal: c.emitted, result };
       };
-      const preview = pack(activeRaw(rawEmitted), maxHints > 0 ? matches.slice(0, maxHints) : matches, crystalLookup.matches);
+      const crystalPath = crystals && crystalLookup.matches.length ? crystals.dbPathForAgent(agentId) : undefined;
+      const approvedCrystals = crystalPath === undefined ? new Map<string, string>() :
+        crystalDeliveryVersions(crystalPath, agentId, crystalLookup.matches);
+      const preview = pack(activeRaw(rawEmitted), maxHints > 0 ? matches.slice(0, maxHints) : matches,
+        crystalLookup.matches.filter(({ crystal }) => approvedCrystals.has(crystal.id)));
       if (!preview.result) {
         if (rawEmitted.length) recordLedger("rejected", recallRanking, recallSelection);
         return;
@@ -880,8 +884,10 @@ export function registerMemoryWhisperer(
       let delivered = false;
       return Object.defineProperty(preview.result, "finalize", { value: () => {
         if (!sessions.isCurrent(state) || (hostSignal instanceof AbortSignal && hostSignal.aborted)) return;
+        const currentCrystals = crystalPath === undefined ? new Map<string, string>() :
+          crystalDeliveryVersions(crystalPath, agentId, preview.crystal);
         const live = pack(activeRaw(preview.raw), activeDerived(preview.derived),
-          crystals ? activeCrystalMatches(crystals.dbPathForAgent(agentId), agentId, preview.crystal) : []);
+          preview.crystal.filter(({ crystal }) => currentCrystals.get(crystal.id) === approvedCrystals.get(crystal.id)));
         if (!live.result) {
           if (rawEmitted.length) recordLedger("rejected", recallRanking, recallSelection);
           return;

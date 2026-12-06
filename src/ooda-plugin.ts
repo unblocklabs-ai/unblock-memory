@@ -56,6 +56,9 @@ declare const on: OpenClawPluginApi["on"];
 type Hook<K extends HookName> = Parameters<typeof on<K>>[1];
 type Prompt = ReturnType<typeof createWhispererPrompt>;
 const COMMIT_COALESCE_MS = 50;
+const SYNC_RETRY_MS = 250;
+const MAX_SYNC_RETRY_MS = 30_000;
+type Sync = { status: "idle" } | { status: "owed"; retryAt: number; retryDelayMs: number } | { status: "running"; done: Promise<void> };
 
 function wakeSurface(lane: WakeContext["lane"]): WhispererSurface {
   return lane === "cron" || lane === "heartbeat" || lane === "subagent" ? lane : "user";
@@ -267,7 +270,9 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
 
   const pendingPeople = new Map<string, Parameters<PeopleStore["observeIdentity"]>[0]>();
   let scheduled: ReturnType<typeof setTimeout> | undefined;
-  let dirty = false, syncing = false;
+  const sessionSyncEnabled = config.corpora.some(corpus => corpus.kind === "sessions");
+  let requestedEpoch = 0;
+  let sync: Sync = { status: "idle" };
   function flushPeople(busyTimeoutMs: number) {
     for (const [key, identity] of pendingPeople) {
       try {
@@ -280,20 +285,39 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
       pendingPeople.delete(key);
     }
   }
-  function queue(sync: boolean) {
-    dirty ||= sync && config.corpora.some(corpus => corpus.kind === "sessions");
-    if (signal.aborted || scheduled || (!pendingPeople.size && (!dirty || syncing))) return;
+  function queue(requestSync: boolean) {
+    if (signal.aborted) return;
+    if (requestSync && sessionSyncEnabled) {
+      requestedEpoch++;
+      if (sync.status === "idle") sync = { status: "owed", retryAt: 0, retryDelayMs: SYNC_RETRY_MS };
+    }
+    if (scheduled || (!pendingPeople.size && sync.status !== "owed")) return;
+    const afterMs = !pendingPeople.size && sync.status === "owed"
+      ? Math.max(COMMIT_COALESCE_MS, sync.retryAt - performance.now()) : COMMIT_COALESCE_MS;
     scheduled = setTimeout(() => {
       scheduled = undefined;
       if (signal.aborted) return;
       flushPeople(HOT_PATH_BUSY_TIMEOUT_MS);
-      if (pendingPeople.size) queue(false);
-      if (!dirty || syncing) return;
-      dirty = false;
-      syncing = true;
-      void track(runtime.startSessionSync(i).then(() => runtime.waitForSessionSync(env.agentId)).catch(warn)
-        .finally(() => { syncing = false; if (dirty) queue(true); }));
-    }, COMMIT_COALESCE_MS);
+      if (sync.status === "owed" && performance.now() >= sync.retryAt) {
+        const epoch = requestedEpoch;
+        const { retryDelayMs } = sync;
+        let succeeded = false;
+        const done = Promise.resolve().then(async () => {
+          if (signal.aborted) return;
+          const admission = await runtime.beginSessionSync(i);
+          if (admission.status === "started") succeeded = await admission.completion === "completed";
+          // Runs already in flight may have missed the latest commit, including successful local runs.
+          else if (admission.status === "already_running") await runtime.waitForSessionSync(env.agentId);
+        }).catch(warn).finally(() => {
+          sync = succeeded && requestedEpoch === epoch ? { status: "idle" }
+            : { status: "owed", retryAt: succeeded ? 0 : performance.now() + retryDelayMs,
+              retryDelayMs: succeeded ? SYNC_RETRY_MS : Math.min(MAX_SYNC_RETRY_MS, retryDelayMs * 2) };
+          queue(false);
+        });
+        sync = { status: "running", done };
+      }
+      queue(false);
+    }, afterMs);
     scheduled.unref();
   }
 
@@ -309,8 +333,9 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
       }
       queue(kind === "user" || kind === "assistant" || kind === "compaction" || kind === "tool_result");
     }));
-    const unsubscribe = host.onEphemeralSessionEnded?.(event => emit("session_end",
-      { ...event, messageCount: 0 }, { ...event, agentId: env.agentId }));
+    const unsubscribe = host.onEphemeralSessionEnded?.(event => {
+      if (!signal.aborted) return emit("session_end", { ...event, messageCount: 0 }, { ...event, agentId: env.agentId });
+    });
     if (unsubscribe) disposers.push(unsubscribe);
     if (settings.intervalMs) {
       const interval = setLongInterval(() => queue(true), settings.intervalMs, { unref: true });
@@ -330,17 +355,21 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
   }
 
   async function stop() {
+    const errors: unknown[] = [];
+    const cleanup = async (step: () => void | Promise<void>) => {
+      try { await step(); } catch (error) { errors.push(error); }
+    };
     lifetime.abort();
-    operator.stop();
     clearTimeout(scheduled);
-    for (const dispose of disposers) dispose();
-    const outcomes = await Promise.allSettled([
-      runtime.close(), emit("gateway_stop", {}, {}), ...requests,
+    await Promise.all([cleanup(operator.stop), ...disposers.splice(0).map(cleanup)]);
+    const [runtimeClose] = await Promise.allSettled([
+      Promise.resolve().then(() => runtime.close()), cleanup(() => emit("gateway_stop", {}, {})), ...requests,
+      ...(sync.status === "running" ? [sync.done] : []),
     ]);
-    await drainDeepThoughtJobs(runtime);
+    await cleanup(() => drainDeepThoughtJobs(runtime));
     // Manual excerpts also start workers when the scheduler is disabled.
-    if (!steward.enabled) await steward.stop();
-    try {
+    if (!steward.enabled) await cleanup(() => steward.stop());
+    await cleanup(async () => {
       const deadline = performance.now() + DEFAULTS.sqlite.mainBusyTimeoutMs;
       while (pendingPeople.size) {
         const remaining = Math.floor(deadline - performance.now());
@@ -349,18 +378,12 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
         if (remaining <= 0) throw new Error(`SQLite remained busy while draining ${pendingPeople.size} People observations`);
         await delay(Math.min(remaining, COMMIT_COALESCE_MS));
       }
-    } finally {
-      try { stores.closeAll(); }
-      finally {
-        try { reader?.[Symbol.dispose](); }
-        finally {
-          try { deepThoughtStore?.close(); }
-          finally { await ledger?.writer.close(); }
-        }
-      }
-    }
-    const failure = outcomes[0];
-    if (failure?.status === "rejected") throw failure.reason;
+    });
+    await cleanup(() => stores.closeAll());
+    await cleanup(() => reader?.[Symbol.dispose]());
+    await cleanup(() => deepThoughtStore?.close());
+    await cleanup(() => ledger?.writer.close());
+    return { errors, ...(runtimeClose.status === "rejected" ? { runtimeClose } : {}) };
   }
 
   function observeTool({ toolName, params, result, ctx }: ToolResultTransformInput) {
@@ -441,6 +464,7 @@ function register(api: OodaPluginApi): void {
   const diagnostics = new WhispererDiagnostics();
   let prepared: ReturnType<typeof instance> | undefined = instance(host, settings, diagnostics);
   let current: ReturnType<typeof instance> | undefined, transition = Promise.resolve();
+  let retirementFailure: PromiseRejectedResult | undefined;
   let desiredRunning = false;
   const serial = (action: () => Promise<void> | void) => {
     const next = transition.then(action);
@@ -448,6 +472,7 @@ function register(api: OodaPluginApi): void {
     return next;
   };
   const start = () => {
+    if (retirementFailure) throw retirementFailure.reason;
     if (!current) {
       const next = prepared ?? instance(host, settings, diagnostics);
       prepared = undefined;
@@ -458,7 +483,9 @@ function register(api: OodaPluginApi): void {
   const stop = async () => {
     const old = current;
     current = undefined;
-    await old?.stop();
+    const retirement = await old?.stop();
+    if (retirement?.runtimeClose) retirementFailure = retirement.runtimeClose;
+    return retirement;
   };
 
   for (const [name, factory] of prepared.tools) {
@@ -505,19 +532,31 @@ function register(api: OodaPluginApi): void {
     id: "unblock-memory-sync",
     start: () => serial(() => {
       desiredRunning = true;
-      unsubscribeTransform ??= registerTransform?.(event => { current?.observeTool(event); return event.result; });
+      if (retirementFailure) throw retirementFailure.reason;
+      if (!unsubscribeTransform && registerTransform) {
+        let active = true;
+        const dispose = registerTransform(event => { if (active) current?.observeTool(event); return event.result; });
+        unsubscribeTransform = () => { active = false; dispose(); };
+      }
       start();
     }),
     stop: () => serial(async () => {
       desiredRunning = false;
-      unsubscribeTransform?.();
+      const dispose = unsubscribeTransform;
       unsubscribeTransform = undefined;
-      await stop();
+      try { dispose?.(); }
+      catch (error) { host.logger.warn("Unblock Memory OODA transform cleanup failed", { error: String(error) }); }
+      const retirement = await stop();
+      if (retirement?.runtimeClose) throw retirement.runtimeClose.reason;
+      if (retirement?.errors.length) throw new AggregateError(retirement.errors, "Unblock Memory OODA cleanup failed");
     }),
     onConfigReload: next => {
       const replacement = resolveOodaConfig(host, next);
       return serial(async () => {
-        await stop();
+        const retirement = await stop();
+        for (const error of retirement?.errors ?? []) host.logger.warn("Unblock Memory OODA reload cleanup failed", { error: String(error) });
+        // Ordinary cleanup errors do not roll back a valid settings reload. Uncertain index ownership does.
+        if (retirementFailure) throw retirementFailure.reason;
         prepared = undefined;
         settings = replacement;
         registerInternalSafety();

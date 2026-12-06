@@ -30,6 +30,7 @@ type StewardMemoryManager = {
     }): Promise<MemoryClusterDetail>;
     recluster(options?: undefined, signal?: AbortSignal): Promise<MemoryAnalysisSummary>;
     getCollectionGenerations(corpora?: readonly string[]): Promise<Record<string, number>>;
+    currentCollectionGenerations?(corpora: readonly string[]): Record<string, number> | undefined;
     corpusForCollection(collection: string): string | undefined;
     /** `memory-steward fleet-commons --sync`: pull the Fleet Commons feed into this agent's cache and projected collection. */
     syncFleetCommons?(signal?: AbortSignal): Promise<FleetCommonsSyncResult>;

@@ -41,6 +41,21 @@ export declare const PERSON_DOSSIER_WRITE_SCHEMA: Type.TObject<{
     blurb: Type.TString;
 }>;
 export type PersonDossier = Static<typeof PERSON_DOSSIER_SCHEMA>;
+type WhisperSnapshot = {
+    runId: string;
+    contribution: string;
+    /** Legacy receipts have no proof and cannot be replayed. */
+    dossierRevision: string | null;
+    validUntil: number | null;
+};
+type WhisperReceipt = WhisperSnapshot & {
+    injectedAt: string;
+};
+type WhisperReceiptInput = WhisperSnapshot & {
+    threadKey: string;
+    personId: string;
+    dossierRevision: string;
+};
 export declare class DossierConflictError extends Error {
     constructor();
 }
@@ -194,6 +209,7 @@ export declare class PeopleStore {
     getVerifiedDossier(personId: string): {
         dossier: PersonDossier;
         reviewedAt: string;
+        dossierRevision: string;
     } | undefined;
     recordDossierVerification(personId: string, revision: string | null, verification: string): void;
     /** Returns undefined when the person does not exist. */
@@ -204,21 +220,11 @@ export declare class PeopleStore {
         changeId: string;
     } | undefined;
     deleteDossier(personId: string, reasonInput: string, expectedRevision?: string | null): boolean;
-    getWhisperReceipt(threadKey: string, personId: string): {
-        runId: string;
-        contribution: string;
-        injectedAt: string;
-    } | undefined;
-    recordWhisperReceipt(input: {
-        threadKey: string;
-        personId: string;
-        runId: string;
-        contribution: string;
-    }): {
-        runId: string;
-        contribution: string;
-        injectedAt: string;
-    };
+    getWhisperReceipt(threadKey: string, personId: string): WhisperReceipt | undefined;
+    isWhisperReceiptCurrent(personId: string, receipt: WhisperSnapshot): boolean;
+    /** Replays the winning receipt or records the prepared snapshot only if it can be delivered now. */
+    deliverWhisperReceipt(input: WhisperReceiptInput, canDeliver: (snapshot: WhisperSnapshot) => boolean): WhisperReceipt | undefined;
+    recordWhisperReceipt(input: WhisperReceiptInput): WhisperReceipt;
     getDossier(personId: string): {
         dossier: PersonDossier;
         reviewedAt: string;

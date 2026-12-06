@@ -100,7 +100,7 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-test("closes an unassigned QMD store when early schema setup fails", async t => {
+test("closes an unassigned QMD store when early schema setup fails and blocks reopen if close fails", async t => {
   const root = await tempDir(t, "unblock-memory-store-init-");
   const dbPath = join(root, "index.sqlite");
   const seed = await createStore({ dbPath, config: { collections: {} } });
@@ -109,18 +109,32 @@ test("closes an unassigned QMD store when early schema setup fails", async t => 
   const close = seed.internal.db.close;
   await seed.close();
   const closed: QMDStore["internal"]["db"][] = [];
+  let failClose = false;
   t.mock.method(prototype, "close", function (this: QMDStore["internal"]["db"]) {
     closed.push(this);
+    if (failClose) throw new Error("cleanup failed too");
     close.call(this);
-    throw new Error("cleanup failed too");
   });
   const manager = new QmdMemoryManager({ dbPath, workspaceDir: root, sources: [] });
-  t.after(() => manager.close());
+  let closedManager = false;
+  t.after(async () => {
+    failClose = false;
+    if (!closedManager) await manager.close().catch(() => undefined);
+    const leaked = closed.at(-1);
+    if (leaked) try { close.call(leaked); } catch {}
+  });
   for (let attempt = 1; attempt <= 2; attempt++) {
     await assert.rejects(manager.sync(), /no such column: run_id/);
     assert.equal(closed.length, attempt);
   }
-  assert.equal(new Set(closed).size, 2, "retry must create a new store rather than retain a failed one");
+  assert.equal(new Set(closed).size, 2, "retry must create a new store when prior close succeeded");
+
+  failClose = true;
+  await assert.rejects(manager.sync(), /no such column: run_id/);
+  await assert.rejects(manager.sync(), /cleanup failed too/, "unreleased store must block reopening");
+  assert.equal(new Set(closed).size, 3, "blocked retry must not open a colliding handle");
+  closedManager = true;
+  await assert.rejects(manager.close(), (err: unknown) => err instanceof AggregateError && err.errors.some(e => /cleanup failed too/.test(String(e))), "retirement must reject until release succeeds");
 });
 
 function reviewResponse(kind: "claim" | "cluster") {
@@ -1375,7 +1389,12 @@ test("session search retains matched evidence within hint budgets without changi
   const documentPath = "slack/channel/workspace/C123/2026-08-25T14-00-00Z--session-1.md";
   const source = resolveSessionSource(sessionsDir, ["channel", "group"]);
   const statePath = join(root, MEMORY_DATABASE);
-  writeSessionManifest(statePath, {
+  const fact = "Deployment requires approval from the project owner.";
+  let bestChunk = fact;
+  let body = "# Transcript\n\n## User — User — 2026-09-17 10:00:00 UTC\n\n" +
+    "Background discussion. ".repeat(80) +
+    "\n\n## Assistant — Agent — 2026-09-17 10:01:00 UTC\n\n" + fact;
+  const manifest: SessionManifest = {
     version: 1,
     sessions: {
       "session-1": {
@@ -1389,20 +1408,28 @@ test("session search retains matched evidence within hint budgets without changi
         maxSeq: 1,
         activeEventCount: 1,
         sizeBytes: 13,
-        projectionHash: "hash",
+        projectionHash: createHash("sha256").update(body).digest("hex"),
         documentPath,
         projectorVersion: 1,
       },
     },
-  });
-  const backing = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
+  };
+  writeSessionManifest(statePath, manifest);
+  const backing = await createStore({ dbPath: join(root, "index.sqlite"),
+    config: { collections: { [source.collection]: { projected: true } } } });
+  await backing.upsertDocument(source.collection, documentPath, body);
   assert.ok(backing.internal.llm);
-  t.mock.method(backing.internal.llm, "countTokens", async (text: string) => text.split(/\s+/u).length);
-  const fact = "Deployment requires approval from the project owner.";
-  let bestChunk = fact;
-  let body = "# Transcript\n\n## User — User — 2026-09-17 10:00:00 UTC\n\n" +
-    "Background discussion. ".repeat(80) +
-    "\n\n## Assistant — Agent — 2026-09-17 10:01:00 UTC\n\n" + fact;
+  let refreshOtherSession = true;
+  t.mock.method(backing.internal.llm, "countTokens", async (text: string) => {
+    if (refreshOtherSession) {
+      refreshOtherSession = false;
+      writeSessionManifest(statePath, { ...manifest, sessions: { ...manifest.sessions, "session-2": {
+        ...manifest.sessions["session-1"]!, sessionId: "session-2", conversationId: "C456",
+        documentPath: "slack/channel/workspace/C456/2026-08-25T14-00-00Z--session-2.md",
+      } } });
+    }
+    return text.split(/\s+/u).length;
+  });
   const store = createManagerStore({
     internal: backing.internal,
     async close() { await backing.close(); },
@@ -1447,7 +1474,7 @@ test("session search retains matched evidence within hint budgets without changi
       accountId: "workspace",
       conversationId: "C123",
       startedAt: 1,
-    });
+    }, "refreshing an unrelated transcript while rendering must not drop this hit");
     assert.ok(hit.snippet.length > 1200);
     assert.ok(hit.snippet.startsWith("## User"));
     assert.equal(hit.messageTimestamp, "2026-09-17 10:01:00 UTC");
@@ -1485,24 +1512,25 @@ test("session search retains matched evidence within hint budgets without changi
       }] })!;
     body = projection.content;
     bestChunk = fact;
-    const manifest = readSessionManifest(statePath);
     manifest.sessions["session-1"]!.messages = projection.messages;
     manifest.sessions["session-1"]!.projectionHash = createHash("sha256").update(body).digest("hex");
+    await backing.upsertDocument(source.collection, documentPath, body);
     writeSessionManifest(statePath, manifest);
     const [structured] = await manager.search("approval");
     assert.deepEqual(structured.sessionMessages, [{ type: "assistant", name: "Agent",
       timestamp: "2026-09-22 12:00:00 UTC", body: literal }]);
     assert.equal(structured.messageTimestamp, "2026-09-22 12:00:00 UTC");
 
-    // A manifest/index race must not attach the other snapshot's offsets or attribution.
+    // A manifest/index race may not use the other snapshot's body at all.
     body = `# Transcript\n\n## User — Bek — 2026-08-01 10:00:00 UTC\n\n${fact}\n`;
-    const [olderSnapshot] = await manager.search("approval");
-    assert.deepEqual(olderSnapshot.sessionMessages, [{ type: "user", name: "Bek",
-      timestamp: "2026-08-01 10:00:00 UTC", body: fact }]);
-    assert.equal(olderSnapshot.messageTimestamp, "2026-08-01 10:00:00 UTC");
+    assert.deepEqual(await manager.search("approval"), []);
     // Slack users can paste a Loggie-like speaker marker. Never synthesize speaker attribution for that provider.
     const monologue = `> ${"earlier ".repeat(500)}${fact}\n`;
     body = `# Transcript\n\n## User — Bek — 2026-08-01 10:00:00 UTC\n\n**Speaker: "Valid-looking label"**\n${monologue}`;
+    delete manifest.sessions["session-1"]!.messages;
+    manifest.sessions["session-1"]!.projectionHash = createHash("sha256").update(body).digest("hex");
+    await backing.upsertDocument(source.collection, documentPath, body);
+    writeSessionManifest(statePath, manifest);
     const [slackQuoted] = await manager.search("approval", { maxSnippetChars: fact.length + 50 });
     assert.equal(slackQuoted.snippet, fact);
     assert.deepEqual([slackQuoted.startLine, slackQuoted.endLine], [6, 6]);
@@ -1536,6 +1564,7 @@ test("filters session paths without restricting file corpora", async t => {
         conversationId: "C123",
         startedAt,
         documentPath: firstPath,
+        projectionHash: createHash("sha256").update("first session").digest("hex"),
       },
       second: {
         sessionId: "second",
@@ -1545,6 +1574,7 @@ test("filters session paths without restricting file corpora", async t => {
         conversationId: "G456",
         startedAt: Date.parse("2026-08-20T12:00:00Z"),
         documentPath: secondPath,
+        projectionHash: createHash("sha256").update("second session").digest("hex"),
       },
     },
   };
@@ -2480,6 +2510,67 @@ test("syncSessions writes projected sessions straight into QMD: memory_get reads
   } finally {
     await manager.close();
   }
+});
+
+test("scoped memory_get and vector search drop bodies fetched before a projection rewrite", async t => {
+  const root = await tempDir(t, "unblock-memory-session-read-fence-");
+  const databasePath = join(root, "openclaw-agent.sqlite");
+  const statePath = join(root, MEMORY_DATABASE);
+  const source = resolveSessionSource(join(root, "sessions"), ["channel"]);
+  const agent = createAgentDatabase(databasePath);
+  const event = (content: string) => ({ type: "message", message: { role: "user", content } });
+  insertSession(agent, { sessionId: "rewrite", chatType: "channel", message: event("superseded private text") });
+  agent.close();
+  const backing = await createStore({ dbPath: join(root, "index.sqlite"),
+    config: { collections: { [source.collection]: { projected: true } } } });
+  t.mock.method(backing, "embed", async () => ({ docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 }));
+  const manager = new QmdMemoryManager({
+    dbPath: backing.dbPath, workspaceDir: root, sources: [source], storeFactory: async () => backing,
+    sessions: { agentId: "main", agentName: "Agent", chatTypes: ["channel"], maxExpandedTokens: 0,
+      collection: source.collection, databasePath, statePath, timezone: "UTC", scope: () => session => session.sessionId === "rewrite" },
+  });
+  const release = deferred<void>();
+  t.after(async () => { release.resolve(); await manager.close(); });
+  await manager.start();
+  await manager.syncSessions();
+  const relPath = `qmd://${source.collection}/${readSessionManifest(statePath).sessions.rewrite!.documentPath}`;
+  const fetchedRead = deferred<void>(), fetchedVector = deferred<void>();
+  const get = backing.get.bind(backing);
+  let hold = false;
+  t.mock.method(backing, "get", async (...args: Parameters<typeof backing.get>) => {
+    const doc = await get(...args);
+    if (args[0] === relPath && hold) { fetchedRead.resolve(); await release.promise; }
+    return doc;
+  });
+  t.mock.method(backing, "vsearch", async () => {
+    const doc = await get(relPath, { includeBody: true });
+    if ("error" in doc || !doc.body) throw new Error("expected indexed transcript");
+    const body = doc.body;
+    if (hold) { fetchedVector.resolve(); await release.promise; }
+    return [{ file: relPath, displayPath: doc.displayPath, title: doc.title, body, score: 1,
+      context: null, docid: doc.docid, bestChunk: body, chunkPos: 0, chunkLen: body.length }];
+  });
+  assert.match((await manager.readFile({ relPath })).text, /superseded private text/);
+  assert.match((await manager.search("private"))[0]?.snippet ?? "", /superseded private text/);
+
+  hold = true;
+  const read = manager.readFile({ relPath });
+  const search = manager.search("private");
+  await Promise.all([fetchedRead.promise, fetchedVector.promise]);
+  const writer = new DatabaseSync(databasePath);
+  writer.prepare("UPDATE transcript_events SET event_json=? WHERE session_id='rewrite'")
+    .run(JSON.stringify(event("current sanitized text")));
+  writer.prepare("UPDATE transcript_rewrite_watermarks SET generation='redacted' WHERE session_id='rewrite'").run();
+  writer.close();
+  assert.equal((await manager.syncSessions()).updated, 1);
+  hold = false;
+  release.resolve();
+
+  const [readResult, searchResult] = await Promise.all([read, search]);
+  assert.deepEqual(readResult, { status: "not_found", path: relPath, text: "" });
+  assert.deepEqual(searchResult, []);
+  assert.match((await manager.readFile({ relPath })).text, /current sanitized text/);
+  assert.match((await manager.search("sanitized"))[0]?.snippet ?? "", /current sanitized text/);
 });
 
 test("an incremental session rewrite purges the superseded projection's plaintext from QMD content", async (t) => {

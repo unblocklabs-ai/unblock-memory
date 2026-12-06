@@ -142,7 +142,7 @@ function compactLiveEvent(event: InsideOutEvent, classify: UserTurnClassifier): 
 export type InsideOutSource = { sessionId: string; channel: string; account: string; source: string; events: InsideOutEvent[];
   lastSeq?: number };
 type SourceReader = InsideOutSourceRef & { read: () => InsideOutSource };
-export type InsideOutSourceRef = { source: string; sessionId?: string; signature: string; revision: string };
+export type InsideOutSourceRef = { source: string; sessionId?: string; signature: string; revision: string; filePath?: string };
 type Paths = {
   agentId: string; databasePath: string; sessionsDir?: string; sessionId?: string;
   transcriptSource?: TranscriptSourceDescriptor;
@@ -195,6 +195,13 @@ function decode(bytes: Uint8Array, compressed: boolean) {
 
 function parseLines(text: string): InsideOutEvent[] {
   return text.split("\n").filter(line => line.trim()).map((line, i) => ({ ...JSON.parse(line) as InsideOutEvent, seq: i + 1 }));
+}
+
+const fileSignature = (stat: Stats) => JSON.stringify([stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
+
+export function matchesInsideOutFileSignature(path: string, signature: string): boolean {
+  try { return fileSignature(statSync(path)) === signature; }
+  catch { return false; }
 }
 
 /** Legacy filenames may differ from the session ID; inspect only their header for scoped runs. */
@@ -318,9 +325,11 @@ export async function* readInsideOutSources(paths: Paths, errors: string[]): Asy
     }
     files.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs || (a.path < b.path ? 1 : a.path > b.path ? -1 : 0));
     for (const { name, path, sessionId, stat } of files) {
-      const source = `file:${name}`, signature = JSON.stringify([stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
-      yield { source, sessionId: paths.sessionId ? sessionId : undefined, signature, revision: signature, read: () => {
+      const source = `file:${name}`, signature = fileSignature(stat);
+      yield { source, filePath: path, sessionId: paths.sessionId ? sessionId : undefined, signature, revision: signature, read: () => {
+        if (!matchesInsideOutFileSignature(path, signature)) throw new InsideOutTranscriptUnavailable("stale");
         const events = parseLines(decode(readFileSync(path), name.endsWith(".zst")));
+        if (!matchesInsideOutFileSignature(path, signature)) throw new InsideOutTranscriptUnavailable("stale");
         const sessionId = events.find(e => e.type === "session")?.id ?? name.split(".jsonl")[0]!;
         return { sessionId, source, events: selectedBranch(events), ...metadata.get(sessionId) ?? { channel: "local", account: "" } };
       } };

@@ -34,8 +34,9 @@ Configure [decision model credentials](configuration.md#shared-decision-model-cr
 Manual runs use the same Gateway-owned worker as scheduled runs; the Gateway must
 be running and the CLI caller needs `operator.admin`. Reports can be read offline.
 Extraction requires host visible-transcript delta reads and a decision-model key.
-It does not use host LLM completion or require a plugin `llm` grant. Missing
-decision-model credentials prevent source scans and model calls.
+It does not use host LLM completion or require a plugin `llm` grant. Missing or
+invalid credentials stop inference, but the worker still checks existing evidence
+and withdraws facts from rewritten or deleted sources.
 
 Enabling extraction sends selected visible conversation text to the configured
 decision provider. The default is `liquid/d1.2-ultra` via
@@ -52,14 +53,12 @@ openclaw memory-extract run --agent main --since 2026-09-01
 ```
 
 Without `--since`, the first enabled run establishes a live start time; historical
-messages require an explicit backfill. Runs process at most `maxBatches` session
-chunks; repeat the same command to continue. The approved backfill boundary and
-cursors persist across restarts and scheduled runs. An earlier `--since` replays
-history without deleting retained facts. Before such a rewind (or one caused by a policy or
-model change) discards a session's cursor, the worker first checks that cursor against the
-source: if the session was rewritten or deleted, its active observations are withdrawn before
-the replay. Upgrading from v0.15.x keeps the same prompt version and policy fingerprint, so
-existing cursors resume forward-only; immutable observations apply to new messages. Unchanged reruns make no model calls;
+messages require an explicit backfill. `maxBatches` bounds session chunks, or
+proof checks when inference is unavailable; `0` is unlimited. Backfill boundaries
+and cursors persist across runs. A broader `--since` or policy change replays history
+and retains existing facts only while their evidence anchors still match the source.
+Upgrading a store without evidence anchors withdraws its unverified facts and
+queues the same approved window for replay. Unchanged reruns make no model calls;
 new messages resume from each session's cursor. Failed chunks do not advance it.
 
 ## Retention and thresholds

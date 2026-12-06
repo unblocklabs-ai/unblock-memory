@@ -281,7 +281,8 @@ test("replace_dossier rolls back atomically when verification write fails", asyn
   const h = await writeHarness(t);
   const initial = await h.write({ manualVerification });
   assert.equal(initial.status, "ok");
-  const before = h.store.getVerifiedDossier(h.person.id);
+  const before = h.store.getDossier(h.person.id);
+  const verifiedBefore = h.store.getVerifiedDossier(h.person.id);
   const beforeRev = h.store.getDossierRevision(h.person.id);
   const beforeChanges = h.store.listDossierChanges(h.person.id).length;
 
@@ -302,7 +303,7 @@ test("replace_dossier rolls back atomically when verification write fails", asyn
     /verification write failed/,
   );
   assert.deepEqual(h.store.getDossier(h.person.id), before);
-  assert.deepEqual(h.store.getVerifiedDossier(h.person.id), before);
+  assert.deepEqual(h.store.getVerifiedDossier(h.person.id), verifiedBefore);
   assert.equal(h.store.getDossierRevision(h.person.id), beforeRev);
   assert.equal(h.store.listDossierChanges(h.person.id).length, beforeChanges);
 });

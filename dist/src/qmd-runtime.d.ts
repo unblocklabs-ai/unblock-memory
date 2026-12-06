@@ -32,6 +32,14 @@ export type SessionSyncStartResult = {
     status: "unavailable";
     error: string;
 };
+type SessionSyncOutcome = "completed" | "failed" | "interrupted";
+type SessionSyncAdmission = Exclude<SessionSyncStartResult, {
+    status: "started";
+}> | {
+    status: "started";
+    startedAt: string;
+    completion: Promise<SessionSyncOutcome>;
+};
 type FleetCommonsScheduleHooks = {
     onError: (error: unknown) => void;
     /** Receives one warning per sync that rejected feed entries (sanitized ids and fixed reasons only). */
@@ -98,7 +106,7 @@ export declare class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
         agentId: string;
     }): Promise<{
         manager: null;
-        error: string;
+        error: string | undefined;
     } | {
         manager: QmdMemoryManager;
         error?: undefined;
@@ -114,9 +122,14 @@ export declare class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
         cfg: OpenClawConfig;
         agentId: string;
     }, force?: boolean): Promise<SessionSyncStartResult>;
+    /** Admission with the exact attempt's completion, even if a later attempt has already taken its slot. */
+    beginSessionSync(params: {
+        cfg: OpenClawConfig;
+        agentId: string;
+    }, force?: boolean): Promise<SessionSyncAdmission>;
     sessionSyncStatus(agentId: string): Promise<SessionSyncStatus>;
     /** Wait for an accepted local run; commit notifications can coalesce behind its real completion. */
-    waitForSessionSync(agentId: string): Promise<void> | undefined;
+    waitForSessionSync(agentId: string): Promise<SessionSyncOutcome> | undefined;
     prepareReload(change: Parameters<NonNullable<MemoryPluginRuntimeContract["prepareReload"]>>[0]): ReturnType<NonNullable<MemoryPluginRuntimeContract["prepareReload"]>>;
     closeMemorySearchManager(params: {
         agentId: string;

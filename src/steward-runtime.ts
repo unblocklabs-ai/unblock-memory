@@ -94,6 +94,7 @@ type StewardMemoryManager = {
   fetchCluster(params: { clusterId: string; topK?: number; offset?: number; sort?: MemoryClusterSort }): Promise<MemoryClusterDetail>;
   recluster(options?: undefined, signal?: AbortSignal): Promise<MemoryAnalysisSummary>;
   getCollectionGenerations(corpora?: readonly string[]): Promise<Record<string, number>>;
+  currentCollectionGenerations?(corpora: readonly string[]): Record<string, number> | undefined;
   corpusForCollection(collection: string): string | undefined;
   /** `memory-steward fleet-commons --sync`: pull the Fleet Commons feed into this agent's cache and projected collection. */
   syncFleetCommons?(signal?: AbortSignal): Promise<FleetCommonsSyncResult>;
@@ -432,6 +433,7 @@ function overnightPassOptions(
     timeoutMs: config.timeoutMs,
     // Shifts anchor through the default writer: Memory Crystals' shared `recordCoreMemory` on its `core_memories` table.
     ...(manager ? { getCollectionGenerations: (corpora: readonly string[]) => manager.getCollectionGenerations(corpora) } : {}),
+    ...(manager?.currentCollectionGenerations ? { getPublicationGenerations: manager.currentCollectionGenerations.bind(manager) } : {}),
     ...(manager && deepThought && cfg ? { investigate: overnightInvestigate(deepThought, cfg, base.agentId, manager) } : {}),
     ...(config.writeDailyLogNotes ? { dailyLogDir: join(workspaceDir(), "memory") } : {}),
   };

@@ -5,7 +5,8 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import type { OpenClawPluginApi, OpenClawPluginToolFactory } from "openclaw/plugin-sdk/plugin-entry";
 import { resolveConfig, type UnblockMemoryConfig } from "../src/config.js";
-import { registerPeopleHooks, renderPeopleWhisper } from "../src/people-hooks.js";
+import { createOodaPeopleWhisperer, registerPeopleHooks, renderPeopleWhisper } from "../src/people-hooks.js";
+import { createWhispererPrompt, type WhispererContribution, type WhispererPrompt } from "../src/whisperer-prompt.js";
 import { PeopleStores, type PeopleStore } from "../src/people-store.js";
 import { registerPeopleTools } from "../src/people-tools.js";
 import type { QmdMemoryRuntime } from "../src/runtime.js";
@@ -43,7 +44,7 @@ type BeforePromptBuild = (
     sessionKey?: string;
     runId?: string;
   },
-) => { appendContext?: string } | void;
+) => WhispererContribution | void;
 
 type AgentEnd = (
   event: { messages: unknown[]; success: boolean; runId?: string },
@@ -80,12 +81,17 @@ async function harness(t: AfterContext, config = peopleConfig, existingStateRoot
     },
   } as unknown as OpenClawPluginApi;
   const before = registerPeopleHooks(api, stores, config);
+  const prepare = before as BeforePromptBuild | undefined;
   return {
     stateRoot,
     stores,
     warnings,
     received: hooks.get("message_received") as MessageReceived,
-    before: before as BeforePromptBuild | undefined,
+    prepare: before,
+    before: prepare && ((...args: Parameters<BeforePromptBuild>) => {
+      const hint = prepare(...args);
+      return hint && (hint.finalize ? hint.finalize() : hint);
+    }),
     agentEnd: hooks.get("agent_end") as AgentEnd | undefined,
     gatewayStop: hooks.get("gateway_stop") as (() => void) | undefined,
   };
@@ -119,13 +125,14 @@ test("injects a saved interaction correction on the next turn of the same thread
     const dossier = { schemaVersion: 1 as const, blurb: "Mira leads ExampleCo.", sections: [] };
     saveVerified(store, person.id, "Identity", dossier);
     h.received({ from: "slack:C123", content: "root", messageId: "100.0" }, slackContext);
-    const first = h.before?.({ prompt: "task", messages: [] }, promptContext("U123", "first"));
+    assert.equal(h.before?.({ prompt: "task", messages: [] }, promptContext("U123", "first"))?.appendContext,
+      "<people>Mira leads ExampleCo.</people>");
     store.replaceDossier(person.id, "Explicit correction", { ...dossier, sections: [{ category: "preferences", claims: [{
       statement: "Keep updates brief.", epistemicType: "reported", scope: "Status reports", reviewedAt: new Date().toISOString(),
       evidence: [{ source: "manual", locator: "Verified current Slack correction" }],
     }] }] });
     store.recordDossierVerification(person.id, store.getDossierRevision(person.id)!, "Verified current Slack correction and every retained assertion");
-    assert.deepEqual(h.before?.({ prompt: "retry", messages: [] }, promptContext("U123", "first")), first);
+    assert.equal(h.before?.({ prompt: "retry", messages: [] }, promptContext("U123", "first")), undefined);
     h.received({ from: "slack:C123", content: "reply", threadId: "100.0", messageId: "101.0" }, slackContext);
     assert.match(h.before?.({ prompt: "new session", messages: [] }, promptContext("U123", "second"))?.appendContext ?? "", /Keep updates brief.*Scope: Status reports/);
   } finally { h.stores.closeAll(); }
@@ -241,7 +248,7 @@ test("deduplicates incomplete Slack identities without retaining message content
   }
 });
 
-test("refreshes every turn in an existing thread and preserves the snapshot on same-run retries", async t => {
+test("refreshes each turn but drops a superseded snapshot on same-run retries", async t => {
   const testHarness = await harness(t);
   try {
     const store = testHarness.stores.get("bill");
@@ -276,7 +283,7 @@ test("refreshes every turn in an existing thread and preserves the snapshot on s
         { prompt: "retry", messages: [] },
         promptContext("U123", "run-1"),
       ),
-      first,
+      undefined,
     );
 
     testHarness.received(
@@ -312,6 +319,67 @@ test("refreshes every turn in an existing thread and preserves the snapshot on s
   }
 });
 
+test("both People Whisperers drop revoked or expired receipts at handoff and on replay", async t => {
+  for (const host of ["OpenClaw", "OODA"] as const) {
+    for (const change of ["replace", "unverify", "disable", "expire"] as const) {
+      await t.test(`${host}: ${change}`, async t => {
+        let now = Date.now();
+        t.mock.method(Date, "now", () => now);
+        const config = { ...peopleConfig, whisperer: { enabled: true, maxChars: 1_200 } };
+        const h = await harness(t, config);
+        t.after(() => h.stores.closeAll());
+        const store = h.stores.get("bill");
+        const { person } = store.upsertIdentity({ provider: "slack", accountScope: "workspace-a", externalId: "U123" });
+        const expiresAt = now + 1_000;
+        saveVerified(store, person.id, "Initial evidence", { schemaVersion: 1, blurb: "Verified identity.",
+          sections: [{ category: "preferences", claims: [{ statement: "Old private preference.", scope: "work",
+            epistemicType: "reported", reviewedAt: new Date(now).toISOString(), expiresAt: new Date(expiresAt).toISOString(),
+            evidence: [{ source: "manual", locator: "operator" }] }] }] });
+        const context: Parameters<WhispererPrompt>[1] = { ...promptContext("U123", "run-1"), agentId: "bill" };
+        let people: WhispererPrompt;
+        if (host === "OpenClaw") {
+          h.received({ from: "slack:C123", content: "root", messageId: "100.0", runId: "run-1" }, slackContext);
+          people = h.prepare!;
+        } else {
+          people = createOodaPeopleWhisperer(h.stores, config);
+          context.ooda = { conversationId: "C123", principal: { medium: "slack", accountId: "workspace-a", userId: "U123",
+            threadId: "100.0", isBot: false, chatType: "channel" } };
+        }
+        const event = { prompt: "task", messages: [] };
+        const triggers = resolveConfig({}).whispererTriggers;
+        const build = createWhispererPrompt({ warn() {} }, { people }, triggers);
+        assert.match((await build("user", event, context))?.appendContext ?? "", /Old private preference/u);
+        if (host === "OpenClaw") {
+          h.received({ from: "slack:C123", content: "reply", threadId: "100.0", runId: "run-2" }, slackContext);
+        }
+        let release!: () => void;
+        const sibling = new Promise<void>(resolve => { release = resolve; });
+        t.after(release);
+        let prepared!: () => void;
+        const selected = new Promise<void>(resolve => { prepared = resolve; });
+        const held = createWhispererPrompt({ warn() {} }, {
+          people: async (...args) => { const result = await people(...args); prepared(); return result; },
+          skill: async () => { await sibling; return { appendContext: "<skills/>" }; },
+        }, triggers)("user", event, { ...context, runId: "run-2" });
+        await selected;
+        const scope = host === "OpenClaw" ? "slack:workspace-a:C123:100.0" : JSON.stringify(["C123", "100.0"]);
+        const receiptKey = JSON.stringify([scope, "run-2"]);
+        assert.equal(store.getWhisperReceipt(receiptKey, person.id), undefined, "preparation is not delivery");
+        const replacement = { schemaVersion: 1, blurb: "Replacement text.", sections: [] };
+        if (change === "replace") saveVerified(store, person.id, "Approved new evidence", replacement);
+        if (change === "unverify") store.replaceDossier(person.id, "Unverified change", replacement);
+        if (change === "disable") store.setInjection(person.id, false);
+        if (change === "expire") now = expiresAt;
+        release();
+        assert.equal((await held)?.appendContext, "<unblock_memory>\n<skills/>\n</unblock_memory>",
+          "held contribution cannot emit revoked or expired bytes");
+        assert.equal(store.getWhisperReceipt(receiptKey, person.id), undefined, "dropped context leaves no delivery receipt");
+        assert.equal(await build("user", event, context), undefined, "replay cannot emit revoked or expired bytes");
+      });
+    }
+  }
+});
+
 test("People receipt keeps raw text but escapes closing tags on first output and replay", async t => {
   const testHarness = await harness(t, { ...peopleConfig, whisperer: { enabled: true, maxChars: 200 } });
   try {
@@ -328,6 +396,26 @@ test("People receipt keeps raw text but escapes closing tags on first output and
   } finally {
     testHarness.stores.closeAll();
   }
+});
+
+test("People receipt respects a smaller replay budget and zero stays unlimited", async t => {
+  const config = { ...peopleConfig, whisperer: { enabled: true, maxChars: 0 } };
+  const h = await harness(t, config);
+  t.after(() => h.stores.closeAll());
+  const store = h.stores.get("bill");
+  const { person } = store.upsertIdentity({ provider: "slack", accountScope: "workspace-a", externalId: "U123" });
+  const blurb = "The person owns the final customer approval.";
+  saveVerified(store, person.id, "Verified context", { schemaVersion: 1, blurb, sections: [] });
+  const event = { prompt: "task", messages: [] };
+  const context: Parameters<WhispererPrompt>[1] = { ...promptContext("U123", "run-1"), agentId: "bill",
+    ooda: { conversationId: "C123", principal: { medium: "slack", accountId: "workspace-a", userId: "U123",
+      threadId: "100.0", isBot: false, chatType: "channel" } } };
+  const build = (maxChars: number) => createWhispererPrompt({ warn() {} }, {
+    people: createOodaPeopleWhisperer(h.stores, { ...config, whisperer: { enabled: true, maxChars } }),
+  }, resolveConfig({}).whispererTriggers)("user", event, context);
+  assert.match((await build(0))?.appendContext ?? "", /owns the final customer approval/u);
+  assert.equal(await build(10), undefined, "an over-budget replay is dropped, not truncated out of scope");
+  assert.match((await build(0))?.appendContext ?? "", /owns the final customer approval/u);
 });
 
 test("People whispers and receipts omit an over-budget scoped claim rather than stripping its scope", async t => {
@@ -634,6 +722,32 @@ test("durable receipts survive hook and store restart", async t => {
   } finally {
     restarted.stores.closeAll();
   }
+});
+
+test("a pre-fence People receipt remains in history but cannot acquire the live dossier's revision", async t => {
+  const h = await harness(t);
+  t.after(() => h.stores.closeAll());
+  const store = h.stores.get("bill");
+  const { person } = store.upsertIdentity({ provider: "slack", accountScope: "workspace-a", externalId: "U123" });
+  saveVerified(store, person.id, "Verified current dossier", { schemaVersion: 1, blurb: "Verified current.", sections: [] });
+  const dbPath = h.stores.pathForAgent("bill");
+  h.stores.closeAll();
+  const db = new DatabaseSync(dbPath);
+  const key = JSON.stringify(["slack:workspace-a:C123:100.0", "run-legacy"]);
+  try {
+    db.exec(`ALTER TABLE person_whisper_receipts DROP COLUMN dossier_revision;
+      ALTER TABLE person_whisper_receipts DROP COLUMN valid_until;
+      UPDATE memory_schema SET version=4 WHERE component='people'`);
+    db.prepare(`INSERT INTO person_whisper_receipts (thread_key, person_id, run_id, contribution, injected_at)
+      VALUES (?, ?, 'run-legacy', 'Unverifiable old text.', ?)`).run(key, person.id, new Date().toISOString());
+  } finally { db.close(); }
+
+  h.received({ from: "slack:C123", content: "retry", messageId: "100.0", runId: "run-legacy" }, slackContext);
+  assert.equal(h.before?.({ prompt: "retry", messages: [] }, promptContext("U123", "run-legacy")), undefined);
+  assert.equal(h.stores.get("bill").getWhisperReceipt(key, person.id)?.contribution, "Unverifiable old text.");
+  h.received({ from: "slack:C123", content: "follow-up", threadId: "100.0", runId: "run-new" }, slackContext);
+  assert.equal(h.before?.({ prompt: "follow-up", messages: [] }, promptContext("U123", "run-new"))?.appendContext,
+    "<people>Verified current.</people>");
 });
 
 test("uses the OpenClaw session for unthreaded Slack DMs across DM scopes", async t => {

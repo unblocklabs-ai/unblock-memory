@@ -6,11 +6,67 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { EXPECTATIONS_KIND, type ExpectationSweep } from "../src/steward-expectations.js";
 import { insertSession } from "./helpers/session-database.js";
-import { fixture, INTERVAL, MINUTE, START, type SweepPrompt } from "./helpers/steward-expectations.js";
+import { fixture, INTERVAL, MINUTE, noEvidence, START, type SweepPrompt } from "./helpers/steward-expectations.js";
+
+test("an empty or ungrounded sweep retries a newly active item's unjudged evidence", async t => {
+  let attempt = 0;
+  const f = fixture(t, { sweep: prompt => {
+    if (++attempt === 1) return { judgments: [] };
+    const session = prompt.sessions[0]!;
+    return { judgments: [{ ref: "e1", verdict: "kept", surpriseScore: 0, resolutionNote: "Shipped.",
+      sessionRefs: [attempt === 2 ? "missing" : session.ref], evidenceTimestamp: session.messages[0]!.at }] };
+  } });
+  const item = f.expect({ nowMs: START - 60 * MINUTE, audienceKey: "channel:slack:workspace:native-ops", chatType: "channel" });
+  f.seed("ops", "Shipped.", "channel", START - MINUTE);
+  for (let pass = 0; pass < 2; pass++) {
+    await f.run({ sweepAfterMinutes: 24 * 60 });
+    const watermark = JSON.parse(f.item()!.artifactJson!);
+    assert.equal(watermark.sweptAtMs[item.id], undefined);
+    assert.deepEqual(watermark.heldItems, [item.id]);
+    assert.equal(f.rows().find(row => row.id === item.id)?.status, "open");
+    f.advance(INTERVAL);
+  }
+  await f.run({ sweepAfterMinutes: 24 * 60 });
+  assert.equal(attempt, 3, "the item was retried without fresh transcript activity or a deadline");
+  assert.equal(f.rows().find(row => row.id === item.id)?.status, "kept");
+  assert.equal(JSON.parse(f.item()!.artifactJson!).heldItems, undefined);
+});
+
+test("ambiguous sweep judgments keep their evidence marks and yield the next capped slot", async t => {
+  for (const invalid of ["no_evidence first", "no_evidence last", "nonexistent timestamp"] as const) {
+    await t.test(invalid, async t => {
+      const attempts: string[] = [];
+      const f = fixture(t, { sweep: prompt => {
+        const [item] = prompt.expectations;
+        const session = prompt.sessions[0]!;
+        attempts.push(item!.summary);
+        const kept = { ref: item!.ref, verdict: "kept", surpriseScore: 0, resolutionNote: "Shipped.",
+          sessionRefs: [session.ref], evidenceTimestamp: session.messages[0]!.at } as const;
+        const judgment = { ...kept, sessionRefs: [...kept.sessionRefs] };
+        if (item!.summary === "Later item") return { judgments: [judgment] };
+        if (invalid === "nonexistent timestamp") {
+          return { judgments: [{ ...judgment, evidenceTimestamp: new Date(START - 2 * MINUTE).toISOString() }] };
+        }
+        const [absent] = noEvidence(prompt).judgments;
+        return { judgments: invalid === "no_evidence first" ? [absent!, judgment] : [judgment, absent!] };
+      } });
+      const first = f.expect({ summary: "Earlier item", dueAtMs: START - 10 * MINUTE });
+      const later = f.expect({ dedupKey: "manual:later", summary: "Later item", dueAtMs: START - 5 * MINUTE });
+      f.seed("ops", "Shipped.", "channel", START - MINUTE);
+      await f.run({ extract: false, maxSweepItems: 1 });
+      assert.equal(f.rows().find(row => row.id === first.id)?.status, "open");
+      assert.equal(JSON.parse(f.item()!.artifactJson!).sweptAtMs[first.id], undefined);
+      f.advance(INTERVAL);
+      await f.run({ extract: false, maxSweepItems: 1 });
+      assert.deepEqual(attempts, ["Earlier item", "Later item"]);
+      assert.equal(f.rows().find(row => row.id === later.id)?.status, "kept");
+    });
+  }
+});
 
 test("the resolution sweep pages its complete window under maxCharsPerSession before sweptAtMs advances", async t => {
   const tail = "Shipped the Acme invoice fix; invoices render correctly now.";
-  const f = fixture(t);
+  const f = fixture(t, { sweep: noEvidence });
   const item = f.expect({ dueAtMs: START - 10 * MINUTE });
   f.seed("ops", `${"A".repeat(200)} unrelated preamble`, "channel", START - 30 * MINUTE);
   f.seed("ops", tail, "channel", START - 5 * MINUTE, 2);
@@ -27,7 +83,7 @@ test("the resolution sweep pages its complete window under maxCharsPerSession be
 });
 
 test("a stale session defers sweptAtMs for its own audience's items only, until its window is readable", async t => {
-  const f = fixture(t);
+  const f = fixture(t, { sweep: noEvidence });
   const ops = f.expect({ dedupKey: "ops", summary: "Ship the ops fix", dueAtMs: START - 10 * MINUTE,
     audienceKey: "channel:slack:workspace:native-ops", chatType: "channel" });
   const quiet = f.expect({ dedupKey: "quiet", summary: "Quiet item", dueAtMs: START - 10 * MINUTE,
@@ -86,7 +142,7 @@ test("a cold-archived session with zero hot rows holds capture time and its audi
 });
 
 test("a configured but missing transcript DB is source-unavailable: sweptAtMs and capture time never advance", async t => {
-  const f = fixture(t);
+  const f = fixture(t, { sweep: noEvidence });
   const item = f.expect({ dueAtMs: START - 10 * MINUTE });
   const first = await f.run();
   assert.equal(f.prompts.length, 0, "nothing was read, so nothing was judged");
@@ -133,14 +189,13 @@ test("a missing transcript DB persists its first missed window: restored at T+60
   assert.equal(watermark.lastCapturedAtMs, START + INTERVAL);
 });
 
-type JudgeVerdict = ExpectationSweep["judgments"][number]["verdict"];
+type JudgeVerdict = Exclude<ExpectationSweep["judgments"][number]["verdict"], "no_evidence">;
 /**
  * A naive page judge: the first rule whose keyword is on the page wins, citing the session and the "at" of the message
- * that holds it. With no match it repeats the provisional verdict (or still_open) without citing a message.
+ * that holds it. With no match it explicitly checks the page without offering a new verdict.
  */
 function ruleJudge(rules: readonly (readonly [RegExp, JudgeVerdict])[]) {
   return (prompt: SweepPrompt): ExpectationSweep => {
-    const prior = (prompt.expectations[0] as { provisionalVerdict?: { verdict: JudgeVerdict } }).provisionalVerdict?.verdict;
     for (const [pattern, verdict] of rules) {
       for (const session of prompt.sessions) {
         const message = session.messages.find(candidate => pattern.test(candidate.text));
@@ -148,8 +203,7 @@ function ruleJudge(rules: readonly (readonly [RegExp, JudgeVerdict])[]) {
           sessionRefs: [session.ref], evidenceTimestamp: message.at }] };
       }
     }
-    const verdict = prior ?? "still_open";
-    return { judgments: [{ ref: "e1", verdict, surpriseScore: 0.5, resolutionNote: `Judged ${verdict}.`, sessionRefs: ["s1"] }] };
+    return noEvidence(prompt);
   };
 }
 const keywordJudge = ruleJudge([[/Rolled back/u, "broken"], [/Shipped/u, "kept"]]);

@@ -178,6 +178,10 @@ export function skillCatalogRevision(entries: Iterable<readonly [string, Pick<Sk
 export type SkillSearchCandidate = SkillCatalogEntry & { score: number };
 
 type AnalysisStore = ManagerStore & Pick<QMDStore, "internal">;
+type Watcher =
+  | { status: "starting"; watcher: FSWatcher; ready: Promise<void>; settle: () => void }
+  | { status: "ready"; watcher: FSWatcher }
+  | { status: "closed" };
 type PassageHit = Pick<VectorSearchResult, "file" | "body" | "bestChunk" | "chunkPos" | "chunkLen" | "displayPath" | "score" | "ref">;
 type PassageDocument = {
   body: string;
@@ -466,6 +470,12 @@ function sessionFilterPredicate({ startedFrom, startedTo, provider, chatType, ac
     (conversationId === undefined || metadata.conversationId?.trim() === conversationId);
 }
 
+function sameSessionMetadata(left: SessionMetadata, right: SessionMetadata): boolean {
+  return left.sessionId === right.sessionId && left.provider === right.provider && left.chatType === right.chatType &&
+    left.accountId === right.accountId && left.conversationId === right.conversationId && left.startedAt === right.startedAt &&
+    left.threadId === right.threadId;
+}
+
 function sessionAllowedPaths(
   metadataByPath: ReadonlyMap<string, SessionMetadata>,
   collection: string,
@@ -549,6 +559,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   readonly #trackRecallLocators: boolean;
   readonly #candidatesPerLane?: number;
   #store?: ManagerStore;
+  #unreleasedStore?: { store: ManagerStore; error: unknown };
   #storePromise?: Promise<ManagerStore>;
   #skillStorePromise?: Promise<ManagerStore>;
   readonly #skillStoreUsers = new Set<Promise<unknown>>();
@@ -570,8 +581,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   #analysisInputEpoch = 0;
   readonly #inFlight = new Set<Promise<void>>();
   #closePromise?: Promise<void>;
-  #watcher?: FSWatcher;
-  #watchReady?: Promise<void>;
+  #watcher?: Watcher;
   #watchMemory = false;
   #watchTimer?: NodeJS.Timeout;
   readonly #watchCollections = new Set<string>();
@@ -678,8 +688,13 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     this.#assertOpen();
     this.#watchMemory = true;
     this.#startWatcher();
+    const starting = this.#watcher;
     await this.sync({ reason: "first-use" });
-    await this.#watchReady;
+    this.#assertOpen();
+    if (starting?.status !== "starting") return;
+    await starting.ready;
+    this.#assertOpen();
+    if (this.#watcher === starting) this.#watcher = { status: "ready", watcher: starting.watcher };
   }
 
   #getSessionState(): SessionSyncState {
@@ -730,24 +745,25 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       .filter((source) => source.kind !== "sessions" && source.kind !== "legacy")
       .map((source) => source.watchPath))];
     if (paths.length === 0 || this.#watcher) return;
-    this.#watcher = chokidar.watch(paths, {
+    const watcher = chokidar.watch(paths, {
       ignoreInitial: true,
       persistent: false,
       ignored: (path, stats) => ignoredWatchPath(paths, path, stats?.isDirectory()) ||
         Boolean(stats && !stats.isDirectory() && !path.toLowerCase().endsWith(".md")),
     });
-    this.#watchReady = new Promise((resolve) => {
-      this.#watcher?.once("ready", () => {
-        // A cold catalog read can predate watcher readiness.
-        this.#invalidateSkills();
-        resolve();
-      });
-      this.#watcher?.once("error", () => resolve());
+    let settle = () => {};
+    const ready = new Promise<void>(resolve => { settle = resolve; });
+    this.#watcher = { status: "starting", watcher, ready, settle };
+    watcher.once("ready", () => {
+      // A cold catalog read can predate watcher readiness.
+      this.#invalidateSkills();
+      settle();
     });
-    this.#watcher.on("error", (error) => {
+    watcher.on("error", (error) => {
       this.#watchError = error instanceof Error ? error.message : String(error);
+      settle();
     });
-    this.#watcher.on("all", (_event, path) => {
+    watcher.on("all", (_event, path) => {
       if (this.#closed) return;
       const matchingSources = [...this.#sources.values()].filter((source) =>
         source.kind !== "sessions" && source.kind !== "legacy" && sourceMatchesPath(source, path));
@@ -809,6 +825,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
 
   async #openStore(): Promise<ManagerStore> {
     this.#assertOpen();
+    if (this.#unreleasedStore) throw this.#unreleasedStore.error;
     await mkdir(dirname(this.#dbPath), { recursive: true });
     // Once the persistent open starts, new skill searches join it. Drain and dispose the
     // temporary model before native open can warm another one.
@@ -864,7 +881,11 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         this.#assertOpen();
       }
     } catch (error) {
-      await store.close().catch(() => undefined);
+      try {
+        await store.close();
+      } catch (closeError) {
+        this.#unreleasedStore = { store, error: closeError };
+      }
       throw error;
     }
     if (opened.kind === "native") {
@@ -1064,11 +1085,8 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
           const now = this.#sessionMetadata.get(uri.relativePath);
           const before = hit.session;
           const hash = hit[SESSION_HIT_HASH];
-          if (!now || !hash || !this.#sessionChatTypeAllowed(uri.relativePath) ||
-              now.sessionId !== before.sessionId || now.provider !== before.provider || now.chatType !== before.chatType ||
-              now.accountId !== before.accountId || now.conversationId !== before.conversationId || now.startedAt !== before.startedAt ||
-              this.#sessionManifest?.sessions[now.sessionId]?.projectionHash !== hash ||
-              !this.#sessionIsCurrent(now)) return false;
+          if (!now || !hash || !sameSessionMetadata(now, before) ||
+              !this.#sessionProjectionMatches(uri.relativePath, now, hash)) return false;
           try { return active.get<{ hash: string }>(uri.collection, uri.relativePath)?.hash === hash; }
           catch { return false; }
         };
@@ -1108,6 +1126,18 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     const indexed = this.#sessionManifest?.sessions[metadata.sessionId];
     try { return !!indexed && check(indexed); }
     catch { return false; }
+  }
+
+  #sessionProjectionMatches(path: string, metadata: SessionMetadata, hash: string): boolean {
+    const projection = this.#sessionManifest?.sessions[metadata.sessionId];
+    return projection?.documentPath === path && projection.projectionHash === hash &&
+      this.#sessionChatTypeAllowed(path) && this.#sessionIsCurrent(metadata);
+  }
+
+  #activeSessionHash(store: ManagerStore, collection: string, path: string, hash: string): boolean {
+    const db = (store as Partial<AnalysisStore>).internal?.db;
+    return !db || db.prepare("SELECT hash FROM documents WHERE collection = ? AND path = ? AND active = 1")
+      .get<{ hash: string }>(collection, path)?.hash === hash;
   }
 
   #clusterSessionPolicy(): ClusterSessionPolicy | undefined {
@@ -1876,15 +1906,19 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
 
   async #renderSearchHits(
     hits: readonly PassageHit[],
-    store: ManagerStore, opts?: Pick<CorpusSearchOptions, "maxSnippetChars" | "signal" | "sessionFilter">, whisperer = false,
+    store: ManagerStore, opts?: Pick<CorpusSearchOptions, "maxSnippetChars" | "signal" | "sessionFilter" | "requestContext">, whisperer = false,
     documents = new Map<string, PassageDocument>(),
   ): Promise<CorpusMemorySearchResult[]> {
     const tokenizer = this.#embeddings ? (store as Partial<AnalysisStore>).internal?.llm : undefined;
-    const results: CorpusMemorySearchResult[] = [];
+    const results: SessionHashHit[] = [];
     const current = new Map(this.#currentExtracted(hits.map(hit => hit.file), opts?.sessionFilter).map(r => [extractedUri(r), r]));
     const fleet = new Map(hits.some(hit => hit.file.startsWith(FLEET_COMMONS_PREFIX))
       ? this.#currentFleet().map(entry => [fleetCommonsUri(entry), entry]) : []);
     const matchesSession = opts?.sessionFilter && sessionFilterPredicate(sessionFilterTerms(opts.sessionFilter));
+    const scope = this.#sessions?.scope?.(opts?.requestContext);
+    const sessionPrefix = this.#sessions && `qmd://${this.#sessions.collection}/`;
+    const checkSessions = !whisperer && sessionPrefix && hits.some(hit => hit.file.startsWith(sessionPrefix));
+    if (checkSessions) this.#refreshSessionMetadata();
     for (const hit of hits) {
       opts?.signal?.throwIfAborted();
       // Proactive hints must retain the entire matched chunk, even when expanded
@@ -1911,48 +1945,43 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       }
       const source = uri ? this.#sources.get(uri.collection) : undefined;
       if (!uri || !source?.corpus) continue;
-      if (source.kind === "sessions" && !this.#sessionChatTypeAllowed(uri.relativePath)) continue;
-      const hash = hit.ref?.docHash;
+      const session = source.kind === "sessions" ? this.#sessionMetadata.get(uri.relativePath) : undefined;
       let document = documents.get(hit.file);
-      if (!document || (hash && document.hash ? hash !== document.hash : document.body !== hit.body)) {
-        const { session, messages } = this.#selectSessionContext(hit, source.corpus, uri.relativePath);
+      if (!document || document.body !== hit.body || document.session !== session) {
+        const hash = source.kind === "sessions" ? projectionHash(hit.body) : ref?.docHash;
+        const projection = session && this.#sessionManifest?.sessions[session.sessionId];
+        const messages = source.kind === "sessions"
+          ? (projection?.projectionHash === hash ? projection?.messages : undefined) ?? parseSessionMessageSpans(hit.body) : undefined;
         const loggie = source.kind === "sessions" && (session?.provider?.toLowerCase() ?? uri.relativePath.split("/", 1)[0]) === "loggie";
         document = { body: hit.body, hash, lines: indexPassageLines(hit.body), session, messages,
           ...(loggie ? { meeting: indexMeetingPassages(hit.body) } : {}) };
         documents.set(hit.file, document);
       }
       if (source.kind === "sessions") {
-        const projection = document.session && this.#sessionManifest?.sessions[document.session.sessionId];
-        // A scoped read must not pair a foreign writer's body with a stale manifest. Unscoped reads retain
-        // their existing snapshot fallback (with message offsets parsed from the body).
-        if ((matchesSession || whisperer) && projection?.projectionHash &&
-            projection.projectionHash !== (hash ?? projectionHash(hit.body))) continue;
-        if (matchesSession && (!document.session || !matchesSession(document.session))) continue;
-        if (this.#sessions?.isCurrent && (!document.session || !this.#sessionIsCurrent(document.session))) continue;
+        const hash = document.hash;
+        if (!session || !hash || (ref && ref.docHash !== hash) ||
+            !this.#sessionProjectionMatches(uri.relativePath, session, hash) ||
+            (matchesSession && !matchesSession(session)) || (scope && !scope(session))) continue;
       }
       const item = await this.#renderIndexedHit(hit, source, uri.relativePath, document, locator, {
         tokenizer, maxSnippetChars: opts?.maxSnippetChars, whisperer,
       });
       if (item) results.push(item);
     }
-    // Expansion above can yield; recheck only derived hits once more before returning.
+    // Expansion above can yield; do not hand off a transcript revoked during token counting.
+    if (checkSessions) this.#refreshSessionMetadata();
     const finalPaths = new Set(this.#currentExtracted(results.map(hit => hit.path), opts?.sessionFilter).map(extractedUri));
-    return results.filter(hit => !hit.path.startsWith(EXTRACTED_PREFIX) || finalPaths.has(hit.path));
-  }
-
-  /** Session metadata and message spans for a transcript hit; `{}` for every other corpus. */
-  #selectSessionContext(hit: PassageHit, corpus: string, relativePath: string): {
-    session?: SessionMetadata;
-    messages?: ReturnType<typeof parseSessionMessageSpans>;
-  } {
-    if (corpus !== "sessions") return {};
-    const session = relativePath ? this.#sessionMetadata.get(relativePath) : undefined;
-    const projection = session ? this.#sessionManifest?.sessions[session.sessionId] : undefined;
-    // Never apply offsets from a newer projection to an older indexed snapshot.
-    const messages = projection?.messages && projection.documentPath === relativePath &&
-      projection.projectionHash === (hit.ref?.docHash ?? projectionHash(hit.body))
-      ? projection.messages : parseSessionMessageSpans(hit.body);
-    return { session, messages };
+    return results.filter(hit => {
+      if (hit.path.startsWith(EXTRACTED_PREFIX)) return finalPaths.has(hit.path);
+      if (!checkSessions || hit.corpus !== "sessions") return true;
+      const uri = parseQmdUri(hit.path);
+      const hash = hit[SESSION_HIT_HASH];
+      const session = uri && this.#sessionMetadata.get(uri.relativePath);
+      return !!uri && !!session && !!hit.session && !!hash && sameSessionMetadata(session, hit.session) &&
+        this.#sessionProjectionMatches(uri.relativePath, session, hash) && (!scope || scope(session)) &&
+        (!matchesSession || matchesSession(session)) &&
+        this.#activeSessionHash(store, uri.collection, uri.relativePath, hash);
+    });
   }
 
   async #renderIndexedHit(
@@ -2223,16 +2252,17 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       for (const safe of candidates) {
         if (safe.source.kind === "skills") return notFound();
         if (safe.source.kind === "legacy" && this.#legacyRecall && !this.#legacyRecall(params.requestContext)) return notFound();
-        if (safe.source.kind === "sessions" && !this.#sessionChatTypeAllowed(safe.relativePath)) return notFound();
         await this.#operationChain;
         const store = await this.#getStore();
         const doc = await store.get(safe.normalized, { includeBody: true });
         if ("error" in doc || doc.filepath !== safe.normalized || doc.body === undefined) continue;
-        if (safe.source.kind === "sessions" && (this.#sessions?.isCurrent || this.#sessions?.scope)) {
+        if (safe.source.kind === "sessions") {
           this.#refreshSessionMetadata();
           const metadata = this.#sessionMetadata.get(safe.relativePath);
-          const scope = this.#sessions.scope?.(params.requestContext);
-          if (!metadata || !this.#sessionIsCurrent(metadata) || (scope && !scope(metadata))) return notFound();
+          const scope = this.#sessions?.scope?.(params.requestContext);
+          const hash = projectionHash(doc.body);
+          if (!metadata || !this.#sessionProjectionMatches(safe.relativePath, metadata, hash) ||
+              (scope && !scope(metadata)) || !this.#activeSessionHash(store, safe.source.collection, safe.relativePath, hash)) return notFound();
         }
         return buildReadResult({ content: doc.body, path: safe.normalized, from, lines, cursor });
       }
@@ -2301,9 +2331,11 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     if (this.#watchTimer) clearTimeout(this.#watchTimer);
     this.#watchTimer = undefined;
     this.#watchCollections.clear();
-    await cleanup(() => this.#watcher?.close());
-    this.#watcher = undefined;
-    this.#watchReady = undefined;
+    const watcher = this.#watcher;
+    this.#watcher = { status: "closed" };
+    // Chokidar removes its listeners in close(); settle our wait before losing both events.
+    if (watcher?.status === "starting") watcher.settle();
+    if (watcher && watcher.status !== "closed") await cleanup(() => watcher.watcher.close());
     await this.#operationChain?.catch(() => undefined);
     await this.#clusterWorkers.drain();
     await cleanup(() => this.#indexWriteChain);
@@ -2316,6 +2348,16 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     await cleanup(() => this.#store?.close());
     this.#store = undefined;
     this.#storePromise = undefined;
+    if (this.#unreleasedStore) {
+      const unreleased = this.#unreleasedStore;
+      try {
+        await unreleased.store.close();
+        this.#unreleasedStore = undefined;
+      } catch (retryError) {
+        this.#unreleasedStore = { store: unreleased.store, error: retryError };
+        errors.push(retryError);
+      }
+    }
     await cleanup(() => this.#curation?.close());
     this.#curation = undefined;
     await cleanup(() => this.#sessionStateDb?.close());

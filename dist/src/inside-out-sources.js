@@ -214,6 +214,15 @@ function decode(bytes, compressed) {
 function parseLines(text) {
     return text.split("\n").filter(line => line.trim()).map((line, i) => ({ ...JSON.parse(line), seq: i + 1 }));
 }
+const fileSignature = (stat) => JSON.stringify([stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
+export function matchesInsideOutFileSignature(path, signature) {
+    try {
+        return fileSignature(statSync(path)) === signature;
+    }
+    catch {
+        return false;
+    }
+}
 /** Legacy filenames may differ from the session ID; inspect only their header for scoped runs. */
 async function fileSessionId(path, fallback) {
     const file = createReadStream(path);
@@ -371,9 +380,13 @@ export async function* readInsideOutSources(paths, errors) {
         }
         files.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs || (a.path < b.path ? 1 : a.path > b.path ? -1 : 0));
         for (const { name, path, sessionId, stat } of files) {
-            const source = `file:${name}`, signature = JSON.stringify([stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
-            yield { source, sessionId: paths.sessionId ? sessionId : undefined, signature, revision: signature, read: () => {
+            const source = `file:${name}`, signature = fileSignature(stat);
+            yield { source, filePath: path, sessionId: paths.sessionId ? sessionId : undefined, signature, revision: signature, read: () => {
+                    if (!matchesInsideOutFileSignature(path, signature))
+                        throw new InsideOutTranscriptUnavailable("stale");
                     const events = parseLines(decode(readFileSync(path), name.endsWith(".zst")));
+                    if (!matchesInsideOutFileSignature(path, signature))
+                        throw new InsideOutTranscriptUnavailable("stale");
                     const sessionId = events.find(e => e.type === "session")?.id ?? name.split(".jsonl")[0];
                     return { sessionId, source, events: selectedBranch(events), ...metadata.get(sessionId) ?? { channel: "local", account: "" } };
                 } };

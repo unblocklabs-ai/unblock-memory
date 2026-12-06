@@ -12,7 +12,7 @@ import {
   requestDecision,
   resolveDecisionCredential,
 } from "./decision-client.js";
-import { INSIDE_OUT_PRECLASSIFIED, openInsideOutTranscriptReader, ungraded, type InsideOutSource, type InsideOutSourcePaths,
+import { INSIDE_OUT_PRECLASSIFIED, matchesInsideOutFileSignature, openInsideOutTranscriptReader, ungraded, type InsideOutSource, type InsideOutSourcePaths,
   type InsideOutSourceRef, type UserTurnClassifier, type UserTurnDecision } from "./inside-out-sources.js";
 import {
   INSIDE_OUT_EMOTIONS, PURGED_GRADE, deviationReader, purgedMessageReader, detectSentimentDrift, emotionBaselineHistory, insideOutValenceSql,
@@ -259,6 +259,7 @@ export async function repairInsideOutIdentities(options: InsideOutSourcePaths & 
 const sourceDiagnostic = (source: string, reason: string) => reason === "unreadable" ? `${source}: unreadable transcript`
   : `${source}: transcript deferred (${reason})`;
 type InsideOutInteraction = ReturnType<typeof interactions> extends Generator<infer T> ? T : never;
+export const interactionInputHash = (interaction: InsideOutInteraction) => jsonHash([interaction.state, interaction.oversized, interaction.targetAt]);
 type PreparedStatement = ReturnType<DatabaseSync["prepare"]>;
 type InsideOutRunResult = {
   reviewed: number; cached: number; failed: number; sources: number; skippedSources: number; errors: string[];
@@ -275,12 +276,16 @@ type ReviewContext = {
   retry?: boolean;
   sessionId?: string;
   ooda?: OodaTranscriptSource;
+  hostGeneration?: PreparedStatement;
   result: InsideOutRunResult;
+  rewrote: boolean;
   statements: {
     person?: PreparedStatement;
     purged: (sessionId: string, messageId: string) => boolean;
     retryable: PreparedStatement;
     save: PreparedStatement;
+    retire: PreparedStatement;
+    markReconcile: PreparedStatement;
     checkpoint: PreparedStatement;
     finish: PreparedStatement;
   };
@@ -398,24 +403,40 @@ async function reviewSource(
   const prior = statements.checkpoint.get(reader.source, rubric);
   const knownSessionId = reader.sessionId ?? prior?.session_id;
   if (scopedSessionId && knownSessionId && scopedSessionId !== knownSessionId) return;
-  if (!retryPass && prior?.signature === reader.signature) {
+  if (!retryPass && !prior?.needs_reconcile && prior?.signature === reader.signature) {
     result.skippedSources++;
     return;
   }
-  const after = !retryPass && prior?.revision === reader.revision ? Number(prior.last_seq) : 0;
+  const sameRevision = !prior?.needs_reconcile && prior?.revision === reader.revision;
+  const reconcile = !retryPass && !sameRevision;
+  const after = !retryPass && sameRevision ? Number(prior.last_seq) : 0;
   const loaded = await transcriptReader.request({ op: "load", budget: config.insideOut.maxContextTokens,
-    after, rubric, retryIds: retryPass?.retryIds });
+    after, rubric, retryIds: retryPass?.retryIds, reconcile });
   if (loaded.kind === "unavailable") { result.errors.push(sourceDiagnostic(reader.source, loaded.reason)); return; }
   if (loaded.kind !== "loaded") throw new Error("Invalid Inside Out transcript response");
   const { sessionId, lastSeq } = loaded;
   if (scopedSessionId && scopedSessionId !== sessionId) return;
   const current = () => {
-    if (!context.ooda) return true;
-    const live = context.ooda.reader.getSessionMeta(sessionId);
-    return !!live && !live.archived && live.rewriteGeneration === reader.revision && live.maxSeq >= lastSeq;
+    if (context.ooda) {
+      const live = context.ooda.reader.getSessionMeta(sessionId);
+      return !!live && !live.archived && live.rewriteGeneration === reader.revision && live.maxSeq >= lastSeq;
+    }
+    if (reader.filePath) return matchesInsideOutFileSignature(reader.filePath, reader.signature);
+    return !reader.source.startsWith("live:") || context.hostGeneration?.get(sessionId)?.generation === reader.revision;
   };
   const stale = () => { result.errors.push(sourceDiagnostic(reader.source, "stale")); };
   result.sources++;
+  if (loaded.staleGrades.length) {
+    signal?.throwIfAborted();
+    const retired = work.withFence(claim, () => {
+      if (!current()) return null;
+      const rows = statements.retire.all(reader.source, JSON.stringify(loaded.staleGrades), PURGED_GRADE);
+      if (rows.length) statements.markReconcile.run(reader.source, JSON.stringify([...new Set(rows.map(row => row.rubric))]));
+      return rows.length;
+    });
+    if (retired === null) { stale(); return; }
+    context.rewrote ||= retired > 0;
+  }
   for (;;) {
     signal?.throwIfAborted();
     const next = await transcriptReader.request({ op: "next_interaction" });
@@ -433,6 +454,7 @@ async function reviewSource(
     if (statements.purged(sessionId, interaction.messageId)) continue;
     // This history was retained across earlier awaits; its previous purge checks may no longer be current.
     interaction.state.history = interaction.state.history.filter(message => !statements.purged(sessionId, message.id));
+    const inputHash = interactionInputHash(interaction);
     const { probabilities, intensity, error, model } = await gradeInteraction(interaction, { apiKey, config, signal });
     signal?.throwIfAborted();
     // Fenced on the lease attempt: a pass that lost its lease (hot replacement, expiry) can never publish late.
@@ -442,7 +464,7 @@ async function reviewSource(
       Number(interaction.trimmed), ...probabilities, error,
       statements.person?.get(interaction.channel, interaction.human, interaction.sender)?.person_id ?? null,
       intensity?.score ?? null, intensity ? JSON.stringify(intensity.probabilities) : null,
-      intensity ? INTENSITY_RUBRIC : null, error ? null : insideOutValence(probabilities),
+      intensity ? INTENSITY_RUBRIC : null, error ? null : insideOutValence(probabilities), inputHash,
       PURGED_GRADE,
     ));
     if (saved === null) { stale(); return; }
@@ -456,6 +478,7 @@ async function reviewSource(
     work.withFence(claim, () => {
       if (!current()) { stale(); return; }
       statements.finish.run(reader.source, rubric, sessionId, reader.signature, reader.revision, lastSeq);
+      context.rewrote ||= reconcile && !!prior;
     });
   }
 }
@@ -492,6 +515,7 @@ export async function runInsideOut(options: InsideOutRunOptions) {
   const fence = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, fence.signal]) : fence.signal;
   const result: InsideOutRunResult = { reviewed: 0, cached: 0, failed: 0, sources: 0, skippedSources: 0, errors: [] };
+  let context: ReviewContext;
   try {
     work = new WorkStore(store);
     work.enqueue({ kind: INSIDE_OUT_WORK_KIND, scope: INSIDE_OUT_WORK_SCOPE, mode: "run", dueAt: 0 });
@@ -508,7 +532,9 @@ export async function runInsideOut(options: InsideOutRunOptions) {
       onFenceLost: error => fence.abort(error) });
     const rubric = insideOutRubric(config.decisionModel.endpoint);
     using ooda = options.transcriptSource?.kind === "ooda" ? await OodaTranscriptSource.open(options.transcriptSource) : undefined;
-    const context: ReviewContext = {
+    using host = !ooda && existsSync(options.databasePath) ? new DatabaseSync(options.databasePath, { readOnly: true }) : undefined;
+    host?.exec(`PRAGMA busy_timeout=${DEFAULTS.sqlite.readerBusyTimeoutMs}`);
+    context = {
       apiKey,
       config,
       rubric,
@@ -518,7 +544,10 @@ export async function runInsideOut(options: InsideOutRunOptions) {
       retry: options.retry,
       sessionId: options.sessionId,
       ooda,
+      hostGeneration: host?.prepare(`SELECT COALESCE(r.generation,'') generation FROM session_windows w
+        LEFT JOIN transcript_rewrite_watermarks r USING(session_id) WHERE w.session_id=?`),
       result,
+      rewrote: false,
       statements: {
         person: tableExists(store, "person_identities")
           ? store.prepare(`SELECT (${PERSON_MATCH}) person_id FROM (SELECT ? channel,? human_key,? sender_id) e`)
@@ -529,8 +558,8 @@ export async function runInsideOut(options: InsideOutRunOptions) {
         save: store.prepare(`INSERT INTO inside_out (
           interaction_id,rubric,session_id,message_id,assistant_id,human_key,sender_id,channel,source,
           target_at,reviewed_at,model,context_trimmed,joy,sadness,fear,anger,disgust,surprise,error,person_id,
-          intensity,intensity_probs_json,intensity_rubric,valence
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          intensity,intensity_probs_json,intensity_rubric,valence,input_hash
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(interaction_id,rubric) DO UPDATE SET
           session_id=excluded.session_id,
           message_id=excluded.message_id,
@@ -554,8 +583,14 @@ export async function runInsideOut(options: InsideOutRunOptions) {
           intensity=excluded.intensity,
           intensity_probs_json=excluded.intensity_probs_json,
           intensity_rubric=excluded.intensity_rubric,
-          valence=excluded.valence
+          valence=excluded.valence,
+          input_hash=excluded.input_hash
         WHERE inside_out.error IS NOT ? AND (excluded.error IS NULL OR inside_out.error IS NOT NULL)`),
+        retire: store.prepare(`DELETE FROM inside_out WHERE source=? AND (interaction_id,rubric) IN (
+          SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)
+        ) AND error IS NOT ? RETURNING rubric`),
+        markReconcile: store.prepare(`UPDATE inside_out_checkpoints SET needs_reconcile=1
+          WHERE source=? AND rubric IN (SELECT value FROM json_each(?))`),
         checkpoint: store.prepare("SELECT * FROM inside_out_checkpoints WHERE source=? AND rubric=?"),
         finish: store.prepare(`INSERT OR REPLACE INTO inside_out_checkpoints
           (source,rubric,session_id,signature,revision,last_seq) VALUES(?,?,?,?,?,?)`),
@@ -607,7 +642,7 @@ export async function runInsideOut(options: InsideOutRunOptions) {
     store.close();
   }
   // Grades are already saved; derived statistics never turn a completed run into a failure.
-  if (result.reviewed + result.failed) {
+  if (result.reviewed + result.failed || context.rewrote) {
     try { await refreshInsideOutBaselinesAsync(storePath, { minInteractions: config.insideOut.baselineMinInteractions }, options.signal); }
     catch (error) {
       options.signal?.throwIfAborted();

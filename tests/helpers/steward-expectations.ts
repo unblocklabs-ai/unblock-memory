@@ -24,6 +24,10 @@ const config = resolveStewardConfig(undefined);
 type Session = { ref: string; chatType: string; channel?: string; messages: { role: string; at: string; text: string }[] };
 type ExtractionPrompt = { nowIso: string; audience: string; openExpectations: unknown[]; sessions: Session[] };
 export type SweepPrompt = { nowIso: string; expectations: { ref: string; kind: string; summary: string }[]; sessions: Session[] };
+export function noEvidence(prompt: SweepPrompt): ExpectationSweep {
+  return { judgments: prompt.expectations.map(({ ref }) => ({ ref, verdict: "no_evidence", surpriseScore: 0,
+    resolutionNote: "No relevant update.", sessionRefs: [] })) };
+}
 type Prompt = { kind: "extract"; prompt: ExtractionPrompt } | { kind: "sweep"; prompt: SweepPrompt };
 type Responder = {
   extract?: (prompt: ExtractionPrompt) => ExpectationExtraction | Response | Promise<ExpectationExtraction | Response>;

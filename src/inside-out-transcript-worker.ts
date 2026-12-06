@@ -1,20 +1,20 @@
 import { DatabaseSync } from "node:sqlite";
 import { parentPort, workerData } from "node:worker_threads";
-import { humanIdentity, interactions, userTurnClassifier } from "./inside-out.js";
+import { humanIdentity, interactionInputHash, interactions, userTurnClassifier } from "./inside-out.js";
 import { InsideOutTranscriptUnavailable, readInsideOutSources, type InsideOutSource, type InsideOutSourcePaths,
   type InsideOutSourceRef } from "./inside-out-sources.js";
-import { purgedMessageReader } from "./emotion-baselines.js";
+import { PURGED_GRADE, purgedMessageReader } from "./emotion-baselines.js";
 import { DEFAULTS } from "./defaults.js";
 import { serveWorkerReader } from "./worker-threads.js";
 
 export type InsideOutTranscriptRequest =
   | { op: "next_source" }
-  | { op: "load"; budget: number; after: number; rubric: string; retryIds?: Set<string> }
+  | { op: "load"; budget: number; after: number; rubric: string; retryIds?: Set<string>; reconcile?: boolean }
   | { op: "next_interaction" }
   | { op: "identities"; ids: Set<string> };
 export type InsideOutTranscriptReply =
   | { kind: "source"; source?: InsideOutSourceRef; errors: string[] }
-  | { kind: "loaded"; sessionId: string; lastSeq: number }
+  | { kind: "loaded"; sessionId: string; lastSeq: number; staleGrades: [interactionId: string, rubric: string][] }
   | { kind: "unavailable"; reason: string }
   | { kind: "interaction"; value?: ReturnType<typeof interactions> extends Generator<infer T> ? T : never; cached: number }
   | { kind: "identities"; values: { messageId: string; channel: string; sender: string; human: string }[] };
@@ -64,6 +64,21 @@ serveWorkerReader(parentPort!, async (request: InsideOutTranscriptRequest): Prom
     db = new DatabaseSync(storePath, { readOnly: true });
     db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${DEFAULTS.sqlite.readerBusyTimeoutMs}`);
   }
+  const purged = purgedMessageReader(db);
+  // Verify the rewritten branch across rubrics, but do not judge already verified same-revision
+  // grades from another rubric using this rubric's context budget.
+  const grades = request.reconcile ? db.prepare(`SELECT g.interaction_id,g.rubric,g.input_hash FROM inside_out g
+    LEFT JOIN inside_out_checkpoints c ON c.source=g.source AND c.rubric=g.rubric
+    WHERE g.source=? AND g.error IS NOT ? AND (g.rubric=? OR c.revision IS NOT ? OR g.input_hash IS NULL)
+    `).all(source.source, PURGED_GRADE, request.rubric, source.revision) : [];
+  const hashes = new Map<string, string | undefined>(grades.map(row => [String(row.interaction_id), undefined]));
+  if (hashes.size) {
+    for (const interaction of interactions(transcript, request.budget, id => !hashes.has(id), 0, paths.syntheticInput, purged, strip)) {
+      hashes.set(interaction.id, interactionInputHash(interaction));
+    }
+  }
+  const staleGrades = grades.flatMap<[string, string]>(({ interaction_id, rubric, input_hash }) =>
+    hashes.get(String(interaction_id)) === input_hash ? [] : [[String(interaction_id), String(rubric)]]);
   const existing = db.prepare("SELECT 1 FROM inside_out WHERE interaction_id=? AND rubric=?");
   const skip = (id: string) => {
     if (request.retryIds) return !request.retryIds.has(id);
@@ -72,7 +87,7 @@ serveWorkerReader(parentPort!, async (request: InsideOutTranscriptRequest): Prom
     return true;
   };
   cached = 0;
-  nextInteraction = interactions(transcript, request.budget, skip, request.after, paths.syntheticInput, purgedMessageReader(db), strip);
-  return { kind: "loaded", sessionId: transcript.sessionId,
+  nextInteraction = interactions(transcript, request.budget, skip, request.after, paths.syntheticInput, purged, strip);
+  return { kind: "loaded", sessionId: transcript.sessionId, staleGrades,
     lastSeq: transcript.lastSeq ?? transcript.events.reduce((last, event) => Math.max(last, event.seq), 0) };
 });

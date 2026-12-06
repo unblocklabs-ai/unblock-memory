@@ -647,20 +647,37 @@ export function createCrystalLookup() {
         },
     };
 }
-/** Delivery may happen after another writer retired, replaced, or expired a selected crystal. */
-export function activeCrystalMatches(path, agentId, matches) {
+function crystalDeliveryKey(value) {
+    return JSON.stringify([value.tier, value.revision, value.audienceKey, value.corpora, value.title, value.summary,
+        value.inputDigest, value.recipeHash]);
+}
+/** A refresh can keep the visible revision. Bind the approval to the exact scope, render and evidence instead. */
+export function crystalDeliveryVersions(path, agentId, matches) {
+    const versions = new Map();
     if (!matches.length)
-        return [];
+        return versions;
     try {
-        return withReadOnlyMemoryCrystals(path, [], db => {
-            const active = db.prepare(`SELECT 1 FROM memory_crystals WHERE agent_id=? AND id=? AND revision=?
+        return withReadOnlyMemoryCrystals(path, versions, db => {
+            // One read snapshot ties each current row to its member locators, even during an external WAL refresh.
+            db.exec("BEGIN");
+            const active = db.prepare(`SELECT * FROM memory_crystals WHERE agent_id=? AND id=?
         AND status='active' AND (stale_after_ms IS NULL OR stale_after_ms>?)`);
             const now = Date.now();
-            return matches.filter(({ crystal }) => active.get(agentId, crystal.id, crystal.revision, now));
+            for (const { crystal: approved } of matches) {
+                const row = active.get(agentId, approved.id, now);
+                const key = crystalDeliveryKey(approved);
+                if (!row || crystalDeliveryKey(crystal(row)) !== key)
+                    continue;
+                const members = readMembers(db, approved.id);
+                if (!members.length || members.some(member => !approved.corpora.includes(member.corpus)))
+                    continue;
+                versions.set(approved.id, createHash("sha256").update(JSON.stringify([key, members])).digest("hex"));
+            }
+            return versions;
         });
     }
     catch {
-        return [];
+        return new Map();
     }
 }
 /**

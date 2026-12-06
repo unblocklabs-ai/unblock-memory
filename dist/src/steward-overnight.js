@@ -449,14 +449,15 @@ function readRecallRows(db, agentId, sinceMs, untilMs, syntheticInput) {
                 synthetic: human === undefined }];
     });
 }
-function latestObservation(db, agentId, questionHash, audienceKey, corpora) {
+function headObservationRow(db, agentId, questionHash, audienceKey, corpora) {
     if (!tableExists(db, "derived_observations"))
         return undefined;
-    const row = db.prepare(`SELECT * FROM derived_observations WHERE agent_id=? AND question_hash=? AND audience_key=? AND corpora_json=?
-    AND status IN ('fresh','stale') ORDER BY created_at DESC, id LIMIT 1`).get(agentId, questionHash, audienceKey, JSON.stringify(corpora));
-    return row ? priorFromRow(row) : undefined;
+    return db.prepare(`SELECT * FROM derived_observations WHERE agent_id=? AND question_hash=? AND audience_key=? AND corpora_json=?
+    AND status IN ('fresh','stale') ORDER BY status='fresh' DESC, created_at DESC, id LIMIT 1`).get(agentId, questionHash, audienceKey, JSON.stringify(corpora));
 }
 function priorFromRow(row) {
+    if (!row)
+        return undefined;
     try {
         return { id: String(row.id), answer: String(row.answer), confidence: String(row.confidence), createdAt: Number(row.created_at),
             status: String(row.status), generations: JSON.parse(String(row.collection_generations_json)),
@@ -472,11 +473,11 @@ async function voltaireDriftPhase(ctx, limits) {
     const { minRecurrence, maxVoltaire, minConfidence } = limits;
     const shifts = [];
     const candidates = new Map();
-    // 1. Observations whose underlying knowledge actually moved (newest row per key decides).
+    // 1. Observations whose underlying knowledge actually moved (the fresh head, or latest stale row, decides).
     if (options.getCollectionGenerations && tableExists(db, "derived_observations")) {
         const seen = new Set();
         const rows = db.prepare(`SELECT * FROM derived_observations WHERE agent_id=? AND status IN ('fresh','stale')
-      ORDER BY created_at DESC, id`).all(agentId);
+      ORDER BY status='fresh' DESC, created_at DESC, id`).all(agentId);
         for (const row of rows) {
             // A stored question that still carries runtime framing is never re-investigated: only its human text could
             // be asked again, and that is a different investigation (the hash check below would reject it anyway).
@@ -521,7 +522,7 @@ async function voltaireDriftPhase(ctx, limits) {
         if (group.rows.length < minRecurrence || candidates.has(key))
             continue;
         const latest = group.rows[group.rows.length - 1];
-        const prior = latestObservation(db, agentId, latest.questionHash, latest.audienceKey, latest.corpora);
+        const prior = priorFromRow(headObservationRow(db, agentId, latest.questionHash, latest.audienceKey, latest.corpora));
         candidates.set(key, { question: latest.question, questionHash: latest.questionHash, audienceKey: latest.audienceKey,
             corpora: latest.corpora, key, ...(prior ? { prior } : {}),
             shared: workspaceVisible(latest.audienceKey, latest.corpora), origin: "recurring",
@@ -566,10 +567,11 @@ async function voltaireDriftPhase(ctx, limits) {
         }
         result.voltaire.compared++;
         const confidence = confidenceOf(diff.confidence);
-        if (diff.shifted !== true || !confidence)
+        if (diff.shifted !== true)
             continue;
-        if (RANK[confidence] < RANK[minConfidence]) {
+        if (!confidence || RANK[confidence] < RANK[minConfidence]) {
             result.voltaire.lowConfidence++;
+            discardSave(fresh);
             continue;
         }
         const priorTruth = oneLine(diff.priorTruth) || oneLine(prior.answer);
@@ -578,7 +580,7 @@ async function voltaireDriftPhase(ctx, limits) {
         const newObservationId = fresh.derivedObservationId ?? null;
         const id = `vshift_${sha([agentId, candidate.questionHash, candidate.audienceKey, candidate.corpora, prior.id,
             newObservationId ?? sha(fresh.answer)]).slice(0, 32)}`;
-        shifts.push({ shared: candidate.shared, priorDateIso, shift: {
+        shifts.push({ candidate, shared: candidate.shared, priorDateIso, generations: fresh.collectionGenerations, shift: {
                 id, agentId, question: candidate.question, questionHash: candidate.questionHash, audienceKey: candidate.audienceKey,
                 priorObservationId: prior.id, newObservationId, shiftType, confidence, priorTruth, newTruth,
                 summary: oneLine(diff.summary) || `${priorTruth} → ${newTruth}`, citations: fresh.citations, detectedAtMs: detectedAt,
@@ -690,14 +692,14 @@ async function preAnswerPhase(ctx, limits) {
         if (maxPreAnswers > 0 && used >= maxPreAnswers)
             break;
         signal.throwIfAborted();
-        const prior = latestObservation(db, agentId, candidate.questionHash, candidate.audienceKey, candidate.corpora);
+        const prior = priorFromRow(headObservationRow(db, agentId, candidate.questionHash, candidate.audienceKey, candidate.corpora));
         if (await provenFresh(prior, candidate.corpora)) {
             result.preAnswers.skippedFresh++;
             continue;
         }
         used++;
         result.preAnswers.investigated++;
-        if (await investigate(candidate, "pre_answer"))
+        if (await investigate({ ...candidate, prior }, "pre_answer"))
             result.preAnswers.answered++;
     }
 }
@@ -791,25 +793,27 @@ export async function runOvernightThinkingPass(options) {
                 corpora.length > 0 && corpora.every(corpus => logCorpora.has(corpus));
         };
         /* ── shared plumbing ── */
-        const generationCache = new Map();
-        const currentGenerations = async (corpora) => {
+        const readGenerations = async (corpora) => {
             if (!options.getCollectionGenerations)
                 return undefined;
-            const cacheKey = JSON.stringify(corpora);
-            if (generationCache.has(cacheKey))
-                return generationCache.get(cacheKey);
-            let value;
             try {
                 const snapshot = await abortable(Promise.resolve(options.getCollectionGenerations(corpora)), signal);
-                value = snapshot && Object.keys(snapshot).length ? { ...snapshot } : undefined;
+                if (snapshot && Object.keys(snapshot).length &&
+                    Object.values(snapshot).every(value => Number.isSafeInteger(value) && value >= 0))
+                    return { ...snapshot };
             }
             catch (error) {
                 if (signal.aborted)
                     throw error;
-                value = undefined;
             }
-            generationCache.set(cacheKey, value);
-            return value;
+        };
+        const generationCache = new Map();
+        const currentGenerations = (corpora) => {
+            const key = JSON.stringify(corpora);
+            let snapshot = generationCache.get(key);
+            if (!snapshot)
+                generationCache.set(key, snapshot = readGenerations(corpora));
+            return snapshot;
         };
         /** Proven fresh: recorded at exactly the current generations (or, with no generation source, still marked fresh). */
         const provenFresh = async (prior, corpora) => {
@@ -841,6 +845,7 @@ export async function runOvernightThinkingPass(options) {
         const pendingSaves = [];
         const investigate = async (candidate, label) => {
             investigated.add(candidate.key);
+            const before = await currentGenerations(candidate.corpora);
             const call = callSignal();
             const local = call.signal;
             let outcome;
@@ -870,11 +875,17 @@ export async function runOvernightThinkingPass(options) {
                 result.errors.push(`${label}:unverified_citations`);
                 return undefined;
             }
-            // The normal deep_thought path saves its own observation; persist only what it could not.
+            // Prefer the investigation's own dependency set. A fallback must predate the investigation.
+            const generations = cleaned.collectionGenerations ?? before;
+            if (generations && Object.keys(generations).length && Object.values(generations).every(value => Number.isSafeInteger(value) && value >= 0)) {
+                cleaned.collectionGenerations = { ...generations };
+            }
+            else {
+                delete cleaned.collectionGenerations;
+            }
             if (options.saveDerivedObservations !== false && !cleaned.derivedObservationId && confidenceOf(cleaned.confidence)) {
-                const generations = cleaned.collectionGenerations && Object.keys(cleaned.collectionGenerations).length
-                    ? cleaned.collectionGenerations : await currentGenerations(candidate.corpora);
-                if (generations && Object.values(generations).every(value => Number.isSafeInteger(value) && value >= 0)) {
+                if (cleaned.collectionGenerations) {
+                    const generations = cleaned.collectionGenerations;
                     const sorted = Object.fromEntries(Object.keys(generations).sort().map(name => [name, generations[name]]));
                     const id = `obs_overnight_${sha([agentId, candidate.key, sorted, answer]).slice(0, 32)}`;
                     pendingSaves.push({ id, candidate, result: cleaned, generations: sorted });
@@ -898,16 +909,29 @@ export async function runOvernightThinkingPass(options) {
         /* ── One fenced publication ── */
         if (pendingSaves.length && !tableExists(db, "derived_observations"))
             new DeepThoughtStore(db).close();
+        const dependencies = new Map([...pendingShifts, ...pendingSaves].map(({ candidate }) => [JSON.stringify(candidate.corpora), candidate.corpora]));
+        // The pass cache is for candidate selection. Read live again after the last investigation and comparison.
+        const readAtPublication = options.getPublicationGenerations;
+        const sampled = readAtPublication ? undefined : new Map(await Promise.all([...dependencies].map(async ([key, corpora]) => [key, await readGenerations(corpora)])));
         signal.throwIfAborted();
         const anchor = options.recordCoreMemoryAnchor ?? defaultCoreMemoryAnchor;
         const committedShifts = [];
         workStore.commitWithDomain(held, { nextDueAt: targetDueAt, usageJson: usage ? JSON.stringify(usage) : undefined, now: now() }, tx => {
-            for (const save of pendingSaves)
-                result.savedObservations += saveObservation(tx, agentId, save, now());
+            const live = sampled ?? new Map([...dependencies].map(([key, corpora]) => [key, readAtPublication(corpora)]));
+            // A live job can save this exact synthesis key while Overnight is investigating or comparing. Check the
+            // observed head in the same write transaction, before either the replacement or its comparison is published.
+            const headMatches = (candidate) => headObservationRow(tx, agentId, candidate.questionHash, candidate.audienceKey, candidate.corpora)?.id === candidate.prior?.id;
+            const publishable = ({ candidate, generations }) => headMatches(candidate) &&
+                !!generations && derivedObservationGenerationsFresh(generations, live.get(JSON.stringify(candidate.corpora)));
+            const publishableShifts = pendingShifts.filter(publishable);
+            for (const save of pendingSaves) {
+                if (publishable(save))
+                    result.savedObservations += saveObservation(tx, agentId, save, now());
+            }
             const insertShift = tx.prepare(`INSERT OR IGNORE INTO voltaire_shifts (id,agent_id,question,question_hash,audience_key,
         prior_observation_id,new_observation_id,shift_type,confidence,prior_truth,new_truth,summary,citations_json,detected_at_ms)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
-            for (const pending of pendingShifts) {
+            for (const pending of publishableShifts) {
                 const { shift } = pending;
                 if (!Number(insertShift.run(shift.id, shift.agentId, shift.question, shift.questionHash, shift.audienceKey, shift.priorObservationId, shift.newObservationId, shift.shiftType, shift.confidence, shift.priorTruth, shift.newTruth, shift.summary, JSON.stringify(shift.citations), shift.detectedAtMs).changes))
                     continue;

@@ -97,6 +97,7 @@ export type InsideOutSourceRef = {
     sessionId?: string;
     signature: string;
     revision: string;
+    filePath?: string;
 };
 type Paths = {
     agentId: string;
@@ -122,6 +123,7 @@ export declare function openInsideOutTranscriptReader(paths: InsideOutSourcePath
     request(request: InsideOutTranscriptRequest): Promise<InsideOutTranscriptReply>;
     close: (reason?: unknown) => Promise<void>;
 };
+export declare function matchesInsideOutFileSignature(path: string, signature: string): boolean;
 /** No age cutoff. Visit live sessions, then archives, then files, newest first within each tier. */
 export declare function readInsideOutSources(paths: Paths, errors: string[]): AsyncGenerator<SourceReader>;
 export {};

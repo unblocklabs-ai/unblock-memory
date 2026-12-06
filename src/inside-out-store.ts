@@ -19,7 +19,7 @@ CREATE INDEX IF NOT EXISTS inside_out_human_time ON inside_out(human_key,target_
 CREATE INDEX IF NOT EXISTS inside_out_failed_rubric ON inside_out(rubric,reviewed_at) WHERE error IS NOT NULL;
 CREATE TABLE IF NOT EXISTS inside_out_checkpoints (
   source TEXT NOT NULL, rubric TEXT NOT NULL, session_id TEXT NOT NULL, signature TEXT NOT NULL,
-  revision TEXT NOT NULL, last_seq INTEGER NOT NULL,
+  revision TEXT NOT NULL, last_seq INTEGER NOT NULL, needs_reconcile INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(source,rubric)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS inside_out_person_generations (
@@ -37,27 +37,41 @@ export const PERSON_MATCH = `SELECT min(i.person_id) person_id FROM person_ident
  * - `intensity_probs_json`: the 0..3 probability distribution behind it.
  * - `intensity_rubric`: which intensity question produced it, versioned separately from the presence rubric.
  * - `valence`: stored `joy - max(sadness, fear, anger, disgust)`; backfilled once because it derives from existing grades.
+ * - `input_hash`: exact graded input for rewrite reconciliation; legacy grades have no proof until regraded.
  */
 const ADDITIVE_COLUMNS = [
   ["person_id", "TEXT"], ["intensity", "REAL"], ["intensity_probs_json", "TEXT"], ["intensity_rubric", "TEXT"], ["valence", "REAL"],
+  ["input_hash", "TEXT"],
 ] as const;
 
 function ensureInsideOutSchema(db: DatabaseSync) {
   db.exec(SCHEMA);
+  db.exec("CREATE INDEX IF NOT EXISTS inside_out_source_rubric ON inside_out(source,rubric)");
   const initial = readTableColumns(db, "inside_out");
   const missing = ADDITIVE_COLUMNS.filter(([name]) => !initial.has(name));
-  if (missing.length) {
+  const needsCheckpointUpgrade = !readTableColumns(db, "inside_out_checkpoints").has("needs_reconcile");
+  if (missing.length || needsCheckpointUpgrade) {
     immediateTransaction(db, () => {
       // Rechecked under the write lock: a concurrent opener may have added some columns meanwhile.
       const present = readTableColumns(db, "inside_out");
+      let markUnproven = false;
       for (const [name, type] of missing) {
         if (!present.has(name)) {
           db.exec(`ALTER TABLE inside_out ADD COLUMN ${name} ${type}`);
           if (name === "valence") {
             db.exec(`UPDATE inside_out SET valence=${INSIDE_OUT_VALENCE_SQL} WHERE error IS NULL AND (${INSIDE_OUT_VALENCE_SQL}) IS NOT NULL`);
           }
+          if (name === "input_hash") markUnproven = true;
         }
       }
+      if (needsCheckpointUpgrade && !readTableColumns(db, "inside_out_checkpoints").has("needs_reconcile")) {
+        db.exec("ALTER TABLE inside_out_checkpoints ADD COLUMN needs_reconcile INTEGER NOT NULL DEFAULT 0");
+        markUnproven = true;
+      }
+      // An unchanged legacy checkpoint says nothing about what those grades were based on.
+      if (markUnproven) db.prepare(`UPDATE inside_out_checkpoints AS c SET needs_reconcile=1 WHERE EXISTS (
+        SELECT 1 FROM inside_out e WHERE e.source=c.source AND e.rubric=c.rubric AND e.input_hash IS NULL AND e.error IS NOT ?
+      )`).run(PURGED_GRADE);
     });
   }
   db.exec("CREATE INDEX IF NOT EXISTS inside_out_person_time ON inside_out(person_id,target_at)");
