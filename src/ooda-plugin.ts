@@ -403,6 +403,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     if (internalWake !== (kind === "safety")) return Promise.resolve(null);
     const build = internalWake ? buildSafety : buildWhisperers;
     if (!build || ctx.agentId !== env.agentId || signal.aborted || !settings.lanes.includes(ctx.lane)) return Promise.resolve(null);
+    const started = performance.now();
     // OODA core races the result against its own deadline. Reserve part of that budget to finalize and return.
     const deadline = ctx.deadlineMs > 0 ? createDisposableLongSignal(Math.floor(ctx.deadlineMs * 0.95)) : undefined;
     const work = new AbortController();
@@ -428,7 +429,18 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     };
     return track(build(surface, { prompt, messages, currentUserMessage: cleanUserText, currentUserMessageId: ctx.ingressEventId },
       context, deadline?.signal)
-      .then(result => result?.appendContext ? { contextBlocks: [result.appendContext] } : null)
+      .then(result => {
+        if (kind === "retrieval") {
+          try {
+            host.logger.info("Unblock Memory wake contributions", {
+              event: "wake_contributions", runId: ctx.runId, sessionId: ctx.sessionId,
+              delivered: result?.delivered ?? [], totalChars: result?.appendContext.length ?? 0,
+              elapsedMs: Math.round(performance.now() - started),
+            });
+          } catch { /* Telemetry must not affect wake delivery. */ }
+        }
+        return result ? { contextBlocks: [result.appendContext] } : null;
+      })
       .finally(() => {
         deadline?.dispose();
         if (deadline?.signal.aborted) work.abort(deadline.signal.reason);

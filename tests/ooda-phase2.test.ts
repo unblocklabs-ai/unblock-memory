@@ -225,6 +225,45 @@ test("confirmed human commits and Slack directory feed the real People tools and
   assert.equal(h.contributors[0]?.deadlineMs, 0);
 });
 
+test("OODA wake telemetry counts only delivered blocks and contains no content", async t => {
+  const h = await oodaMemory(t, {
+    decisionModel: { enabled: true, apiKey: "test-decision-token" },
+    skillWhisperer: { enabled: false },
+  });
+  const info = t.mock.method(h.host.logger, "info");
+  await h.service.start();
+  const contributor = h.contributors.find(value => value.id === "unblock-memory-whisperers");
+  assert.ok(contributor);
+  using db = openMemoryDatabase(join(h.state, MEMORY_DATABASE));
+  const summary = "Private expectation summary";
+  const { expectation } = upsertExpectation(db, { agentId: "bill", kind: "blocker", dedupKey: "telemetry-test",
+    sourceKind: "manual", sourceRef: "manual:1", audienceKey: "workspace", chatType: "workspace",
+    summary, expectedState: "Unblock the test" });
+
+  // A blank request makes the enabled Memory Whisperer skip; the active blocker still contributes.
+  const ctx = h.wakeContext("", { runId: "sibling-only" });
+  const result = await contributor.contribute(ctx);
+  assert.equal(result?.contextBlocks?.length, 1);
+  const block = result?.contextBlocks?.[0];
+  assert.ok(block);
+  const section = /^<unblock_memory>\n(<expectations>[\s\S]*<\/expectations>)\n<\/unblock_memory>$/u.exec(block)?.[1];
+  assert.ok(section && section.includes(summary));
+
+  resolveExpectation(db, { id: expectation.id, agentId: "bill", status: "dismissed" });
+  assert.equal(await contributor.contribute({ ...ctx, runId: "empty" }), null);
+  assert.deepEqual(info.mock.calls.map(({ arguments: [message, fields] }) => {
+    assert.ok(fields);
+    const { elapsedMs, ...metadata } = fields;
+    assert.ok(typeof elapsedMs === "number" && Number.isFinite(elapsedMs) && elapsedMs >= 0);
+    return [message, metadata];
+  }), [
+    ["Unblock Memory wake contributions", { event: "wake_contributions", runId: "sibling-only", sessionId: ctx.sessionId,
+      delivered: [{ name: "expectations", chars: section.length }], totalChars: block.length }],
+    ["Unblock Memory wake contributions", { event: "wake_contributions", runId: "empty", sessionId: ctx.sessionId,
+      delivered: [], totalChars: 0 }],
+  ]);
+});
+
 test("People observations retry real SQLite contention and drain on orderly stop", async t => {
   const h = await oodaMemory(t, { corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] }] });
   await h.service.start();

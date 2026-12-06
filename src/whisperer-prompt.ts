@@ -88,7 +88,7 @@ export function registerWhispererPrompt(
   if (!Object.values(whisperers).some(Boolean) && !observeTurn) return;
   api.on("before_prompt_build", (event, context) => {
     const surface = whispererSurface(context);
-    if (surface) return build(surface, event, context);
+    if (surface) return build(surface, event, context).then(result => result && { appendContext: result.appendContext });
   });
 }
 
@@ -136,28 +136,29 @@ export function createWhispererPrompt(
     // Finalize only contributions that settled within the budget, before cancelling their shared work signal.
     if (context.ooda && context.abortSignal?.aborted) return;
     const delivered: Partial<Record<WhispererName, WhispererTurnOutcome>> = {};
-    const results = settled.map(entry => {
-      const result = entry?.result;
-      if (!result) return undefined;
+    const blocks = settled.flatMap(entry => {
+      if (!entry) return [];
+      const { name, result } = entry;
       let final: Partial<WhispererContribution> | undefined = result;
       if (result.finalize) {
         try { final = result.finalize(); }
         catch {
-          logger.warn(`unblock-memory ${entry.name} whisperer contribution failed`);
+          logger.warn(`unblock-memory ${name} whisperer contribution failed`);
           final = undefined;
         }
       }
       const telemetry = final ? final.telemetry : result.telemetry && SKIPPED;
-      if (telemetry) delivered[entry.name] = { whispererState: telemetry.whispererState, injectedPaths: [...telemetry.injectedPaths] };
-      return final?.appendContext;
+      if (telemetry) delivered[name] = { whispererState: telemetry.whispererState, injectedPaths: [...telemetry.injectedPaths] };
+      return final?.appendContext ? [{ name, text: final.appendContext }] : [];
     });
     // After finalization, so whisperer reports describe the finalized (delivered) contributions only.
     if (observeTurn) {
       try { observeTurn(event, context, surface, delivered); }
       catch { logger.warn("unblock-memory turn telemetry failed"); }
     }
-    const content = results.filter(Boolean).join("\n");
-    if (content) return { appendContext: `<unblock_memory>\n${content}\n</unblock_memory>` };
-    return undefined;
+    if (blocks.length) return {
+      appendContext: `<unblock_memory>\n${blocks.map(block => block.text).join("\n")}\n</unblock_memory>`,
+      delivered: blocks.map(({ name, text }) => ({ name, chars: text.length })),
+    };
   }
 }

@@ -55,5 +55,9 @@ export type WhispererTurnPin = (context: Parameters<PromptHook>[1]) => () => voi
 export declare function registerWhispererPrompt(api: OpenClawPluginApi, whisperers: Partial<Record<WhispererName, WhispererPrompt>>, triggers: WhispererTriggersConfig, observeTurn?: WhispererTurnObserver, pinTurn?: WhispererTurnPin, credentialForBuild?: () => PromptCredential): void;
 export declare function createWhispererPrompt(logger: Pick<OpenClawPluginApi["logger"], "warn">, whisperers: Partial<Record<WhispererName, WhispererPrompt>>, triggers: WhispererTriggersConfig, observeTurn?: WhispererTurnObserver, pinTurn?: WhispererTurnPin, credentialForBuild?: () => PromptCredential): (surface: WhispererSurface, event: Parameters<PromptHook>[0], context: PromptContext, deadline?: AbortSignal) => Promise<{
     appendContext: string;
+    delivered: {
+        name: "people" | "myTurn" | "expectations" | "memory" | "skill" | "safety";
+        chars: number;
+    }[];
 } | undefined>;
 export {};
