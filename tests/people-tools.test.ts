@@ -21,7 +21,7 @@ import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
 const peopleConfig: UnblockMemoryConfig["people"] = {
   learning: { enabled: false },
   enabled: true,
-  whisperer: { enabled: true, maxChars: 1200 },
+  whisperer: { enabled: true, maxChars: 1200, siblingChatTypes: ["direct"] },
   todos: { maxOpen: 10 },
 };
 

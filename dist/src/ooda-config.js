@@ -116,6 +116,7 @@ export function resolveOodaConfig(host, raw = host.pluginConfig) {
     const importedCorpora = legacySources(legacyImport).map(source => source.corpus);
     const memory = record(full.memoryWhisperer);
     const people = record(full.people);
+    const peopleWhisperer = record(people?.whisperer);
     const triggers = full.whispererTriggers;
     const steward = record(full.steward);
     const extraction = record(full.extraction);
@@ -151,8 +152,8 @@ export function resolveOodaConfig(host, raw = host.pluginConfig) {
             ...memory,
         } : full.memoryWhisperer,
         people: full.people === undefined || people ? { enabled: true, ...people,
-            whisperer: people?.whisperer === undefined || record(people.whisperer)
-                ? { enabled: people?.enabled !== false, ...record(people?.whisperer) } : people.whisperer,
+            whisperer: people?.whisperer === undefined || peopleWhisperer
+                ? { enabled: people?.enabled !== false, ...peopleWhisperer } : people.whisperer,
         } : full.people,
         whispererTriggers: triggers ?? { cron: WHISPERER_NAMES, heartbeat: WHISPERER_NAMES, subagent: [] },
     }, "ooda", importedCorpora);

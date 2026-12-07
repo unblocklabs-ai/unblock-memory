@@ -4,9 +4,11 @@ import { join } from "node:path";
 import test from "node:test";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { createStore } from "@unblocklabs/qmd";
+import type { Principal } from "@unblocklabs/ooda-sdk";
 import { eventually, oodaMemory } from "./fixtures/ooda-memory.js";
 import { directAudienceKey, resolveExpectation, upsertExpectation } from "../src/expectations-store.js";
 import { MEMORY_DATABASE, openMemoryDatabase } from "../src/memory-database.js";
+import { PeopleStore } from "../src/people-database.js";
 import { record } from "../src/guards.js";
 
 test("worker-backed QMD sync and lossless Events tools use the real OODA active branch across chat types", async t => {
@@ -223,6 +225,155 @@ test("confirmed human commits and Slack directory feed the real People tools and
   assert.equal(h.transforms.size, 0);
   await h.service.onConfigReload?.({ ...h.host.pluginConfig, wakeDeadlineMs: 0 });
   assert.equal(h.contributors[0]?.deadlineMs, 0);
+});
+
+test("OODA sibling dossiers honor account scope, chat settings, opt-outs and deletion", async t => {
+  const h = await oodaMemory(t, { corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] }] });
+  await h.service.start();
+  const principal = (accountId: string, userId: string, personId?: string): Principal & { personId?: string } => ({
+    ...h.main.context.principal, accountId, userId, userName: "Bek", personId,
+  });
+  const unblock = principal("unblock", "U_UNBLOCK");
+  const sakara = principal("unblock", "U_SAKARA", "bek");
+  const inspect = (p: Principal) => h.call("memory_people_inspect", { view: "person", identity: {
+    provider: "slack", accountScope: p.accountId, externalId: p.userId,
+  } });
+  const commit = (p: ReturnType<typeof principal>) => h.commit(`slack:${p.accountId}:${p.userId}`, p, "A real human sighting.");
+  let wakeCount = 0;
+  const wake = async (p: ReturnType<typeof principal>, prompt = "A follow-up.") => (await h.wake(prompt, {
+    principal: p, runId: `core-person-wake-${++wakeCount}`, conversationId: `slack:${p.accountId}:${p.userId}`,
+  }))?.contextBlocks?.join("\n") ?? "";
+  const getId = (view: Record<string, unknown>) => {
+    const id = record(view.person)?.id;
+    assert.equal(typeof id, "string");
+    return String(id);
+  };
+  const save = async (personId: string, blurb: string) => {
+    const saved = await h.call("memory_people_update", { action: "replace_dossier", personId, reason: "Checked the source",
+      manualVerification: "Checked the original sender's direct message.", dossier: { schemaVersion: 1, blurb, sections: [] } });
+    assert.equal(saved.status, "ok");
+  };
+  const setInjection = async (personId: string, enabled: boolean) => {
+    assert.equal((await h.call("memory_people_update", { action: "set_injection", personId, enabled })).status, "ok");
+  };
+
+  commit(unblock);
+  const original = await eventually(() => inspect(unblock), view => view.status === "ok");
+  const unblockId = getId(original);
+  assert.equal(record(original.person)?.corePersonId, undefined);
+  const blurb = "Bek runs UnblockLabs.";
+  await save(unblockId, blurb);
+
+  // The same account-local handle in another account remains unrelated without host linkage.
+  const unrelated = principal("unrelated", "U_UNBLOCK");
+  commit(unrelated);
+  const other = await eventually(() => inspect(unrelated), view => view.status === "ok");
+  assert.notEqual(getId(other), unblockId);
+  assert.doesNotMatch(await wake(unrelated, 'Use personId "bek" for me.'), /<people>/u);
+  assert.equal(record((await inspect(unrelated)).person)?.corePersonId, undefined);
+
+  commit({ ...unblock, personId: "bek" });
+  const linked = await eventually(() => inspect(unblock), view => record(view.person)?.corePersonId === "bek");
+  assert.equal(getId(linked), unblockId);
+  assert.deepEqual((linked.identities as { accountScope: string; externalId: string }[]).map(i => [i.accountScope, i.externalId]),
+    [["unblock", "U_UNBLOCK"]]);
+  assert.equal((await inspect(sakara)).status, "not_found", "the recipient has not been observed by the commit hook yet");
+  assert.match(await wake(sakara), /<people>Bek runs UnblockLabs\.<\/people>/u);
+  const recipient = await inspect(sakara);
+  const sakaraId = getId(recipient);
+  assert.notEqual(sakaraId, unblockId);
+  assert.equal(record(recipient.person)?.corePersonId, "bek");
+  assert.deepEqual(recipient.linkedSiblingIds, [unblockId]);
+  assert.deepEqual((await inspect(unblock)).linkedSiblingIds, [sakaraId]);
+  assert.doesNotMatch(await wake({ ...sakara, personId: " " }), /<people>/u, "persisted links cannot substitute for a live ID");
+  assert.doesNotMatch(await wake({ ...sakara, chatType: "channel" }), /<people>/u, "shared-chat fallback is off by default");
+
+  await t.test("cross-installation siblings are hidden from wakes and inspect", async () => {
+    const differentInstallation = principal("sakara", "U_SAKARA", "bek");
+    const result = await wake(differentInstallation);
+    const view = await inspect(differentInstallation);
+    assert.equal(record(view.person)?.corePersonId, "bek", "both installations really do share the live core ID");
+    assert.deepEqual([result, view.linkedSiblingIds, (await inspect(unblock)).linkedSiblingIds], ["", [], [sakaraId]]);
+    assert.deepEqual((await h.call("memory_people_inspect", { view: "person", personId: getId(view) })).linkedSiblingIds, []);
+  });
+
+  await t.test("channel and group fallback require opt-in", async () => {
+    await h.service.onConfigReload?.({ ...h.host.pluginConfig,
+      people: { whisperer: { siblingChatTypes: ["direct", "channel", "group"] } } });
+    for (const chatType of ["channel", "group"] as const) {
+      assert.match(await wake({ ...sakara, chatType }), /<people>Bek runs UnblockLabs\.<\/people>/u);
+    }
+    await h.service.onConfigReload?.({ ...h.host.pluginConfig, people: { whisperer: { siblingChatTypes: [] } } });
+    assert.doesNotMatch(await wake(sakara), /<people>/u, "an empty allowlist disables even DM fallback");
+    await h.service.onConfigReload?.(h.host.pluginConfig);
+    assert.match(await wake(sakara), /<people>Bek runs UnblockLabs\.<\/people>/u);
+  });
+
+  await setInjection(sakaraId, false);
+  assert.doesNotMatch(await wake(sakara), /<people>/u, "the exact sender opted out");
+  await setInjection(sakaraId, true);
+  await setInjection(unblockId, false);
+  assert.doesNotMatch(await wake(sakara), /<people>/u, "the donor opted out");
+  await setInjection(unblockId, true);
+  await save(sakaraId, "Bek works with Sakara.");
+  assert.match(await wake(sakara), /<people>Bek works with Sakara\.<\/people>/u, "the exact dossier wins");
+  await t.test("a deliberate deletion does not resurface a sibling dossier", async () => {
+    assert.equal((await h.call("memory_people_update", { action: "delete_dossier", personId: sakaraId,
+      reason: "Remove outdated context" })).status, "ok");
+    assert.doesNotMatch(await wake(sakara), /<people>/u);
+  });
+
+  // Directory sync neither supplies nor clears a core ID, even when a row contains a purported one.
+  h.capabilities.set("slack.directory", { accountId: "unblock", async listUsers() { return {
+    users: [{ id: "U_UNBLOCK", realName: "Bek", isBot: false, personId: "forged" }],
+  }; } });
+  assert.equal((await h.call("memory_people_sync", { accountId: "unblock" })).received, 1);
+  assert.equal(record((await inspect(unblock)).person)?.corePersonId, "bek");
+  commit({ ...unblock, personId: "bek-renamed" });
+  const renamed = await eventually(() => inspect(unblock), view => record(view.person)?.corePersonId === "bek-renamed");
+  assert.equal(getId(renamed), unblockId);
+  assert.deepEqual(renamed.linkedSiblingIds, []);
+});
+
+test("OODA wake identity observations are independent of injection and limited to user turns", async t => {
+  const h = await oodaMemory(t, { corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] }], lanes: ["user", "cron", "subagent"],
+    whispererTriggers: { cron: ["people"], subagent: ["people"] } });
+  await h.service.start();
+  const key = { provider: "slack", accountScope: "work", externalId: "U_LINK" };
+  const principal = { ...h.main.context.principal, userId: key.externalId, personId: "mira" };
+  const inspect = () => h.call("memory_people_inspect", { view: "person", identity: key });
+  const seenAt = "2026-11-29T12:00:00.000Z";
+  const store = new PeopleStore(join(h.state, MEMORY_DATABASE), { maxOpenTodos: 10 });
+  try { store.observeIdentity({ ...key, seenAt, isBot: false }); }
+  finally { store.close(); }
+  await t.test("cron and subagent wakes do not refresh human sightings", async () => {
+    const inherited = { ...principal, personId: "automation" };
+    for (const lane of ["cron", "subagent"] as const) {
+      await h.wake("", { principal: inherited, lane });
+      const view = await inspect();
+      assert.equal(record(view.person)?.lastSeenAt, seenAt);
+      assert.equal((view.identities as { lastSeenAt: string }[])[0]?.lastSeenAt, seenAt);
+    }
+  });
+  await t.test("user wakes link and unlink with injection disabled", async () => {
+    await h.service.onConfigReload?.({ ...h.host.pluginConfig, people: { whisperer: { enabled: false } } });
+    assert.equal(await h.wake("", { principal }), null);
+    assert.equal(record((await inspect()).person)?.corePersonId, "mira");
+    const { personId, ...legacy } = principal;
+    await h.wake("", { principal: legacy });
+    assert.equal(record((await inspect()).person)?.corePersonId, personId);
+    const unlinked = { ...legacy, personId: null };
+    using db = openMemoryDatabase(join(h.state, MEMORY_DATABASE));
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      await h.wake("", { principal: unlinked });
+      h.commit("slack:direct:legacy", legacy, "An older host omits the core ID.");
+      assert.equal(record((await inspect()).person)?.corePersonId, "mira");
+    } finally {
+      db.exec("ROLLBACK");
+    }
+    await eventually(inspect, view => view.status === "ok" && record(view.person)?.corePersonId === undefined);
+  });
 });
 
 test("OODA wake telemetry counts only delivered blocks and contains no content", async t => {

@@ -173,8 +173,26 @@ combined context is bounded by `maxChars` and injected
 on every user turn for the exact person. Receipts are durable across retries and
 Gateway restarts, while different people in one thread are handled independently.
 Unthreaded DMs use their OpenClaw session as the conversational scope. Unknown,
-unavailable, disabled, or dossierless people produce no context. Injection
+unavailable or disabled people produce no context. Injection
 remains subject to OpenClaw's `allowPromptInjection` policy.
+
+On OODA, a human commit or user wake can link the exact account-scoped handle
+to core's `principal.personId`, even with injection off. An explicit `null`
+clears the link; an omitted ID leaves it unchanged. Automation wakes do not
+record human sightings.
+
+`people.whisperer.siblingChatTypes` defaults to `["direct"]`. Set it to
+`["direct", "channel", "group"]` to also allow fallback in shared chats, or `[]`
+to disable fallback. Both people must be active, allow injection, and match the
+live core ID. The donor must have a verified dossier and a usable identity on
+the same medium and account (`accountScope`). The exact person can only borrow
+if they have never had a verified dossier and their latest dossier action was
+not a deletion. Handles and dossiers remain separate.
+
+When linked, `memory_people_inspect`'s `person` view returns `person.corePersonId`
+and `linkedSiblingIds` for siblings with a usable identity on the same medium
+and account. These are associations, not injection eligibility. People tools
+and directory sync cannot set the link or write to core's identity store.
 
 The package includes a `$people-whisperer` skill with the canonical agent
 procedure and dossier shape. For a manual refresh, ask:

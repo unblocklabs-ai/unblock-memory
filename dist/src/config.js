@@ -39,7 +39,7 @@ const MEMORY_LIMITS = { maxJudgeCandidates: memory.maxJudgeCandidates, maxFinali
     gateTimeoutMs: memory.gateTimeoutMs, extractTimeoutMs: memory.extractTimeoutMs };
 export const DEFAULT_PEOPLE_CONFIG = {
     enabled: false,
-    whisperer: { enabled: false, maxChars: DEFAULTS.people.defaultWhispererMaxChars },
+    whisperer: { enabled: false, maxChars: DEFAULTS.people.defaultWhispererMaxChars, siblingChatTypes: ["direct"] },
     slackDirectory: { maxEntriesPerRun: DEFAULTS.people.slackMaxEntriesPerRun },
     todos: { maxOpen: DEFAULTS.people.defaultTodosMaxOpen },
     learning: DEFAULT_LEARNING,
@@ -480,7 +480,15 @@ function resolveRecallLedger(value) {
         turnContextTtlMs: integer(config.turnContextTtlMs, DEFAULTS.recallLedger.defaultTurnContextTtlMs, "recallLedger.turnContextTtlMs", 0),
         maxTurnContexts: integer(config.maxTurnContexts, DEFAULTS.recallLedger.defaultMaxTurnContexts, "recallLedger.maxTurnContexts", 0) };
 }
-function resolvePeople(value) {
+function resolveChatTypes(value, ooda, field) {
+    const allowed = ooda ? OODA_CHAT_TYPES : CHAT_TYPES;
+    const isChatType = (type) => allowed.some(valid => valid === type);
+    if (!Array.isArray(value) || !value.every(isChatType)) {
+        throw new Error(`unblock-memory ${field} must be an array of: ${allowed.join(", ")}`);
+    }
+    return [...new Set(value)];
+}
+function resolvePeople(value, ooda) {
     if (value === undefined)
         return DEFAULT_PEOPLE_CONFIG;
     if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -496,7 +504,7 @@ function resolvePeople(value) {
         throw new Error("unblock-memory people.whisperer must be an object");
     }
     const whispererRecord = whisperer;
-    assertOnlyKeys(whispererRecord, ["enabled", "maxChars"], "people.whisperer");
+    assertOnlyKeys(whispererRecord, ["enabled", "maxChars", "siblingChatTypes"], "people.whisperer");
     const whispererEnabled = whispererRecord.enabled ?? false;
     if (typeof whispererEnabled !== "boolean") {
         throw new Error("unblock-memory people.whisperer.enabled must be a boolean");
@@ -515,6 +523,8 @@ function resolvePeople(value) {
             enabled: whispererEnabled,
             // `0` = unlimited: every consumer (store, hooks, person view, primer tool) handles it natively.
             maxChars: integer(whispererRecord.maxChars, DEFAULT_PEOPLE_CONFIG.whisperer.maxChars, "people.whisperer.maxChars"),
+            siblingChatTypes: whispererRecord.siblingChatTypes === undefined ? DEFAULT_PEOPLE_CONFIG.whisperer.siblingChatTypes
+                : resolveChatTypes(whispererRecord.siblingChatTypes, ooda, "people.whisperer.siblingChatTypes"),
         },
         todos: {
             maxOpen: integer(todosRecord.maxOpen, DEFAULT_PEOPLE_CONFIG.todos.maxOpen, "people.todos.maxOpen"),
@@ -531,12 +541,8 @@ function resolveEventsTools(value, corpora, ooda) {
     const chatTypes = config.chatTypes === undefined
         ? ooda ? OODA_CHAT_TYPES : corpora.find(corpus => corpus.kind === "sessions")?.chatTypes ?? ["channel", "group"]
         : config.chatTypes;
-    const isChatType = (type) => (ooda ? OODA_CHAT_TYPES : CHAT_TYPES).some(valid => valid === type);
-    if (!Array.isArray(chatTypes) || !chatTypes.every(isChatType)) {
-        throw new Error("unblock-memory eventsTools.chatTypes must be an array of channel, group, or direct");
-    }
     return {
-        enabled, chatTypes: [...new Set(chatTypes)],
+        enabled, chatTypes: resolveChatTypes(chatTypes, ooda, "eventsTools.chatTypes"),
         defaultSearchLimit: integer(config.defaultSearchLimit, limits.defaultSearchLimit, "eventsTools.defaultSearchLimit"),
         defaultSessionsLimit: integer(config.defaultSessionsLimit, limits.defaultSessionsLimit, "eventsTools.defaultSessionsLimit"),
         defaultReadEvents: integer(config.defaultReadEvents, limits.defaultReadEvents, "eventsTools.defaultReadEvents"),
@@ -557,7 +563,7 @@ export function resolveConfig(value, host = "openclaw", importedCorpora = []) {
         maxResults: integer(rawRetrieval.maxResults, RETRIEVAL_DEFAULTS.maxResults, "retrieval.maxResults"),
         candidatesPerLane: integer(rawRetrieval.candidatesPerLane, RETRIEVAL_DEFAULTS.candidatesPerLane, "retrieval.candidatesPerLane"),
     };
-    const people = resolvePeople(config.people);
+    const people = resolvePeople(config.people, host === "ooda");
     const peoplePrimer = resolvePeoplePrimer(config.peoplePrimer, corpora, people.enabled);
     const reviewCorpora = corpora.filter(corpus => corpus.kind !== "skills").map(corpus => corpus.name);
     const approval = host === "ooda" ? { enabled: reviewCorpora.length > 0, corpora: reviewCorpora } : undefined;

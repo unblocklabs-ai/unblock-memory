@@ -1,4 +1,4 @@
-import type { JsonSchemaObject, OodaHostContext, OodaPluginApi, OodaPluginDefinition, OodaTool, ToolCallContext,
+import type { JsonSchemaObject, OodaHostContext, OodaPluginApi, OodaPluginDefinition, OodaTool, Principal, ToolCallContext,
   ToolResultTransformInput, WakeContext, WakeContributor } from "@unblocklabs/ooda-sdk";
 import type { OpenClawPluginApi, OpenClawPluginToolFactory } from "openclaw/plugin-sdk/plugin-entry";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
@@ -10,7 +10,7 @@ import { createGetTool, createSearchTool, createSyncSessionsTool, createSyncStat
 import { registerEventsTools } from "./events-tools.js";
 import { registerPeopleTools } from "./people-tools.js";
 import { registerPeoplePrimerTool } from "./people-primer-tool.js";
-import { createOodaPeopleWhisperer } from "./people-hooks.js";
+import { createOodaPeopleWhisperer, oodaCorePersonId } from "./people-hooks.js";
 import { peopleStoreOptions } from "./people-database.js";
 import { PeopleStorePool } from "./people-store-pool.js";
 import { oodaSlackDirectory } from "./ooda-slack-directory.js";
@@ -30,7 +30,6 @@ import { nonBlank, record } from "./guards.js";
 import { createDisposableLongSignal, setLongInterval } from "./long-timer.js";
 import { DEFAULTS } from "./defaults.js";
 import { isSqliteBusy, WorkStore } from "./work-store.js";
-import type { PeopleStore } from "./people-database.js";
 import type { MemoryToolContext } from "./tool-context.js";
 import { jsonResult } from "./tool-result.js";
 import { registerCurationTools } from "./curation-tools.js";
@@ -62,6 +61,16 @@ type Sync = { status: "idle" } | { status: "owed"; retryAt: number; retryDelayMs
 
 function wakeSurface(lane: WakeContext["lane"]): WhispererSurface {
   return lane === "cron" || lane === "heartbeat" || lane === "subagent" ? lane : "user";
+}
+
+function peopleSighting(principal?: Principal) {
+  const accountScope = nonBlank(principal?.accountId), externalId = nonBlank(principal?.userId);
+  if (principal?.isBot !== false || !accountScope || !externalId) return;
+  return {
+    key: JSON.stringify([principal.medium, accountScope, externalId]),
+    identity: { provider: principal.medium, accountScope, externalId, displayName: principal.userName, isBot: false },
+    corePersonId: oodaCorePersonId(principal),
+  };
 }
 
 /** The shared handlers subscribe to these lifecycle events; OODA owns when they are emitted. */
@@ -268,16 +277,32 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     return work;
   }
 
-  const pendingPeople = new Map<string, Parameters<PeopleStore["observeIdentity"]>[0]>();
+  type PeopleSighting = NonNullable<ReturnType<typeof peopleSighting>>;
+  const pendingPeople = new Map<string, PeopleSighting>();
   let scheduled: ReturnType<typeof setTimeout> | undefined;
   const sessionSyncEnabled = config.corpora.some(corpus => corpus.kind === "sessions");
   let requestedEpoch = 0;
   let sync: Sync = { status: "idle" };
+  function writePeopleSighting({ identity, corePersonId }: PeopleSighting, busyTimeoutMs: number) {
+    const store = stores.get(env.agentId, { busyTimeoutMs });
+    store.withBusyTimeout(busyTimeoutMs, () => store.observeIdentity(identity, { corePersonId }));
+  }
+  function observePeopleWake(principal: Principal) {
+    const sighting = peopleSighting(principal);
+    if (!sighting || sighting.corePersonId === undefined) return;
+    try {
+      writePeopleSighting(sighting, HOT_PATH_BUSY_TIMEOUT_MS);
+      pendingPeople.delete(sighting.key); // The live wake supersedes any queued link for this sighting.
+    } catch (error) {
+      if (!isSqliteBusy(error)) { warn(error); return; }
+      pendingPeople.set(sighting.key, sighting);
+      queue(false);
+    }
+  }
   function flushPeople(busyTimeoutMs: number) {
-    for (const [key, identity] of pendingPeople) {
+    for (const [key, sighting] of pendingPeople) {
       try {
-        const store = stores.get(env.agentId, { busyTimeoutMs });
-        store.withBusyTimeout(busyTimeoutMs, () => store.observeIdentity(identity));
+        writePeopleSighting(sighting, busyTimeoutMs);
       } catch (error) {
         if (isSqliteBusy(error)) return; // The same write lock would block every remaining observation.
         host.logger.warn("Unblock Memory People observation failed", { error: String(error) });
@@ -324,12 +349,10 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
   function start() {
     disposers.push(host.transcripts.onCommitted(({ kind, principal }) => {
       if (signal.aborted) return;
-      const accountScope = nonBlank(principal?.accountId), externalId = nonBlank(principal?.userId);
-      if (config.people.enabled && kind === "user" && principal?.isBot === false && accountScope && externalId) {
-        const key = JSON.stringify([principal.medium, accountScope, externalId]);
-        pendingPeople.set(key, {
-          provider: principal.medium, accountScope, externalId, displayName: principal.userName, isBot: false,
-        });
+      const sighting = config.people.enabled && kind === "user" ? peopleSighting(principal) : undefined;
+      if (sighting) {
+        const { key, corePersonId } = sighting;
+        pendingPeople.set(key, { ...sighting, corePersonId: corePersonId === undefined ? pendingPeople.get(key)?.corePersonId : corePersonId });
       }
       queue(kind === "user" || kind === "assistant" || kind === "compaction" || kind === "tool_result");
     }));
@@ -410,6 +433,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     const abortSignal = AbortSignal.any([signal, work.signal, ...(ctx.signal ? [ctx.signal] : [])]);
     const surface = wakeSurface(ctx.lane);
     const principal = ctx.principal;
+    if (!internalWake && ctx.lane === "user" && config.people.enabled && !abortSignal.aborted) observePeopleWake(principal);
     const visible = ctx.recentEvents.filter(event => event.eventId !== ctx.ingressEventId &&
       visibleOodaEvent(event) && (event.kind === "user" || event.kind === "assistant"));
     const cleanUserText = internalWake ? undefined : ctx.cleanUserText;

@@ -168,11 +168,20 @@ function personView(stores, agentId, selector, maxChars) {
     const contribution = person.status === "active" && person.injectionEnabled && dossier
         ? renderPeopleWhisper(renderPeopleDossier(dossier.dossier, Date.now(), store.agentLessonMaxTtlMs), maxChars)
         : undefined;
+    const identities = store.listIdentities(person.id);
+    const corePersonId = person.corePersonId;
+    const linkedSiblingIds = corePersonId && [...new Set(identities.flatMap(identity => {
+            if (identity.isBot === true || identity.isDeactivated || ("identity" in selector &&
+                (identity.provider !== selector.identity.provider || identity.accountScope !== selector.identity.accountScope)))
+                return [];
+            return store.findPeopleByCorePersonId(corePersonId, identity).flatMap(sibling => sibling.id === person.id ? [] : [sibling.id]);
+        }))].sort();
     return {
         status: "ok",
         person,
+        ...(linkedSiblingIds ? { linkedSiblingIds } : {}),
         company: person.companyId ? store.getCompany(person.companyId) : undefined,
-        identities: store.listIdentities(person.id),
+        identities,
         dossier,
         revision,
         injectionEligible: contribution !== undefined,

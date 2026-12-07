@@ -54,7 +54,7 @@ type AgentEnd = (
 const peopleConfig: UnblockMemoryConfig["people"] = {
   learning: { enabled: false },
   enabled: true,
-  whisperer: { enabled: true, maxChars: 30 },
+  whisperer: { enabled: true, maxChars: 30, siblingChatTypes: ["direct"] },
   todos: { maxOpen: 10 },
 };
 
@@ -118,7 +118,7 @@ function promptContext(senderId: string, runId: string, sessionKey = slackContex
 }
 
 test("injects a saved interaction correction on the next turn of the same thread", async t => {
-  const h = await harness(t, { ...peopleConfig, whisperer: { enabled: true, maxChars: 1200 } });
+  const h = await harness(t, { ...peopleConfig, whisperer: { ...peopleConfig.whisperer, maxChars: 1200 } });
   try {
     const store = h.stores.get("bill");
     const person = store.upsertIdentity({ provider: "slack", accountScope: "workspace-a", externalId: "U123" }).person;
@@ -325,7 +325,7 @@ test("both People Whisperers drop revoked or expired receipts at handoff and on 
       await t.test(`${host}: ${change}`, async t => {
         let now = Date.now();
         t.mock.method(Date, "now", () => now);
-        const config = { ...peopleConfig, whisperer: { enabled: true, maxChars: 1_200 } };
+        const config = { ...peopleConfig, whisperer: { ...peopleConfig.whisperer, maxChars: 1_200 } };
         const h = await harness(t, config);
         t.after(() => h.stores.closeAll());
         const store = h.stores.get("bill");
@@ -381,7 +381,7 @@ test("both People Whisperers drop revoked or expired receipts at handoff and on 
 });
 
 test("People receipt keeps raw text but escapes closing tags on first output and replay", async t => {
-  const testHarness = await harness(t, { ...peopleConfig, whisperer: { enabled: true, maxChars: 200 } });
+  const testHarness = await harness(t, { ...peopleConfig, whisperer: { ...peopleConfig.whisperer, maxChars: 200 } });
   try {
     const store = testHarness.stores.get("bill");
     const { person } = store.upsertIdentity({ provider: "slack", accountScope: "workspace-a", externalId: "U123" });
@@ -399,7 +399,7 @@ test("People receipt keeps raw text but escapes closing tags on first output and
 });
 
 test("People receipt respects a smaller replay budget and zero stays unlimited", async t => {
-  const config = { ...peopleConfig, whisperer: { enabled: true, maxChars: 0 } };
+  const config = { ...peopleConfig, whisperer: { ...peopleConfig.whisperer, maxChars: 0 } };
   const h = await harness(t, config);
   t.after(() => h.stores.closeAll());
   const store = h.stores.get("bill");
@@ -411,7 +411,7 @@ test("People receipt respects a smaller replay budget and zero stays unlimited",
     ooda: { conversationId: "C123", principal: { medium: "slack", accountId: "workspace-a", userId: "U123",
       threadId: "100.0", isBot: false, chatType: "channel" } } };
   const build = (maxChars: number) => createWhispererPrompt({ warn() {} }, {
-    people: createOodaPeopleWhisperer(h.stores, { ...config, whisperer: { enabled: true, maxChars } }),
+    people: createOodaPeopleWhisperer(h.stores, { ...config, whisperer: { ...config.whisperer, maxChars } }),
   }, resolveConfig({}).whispererTriggers)("user", event, context);
   assert.match((await build(0))?.appendContext ?? "", /owns the final customer approval/u);
   assert.equal(await build(10), undefined, "an over-budget replay is dropped, not truncated out of scope");
@@ -426,7 +426,7 @@ test("People whispers and receipts omit an over-budget scoped claim rather than 
   const whole = `${prefix} [Scope: ${scope}]`;
   for (const [budget, expected] of [[prefix.length, blurb], [whole.length, whole]] as const) {
     await t.test(`budget ${budget}`, async () => {
-      const h = await harness(t, { ...peopleConfig, whisperer: { enabled: true, maxChars: budget } });
+      const h = await harness(t, { ...peopleConfig, whisperer: { ...peopleConfig.whisperer, maxChars: budget } });
       try {
         const store = h.stores.get("bill");
         const { person } = store.upsertIdentity({ provider: "slack", accountScope: "workspace-a", externalId: "U123" });

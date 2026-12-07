@@ -1097,6 +1097,37 @@ test("stores one durable whisper receipt per thread and person", async t => {
   }
 });
 
+test("adds the core identity link to a v5 database without changing its people or handles", async t => {
+  const path = await temporaryPath(t);
+  const store = new PeopleStore(path, options);
+  const identity = { provider: "slack", accountScope: "unblock", externalId: "U_UNBLOCK" };
+  const { person, identity: before } = store.upsertIdentity(identity);
+  store.setInjection(person.id, false);
+  store.close();
+
+  // Reproduce the previous release's v5 schema, including its real indexes and FK relationships.
+  {
+    using db = new DatabaseSync(path);
+    db.exec("DROP INDEX IF EXISTS idx_people_core_person_id");
+    if (db.prepare("SELECT 1 FROM pragma_table_info('people') WHERE name = 'core_person_id'").get()) {
+      db.exec("ALTER TABLE people DROP COLUMN core_person_id");
+    }
+  }
+
+  for (let opens = 0; opens < 2; opens++) {
+    const migrated = new PeopleStore(path, options);
+    try {
+      assert.equal(migrated.findPersonByIdentity(identity.provider, identity.accountScope, identity.externalId)?.id, person.id);
+      assert.deepEqual(migrated.listIdentities(person.id), [before]);
+      assert.equal(migrated.getPerson(person.id)?.injectionEnabled, false);
+      using db = new DatabaseSync(path, { readOnly: true });
+      assert.equal(db.prepare("SELECT core_person_id FROM people WHERE id = ?").get(person.id)?.core_person_id, null);
+      assert.deepEqual(db.prepare("SELECT name FROM pragma_index_info('idx_people_core_person_id')").all().map(row => row.name),
+        ["core_person_id"]);
+    } finally { migrated.close(); }
+  }
+});
+
 test("migrates version 1 people directly to current agent-owned semantics", async t => {
   const path = await temporaryPath(t);
   const db = new DatabaseSync(path);
@@ -1306,6 +1337,24 @@ test("observeIdentity coalesces unchanged repeat sightings without a write and k
     assert.equal(store.findPersonByIdentity("slack", "workspace", "U2")?.displayName, "Ravi");
   } finally {
     db.close();
+    store.close();
+  }
+});
+
+test("observeIdentity unlinks on null and preserves a link when the host omits it", async t => {
+  const store = new PeopleStore(await temporaryPath(t), options);
+  try {
+    const key = { provider: "slack", accountScope: "work", externalId: "U1" };
+    const person = () => store.findPersonByIdentity(key.provider, key.accountScope, key.externalId);
+    const sighting = { ...key, seenAt: "2026-11-29T12:00:00.000Z" };
+    store.observeIdentity(sighting, { corePersonId: "mira" });
+    const id = person()?.id;
+    store.observeIdentity(sighting, { corePersonId: undefined, coalesceMs: 0 });
+    assert.equal(person()?.corePersonId, "mira");
+    store.observeIdentity(sighting, { corePersonId: null });
+    assert.equal(person()?.corePersonId, undefined);
+    assert.equal(person()?.id, id);
+  } finally {
     store.close();
   }
 });

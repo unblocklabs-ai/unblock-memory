@@ -158,14 +158,28 @@ function peopleReceipt(store, find, threadKey, runId, maxChars, busyTimeoutMs) {
             }) });
     });
 }
+/** The pinned SDK predates this host-resolved field. Never infer it from message content or directory data. */
+export function oodaCorePersonId(principal) {
+    return principal.personId === null ? null : nonBlank(principal.personId);
+}
 export function createOodaPeopleWhisperer(stores, config) {
     return (_event, { ooda, agentId, runId }) => {
         const principal = ooda?.principal;
+        const accountScope = nonBlank(principal?.accountId), externalId = nonBlank(principal?.userId);
         if (!config.whisperer.enabled || !agentId || !runId || !ooda || !principal ||
-            principal.isBot !== false || !principal.accountId || !principal.userId)
+            principal.isBot !== false || !accountScope || !externalId)
             return;
         const store = stores.get(agentId, { busyTimeoutMs: HOT_PATH_BUSY_TIMEOUT_MS });
-        const find = () => store.findPersonByIdentity(principal.medium, principal.accountId, principal.userId);
+        const liveCorePersonId = oodaCorePersonId(principal);
+        const find = () => {
+            const exact = store.findPersonByIdentity(principal.medium, accountScope, externalId);
+            // Re-run the selection at handoff so changes to either person's eligibility or link revoke a prepared whisper.
+            if (!exact || exact.status !== "active" || !exact.injectionEnabled || !config.whisperer.siblingChatTypes.includes(principal.chatType) ||
+                !liveCorePersonId || exact.corePersonId !== liveCorePersonId || !store.canBorrowSiblingDossier(exact.id))
+                return exact;
+            return store.findPeopleByCorePersonId(liveCorePersonId, { provider: principal.medium, accountScope }).find(sibling => sibling.id !== exact.id && sibling.status === "active" && sibling.injectionEnabled &&
+                store.isDossierVerified(sibling.id)) ?? exact;
+        };
         return peopleReceipt(store, find, JSON.stringify([ooda.conversationId, principal.threadId]), runId, config.whisperer.maxChars, HOT_PATH_BUSY_TIMEOUT_MS);
     };
 }

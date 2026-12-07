@@ -105,6 +105,7 @@ export type UnblockMemoryConfig = {
         whisperer: {
             enabled: boolean;
             maxChars: number;
+            siblingChatTypes: readonly ChatType[];
         };
         slackDirectory?: {
             maxEntriesPerRun: number;

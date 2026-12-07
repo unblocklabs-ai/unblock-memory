@@ -214,7 +214,7 @@ test("keeps PeopleSQL off by default and validates its bounded controls", () => 
     }).people,
     {
       enabled: true,
-      whisperer: { enabled: true, maxChars: 800 },
+      whisperer: { enabled: true, maxChars: 800, siblingChatTypes: ["direct"] },
       todos: { maxOpen: 20 },
       learning: { ...DEFAULT_PEOPLE_CONFIG.learning, enabled: true },
       slackDirectory: { maxEntriesPerRun: 200 },
@@ -240,6 +240,21 @@ test("keeps PeopleSQL off by default and validates its bounded controls", () => 
   assert.equal(unlimitedPeople.whisperer.maxChars, 0);
   assert.equal(unlimitedPeople.todos.maxOpen, 0);
   assert.throws(() => resolveConfig({ people: { extra: true } }), /unknown property/);
+});
+
+test("People sibling chat types accept opt-ins and an empty list, and reject invalid values", async () => {
+  const validate = await manifestValidator("unblock-memory:test:people-sibling-chat-types");
+  const config = (siblingChatTypes: unknown) => ({ people: { whisperer: { siblingChatTypes } } });
+  assert.deepEqual(resolveConfig({}).people.whisperer.siblingChatTypes, ["direct"]);
+  for (const [input, expected] of [[[], []], [["direct", "channel", "group", "direct"], ["direct", "channel", "group"]]]) {
+    const hosted = validate(config(input));
+    assert.equal(hosted.ok, true);
+    assert.deepEqual(resolveConfig(hosted.value).people.whisperer.siblingChatTypes, expected);
+  }
+  for (const input of [null, "direct", ["dm"], [1], ["internal"]]) {
+    assert.equal(validate(config(input)).ok, false, JSON.stringify(input));
+    assert.throws(() => resolveConfig(config(input)), /people\.whisperer\.siblingChatTypes/u);
+  }
 });
 
 test("enables skill whispering by default only once a skills corpus exists and validates its lean controls", () => {

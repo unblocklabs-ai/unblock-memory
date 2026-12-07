@@ -74,6 +74,7 @@ export type PersonDossierChangeSummary = Omit<PersonDossierChange, "beforeDossie
 };
 export type Person = {
     id: string;
+    corePersonId?: string;
     displayName: string;
     preferredName: string | null;
     status: "active" | "unavailable" | "archived";
@@ -186,13 +187,16 @@ export declare class PeopleStore {
      * Hot-path inbound sighting (one per Slack message). Reads outside the write lock and skips the write when the
      * identity was seen within `coalesceMs` with unchanged metadata; otherwise writes atomically (first creation and
      * the inactive-person check stay under `BEGIN IMMEDIATE`) without hydrating a read-back result.
+     * `corePersonId` is host-only: null unlinks, undefined leaves the link unchanged.
      */
     observeIdentity(input: Omit<IdentityInput, "syncedAt">, options?: {
         coalesceMs?: number;
+        corePersonId?: string | null;
     }): "coalesced" | "created" | "updated" | "inactive";
     /** Runs `fn` with a temporary lock wait on this store's connection (hot-path callers fail fast). */
     withBusyTimeout<T>(busyTimeoutMs: number, fn: () => T): T;
     findPersonByIdentity(provider: string, accountScope: string, externalId: string): Person | undefined;
+    findPeopleByCorePersonId(corePersonId: string, { provider, accountScope }: Pick<PersonIdentity, "provider" | "accountScope">): Person[];
     getPerson(personId: string): Person | undefined;
     listIdentities(personId: string): PersonIdentity[];
     getCompany(companyId: string): Company | undefined;
@@ -205,6 +209,7 @@ export declare class PeopleStore {
     setInjection(personId: string, enabled: boolean): Person | undefined;
     validateDossier(input: unknown): PersonDossier;
     getDossierRevision(personId: string): string | null;
+    canBorrowSiblingDossier(personId: string): boolean;
     isDossierVerified(personId: string): boolean;
     getVerifiedDossier(personId: string): {
         dossier: PersonDossier;

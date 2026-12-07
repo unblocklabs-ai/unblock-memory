@@ -128,6 +128,7 @@ function dossierReason(value) {
 function person(row) {
     return {
         id: row.id,
+        ...(row.core_person_id === null ? {} : { corePersonId: row.core_person_id }),
         displayName: row.display_name,
         preferredName: row.preferred_name,
         status: row.status,
@@ -292,6 +293,13 @@ export class PeopleStore {
         this.agentLessonMaxTtlMs = options.agentLessonMaxTtlMs ?? AGENT_LESSON_MAX_TTL_MS;
         try {
             this.#migrate();
+            // Keep v5 readable by older releases: this nullable association is independent of the dossier schema.
+            const hasCorePersonId = () => this.#db.prepare("SELECT 1 FROM pragma_table_info('people') WHERE name = 'core_person_id'").get();
+            if (!hasCorePersonId())
+                immediateTransaction(this.#db, () => {
+                    if (!hasCorePersonId())
+                        this.#db.exec("ALTER TABLE people ADD COLUMN core_person_id TEXT");
+                });
             // The second index serves cross-scope matches (inside-out-store PERSON_MATCH).
             // Additive, self-healing indexes: the dossier-change one serves the latest-rowid revision lookup,
             // the people ones serve both listActivePeople shapes in index order.
@@ -301,7 +309,8 @@ export class PeopleStore {
         ON person_identities(provider, external_id);
         CREATE INDEX IF NOT EXISTS person_dossier_changes_person ON person_dossier_changes(person_id);
         CREATE INDEX IF NOT EXISTS people_active_seen_id ON people(status, last_seen_at DESC, id);
-        CREATE INDEX IF NOT EXISTS people_seen_id ON people(last_seen_at DESC, id)`);
+        CREATE INDEX IF NOT EXISTS people_seen_id ON people(last_seen_at DESC, id);
+        CREATE INDEX IF NOT EXISTS idx_people_core_person_id ON people(core_person_id)`);
             if (options.busyTimeoutMs !== undefined)
                 this.#db.exec(`PRAGMA busy_timeout=${DEFAULTS.sqlite.mainBusyTimeoutMs}`);
         }
@@ -361,19 +370,22 @@ export class PeopleStore {
      * Hot-path inbound sighting (one per Slack message). Reads outside the write lock and skips the write when the
      * identity was seen within `coalesceMs` with unchanged metadata; otherwise writes atomically (first creation and
      * the inactive-person check stay under `BEGIN IMMEDIATE`) without hydrating a read-back result.
+     * `corePersonId` is host-only: null unlinks, undefined leaves the link unchanged.
      */
     observeIdentity(input, options = {}) {
         const coalesceMs = options.coalesceMs ?? OBSERVATION_COALESCE_MS;
+        const corePersonId = options.corePersonId === null ? null : optional(options.corePersonId) ?? undefined;
         const now = input.seenAt ?? new Date().toISOString();
         const observation = { ...input, seenAt: now };
         if (coalesceMs > 0) {
             const existing = this.#identityRow(required(input.provider, "provider"), required(input.accountScope, "accountScope"), required(input.externalId, "externalId"));
             const owner = existing && this.#personRow(existing.person_id);
             if (existing && owner?.status === "active" && observationUnchanged(existing, owner, observation) &&
+                (corePersonId === undefined || corePersonId === owner.core_person_id) &&
                 seenWithin(existing.last_seen_at, now, coalesceMs) && seenWithin(owner.last_seen_at, now, coalesceMs))
                 return "coalesced";
         }
-        const result = immediateTransaction(this.#db, () => this.#writeIdentity(observation));
+        const result = immediateTransaction(this.#db, () => this.#writeIdentity(observation, corePersonId));
         return result.created ? "created" : result.active ? "updated" : "inactive";
     }
     /** Runs `fn` with a temporary lock wait on this store's connection (hot-path callers fail fast). */
@@ -381,7 +393,7 @@ export class PeopleStore {
         return withBusyTimeout(this.#db, busyTimeoutMs, fn);
     }
     /** Caller holds the write lock. */
-    #writeIdentity(input) {
+    #writeIdentity(input, corePersonId) {
         const provider = required(input.provider, "provider");
         const accountScope = required(input.accountScope, "accountScope");
         const externalId = required(input.externalId, "externalId");
@@ -391,6 +403,9 @@ export class PeopleStore {
         const personId = existing?.person_id ?? randomUUID();
         if (existing) {
             const existingPerson = this.#personRow(personId);
+            if (corePersonId !== undefined && corePersonId !== existingPerson.core_person_id) {
+                this.#db.prepare("UPDATE people SET core_person_id = ? WHERE id = ?").run(corePersonId, personId);
+            }
             if (existingPerson.status !== "active")
                 return { personId, created: false, active: false };
             // A historical sighting isn't a directory update: it may establish
@@ -408,10 +423,10 @@ export class PeopleStore {
             this.#db
                 .prepare(`
         INSERT INTO people
-          (id, display_name, status, injection_enabled, last_seen_at, created_at, updated_at)
-        VALUES (?, ?, 'active', 1, ?, ?, ?)
+          (id, core_person_id, display_name, status, injection_enabled, last_seen_at, created_at, updated_at)
+        VALUES (?, ?, ?, 'active', 1, ?, ?, ?)
       `)
-                .run(personId, displayName, directorySync ? null : now, now, now);
+                .run(personId, corePersonId ?? null, displayName, directorySync ? null : now, now, now);
             this.#db
                 .prepare(`
         INSERT INTO person_identities
@@ -481,6 +496,14 @@ export class PeopleStore {
     `)
             .get(provider, accountScope, externalId);
         return row ? person(row) : undefined;
+    }
+    findPeopleByCorePersonId(corePersonId, { provider, accountScope }) {
+        return this.#db.prepare(`
+      SELECT * FROM people WHERE core_person_id = ? AND EXISTS (
+        SELECT 1 FROM person_identities i WHERE i.person_id = people.id
+          AND i.provider = ? AND i.account_scope = ? AND i.is_bot IS NOT 1 AND i.is_deactivated = 0
+      ) ORDER BY id
+    `).all(corePersonId, provider, accountScope).map(person);
     }
     getPerson(personId) {
         const row = this.#personRow(personId);
@@ -562,6 +585,14 @@ export class PeopleStore {
             .prepare("SELECT id FROM person_dossier_changes WHERE person_id = ? ORDER BY rowid DESC LIMIT 1")
             .get(personId);
         return row?.id ?? null;
+    }
+    canBorrowSiblingDossier(personId) {
+        // Verification survives deletion and unverified edits. A deletion blocks fallback even if never verified.
+        if (this.#hasDossierVerification() && this.#db.prepare("SELECT 1 FROM person_dossier_verification WHERE person_id = ?").get(personId))
+            return false;
+        const latest = this.#db.prepare("SELECT action FROM person_dossier_changes WHERE person_id = ? ORDER BY rowid DESC LIMIT 1")
+            .get(personId);
+        return latest?.action !== "delete";
     }
     isDossierVerified(personId) {
         // Absence is unverified. An inventory read must never initialize this optional write-side table.
@@ -1045,8 +1076,9 @@ export class PeopleStore {
           updated_at TEXT NOT NULL
         ) STRICT;
 
-        CREATE TABLE people (
+        CREATE TABLE IF NOT EXISTS people (
           id TEXT PRIMARY KEY,
+          core_person_id TEXT,
           display_name TEXT NOT NULL,
           preferred_name TEXT,
           status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'unavailable', 'archived')),
