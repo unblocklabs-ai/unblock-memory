@@ -202,6 +202,16 @@ test("keeps the embedding model warm by default and accepts an opt-out", () => {
   assert.throws(() => resolveConfig({ keepEmbeddingModelWarm: "yes" }), /must be a boolean/);
 });
 
+test("keeps disablePlanCompletionCheck off by default and validates boolean opt-in", async () => {
+  const validate = await manifestValidator("unblock-memory:test:disable-plan-completion-check");
+  assert.equal(resolveConfig(undefined).disablePlanCompletionCheck, false);
+  assert.equal(resolveConfig({ disablePlanCompletionCheck: true }).disablePlanCompletionCheck, true);
+  assert.equal(resolveConfig({ disablePlanCompletionCheck: false }).disablePlanCompletionCheck, false);
+  assert.ok(validate({ disablePlanCompletionCheck: true }).ok);
+  assert.equal(validate({ disablePlanCompletionCheck: "yes" }).ok, false);
+  assert.throws(() => resolveConfig({ disablePlanCompletionCheck: "yes" }), /must be a boolean/);
+});
+
 test("keeps PeopleSQL off by default and validates its bounded controls", () => {
   assert.deepEqual(resolveConfig(undefined).people, DEFAULT_PEOPLE_CONFIG);
   assert.deepEqual(

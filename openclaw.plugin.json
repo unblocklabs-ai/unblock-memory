@@ -1,7 +1,7 @@
 {
   "id": "unblock-memory",
   "name": "Unblock Memory",
-  "version": "0.28.0",
+  "version": "0.28.1",
   "description": "Indexes, retrieves, and analyzes configured workspace memory with existing QMD vectors.",
   "kind": "memory",
   "activation": {
@@ -174,6 +174,10 @@
     "keepEmbeddingModelWarm": {
       "label": "Keep Embedding Model Warm",
       "help": "Keep the QMD embedding model resident after first use. Disable to unload it after five minutes without model activity."
+    },
+    "disablePlanCompletionCheck": {
+      "label": "Disable Plan Completion Check",
+      "help": "Opt in to registering a before_agent_finalize hook that returns action=finalize on OpenClaw embedded turns, bypassing OpenClaw's built-in openclaw.plan-completion-check follow-up nudge. Requires hook conversation access. Disabled by default."
     },
     "corpora": {
       "label": "Memory Corpora",
@@ -702,6 +706,10 @@
       "keepEmbeddingModelWarm": {
         "type": "boolean",
         "default": true
+      },
+      "disablePlanCompletionCheck": {
+        "type": "boolean",
+        "default": false
       },
       "corpora": {
         "type": "array",

@@ -555,7 +555,7 @@ function resolveEventsTools(value, corpora, ooda) {
 export function resolveConfig(value, host = "openclaw", importedCorpora = []) {
     if (value === undefined || value === null)
         value = {};
-    const config = checkedConfig(value, ["corpora", "eventsTools", "retrieval", "keepEmbeddingModelWarm", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput"], "config");
+    const config = checkedConfig(value, ["corpora", "eventsTools", "retrieval", "keepEmbeddingModelWarm", "disablePlanCompletionCheck", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput"], "config");
     const corpora = resolveCorpora(config.corpora, host === "ooda");
     const rawRetrieval = checkedConfig(config.retrieval === undefined ? {} : config.retrieval, Object.keys(RETRIEVAL_DEFAULTS), "retrieval");
     const retrieval = {
@@ -573,6 +573,11 @@ export function resolveConfig(value, host = "openclaw", importedCorpora = []) {
         throw new Error("unblock-memory keepEmbeddingModelWarm must be a boolean");
     }
     const keepEmbeddingModelWarm = config.keepEmbeddingModelWarm ?? true;
+    if (config.disablePlanCompletionCheck !== undefined &&
+        typeof config.disablePlanCompletionCheck !== "boolean") {
+        throw new Error("unblock-memory disablePlanCompletionCheck must be a boolean");
+    }
+    const disablePlanCompletionCheck = config.disablePlanCompletionCheck ?? false;
     let analysisConfig = {};
     if (config.analysis !== undefined) {
         const analysis = checkedConfig(config.analysis, ["executable"], "analysis");
@@ -626,7 +631,7 @@ export function resolveConfig(value, host = "openclaw", importedCorpora = []) {
         throw new Error("unblock-memory fleetCommons reserves the derived corpus name fleet");
     }
     return { corpora, eventsTools: resolveEventsTools(config.eventsTools, corpora, host === "ooda"), retrieval,
-        keepEmbeddingModelWarm, analysis: analysisConfig, people, peoplePrimer, skillWhisperer,
+        keepEmbeddingModelWarm, disablePlanCompletionCheck, analysis: analysisConfig, people, peoplePrimer, skillWhisperer,
         syntheticInput: resolveSyntheticInput(config.syntheticInput),
         myTurn: resolveMyTurn(config.myTurn, host === "ooda"),
         extraction,

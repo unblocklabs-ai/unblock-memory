@@ -99,6 +99,8 @@ export type UnblockMemoryConfig = {
   eventsTools: typeof DEFAULTS.eventsTools & { chatTypes: readonly ChatType[] };
   retrieval: typeof RETRIEVAL_DEFAULTS;
   keepEmbeddingModelWarm: boolean;
+  /** Opt-in: register `before_agent_finalize` returning `finalize` to bypass OpenClaw's built-in `openclaw.plan-completion-check` nudge. */
+  disablePlanCompletionCheck: boolean;
   syntheticInput?: SyntheticInputFilterConfig;
   analysis: { executable?: string };
   decisionModel: DecisionModelPluginConfig;
@@ -725,7 +727,7 @@ export function resolveConfig(value: unknown, host: "openclaw" | "ooda" = "openc
   if (value === undefined || value === null) value = {};
   const config = checkedConfig(
     value,
-    ["corpora", "eventsTools", "retrieval", "keepEmbeddingModelWarm", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput"],
+    ["corpora", "eventsTools", "retrieval", "keepEmbeddingModelWarm", "disablePlanCompletionCheck", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput"],
     "config",
   );
   const corpora = resolveCorpora(config.corpora, host === "ooda");
@@ -747,6 +749,13 @@ export function resolveConfig(value: unknown, host: "openclaw" | "ooda" = "openc
     throw new Error("unblock-memory keepEmbeddingModelWarm must be a boolean");
   }
   const keepEmbeddingModelWarm = config.keepEmbeddingModelWarm ?? true;
+  if (
+    config.disablePlanCompletionCheck !== undefined &&
+    typeof config.disablePlanCompletionCheck !== "boolean"
+  ) {
+    throw new Error("unblock-memory disablePlanCompletionCheck must be a boolean");
+  }
+  const disablePlanCompletionCheck = config.disablePlanCompletionCheck ?? false;
   let analysisConfig: { executable?: string } = {};
   if (config.analysis !== undefined) {
     const analysis = checkedConfig(config.analysis, ["executable"], "analysis");
@@ -804,7 +813,7 @@ export function resolveConfig(value: unknown, host: "openclaw" | "ooda" = "openc
     throw new Error("unblock-memory fleetCommons reserves the derived corpus name fleet");
   }
   return { corpora, eventsTools: resolveEventsTools(config.eventsTools, corpora, host === "ooda"), retrieval,
-    keepEmbeddingModelWarm, analysis: analysisConfig, people, peoplePrimer, skillWhisperer,
+    keepEmbeddingModelWarm, disablePlanCompletionCheck, analysis: analysisConfig, people, peoplePrimer, skillWhisperer,
     syntheticInput: resolveSyntheticInput(config.syntheticInput),
     myTurn: resolveMyTurn(config.myTurn, host === "ooda"),
     extraction,

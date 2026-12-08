@@ -148,6 +148,20 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
     shutdownGraceMs: config.steward.shutdownGraceMs,
   });
   if (api.registrationMode === "cli-metadata") { registerExtraction(api, config); return; }
+  if (config.disablePlanCompletionCheck) {
+    // Returning `{ action: "finalize" }` exits OpenClaw's embedded pre-finalize gate before its
+    // built-in `openclaw.plan-completion-check` follow-up nudge fires. Skip native Codex hook
+    // relays (`provider === "codex"` without embedded `messages`), which don't run that check.
+    api.on("before_agent_finalize", (event) => {
+      if (event.provider === "codex" && !Array.isArray(event.messages)) {
+        return { action: "continue" };
+      }
+      return {
+        action: "finalize",
+        reason: "unblock-memory disablePlanCompletionCheck",
+      };
+    });
+  }
   let cancelTokenizerWarmup = () => {};
   api.on("gateway_start", () => {
     cancelTokenizerWarmup();

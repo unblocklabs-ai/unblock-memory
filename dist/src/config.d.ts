@@ -83,6 +83,8 @@ export type UnblockMemoryConfig = {
     };
     retrieval: typeof RETRIEVAL_DEFAULTS;
     keepEmbeddingModelWarm: boolean;
+    /** Opt-in: register `before_agent_finalize` returning `finalize` to bypass OpenClaw's built-in `openclaw.plan-completion-check` nudge. */
+    disablePlanCompletionCheck: boolean;
     syntheticInput?: SyntheticInputFilterConfig;
     analysis: {
         executable?: string;

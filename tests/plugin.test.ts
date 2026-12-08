@@ -1475,3 +1475,40 @@ test("integration: turn and memory tool rows carry the host sender locally, so p
     }
   } finally { after.close(); }
 });
+
+test("disablePlanCompletionCheck registers before_agent_finalize only when enabled and skips native codex relays", () => {
+  const register = (pluginConfig: Record<string, unknown>) => {
+    const hooks = new Map<string, Array<(...args: unknown[]) => unknown>>();
+    const api = {
+      config: {},
+      registrationMode: "full",
+      pluginConfig: { steward: { enabled: false }, ...pluginConfig },
+      logger: { info() {}, warn() {}, error() {}, debug() {} },
+      on(name: string, handler: (...args: unknown[]) => unknown) {
+        hooks.set(name, [...(hooks.get(name) ?? []), handler]);
+      },
+      registerCli() {},
+      registerService() {},
+      registerGatewayMethod() {},
+      registerMemoryCapability() {},
+      registerTool() {},
+    } as unknown as OpenClawPluginApi;
+    registerUnblockMemory(api);
+    return hooks;
+  };
+
+  assert.equal(register({}).get("before_agent_finalize"), undefined, "hook is not registered by default");
+  assert.equal(register({ disablePlanCompletionCheck: false }).get("before_agent_finalize"), undefined);
+
+  const enabled = register({ disablePlanCompletionCheck: true }).get("before_agent_finalize") ?? [];
+  assert.equal(enabled.length, 1);
+  const handler = enabled[0]!;
+  assert.deepEqual(
+    handler({ provider: "anthropic", model: "claude-opus-5-5", messages: [], stopHookActive: false }, {}),
+    { action: "finalize", reason: "unblock-memory disablePlanCompletionCheck" },
+  );
+  assert.deepEqual(
+    handler({ provider: "codex", turnId: "turn-1", stopHookActive: false }, {}),
+    { action: "continue" },
+  );
+});
