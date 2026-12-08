@@ -119,7 +119,9 @@ export declare class InsideOutTranscriptUnavailable extends Error {
     constructor(reason: "cold" | "oversized" | "unreadable" | "stale");
 }
 export declare function openInsideOutTranscriptReader(paths: InsideOutSourcePaths, storePath: string, signal?: AbortSignal): {
-    sources(errors: string[]): AsyncGenerator<InsideOutSourceRef, void, unknown>;
+    sources(errors: string[], unavailable?: {
+        unreadable: number;
+    }): AsyncGenerator<InsideOutSourceRef, void, unknown>;
     request(request: InsideOutTranscriptRequest): Promise<InsideOutTranscriptReply>;
     close: (reason?: unknown) => Promise<void>;
 };

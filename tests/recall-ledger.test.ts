@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, mkdtempDisposable, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, mkdtempDisposable, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -17,7 +17,9 @@ import { memoryPassageId, searchMemory, type RecallCandidateTrace } from "../src
 import { registerMemoryWhisperer } from "../src/memory-whisperer.js";
 import type { WhispererContribution } from "../src/whisperer-prompt.js";
 import { registerUnblockMemory } from "../src/plugin.js";
+import { runSqliteWrite } from "../src/sqlite-write-lane.js";
 import {
+  createRecallWorkerHandler,
   openRecallLedger,
   parseDailyFilenameDateMs,
   purgeRecallPerson,
@@ -92,6 +94,7 @@ test("resolveConfig and openclaw.plugin.json manifest declare recallLedger with 
   const fallback = {
     fallbackPreviewMaxChars: DEFAULTS.recallLedger.defaultFallbackPreviewMaxChars,
     turnContextTtlMs: DEFAULTS.recallLedger.defaultTurnContextTtlMs, maxTurnContexts: DEFAULTS.recallLedger.defaultMaxTurnContexts,
+    maxBusyRetries: DEFAULTS.recallLedger.maxBusyRetries,
   };
   const queue = { maxQueueSize: DEFAULTS.recallLedger.maxQueueSize, shutdownTimeoutMs: DEFAULTS.recallLedger.shutdownTimeoutMs, ...fallback };
   assert.deepEqual(defaults.recallLedger, { enabled: false, retentionDays: DEFAULTS.recallLedger.defaultRetentionDays, ...queue });
@@ -101,11 +104,11 @@ test("resolveConfig and openclaw.plugin.json manifest declare recallLedger with 
   // `0` = unbounded queue / drain-all shutdown, forwarded to the writer as-is.
   assert.deepEqual(resolveConfig({ recallLedger: { maxQueueSize: 0, shutdownTimeoutMs: 0 } }).recallLedger,
     { enabled: false, retentionDays: DEFAULTS.recallLedger.defaultRetentionDays, maxQueueSize: 0, shutdownTimeoutMs: 0, ...fallback });
-  // `0` = unlimited preview / never-expiring turn contexts / unlimited turn contexts.
-  assert.deepEqual(resolveConfig({ recallLedger: { fallbackPreviewMaxChars: 0, turnContextTtlMs: 0, maxTurnContexts: 0 } }).recallLedger,
+  // `0` = unlimited preview / never-expiring turn contexts / unlimited turn contexts / unlimited busy retries.
+  assert.deepEqual(resolveConfig({ recallLedger: { fallbackPreviewMaxChars: 0, turnContextTtlMs: 0, maxTurnContexts: 0, maxBusyRetries: 0 } }).recallLedger,
     { enabled: false, retentionDays: DEFAULTS.recallLedger.defaultRetentionDays, maxQueueSize: DEFAULTS.recallLedger.maxQueueSize,
-      shutdownTimeoutMs: DEFAULTS.recallLedger.shutdownTimeoutMs, fallbackPreviewMaxChars: 0, turnContextTtlMs: 0, maxTurnContexts: 0 });
-  for (const field of ["fallbackPreviewMaxChars", "turnContextTtlMs", "maxTurnContexts"]) {
+      shutdownTimeoutMs: DEFAULTS.recallLedger.shutdownTimeoutMs, fallbackPreviewMaxChars: 0, turnContextTtlMs: 0, maxTurnContexts: 0, maxBusyRetries: 0 });
+  for (const field of ["fallbackPreviewMaxChars", "turnContextTtlMs", "maxTurnContexts", "maxBusyRetries"]) {
     for (const bad of [-1, 1.5, "10", null]) {
       assert.throws(() => resolveConfig({ recallLedger: { [field]: bad } }), new RegExp(`recallLedger\\.${field}`));
     }
@@ -457,6 +460,87 @@ test("SQLITE_BUSY preserves batch and purge order without blocking another agent
     db.close();
     other.close();
   }
+});
+
+test("crystal increments coalesce by agent and ID on each side of a purge, never through it", async () => {
+  await using dir = await mkdtempDisposable(join(tmpdir(), "crystal-barrier-"));
+  const path = join(dir.path, "ledger");
+  writeRecallBatch(path, [{ kind: "query", record: sampleQuery() }]);
+  using db = new DatabaseSync(path);
+  db.exec(`CREATE TABLE memory_crystals(agent_id TEXT, id TEXT, hit_count INTEGER);
+    INSERT INTO memory_crystals VALUES ('a','x',0),('b','x',0);
+    CREATE TABLE audit(entry);
+    CREATE TRIGGER hit AFTER UPDATE ON memory_crystals BEGIN INSERT INTO audit VALUES(new.agent_id || ':' || new.hit_count); END;
+    CREATE TRIGGER erased AFTER DELETE ON recall_queries BEGIN INSERT INTO audit VALUES('purge'); END;`);
+  const writer = new RecallLedgerWriter();
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    writer.incrementCrystalHits(path, "a", ["x", "x", "missing"]);
+    writer.incrementCrystalHits(path, "b", ["x"]);
+    writer.incrementCrystalHits(path, "a", ["x"]);
+    const barrier = writer.purgePerson(path, { provider: "slack", accountId: "default", senderId: "U123" });
+    writer.incrementCrystalHits(path, "a", ["x"]);
+    // This later RPC on the same worker completes while our first crystal transaction is still locked.
+    await writer.purgePerson(join(dir.path, "other"), { provider: "slack", senderId: "unrelated" });
+    db.exec("ROLLBACK");
+    assert.equal((await barrier).queries, 1);
+    await writer.flush();
+    assert.deepEqual(db.prepare("SELECT entry FROM audit ORDER BY rowid").all().map(r => r.entry), ["a:2", "b:1", "purge", "a:3"]);
+  } finally { await writer.close(); }
+});
+
+test("crystal-only worker leaves absent stores alone and reports numeric contention, overflow and constraint drops", async () => {
+  await using dir = await mkdtempDisposable(join(tmpdir(), "crystal-write-"));
+  const path = join(dir.path, "existing");
+  using db = new DatabaseSync(path);
+  const drops: { reason: string; operation: string; count: number; errcode?: number; primaryErrcode?: number }[] = [];
+  const writer = new RecallLedgerWriter({ maxBusyRetries: 1, maxQueueSize: 2, onCrystalDrop: drop => drops.push(drop) });
+  try {
+    writer.incrementCrystalHits(path, "a", ["x"]);
+    writer.incrementCrystalHits(join(dir.path, "missing"), "a", ["x"]);
+    await writer.flush();
+    assert.deepEqual(await readdir(dir.path), ["existing"]);
+    assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema").all(), []);
+    db.exec("CREATE TABLE memory_crystals(agent_id,id,hit_count UNIQUE); INSERT INTO memory_crystals VALUES('a','x',0),('a','y',1)");
+    db.exec("BEGIN IMMEDIATE");
+    writer.incrementCrystalHits(path, "a", ["x", "y"]);
+    writer.incrementCrystalHits(path, "a", ["x"]);
+    await writer.flush();
+    db.exec("ROLLBACK");
+    writer.incrementCrystalHits(path, "a", ["x"]);
+    await writer.flush();
+    assert.deepEqual(drops.map(d => [d.operation, d.reason, d.count, d.errcode, d.primaryErrcode]), [
+      ["crystal_hits", "overflow", 1, undefined, undefined], ["crystal_hits", "contention_exhausted", 2, 5, 5],
+      ["crystal_hits", "write_failed", 1, 2067, 19],
+    ]);
+    assert.equal(db.prepare("SELECT hit_count FROM memory_crystals WHERE id='x'").get()?.hit_count, 0);
+  } finally { await writer.close(); }
+});
+
+test("crystal commit retries SQLITE_LOCKED only after rollback; an ambiguous commit is never replayed", async t => {
+  await using dir = await mkdtempDisposable(join(tmpdir(), "crystal-outcome-"));
+  const path = join(dir.path, "db");
+  using db = new DatabaseSync(path);
+  db.exec("CREATE TABLE memory_crystals(agent_id,id,hit_count); INSERT INTO memory_crystals VALUES('a','x',0)");
+  const handler = createRecallWorkerHandler();
+  const request = { id: 1, kind: "crystal_hits", path, counts: new Map([["a", new Map([["x", 1]])]]) } as const;
+  const send = async () => handler.handle(request);
+  const exec = DatabaseSync.prototype.exec;
+  let fail: "before_commit" | "after_commit" | undefined = "before_commit";
+  t.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
+    if (sql === "COMMIT" && fail) {
+      if (fail === "after_commit") exec.call(this, sql);
+      fail = undefined;
+      throw Object.assign(new Error("locked"), { code: "ERR_SQLITE_ERROR", errcode: 6 });
+    }
+    exec.call(this, sql);
+  });
+  const signal = new AbortController().signal;
+  await runSqliteWrite(send, 0, signal);
+  assert.equal(db.prepare("SELECT hit_count FROM memory_crystals").get()?.hit_count, 1);
+  fail = "after_commit";
+  await assert.rejects(runSqliteWrite(send, 0, signal), { reason: "unknown_outcome" });
+  assert.equal(db.prepare("SELECT hit_count FROM memory_crystals").get()?.hit_count, 2);
 });
 
 test("purgeRecallPerson never creates tables in an uninitialized DB", async () => {
@@ -853,7 +937,7 @@ test("RecallLedgerWriter close(timeoutMs) coalesces concurrent calls, rejects qu
     // Hold a write lock so the worker stalls past a short 150ms shutdown budget.
     const blocker = openRecallLedger(dbPath);
     blocker.exec("BEGIN IMMEDIATE");
-    const writer = new RecallLedgerWriter({ retentionDays: 90 });
+    const writer = new RecallLedgerWriter({ retentionDays: 90, maxBusyRetries: 0 });
     writer.enqueue(dbPath, { kind: "query", record: sampleQuery({ eventKey: "q:blocked-1" }) });
     const queuedPurge = writer.purgePerson(dbPath, { provider: "slack", senderId: "U123" });
     writer.enqueue(dbPath, { kind: "query", record: sampleQuery({ eventKey: "q:blocked-2" }) });

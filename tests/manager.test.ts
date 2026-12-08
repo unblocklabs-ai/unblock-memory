@@ -21,6 +21,10 @@ import {
 } from "../src/manager.js";
 import { clusterReference, ensureMemoryAnalysisSchema } from "../src/analysis.js";
 import { DEFAULTS } from "../src/defaults.js";
+import { resolveConfig } from "../src/config.js";
+import { EXTRACTED_COLLECTION } from "../src/extraction-index.js";
+import { ExtractionStore } from "../src/extraction-store.js";
+import { resolveFleetCommonsConfig, summarizeFleetCommons } from "../src/fleet-commons.js";
 import { resolveConfiguredSkillPath, resolveSessionSource, resolveSource, resolveSources } from "../src/sources.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
 import { reviewFixture } from "./helpers/review-store.js";
@@ -330,7 +334,15 @@ test("initializes semantic chunking before collection-scoped embeds", async t =>
     workspaceDir: workspace,
     sources: [resolveSource(workspace, "MEMORY.md")],
   });
+  await manager.search("cold search");
+  const snapshot = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    assert.notEqual(snapshot.prepare("SELECT value FROM store_config WHERE key='embedding_chunk_strategy'").get()?.value, "semantic",
+      "cold search must not migrate the index");
+  } finally { snapshot.close(); }
   await manager.start();
+  const phases = (await manager.diagnostics()).lastSyncPhases;
+  assert.ok(phases && phases.updateMs >= 0 && phases.purgeMs >= 0 && phases.embedMs > 0);
   await manager.close();
 
   const store = await createStore({ dbPath, config: { collections: {} } });
@@ -820,6 +832,101 @@ test("a queued search attributes its wait to sync, but an idle queue has no hold
   const idle = {};
   await manager.searchCandidateTopics([], { timings: idle });
   assert.ok(!Object.hasOwn(idle, "queueHolder"));
+});
+
+test("foreground search finishes while a file sync is embedding", async t => {
+  const f = await reviewFixture(t); t.after(f.close);
+  const { uri } = await f.insert("Needle in indexed memory");
+  const started = deferred<void>(), release = deferred<void>();
+  t.mock.method(f.store, "embed", async () => {
+    started.resolve(); await release.promise;
+    return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 };
+  });
+  const manager = new QmdMemoryManager({ dbPath: f.store.dbPath, workspaceDir: f.source.root,
+    sources: [f.source], storeFactory: async () => f.store });
+  const sync = manager.sync();
+  try {
+    await started.promise;
+    const hits = await Promise.race([
+      manager.searchCandidates({ lex: "Needle", vec: "needle" }, {}),
+      delay(1_000).then(() => { throw new Error("search waited for background embedding"); }),
+    ]);
+    assert.equal(hits[0]?.path, uri);
+  } finally { release.resolve(); await sync; await manager.close(); }
+});
+
+for (const corpus of ["extracted", "fleet"] as const) {
+  test(`foreground search finishes during ${corpus} embedding; failed embedding is not acknowledged`, async t => {
+    const f = await reviewFixture(t); t.after(f.close);
+    const { uri } = await f.insert("Needle in indexed memory");
+    const feedPath = join(f.source.root, "feed.json");
+    if (corpus === "extracted") {
+      const facts = new ExtractionStore(f.curationPath);
+      try {
+        const session = { sessionId: "s", sessionKey: "agent:main:s", chatType: "channel" as const, startedAt: 1 };
+        const owner = facts.claim(false, 0)!;
+        facts.checkpoint(session, owner);
+        facts.commit({ session, owner, expected: null, cursor: "c", context: [], version: "test",
+          accepted: [{ observedAt: 1, judgment: {}, proposal: { text: "Retry with backoff.", replaces: null, evidence: [] } }] });
+      } finally { facts.close(); }
+      await f.store.addCollection(EXTRACTED_COLLECTION, { projected: true });
+    } else {
+      await writeFile(feedPath, JSON.stringify([{ id: "retry", revision: 1, title: "Retry", body: "Retry with backoff.",
+        category: "procedure", severity: "info", tags: [], updatedAt: 1 }]));
+    }
+    const manager = new QmdMemoryManager({ dbPath: f.store.dbPath, curationPath: f.curationPath, workspaceDir: f.source.root,
+      sources: [f.source], storeFactory: async () => f.store,
+      extraction: { ...resolveConfig(undefined).extraction, enabled: true, publish: true, chatTypes: ["channel"] },
+      fleetCommons: resolveFleetCommonsConfig({ enabled: true, feedPath }) });
+    t.after(() => manager.close());
+    f.db.prepare("INSERT OR REPLACE INTO store_config(key,value) VALUES('embedding_chunk_strategy','semantic')").run();
+    const started = deferred<void>(), release = deferred<void>();
+    t.mock.method(f.store.internal.llm!, "withEmbeddingPool", async () => {
+      started.resolve(); await release.promise; throw new Error("embedding failed");
+    });
+    const sync = corpus === "extracted" ? manager.syncExtracted() : manager.syncFleetCommons();
+    const lock = corpus === "fleet" ? new DatabaseSync(f.curationPath + ".fleet-projection-lock") : undefined;
+    t.after(() => lock?.close());
+    try {
+      await Promise.race([started.promise, sync.then(() => assert.fail("embedding never started"))]);
+      if (lock) assert.throws(() => lock.exec("BEGIN IMMEDIATE"), /locked/);
+      const hits = await manager.searchCandidates({ lex: "Needle", vec: "needle" },
+        { corpora: ["memory"], signal: AbortSignal.timeout(2_000) });
+      assert.equal(hits[0]?.path, uri);
+    } finally { release.resolve(); await assert.rejects(sync, /embedding failed/); }
+    lock?.exec("BEGIN IMMEDIATE; ROLLBACK");
+    assert.equal(corpus === "extracted" ? f.db.prepare("SELECT revision FROM unblock_memory_extracted_publication").get()
+      : summarizeFleetCommons(f.curationPath).feedDigest, undefined);
+  });
+}
+
+test("aborted candidate and vector waiters reject before the write finishes and never search", async t => {
+  const f = await reviewFixture(t); t.after(f.close);
+  const started = deferred<void>(), release = deferred<void>();
+  const update = f.store.update.bind(f.store);
+  t.mock.method(f.store, "update", async () => { started.resolve(); await release.promise; return update(); });
+  t.mock.method(f.store, "embed", async () => ({ docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 }));
+  const discover = t.mock.method(f.store, "discoverCandidates");
+  const vector = t.mock.method(f.store, "vsearch", async () => []);
+  const manager = new QmdMemoryManager({ dbPath: f.store.dbPath, workspaceDir: f.source.root,
+    sources: [f.source], storeFactory: async () => f.store });
+  const sync = manager.sync();
+  try {
+    await started.promise;
+    const controller = new AbortController(), reason = new Error("caller deadline");
+    const opts = { signal: controller.signal };
+    const rejected = Promise.all([manager.searchCandidates({ lex: "cancelled", vec: "cancelled" }, opts),
+      manager.search("cancelled", opts)].map(pending => assert.rejects(pending, error => error === reason)));
+    const next = manager.searchCandidates({ lex: "live", vec: "live" }, {});
+    await Promise.resolve(); // Let vector search reach the already-held queue.
+    controller.abort(reason);
+    assert.equal(await Promise.race([rejected.then(() => true), new Promise(resolve => setImmediate(resolve))]), true);
+    assert.equal(discover.mock.callCount(), 0, "later work still waits for the write");
+    release.resolve();
+    await next;
+    assert.deepEqual(discover.mock.calls.map(call => call.arguments[0].query), ["live", "live"]);
+    assert.equal(vector.mock.callCount(), 0);
+  } finally { release.resolve(); await sync; await manager.close(); }
 });
 
 test("lists YAML skill metadata in source order and refreshes it without opening QMD", async () => {

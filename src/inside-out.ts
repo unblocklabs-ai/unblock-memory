@@ -13,7 +13,7 @@ import {
   resolveDecisionCredential,
 } from "./decision-client.js";
 import { INSIDE_OUT_PRECLASSIFIED, matchesInsideOutFileSignature, openInsideOutTranscriptReader, ungraded, type InsideOutSource, type InsideOutSourcePaths,
-  type InsideOutSourceRef, type UserTurnClassifier, type UserTurnDecision } from "./inside-out-sources.js";
+  type InsideOutSourceRef, type InsideOutTranscriptUnavailable, type UserTurnClassifier, type UserTurnDecision } from "./inside-out-sources.js";
 import {
   INSIDE_OUT_EMOTIONS, PURGED_GRADE, deviationReader, purgedMessageReader, detectSentimentDrift, emotionBaselineHistory, insideOutValenceSql,
   intensityProfiles, intensityReader, summarizeSentimentDrift, type SentimentDriftOptions,
@@ -263,6 +263,7 @@ export const interactionInputHash = (interaction: InsideOutInteraction) => jsonH
 type PreparedStatement = ReturnType<DatabaseSync["prepare"]>;
 type InsideOutRunResult = {
   reviewed: number; cached: number; failed: number; sources: number; skippedSources: number; errors: string[];
+  sourceUnavailable: Record<InsideOutTranscriptUnavailable["reason"], number>;
   baselineError?: string;
 };
 
@@ -412,7 +413,14 @@ async function reviewSource(
   const after = !retryPass && sameRevision ? Number(prior.last_seq) : 0;
   const loaded = await transcriptReader.request({ op: "load", budget: config.insideOut.maxContextTokens,
     after, rubric, retryIds: retryPass?.retryIds, reconcile });
-  if (loaded.kind === "unavailable") { result.errors.push(sourceDiagnostic(reader.source, loaded.reason)); return; }
+  const unavailable = (reason: InsideOutTranscriptUnavailable["reason"]) => {
+    result.sourceUnavailable[reason]++;
+    result.errors.push(sourceDiagnostic(reader.source, reason));
+  };
+  if (loaded.kind === "unavailable") {
+    const { reason } = loaded;
+    return unavailable(reason === "cold" || reason === "stale" || reason === "oversized" ? reason : "unreadable");
+  }
   if (loaded.kind !== "loaded") throw new Error("Invalid Inside Out transcript response");
   const { sessionId, lastSeq } = loaded;
   if (scopedSessionId && scopedSessionId !== sessionId) return;
@@ -424,7 +432,6 @@ async function reviewSource(
     if (reader.filePath) return matchesInsideOutFileSignature(reader.filePath, reader.signature);
     return !reader.source.startsWith("live:") || context.hostGeneration?.get(sessionId)?.generation === reader.revision;
   };
-  const stale = () => { result.errors.push(sourceDiagnostic(reader.source, "stale")); };
   result.sources++;
   if (loaded.staleGrades.length) {
     signal?.throwIfAborted();
@@ -434,7 +441,7 @@ async function reviewSource(
       if (rows.length) statements.markReconcile.run(reader.source, JSON.stringify([...new Set(rows.map(row => row.rubric))]));
       return rows.length;
     });
-    if (retired === null) { stale(); return; }
+    if (retired === null) return unavailable("stale");
     context.rewrote ||= retired > 0;
   }
   for (;;) {
@@ -445,7 +452,7 @@ async function reviewSource(
     const interaction = next.value;
     if (!interaction) break;
     if (budgetExhausted()) return;
-    if (!current()) { stale(); return; }
+    if (!current()) return unavailable("stale");
     // Recheck retry eligibility immediately before inference so purged grades are never re-sent to the decision model.
     if (retryPass && !statements.retryable.get(interaction.id, rubric, ...retryableGradeArgs(retry, retryPass.retryCutoff, config.insideOut.maxContextTokens))) {
       continue;
@@ -467,7 +474,7 @@ async function reviewSource(
       intensity ? INTENSITY_RUBRIC : null, error ? null : insideOutValence(probabilities), inputHash,
       PURGED_GRADE,
     ));
-    if (saved === null) { stale(); return; }
+    if (saved === null) return unavailable("stale");
     if (saved && Number(saved.changes) > 0) {
       if (error) result.failed++; else result.reviewed++;
     }
@@ -476,7 +483,7 @@ async function reviewSource(
   if (!retryPass) {
     signal?.throwIfAborted();
     work.withFence(claim, () => {
-      if (!current()) { stale(); return; }
+      if (!current()) return unavailable("stale");
       statements.finish.run(reader.source, rubric, sessionId, reader.signature, reader.revision, lastSeq);
       context.rewrote ||= reconcile && !!prior;
     });
@@ -514,7 +521,8 @@ export async function runInsideOut(options: InsideOutRunOptions) {
   const owned = activeWork.get(owner) ?? new Set<WorkStore>();
   const fence = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, fence.signal]) : fence.signal;
-  const result: InsideOutRunResult = { reviewed: 0, cached: 0, failed: 0, sources: 0, skippedSources: 0, errors: [] };
+  const result: InsideOutRunResult = { reviewed: 0, cached: 0, failed: 0, sources: 0, skippedSources: 0, errors: [],
+    sourceUnavailable: { cold: 0, stale: 0, oversized: 0, unreadable: 0 } };
   let context: ReviewContext;
   try {
     work = new WorkStore(store);
@@ -601,7 +609,7 @@ export async function runInsideOut(options: InsideOutRunOptions) {
     const { agentId, databasePath, transcriptSource, reasoningModule, sessionsDir, sessionId, limits } = options;
     transcriptReader = openInsideOutTranscriptReader({ agentId, databasePath, transcriptSource, reasoningModule, sessionsDir, sessionId,
       limits, syntheticInput: config.syntheticInput }, storePath, signal);
-    for await (const reader of transcriptReader.sources(result.errors)) {
+    for await (const reader of transcriptReader.sources(result.errors, result.sourceUnavailable)) {
       await reviewSource(reader, transcriptReader, context);
       if (budgetExhausted()) break;
     }
@@ -610,7 +618,7 @@ export async function runInsideOut(options: InsideOutRunOptions) {
       const pending = loadRetryTargets(store, rubric, { retry: options.retry, sessionId: options.sessionId, retryCutoff,
         maxContextTokens: config.insideOut.maxContextTokens });
       if (pending.size) {
-        for await (const reader of transcriptReader.sources(result.errors)) {
+        for await (const reader of transcriptReader.sources(result.errors, result.sourceUnavailable)) {
           signal.throwIfAborted();
           const retryIds = pending.get(reader.source);
           if (!retryIds) continue;

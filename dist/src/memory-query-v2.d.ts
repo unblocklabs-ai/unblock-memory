@@ -6,6 +6,12 @@ export type DecisionAccess = {
     model?: string;
     timeoutMs?: number;
 };
+type Grounding = {
+    returnedCount: number;
+    matchedCount: number;
+    keptCount: number;
+    groundingSubreason?: "model_returned_empty" | "all_anchors_ungrounded" | "filtered_to_empty";
+};
 export type RecallGateDecision = {
     shouldRecall: boolean;
     /** Selected corpora; empty when the gate skips recall. */
@@ -32,6 +38,7 @@ export type RecallPlan = {
         reason: "error" | "no_grounded_topics";
         cause?: unknown;
     };
+    grounding?: Grounding;
 };
 type PlanStage = "gate" | "extraction";
 /**

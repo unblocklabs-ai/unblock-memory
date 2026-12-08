@@ -85,15 +85,21 @@ export function promptDecisionCredential(config: Parameters<typeof resolveDecisi
 }
 
 /** Stop inference before the delivery deadline so completed answers can be ranked and rendered. */
-export function decisionStageDeadline(signal: AbortSignal, budgetMs: number) {
-  if (budgetMs === 0) return { signal, clear: () => {} };
-  const renderReserveMs = Math.max(1, Math.min(25, Math.ceil(budgetMs * 0.05)));
+export function decisionStageDeadline(signal: AbortSignal, budgetMs: number,
+  renderReserveMs = DEFAULTS.memoryWhisperer.renderReserveMs, started = performance.now()) {
+  const hardAt = budgetMs === 0 ? undefined : started + budgetMs;
+  const softAt = hardAt === undefined ? undefined : hardAt - Math.min(renderReserveMs, Math.ceil(budgetMs * 0.05));
+  const remainingSoftMs = () => softAt === undefined ? Infinity : Math.max(0, softAt - performance.now());
+  const budget = { hardAt, softAt, remainingSoftMs,
+    admits: (floorMs: number) => softAt === undefined || floorMs <= 0 || remainingSoftMs() >= floorMs };
+  if (softAt === undefined) return { ...budget, signal, clear: () => {} };
   const stage = new AbortController();
   const timer = setTimeout(() => stage.abort(new DOMException("Decision stage deadline", "TimeoutError")),
-    Math.max(0, budgetMs - renderReserveMs));
+    Math.ceil(remainingSoftMs()));
   timer.unref();
-  return { signal: AbortSignal.any([signal, stage.signal]), clear: () => clearTimeout(timer) };
+  return { ...budget, signal: AbortSignal.any([signal, stage.signal]), clear: () => clearTimeout(timer) };
 }
+export type TurnBudget = ReturnType<typeof decisionStageDeadline>;
 
 function requestClient(params: DecisionRequestOptions, timeoutMs: number) {
   return createDecisionClient({

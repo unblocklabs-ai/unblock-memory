@@ -7,6 +7,8 @@ import { redactSecrets } from "./expectations-store.js";
 import { detachString, record } from "./guards.js";
 import { liveTranscriptMessageId } from "./inside-out-sources.js";
 import { readTableColumns } from "./memory-database.js";
+import { isSqliteBusy } from "./sqlite-busy.js";
+export { isSqliteBusy };
 import { classifySyntheticInput, isSyntheticEvidence, syntheticFamilyEnabled } from "./synthetic-input.js";
 import { resolveWorkerSpec, spawnWorker } from "./worker-threads.js";
 import { oodaTranscriptEvent, visibleOodaEvent } from "./ooda-transcript-reader.js";
@@ -172,10 +174,6 @@ function readOodaWindows(ooda, options, read, missing) {
             }, { ...limits, from: options.from, through: options.to, maxSeq: latestSeq, keepUserContext: true });
             return { kind };
         } }, generations);
-}
-export function isSqliteBusy(error) {
-    const code = record(error)?.errcode;
-    return typeof code === "number" && (code & 255) === 5;
 }
 export function sameSweepFile(path, file) {
     const live = statSync(path, { bigint: true, throwIfNoEntry: false });

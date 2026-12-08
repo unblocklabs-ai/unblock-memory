@@ -2,6 +2,7 @@ import type { CorpusMemorySearchResult, CorpusSearchOptions } from "./contracts.
 import type { QueryConversation, QueryPair } from "./query-contract.js";
 import { selectJudgeConversation } from "./judge-context.js";
 import { type BrightnessRecipe, type BrightnessScore } from "./memory-brightness.js";
+import { type TurnBudget } from "./decision-client.js";
 import { type RetrievalTimings } from "./retrieval-timing.js";
 import { type RecallBrightnessTrace, type RecallHitDisposition, type RecallHitLocator } from "./recall-ledger.js";
 export type CandidateSearchOptions = CorpusSearchOptions & {
@@ -39,7 +40,11 @@ export type MemorySearchObservation = RetrievalTimings & {
     requestsSucceeded: number;
     requestsFailed: number;
     /** Judgments interrupted or never dispatched because the soft stage deadline elapsed. */
-    judgmentsDeadline?: number;
+    judgmentsDeadline: number;
+    skippedBeforeDispatch: number;
+    abortedInFlight: number;
+    providerTimeout: number;
+    remainingJudgeBudgetMs?: number;
     /** Multi-topic searches only: topic searches that failed while at least one other topic succeeded. */
     topicsFailed?: number;
     /** Decision-model tokens summed across every judged candidate that reported usage. */
@@ -80,6 +85,8 @@ export declare function searchMemory(manager: MemoryCandidateManager, queries: Q
     endpoint?: string;
     model?: string;
     timeoutMs: number;
+    turnBudget?: TurnBudget;
+    minJudgeBudgetMs?: number;
     conversation: QueryConversation | ReturnType<typeof selectJudgeConversation>;
     asOf?: string;
     /** Only explicit, agent-requested search opts in. Automatic injection stays strict. */

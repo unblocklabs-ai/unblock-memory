@@ -21,6 +21,13 @@ const MW = DEFAULTS.memoryWhisperer;
 
 export type DecisionAccess = { apiKey: string; endpoint?: string; model?: string; timeoutMs?: number };
 
+type Grounding = {
+  returnedCount: number;
+  matchedCount: number;
+  keptCount: number;
+  groundingSubreason?: "model_returned_empty" | "all_anchors_ungrounded" | "filtered_to_empty";
+};
+
 export type RecallGateDecision = {
   shouldRecall: boolean;
   /** Selected corpora; empty when the gate skips recall. */
@@ -41,6 +48,7 @@ export type RecallPlan = {
   queryFallback: boolean;
   gateFallback?: { cause: unknown };
   extractionFallback?: { reason: "error" | "no_grounded_topics"; cause?: unknown };
+  grounding?: Grounding;
 };
 
 type PlanStage = "gate" | "extraction";
@@ -186,7 +194,7 @@ export function groundAnchors(
   spans: readonly (readonly [number, number])[] | undefined,
   max: number = MW.maxTopics,
 ): string[] {
-  return groundTranscript(conversationLines(conversation), values, spans, max);
+  return groundTranscript(conversationLines(conversation), values, spans, max).anchors;
 }
 
 function groundTranscript(
@@ -194,22 +202,26 @@ function groundTranscript(
   values: readonly unknown[],
   spans: readonly (readonly [number, number])[] | undefined,
   max: number,
-): string[] {
+) {
   const seen = new Set<string>();
   const anchors: string[] = [];
+  let hasText = false, matchedCount = 0;
   for (const [index, value] of values.entries()) {
     if (max > 0 && anchors.length >= max) break;
     if (typeof value !== "string") continue;
     const raw = value.trim();
     if (!raw || !/[\p{L}\p{N}]/u.test(raw)) continue;
+    hasText = true;
     const grounded = (spanSlice(text, bodies, spans?.[index], raw) ?? findVerbatim(bodies, raw))?.trim();
-    if (!grounded || trivialAnchor(grounded)) continue;
+    if (!grounded) continue;
+    matchedCount++;
+    if (trivialAnchor(grounded)) continue;
     const key = normalizeAnchor(grounded);
     if (seen.has(key)) continue;
     seen.add(key);
     anchors.push(grounded);
   }
-  return anchors;
+  return { anchors, hasText, matchedCount };
 }
 
 /**
@@ -301,7 +313,7 @@ async function extractTopicAnchors(params: DecisionAccess & {
   deadline?: AbortSignal;
   extractTimeoutMs?: number;
   maxTopics?: number;
-}): Promise<string[]> {
+}) {
   const { conversation, signal } = params;
   const timeoutMs = boundedTimeout(params.extractTimeoutMs ?? MW.extractTimeoutMs, params.timeoutMs);
   const callSignal = stageSignal(signal, timeoutMs, params.deadline);
@@ -311,11 +323,15 @@ async function extractTopicAnchors(params: DecisionAccess & {
     transcript.text, topicFields(params.maxTopics ?? MW.maxTopics), { validateModel: false },
   ), callSignal);
   signal.throwIfAborted();
-  if (answers.topics.p_null === 1 || !answers.topics.value) return [];
-  return groundTranscript(transcript, answers.topics.value, answers.topics.spans, Number.POSITIVE_INFINITY);
+  const { value, p_null, spans } = answers.topics;
+  const empty = p_null === 1 || !value?.length;
+  const { anchors, hasText, matchedCount } = groundTranscript(transcript, empty ? [] : value, spans, Infinity);
+  const result = boundedTopics(anchors, conversation.currentRequest, params.maxTopics ?? MW.maxTopics);
+  const grounding: Grounding = { returnedCount: value?.length ?? 0, matchedCount, keptCount: result.topics.length };
+  if (!grounding.keptCount) grounding.groundingSubreason = empty ? "model_returned_empty"
+    : hasText && !matchedCount ? "all_anchors_ungrounded" : "filtered_to_empty";
+  return { ...result, grounding };
 }
-
-type ExtractionOutcome = { anchors: string[] } | { cause: unknown };
 
 /**
  * Gate, route and extract in parallel under one planning deadline. A gate skip aborts the in-flight extraction;
@@ -344,9 +360,9 @@ export async function planRecall(params: DecisionAccess & {
   params.onStage?.("gate");
   const gating = recallGate({ ...params, deadline });
   // Settle into a value so an aborted extraction can never surface as an unhandled rejection.
-  const extraction: Promise<ExtractionOutcome> = extractTopicAnchors({
+  const extraction = extractTopicAnchors({
     ...params, deadline: deadline ? AbortSignal.any([deadline, stopExtraction.signal]) : stopExtraction.signal,
-  }).then(anchors => ({ anchors }), (cause: unknown) => ({ cause }));
+  }).catch((cause: unknown) => ({ cause }));
   try {
     const gate = await gating;
     if (!gate.shouldRecall) {
@@ -359,13 +375,12 @@ export async function planRecall(params: DecisionAccess & {
     const base = { shouldRecall: true, corpora: gate.corpora,
       ...(gate.gateScore !== undefined ? { gateScore: gate.gateScore } : {}),
       ...(gate.error ? { gateFallback: gate.error } : {}) };
-    const fallback = (extractionFallback: NonNullable<RecallPlan["extractionFallback"]>): RecallPlan =>
-      ({ ...base, topics: [fallbackQueries(conversation)], anchors: [], queryFallback: true, extractionFallback });
+    const fallback = (extractionFallback: NonNullable<RecallPlan["extractionFallback"]>, grounding?: Grounding): RecallPlan =>
+      ({ ...base, topics: [fallbackQueries(conversation)], anchors: [], queryFallback: true, extractionFallback, ...(grounding ? { grounding } : {}) });
     if ("cause" in extracted) return fallback({ reason: "error", cause: extracted.cause });
     if (!conversation.currentRequest.trim()) throw new Error("Missing or unparseable current request");
-    const { topics, anchors } = boundedTopics(extracted.anchors, conversation.currentRequest, params.maxTopics ?? MW.maxTopics);
-    if (!topics.length) return fallback({ reason: "no_grounded_topics" });
-    return { ...base, topics, anchors, queryFallback: false };
+    if (!extracted.topics.length) return fallback({ reason: "no_grounded_topics" }, extracted.grounding);
+    return { ...base, ...extracted, queryFallback: false };
   } finally {
     stopExtraction.abort();
   }

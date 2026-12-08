@@ -231,7 +231,7 @@ function providerFault(response, body) {
     }
     if ([401, 403].includes(response.status))
         return new Fault("auth_denied", `Provider denied the credential (HTTP ${response.status})`);
-    if (response.status !== 400 && ([408, 429, 500, 502, 503, 504].includes(response.status) ||
+    if (response.status !== 400 && ([408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524].includes(response.status) ||
         /stream_incomplete|upstream.*clos(?:ed|ing)|stream.*closed/i.test(detail))) {
         return new Fault("transient_provider", diagnostic, retryAfter(response.headers.get("retry-after")));
     }

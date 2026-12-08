@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { basename, dirname, relative, resolve, sep } from "node:path";
-import { EXTRACTED_COLLECTION, EXTRACTED_PREFIX, clearExtractedPublication, extractedKeys, extractedRecords, extractedPath, extractedHit, extractedUri, loadQmdEmbedding, publishExtractedIndex } from "./extraction-index.js";
+import { EXTRACTED_COLLECTION, EXTRACTED_PREFIX, clearExtractedPublication, extractedKeys, extractedRecords, extractedPath, extractedHit, extractedUri, loadQmdEmbedding, prepareExtractedPublication } from "./extraction-index.js";
 import { extractedRevisionGenerationKey, readExtractedRevision } from "./extraction-store.js";
 import { FLEET_COMMONS_COLLECTION, FLEET_COMMONS_PREFIX, FleetCommonsReader, feedOrigin, fleetCommonsDocument, fleetCommonsHit, fleetCommonsPath, fleetCommonsUri, syncFleetCommons, } from "./fleet-commons.js";
 import chokidar from "chokidar";
@@ -183,12 +183,6 @@ function completedEmbeddingCount(result) {
         throw new Error(`QMD failed to embed ${result.errors} chunk${result.errors === 1 ? "" : "s"}`);
     }
     return result.chunksEmbedded;
-}
-async function ensureSemanticChunking(store, signal) {
-    const configured = store.internal.db.prepare("SELECT value FROM store_config WHERE key = 'embedding_chunk_strategy'").get();
-    if (configured?.value === "semantic")
-        return;
-    completedEmbeddingCount(await embedNative(store, { chunkStrategy: "semantic", signal }));
 }
 export function enableSecureDelete(store) {
     store.internal.db.exec("PRAGMA secure_delete = ON");
@@ -415,6 +409,7 @@ export class QmdMemoryManager {
     #reviewLifetime = new AbortController();
     #structuralChunksOmitted = 0;
     #structuralDiagnosticsAvailable = false;
+    #lastSyncPhases;
     #retrievalTelemetry = new RetrievalTelemetry();
     #recordEmbedding(result) {
         if ("structuralChunksOmitted" in result && typeof result.structuralChunksOmitted === "number") {
@@ -436,6 +431,7 @@ export class QmdMemoryManager {
                 embeddingReady: this.#embeddings && status.needsEmbedding === 0 && status.hasVectorIndex,
                 structuralChunksOmitted: this.#structuralDiagnosticsAvailable ? this.#structuralChunksOmitted : null,
                 retrieval: this.#retrievalTelemetry.snapshot(),
+                lastSyncPhases: this.#lastSyncPhases && { ...this.#lastSyncPhases },
                 scope: "Projection count covers previously indexed sessions; omissions count this manager lifetime; null means dependency has not reported counts.",
             };
         });
@@ -651,7 +647,7 @@ export class QmdMemoryManager {
     }
     /**
      * Prepares a freshly opened store and publishes it as `#store`, closing it on any failure (including a close that
-     * raced the open). Factory stores stay lightweight; only native QMD stores get secure delete, pruning, and chunking.
+     * raced the open). Factory stores stay lightweight; only native QMD stores get secure delete and pruning.
      */
     async #publishStore(opened) {
         const { store } = opened;
@@ -673,8 +669,6 @@ export class QmdMemoryManager {
                 else {
                     await this.#pruneUnconfiguredCollections(opened.store);
                 }
-                if (this.#embeddings)
-                    await ensureSemanticChunking(opened.store, this.#reviewLifetime.signal);
                 this.#assertOpen();
             }
         }
@@ -806,45 +800,57 @@ export class QmdMemoryManager {
         }
         return generations;
     }
-    syncExtracted(signal) {
-        return this.#serializeIndexWrites(() => this.#enqueue(async () => {
+    syncExtracted(callerSignal) {
+        const lifetime = this.#reviewLifetime.signal;
+        const signal = callerSignal ? AbortSignal.any([callerSignal, lifetime]) : lifetime;
+        return this.#serializeIndexWrites(async () => {
             const extraction = this.#publishedExtraction;
             if (!extraction)
                 return;
-            signal?.throwIfAborted();
+            signal.throwIfAborted();
             const revision = readExtractedRevision(this.#curationPath);
             if (revision === undefined && !this.#store && !statSync(this.#dbPath, { throwIfNoEntry: false }))
                 return;
-            const store = await this.#getAnalysisStore();
-            const changed = await publishExtractedIndex(store, revision === undefined ? undefined : JSON.stringify([revision, [...extraction.chatTypes].sort()]), () => this.#currentExtracted(), signal, this.#embeddings);
-            if (changed)
+            const enqueue = (run) => this.#enqueue(run, "sync_extracted", signal);
+            const store = await enqueue(() => this.#getAnalysisStore());
+            const acknowledge = await enqueue(() => prepareExtractedPublication(store, revision === undefined ? undefined : JSON.stringify([revision, [...extraction.chatTypes].sort()]), () => this.#currentExtracted(), signal, this.#embeddings));
+            if (!acknowledge)
+                return;
+            if (this.#embeddings) {
+                await this.#ensureSemanticChunking(store, signal);
+                await this.#embed(store, { collection: EXTRACTED_COLLECTION, chunkStrategy: "semantic", signal });
+            }
+            await enqueue(async () => {
+                acknowledge();
                 await this.#refreshIndexStatus(store);
-        }, "sync_extracted", signal), signal);
+            });
+        }, signal);
     }
-    /**
-     * Pull the Fleet Commons feed into SQLite (authoritative) and its projected QMD collection. The HTTP fetch and
-     * validation run outside `#operationChain`; only the SQLite replace and QMD projection queue behind indexing like every
-     * other write. `disabled` when `fleetCommons.enabled` is false.
-     */
-    syncFleetCommons(signal) {
+    /** Fetch and embed outside the foreground queue; serialize projection, embedding and acknowledgement with other writers. */
+    syncFleetCommons(callerSignal) {
         return this.#runFenced(async () => {
             const config = this.#fleetCommons;
             if (!config)
                 return { status: "disabled" };
             // close() aborts an in-flight feed request instead of waiting out its timeout.
             const lifetime = this.#reviewLifetime.signal;
+            const signal = callerSignal ? AbortSignal.any([callerSignal, lifetime]) : lifetime;
             return syncFleetCommons({
-                config, storePath: this.#curationPath, embed: this.#embeddings, signal: signal ? AbortSignal.any([signal, lifetime]) : lifetime,
-                commit: apply => this.#serializeIndexWrites(() => this.#enqueue(async () => {
-                    const store = await this.#getStore();
+                config, storePath: this.#curationPath, embed: this.#embeddings, signal,
+                commit: apply => this.#serializeIndexWrites(async () => {
+                    const enqueue = (run) => this.#enqueue(run, "sync_fleet_commons", signal);
+                    const store = await enqueue(() => this.#getStore());
                     // Purge-capable: a withdrawn entry is acknowledged only after its verified purge.
                     if (!("internal" in store))
                         throw new Error("Fleet Commons requires a purge-capable QMD store (internal.db)");
-                    const result = await apply(store);
+                    const result = await apply(store, enqueue, async () => {
+                        await this.#ensureSemanticChunking(store, signal);
+                        await this.#embed(store, { collection: FLEET_COMMONS_COLLECTION, chunkStrategy: "semantic", signal });
+                    });
                     if (result.status !== "disabled" && result.changed)
-                        await this.#refreshIndexStatus(store);
+                        await enqueue(() => this.#refreshIndexStatus(store));
                     return result;
-                }, "sync_fleet_commons", signal), signal),
+                }, signal),
             });
         });
     }
@@ -999,11 +1005,13 @@ export class QmdMemoryManager {
             ? { [FLEET_COMMONS_COLLECTION]: this.#currentFleet().map(fleetCommonsPath) } : undefined;
         return extracted || fleet ? { ...allowed, ...extracted, ...fleet } : allowed;
     }
-    async #updateAndEmbed(store, collections, force) {
+    async #updateAndPurge(store, collections, force) {
         // Sessions and extracted facts are QMD projected collections: `update()` never globs them.
         const analysisStore = store;
         let changedDocuments = 0;
         let removedDocuments = 0;
+        const phases = { updateMs: 0, purgeMs: 0, embedMs: 0 };
+        const updateStart = performance.now();
         try {
             const update = await updateOwingPurge(this.#cleanupRemovedDocuments ? analysisStore.internal?.db : undefined, () => store.update({ collections: [...(collections ?? this.#indexCollections)] }));
             changedDocuments = update.updated + update.removed;
@@ -1019,31 +1027,37 @@ export class QmdMemoryManager {
             throw error;
         }
         finally {
+            const purgeStart = performance.now();
+            phases.updateMs = purgeStart - updateStart;
             // A later collection failing must not leave earlier removed plaintext behind: the debt was owed before the update.
             // The purge itself skips spawning when nothing changed, no debt persists and no tombstone/orphan remains.
             await this.#cleanupRemovedDocuments?.(removedDocuments, "superseded");
+            if (this.#cleanupRemovedDocuments)
+                phases.purgeMs = performance.now() - purgeStart;
         }
-        if (!this.#embeddings)
-            return 0;
-        let chunksEmbedded = 0;
-        for (const collection of collections ?? (this.#oodaAgentId ? this.#indexCollections : [undefined])) {
-            // The awaited purge may have outlived a close(): never embed into a store that is being torn down.
-            this.#assertOpen();
-            const embed = await this.#embed(store, { ...(collection ? { collection } : {}), force, chunkStrategy: "semantic" });
-            this.#recordEmbedding(embed);
-            const count = completedEmbeddingCount(embed);
-            chunksEmbedded += count;
-            if (count > 0 && analysisStore.internal)
-                this.#markAnalysisStale(analysisStore.internal.db);
-        }
-        return chunksEmbedded;
+        return phases;
     }
-    #embed(store, options) {
+    /** Only background writers migrate the shared index, before their collection-scoped embed. */
+    async #ensureSemanticChunking(store, signal) {
+        if (!this.#embeddings || this.#storeFactory)
+            return;
+        const configured = store.internal.db.prepare("SELECT value FROM store_config WHERE key = 'embedding_chunk_strategy'").get();
+        if (configured?.value !== "semantic")
+            await this.#embed(store, { chunkStrategy: "semantic", signal });
+    }
+    async #embed(store, options) {
+        this.#assertOpen();
         const lifetime = this.#reviewLifetime.signal;
         const signal = options.signal ? AbortSignal.any([options.signal, lifetime]) : lifetime;
         signal.throwIfAborted();
         const cancellable = { ...options, signal };
-        return this.#storeFactory ? store.embed(cancellable) : embedNative(store, cancellable);
+        const result = await (this.#storeFactory ? store.embed(cancellable) : embedNative(store, cancellable));
+        this.#recordEmbedding(result);
+        const count = completedEmbeddingCount(result);
+        const internal = store.internal;
+        if (count && internal)
+            this.#markAnalysisStale(internal.db);
+        return count;
     }
     async #refreshIndexStatus(store) {
         const status = await store.getStatus();
@@ -1055,17 +1069,35 @@ export class QmdMemoryManager {
         return this.#sync({ force: params?.force });
     }
     #sync({ force, watchOnly }) {
-        return this.#serializeIndexWrites(() => this.#enqueue(async () => {
-            const watched = [...this.#watchCollections];
-            if (watchOnly && watched.length === 0)
-                return;
-            this.#watchCollections.clear();
-            this.#dirty = true;
+        return this.#serializeIndexWrites(async () => {
+            let watched = [];
             try {
-                const store = await this.#getStore();
-                const collections = watchOnly ? watched : this.#indexSources.filter((source) => source.kind !== "sessions").map(source => source.collection);
-                await this.#updateAndEmbed(store, collections.length || this.#oodaAgentId ? collections : undefined, force);
-                await this.#refreshIndexStatus(store);
+                const updated = await this.#enqueue(async () => {
+                    watched = [...this.#watchCollections];
+                    if (watchOnly && !watched.length)
+                        return;
+                    this.#watchCollections.clear();
+                    this.#dirty = true;
+                    const store = await this.#getStore();
+                    const selected = watchOnly ? watched : this.#indexSources.filter(source => source.kind !== "sessions").map(source => source.collection);
+                    const collections = selected.length || this.#oodaAgentId ? selected : undefined;
+                    return { store, collections, phases: await this.#updateAndPurge(store, collections, force) };
+                }, "sync");
+                if (!updated)
+                    return;
+                const { store, collections, phases } = updated;
+                if (this.#embeddings) {
+                    const start = performance.now();
+                    await this.#ensureSemanticChunking(store);
+                    for (const collection of collections ?? [undefined]) {
+                        await this.#embed(store, { collection, force, chunkStrategy: "semantic" });
+                    }
+                    phases.embedMs = performance.now() - start;
+                }
+                await this.#enqueue(async () => {
+                    await this.#refreshIndexStatus(store);
+                    this.#lastSyncPhases = phases;
+                }, "sync");
             }
             catch (error) {
                 if (!this.#closed)
@@ -1073,7 +1105,7 @@ export class QmdMemoryManager {
                         this.#watchCollections.add(collection);
                 throw error;
             }
-        }, "sync"));
+        });
     }
     syncSessions(force = false, onPhase, options = {}) {
         return this.#runFenced(async () => {
@@ -1119,11 +1151,6 @@ export class QmdMemoryManager {
         const analysis = store;
         let purged = false;
         let attemptedWrite = false;
-        const changed = (count) => {
-            if (count > 0 && analysis.internal)
-                this.#markAnalysisStale(analysis.internal.db);
-            return count;
-        };
         const purge = async () => {
             if (analysis.internal)
                 await purgeWithDebt(analysis, "superseded");
@@ -1215,9 +1242,9 @@ export class QmdMemoryManager {
                 this.#assertOpen();
                 if (!this.#embeddings)
                     return 0;
-                const result = await this.#embed(store, { collection, chunkStrategy: "semantic", signal: options.signal });
-                this.#recordEmbedding(result);
-                return changed(completedEmbeddingCount(result));
+                await this.#ensureSemanticChunking(store, options.signal);
+                options.fence?.();
+                return this.#embed(store, { collection, chunkStrategy: "semantic", signal: options.signal });
             },
             ready: async () => !this.#embeddings || (await store.getStatus()).needsEmbedding === 0,
         };
@@ -1243,6 +1270,9 @@ export class QmdMemoryManager {
         const lifetime = this.#reviewLifetime.signal;
         const signal = callerSignal ? AbortSignal.any([callerSignal, lifetime]) : lifetime;
         const run = () => this.#runFenced(async () => {
+            // Analysis needs the completed vectors, unlike a foreground search.
+            if (this.#indexWriteChain)
+                await abortable(this.#indexWriteChain, signal);
             signal.throwIfAborted();
             const prepared = await this.#enqueue(async () => {
                 if (!this.#analysisExecutable) {
@@ -1260,7 +1290,7 @@ export class QmdMemoryManager {
                     previousRunId: latestAnalysisRunId(store.internal.db),
                     epoch: this.#analysisInputEpoch,
                 };
-            }, "analysis");
+            }, "analysis", signal);
             signal.throwIfAborted();
             await this.#analysisRunner({
                 executable: prepared.executable,
@@ -1280,7 +1310,7 @@ export class QmdMemoryManager {
                 // The index moved under the worker: keep the run, but never present it as current.
                 markMemoryAnalysisStale(db);
                 return readAnalysisSummary(db) ?? summary;
-            }, "analysis");
+            }, "analysis", signal);
         });
         const result = (this.#reclusterInFlight ?? Promise.resolve()).then(run, run);
         this.#reclusterInFlight = result.then(() => undefined, () => undefined);
@@ -1442,7 +1472,8 @@ export class QmdMemoryManager {
             return { status: "busy" };
         this.#qualityAuditRunning = true;
         try {
-            await this.#operationChain;
+            if (this.#operationChain)
+                await abortable(this.#operationChain, params.signal);
             params.signal.throwIfAborted();
             const store = await this.#getAnalysisStore();
             params.signal.throwIfAborted();
@@ -1503,8 +1534,6 @@ export class QmdMemoryManager {
             timings.queueHolder = predecessor;
         this.#queueTail = opName;
         const guardedRun = async () => {
-            if (this.#operationChain === settled)
-                this.#queueTail = undefined;
             this.#assertOpen();
             signal?.throwIfAborted();
             this.#queueHolder = opName;
@@ -1515,21 +1544,29 @@ export class QmdMemoryManager {
                 this.#queueHolder = undefined;
             }
         };
-        const result = (this.#operationChain ?? Promise.resolve()).then(guardedRun, guardedRun);
-        const settled = result.then(() => undefined, () => undefined);
+        const previous = this.#operationChain ?? Promise.resolve();
+        const result = (signal ? abortable(previous, signal) : previous).then(guardedRun);
+        // Cancelling admission must not let the next caller overtake the still-running predecessor.
+        const settled = Promise.allSettled([previous, result]).then(() => {
+            if (this.#operationChain === settled)
+                this.#queueTail = undefined;
+        });
         this.#operationChain = settled;
         return result;
     }
     #serializeIndexWrites(run, signal) {
         if (signal?.aborted)
             return Promise.reject(signal.reason);
+        const previous = this.#indexWriteChain ?? Promise.resolve();
+        let started = false;
         const guarded = () => {
             this.#assertOpen();
             signal?.throwIfAborted();
+            started = true;
             return run();
         };
-        const result = (this.#indexWriteChain ?? Promise.resolve()).then(guarded);
-        this.#indexWriteChain = result.then(() => undefined, () => undefined);
+        const result = (signal ? abortable(previous, signal) : previous).then(guarded);
+        this.#indexWriteChain = result.then(() => undefined, () => (started ? undefined : previous));
         return result;
     }
     async search(query, opts) {
@@ -1559,7 +1596,8 @@ export class QmdMemoryManager {
             if (!collections.length)
                 return [];
             opts?.signal?.throwIfAborted();
-            await this.#operationChain;
+            if (this.#operationChain)
+                await abortable(this.#operationChain, opts?.signal);
             const sessions = this.#sessions;
             opts?.signal?.throwIfAborted();
             if (sessions && collections.includes(sessions.collection)) {
@@ -2015,7 +2053,8 @@ export class QmdMemoryManager {
             if (params.docid) {
                 if (!this.#oodaAgentId || !/^#?[a-f\d]{6,64}$/iu.test(relPath))
                     return notFound();
-                await this.#operationChain;
+                if (this.#operationChain)
+                    await abortable(this.#operationChain, params.signal);
                 params.signal?.throwIfAborted();
                 const prefix = relPath.replace(/^#/u, "").toLowerCase();
                 const { internal: { db } } = await this.#getAnalysisStore();
@@ -2069,7 +2108,9 @@ export class QmdMemoryManager {
                     return notFound();
                 if (safe.source.kind === "legacy" && this.#legacyRecall && !this.#legacyRecall(params.requestContext))
                     return notFound();
-                await this.#operationChain;
+                if (this.#operationChain)
+                    await abortable(this.#operationChain, params.signal);
+                params.signal?.throwIfAborted();
                 const store = await this.#getStore();
                 const doc = await store.get(safe.normalized, { includeBody: true });
                 if ("error" in doc || doc.filepath !== safe.normalized || doc.body === undefined)

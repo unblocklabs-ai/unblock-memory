@@ -15,6 +15,7 @@ import { PROJECTOR_VERSION } from "../src/session-sync.js";
 import { computeBrightnessMap } from "../src/memory-brightness.js";
 import type { RetrievalTimings } from "../src/retrieval-timing.js";
 import { DEFAULT_MAX_CONCURRENT_JUDGMENTS, memoryPassageId, searchMemory, type MemoryCandidateManager, type RecallCandidateTrace } from "../src/memory-search.js";
+import { decisionStageDeadline } from "../src/decision-client.js";
 import { MEMORY_DATABASE } from "../src/memory-database.js";
 import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
 import type { SessionManifest } from "../src/session-sync-state.js";
@@ -240,11 +241,14 @@ test("explicit two-query search retrieves, scopes, deduplicates and judges real 
   assert.equal(operations.memorySearch!.measurements.retrievalMs!.samples, 2);
   assert.equal(operations.memorySearch!.measurements.judgeMs!.samples, 2);
   for (const stage of ["setupMs", "queueWaitMs", "metadataMs", "storeSetupMs", "bm25Ms", "vectorMs",
-    "embeddingMs", "vectorScanMs", "hydrationMs", "vectorMappingMs", "passageMs", "candidatePrepMs", "otherMs"]) {
+    "embeddingMs", "vectorScanMs", "hydrationMs", "vectorMappingMs", "passageMs", "candidatePrepMs", "activeCheckMs", "otherMs"]) {
     assert.equal(operations.memorySearch!.measurements[stage]!.samples, 2, `${stage} reached real tool diagnostics`);
   }
   assert.ok(operations.memorySearch!.measurements.vectorScanAttempts!.total >= 2);
   const slow = operations.memorySearch!.slowestRecent[0]!;
+  const measured = ["setupMs", "retrievalMs", "candidatePrepMs", "judgeMs", "brightnessMs", "activeCheckMs"]
+    .reduce((sum, field) => sum + Number(slow[field] ?? 0), 0);
+  assert.equal(slow.otherMs, Math.max(0, Number(slow.elapsedMs) - measured));
   assert.ok(Number(slow.retrievalMs) >= Number(slow.queueWaitMs) + Number(slow.bm25Ms) + Number(slow.vectorMs));
   assert.equal(operations.memoryWhisperer, undefined, "manual search must not count as automatic recall");
   assert.ok(!JSON.stringify(operations).includes("Exactneedle"), "telemetry contains no query or evidence text");
@@ -312,6 +316,30 @@ function judgeAll(t: test.TestContext, judged: string[] = []) {
   return judged;
 }
 const judgeOptions = { apiKey: "k", timeoutMs: 100, conversation: { history: [], currentRequest: "Check Sarah's invoice and Pearl's disk" } };
+
+test("rolling admission stops new claims below the floor, not the other in-flight judgment", async t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const dispatched = judgeAll(t);
+  const manager = { searchCandidates: async () => Array.from({ length: 4 }, (_, i) => topicHit(`fact ${i}`, 1)) };
+  for (const [turnMs, floor, expected, remaining] of [[1000, 500, 2, 350], [1000, 0, 4, 950], [0, 500, 4, undefined]] as const) {
+    now = 0;
+    dispatched.length = 0;
+    const budget = decisionStageDeadline(new AbortController().signal, turnMs, 100);
+    try {
+      const result = await searchMemory(manager, { lex: "a", vec: "a" }, {
+        ...judgeOptions, turnBudget: budget, minJudgeBudgetMs: floor, maxConcurrentJudgments: 2,
+        onJudgment() { now = 600; },
+      });
+      assert.equal(dispatched.length, expected);
+      assert.equal(result.results.length, expected);
+      assert.deepEqual([result.requestsSucceeded, result.requestsFailed, result.skippedBeforeDispatch, result.abortedInFlight],
+        [expected, 0, 4 - expected, 0]);
+      assert.equal(result.judgmentsDeadline, 4 - expected);
+      assert.equal(result.remainingJudgeBudgetMs, remaining);
+    } finally { budget.clear(); }
+  }
+});
 
 test("a spent judgment budget admits neither later topics, judgments, nor brightness", async t => {
   const stage = new AbortController();
@@ -509,16 +537,19 @@ test("retrieval fallback honors the boost cap in both directions and keeps raw r
 
 test("async brightness cannot outlive cancellation or return a hit withdrawn during lookup", async t => {
   judgeAll(t);
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
   const hit = topicHit("sensitive passage", 1);
   for (const action of ["soft", "hard", "withdraw"] as const) {
     let active = true;
     const manager: MemoryCandidateManager = { searchCandidates: async () => [hit],
-      activeMemoryHits: hits => active ? [...hits] : [] };
+      activeMemoryHits: hits => { now += 5; return active ? [...hits] : []; } };
     const hard = new AbortController(), soft = new AbortController();
     const pending = searchMemory(manager, { lex: "q", vec: "q" }, { ...judgeOptions,
       signal: hard.signal, judgmentSignal: soft.signal, brightness: { recipe: "outcome_v1",
         async lookup() {
           await setImmediate();
+          now += 17;
           if (action === "withdraw") { active = false; return new Map(); }
           (action === "hard" ? hard : soft).abort();
           return new Promise<never>(() => {}); // A worker that hasn't settled yet cannot hold the turn.
@@ -526,7 +557,9 @@ test("async brightness cannot outlive cancellation or return a hit withdrawn dur
     if (action === "hard") {
       await assert.rejects(pending, { name: "AbortError" });
     } else {
-      assert.deepEqual((await pending).results.map(hit => hit.path), action === "soft" ? [hit.path] : []);
+      const search = await pending;
+      assert.deepEqual(search.results.map(hit => hit.path), action === "soft" ? [hit.path] : []);
+      assert.deepEqual([search.judgeMs, search.brightnessMs, search.activeCheckMs], [0, 17, 5]);
     }
   }
 });

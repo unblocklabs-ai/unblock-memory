@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { pathToFileURL } from "node:url";
+import { UnknownWriteOutcome, writeTransaction } from "./sqlite-write-lane.js";
 import { canonicalCorpora, derivedObservationTokens } from "./deep-thought-store.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
-import { createMemoryReaders, immediateTransaction, openMemoryDatabase, tableExists } from "./memory-database.js";
+import { createMemoryReaders, immediateTransaction, openMemoryDatabase, tableExists, withBusyTimeout } from "./memory-database.js";
 
 // Loaded by plain-Node workers (Steward crystallizer) and the Memory Whisperer hot path: keep this module free of `openclaw`.
 
@@ -418,7 +420,7 @@ function atomically<T>(db: DatabaseSync, fn: () => T): T {
 }
 
 function hasTables(db: DatabaseSync, tables: readonly string[] = TABLES): boolean {
-  try { return tables.every(table => tableExists(db, table)); } catch { return false; }
+  return tables.every(table => tableExists(db, table));
 }
 
 /** Create or additively migrate the v1 schema. Idempotent; refuses unknown versions. */
@@ -701,16 +703,39 @@ export function updateCrystalBrightness(db: DatabaseSync, id: string, agentId: s
  * the Gateway event loop. A borrowed connection's own busy timeout is restored afterwards.
  */
 export function recordCrystalHits(db: DatabaseSync, ids: readonly string[], agentId: string): number {
-  if (!ids.length || !hasTables(db, ["memory_crystals"])) return 0;
-  const previous = Number((db.prepare("PRAGMA busy_timeout").get() as { timeout?: unknown } | undefined)?.timeout ?? 0);
-  db.exec(`PRAGMA busy_timeout = ${DEFAULTS.sqlite.hotPathBusyTimeoutMs}`);
+  if (!ids.length) return 0;
+  return withBusyTimeout(db, DEFAULTS.sqlite.hotPathBusyTimeoutMs, () => {
+    if (!hasTables(db, ["memory_crystals"])) return 0;
+    return atomically(db, () => applyCrystalHits(db, new Map([[agentId, new Map(ids.map(id => [id, 1]))]])));
+  });
+}
+
+type CrystalHitCounts = ReadonlyMap<string, ReadonlyMap<string, number>>;
+
+function applyCrystalHits(db: DatabaseSync, counts: CrystalHitCounts): number {
+  const bump = db.prepare("UPDATE memory_crystals SET hit_count=hit_count+? WHERE id=? AND agent_id=?");
+  let changed = 0;
+  for (const [agent, hits] of counts) for (const [id, count] of hits) changed += count * Number(bump.run(count, id, agent).changes);
+  return changed;
+}
+
+function openExisting(path: string): DatabaseSync | undefined {
+  if (!path || !statSync(path, { throwIfNoEntry: false })?.isFile()) return;
+  // mode=rw (not rwc) also prevents creation if the file disappears between stat and open.
+  try { return new DatabaseSync(pathToFileURL(path).href + "?mode=rw"); }
+  catch (error) { if (statSync(path, { throwIfNoEntry: false })) throw error; }
+}
+
+/** Crystal-only accounting must never initialize the shared ledger or migrate its schema. */
+export function writeCrystalHitCounts(path: string, counts: CrystalHitCounts): number {
+  const db = openExisting(path);
+  if (!db) return 0;
   try {
-    return atomically(db, () => {
-      const bump = db.prepare("UPDATE memory_crystals SET hit_count=hit_count+1 WHERE id=? AND agent_id=?");
-      return [...new Set(ids)].reduce((sum, id) => sum + Number(bump.run(id, agentId).changes), 0);
-    });
+    if (!hasTables(db, ["memory_crystals"])) return 0;
+    return writeTransaction(db, () => applyCrystalHits(db, counts));
   } finally {
-    db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(previous))}`);
+    try { db.close(); }
+    catch (error) { throw new UnknownWriteOutcome("Crystal connection close failed", { cause: error }); }
   }
 }
 
@@ -720,8 +745,9 @@ export function recordCrystalHits(db: DatabaseSync, ids: readonly string[], agen
  * caller decides whether a lost count matters (the whisperer treats it as best-effort).
  */
 export function recordCrystalHitsAtPath(path: string, ids: readonly string[], agentId: string): number {
-  if (!ids.length || !path || !statSync(path, { throwIfNoEntry: false })?.isFile()) return 0;
-  const db = new DatabaseSync(path);
+  if (!ids.length) return 0;
+  const db = openExisting(path);
+  if (!db) return 0;
   try {
     return recordCrystalHits(db, ids, agentId);
   } finally { db.close(); }

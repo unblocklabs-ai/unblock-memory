@@ -31,5 +31,5 @@ export declare function syncExtractedIndex(store: Parameters<typeof syncProjecte
     embedded: number;
     generation: number;
 }>;
-/** The receipt lives with the index: rebuilding it or changing its collection invalidates prior acknowledgement. */
-export declare function publishExtractedIndex(store: Parameters<typeof syncProjectedOwingPurge>[0] & Pick<QMDStore, "getCollectionGeneration">, revision: string | undefined, records: () => ExtractedRecord[], signal?: AbortSignal, embed?: boolean): Promise<boolean>;
+/** Project and purge first; the caller writes the returned receipt only after embedding succeeds. */
+export declare function prepareExtractedPublication(store: Parameters<typeof syncProjectedOwingPurge>[0] & Pick<QMDStore, "getCollectionGeneration">, revision: string | undefined, records: () => ExtractedRecord[], signal?: AbortSignal, embed?: boolean): Promise<(() => void) | undefined>;

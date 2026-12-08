@@ -3,6 +3,7 @@ import { selectJudgeConversation } from "./judge-context.js";
 import { DEFAULT_BRIGHTNESS_CONFIG, memorySubjectId } from "./memory-brightness.js";
 import { MEMORY_PASSAGE_CHARS } from "./memory-passage.js";
 import { judgeMemoryPassage, memoryUsefulnessRequest } from "./decision-ranking.js";
+import { DecisionRequestError } from "./decision-client.js";
 import { abortable } from "./abortable.js";
 import { startTiming, retrievalParts, timingFields, unaccounted } from "./retrieval-timing.js";
 import { parseDailyFilenameDateMs } from "./recall-ledger.js";
@@ -35,7 +36,7 @@ function passageDeduper() {
     };
 }
 const hashPassage = (text) => createHash("sha256").update(text).digest("hex");
-async function rankHits(entries, hitOf, brightness, traceOf, signal) {
+async function rankHits(entries, hitOf, brightness, traceOf, signal, timings) {
     const baseline = (a, b) => hitOf(b).score - hitOf(a).score;
     const baselineOrder = traceOf ? entries.toSorted(baseline) : undefined;
     baselineOrder?.forEach((entry, index) => {
@@ -51,11 +52,15 @@ async function rankHits(entries, hitOf, brightness, traceOf, signal) {
                 return memorySubjectId(corpus, path);
             });
             let evidence;
+            const endBrightness = startTiming("brightnessMs", timings, signal);
             try {
                 evidence = await abortable(Promise.resolve(lookup([...new Set(subjects)])), signal);
             }
             catch {
                 // Brightness is optional; a failed lookup keeps the baseline ranking.
+            }
+            finally {
+                endBrightness();
             }
             if (evidence?.size) {
                 const scores = new Map(entries.map((entry, index) => {
@@ -241,13 +246,13 @@ function reserveTopicFinalists(ranked, topicCount, limit) {
 /** Default judgments in flight per search: an unlimited candidate pool must not open thousands of requests at once. */
 export const DEFAULT_MAX_CONCURRENT_JUDGMENTS = 8;
 /** Order-preserving `map` with at most `concurrency` calls in flight (`0` = unlimited). */
-async function mapConcurrent(items, concurrency, expired, fn) {
+async function mapConcurrent(items, concurrency, admits, fn) {
     if (!Number.isSafeInteger(concurrency) || concurrency < 0)
         throw new RangeError("maxConcurrentJudgments must be a non-negative integer");
     const results = new Array(items.length);
     let next = 0;
     const worker = async () => {
-        while (next < items.length && !expired()) {
+        while (next < items.length && admits()) {
             const index = next++;
             results[index] = await fn(items[index], index);
         }
@@ -266,7 +271,8 @@ export async function searchMemory(manager, queries, options) {
         throw new RangeError("searchMemory requires at least one query pair");
     const searchOptions = {
         corpora: options.corpora, sessionFilter: options.sessionFilter, requestContext: options.requestContext,
-        judgmentSignal: options.judgmentSignal, turnDeadlineAt: options.turnDeadlineAt,
+        judgmentSignal: options.turnBudget?.softAt !== undefined ? options.turnBudget.signal : options.judgmentSignal,
+        turnDeadlineAt: options.turnBudget?.hardAt ?? options.turnDeadlineAt,
         sources: options.sources, signal, maxSnippetChars: MEMORY_PASSAGE_CHARS, timings,
     };
     let hits;
@@ -280,7 +286,7 @@ export async function searchMemory(manager, queries, options) {
             const settled = await searchTopics(manager, topics, searchOptions);
             signal?.throwIfAborted();
             // One failed topic must not hide the others; fail only when every topic search failed.
-            if (settled.every(result => result.status === "rejected") && !budgetExpired(options))
+            if (settled.every(result => result.status === "rejected") && !budgetExpired(searchOptions))
                 throw settled[0].reason;
             topicsFailed = settled.filter(result => result.status === "rejected").length;
             topicCount = settled.length;
@@ -295,6 +301,7 @@ export async function searchMemory(manager, queries, options) {
     signal?.throwIfAborted();
     const observation = { retrievalMs: timings.retrievalMs ?? 0, judgeMs: 0,
         candidates: hits.length, eligible: 0, requestsSucceeded: 0, requestsFailed: 0,
+        skippedBeforeDispatch: 0, abortedInFlight: 0, providerTimeout: 0, judgmentsDeadline: 0,
         ...(topicsFailed !== undefined ? { topicsFailed } : {}) };
     const trackTrace = Boolean(options.onTrace);
     const candidates = [];
@@ -360,13 +367,19 @@ export async function searchMemory(manager, queries, options) {
         if (!check || !entries.length)
             return entries;
         // Ranked results are copies of the retrieved hits.
-        const active = new Set(check.call(manager, entries.map(hitOf)));
-        return entries.filter(entry => active.has(hitOf(entry)));
+        const endActiveCheck = startTiming("activeCheckMs", timings, signal);
+        try {
+            const active = new Set(check.call(manager, entries.map(hitOf)));
+            return entries.filter(entry => active.has(hitOf(entry)));
+        }
+        finally {
+            endActiveCheck();
+        }
     };
-    const judgmentSignal = signal && options.judgmentSignal ? AbortSignal.any([signal, options.judgmentSignal])
-        : options.judgmentSignal ?? signal;
+    const stageSignal = searchOptions.judgmentSignal;
+    const judgmentSignal = signal && stageSignal ? AbortSignal.any([signal, stageSignal]) : stageSignal ?? signal;
     const rankActive = async (entries, hitOf, traceOf) => {
-        const ranked = await rankHits(entries, hitOf, budgetExpired(options) ? undefined : options.brightness, traceOf, judgmentSignal);
+        const ranked = await rankHits(entries, hitOf, budgetExpired(searchOptions) ? undefined : options.brightness, traceOf, judgmentSignal, timings);
         signal?.throwIfAborted();
         // The lookup can now yield to a withdrawal. Validate after it, before truncating or returning hits.
         return stillActive(ranked, hitOf);
@@ -398,21 +411,58 @@ export async function searchMemory(manager, queries, options) {
             ? reserveTopicCandidates(candidates, topicCount, maxJudge)
             : [...candidates].sort((a, b) => b.hit.score - a.hit.score).slice(0, maxJudge);
     const minUsefulness = options.minUsefulness ?? 0.7;
-    const recordDeadline = () => {
-        observation.judgmentsDeadline = judgePool.length - observation.requestsSucceeded - observation.requestsFailed;
-        if (trackTrace)
-            for (const { hit } of judgePool) {
-                const trace = traceByCandidate.get(hit);
-                if (trace?.disposition === "unjudged_cap")
+    const dispositions = judgePool.map(() => "queued");
+    let refusedForBudget = false;
+    const tally = (stageExpired) => {
+        let skippedBeforeDispatch = 0, abortedInFlight = 0, requestsSucceeded = 0, requestsFailed = 0, providerTimeout = 0, judgmentsDeadline = 0;
+        for (const [i, disposition] of dispositions.entries()) {
+            switch (disposition) {
+                case "succeeded":
+                    requestsSucceeded++;
+                    continue;
+                case "providerTimeout":
+                    providerTimeout++;
+                    requestsFailed++;
+                    continue;
+                case "failed":
+                    requestsFailed++;
+                    continue;
+                case "queued":
+                    skippedBeforeDispatch++;
+                    break;
+                case "inFlight":
+                    abortedInFlight++;
+                    break;
+            }
+            if (stageExpired || (disposition === "queued" && refusedForBudget)) {
+                judgmentsDeadline++;
+                const trace = traceByCandidate.get(judgePool[i].hit);
+                if (trace)
                     trace.disposition = "unjudged_deadline";
             }
+        }
+        Object.assign(observation, { skippedBeforeDispatch, abortedInFlight, requestsSucceeded, requestsFailed,
+            providerTimeout, judgmentsDeadline });
+    };
+    const budget = options.turnBudget;
+    const stageExpired = () => budgetExpired(searchOptions) || budget?.remainingSoftMs() === 0;
+    const admitsClaim = () => {
+        if (signal?.aborted || refusedForBudget)
+            return false;
+        const admits = !stageExpired() && (!budget || budget.admits(options.minJudgeBudgetMs ?? 0));
+        if (budget?.softAt !== undefined && (observation.remainingJudgeBudgetMs === undefined || !admits)) {
+            observation.remainingJudgeBudgetMs = budget.remainingSoftMs();
+        }
+        refusedForBudget = !admits;
+        return admits;
     };
     const conversation = "status" in options.conversation ? options.conversation : selectJudgeConversation(options.conversation);
-    const expired = budgetExpired(options);
+    const expired = stageExpired();
     if (expired || conversation.status === "input_too_large" || !options.apiKey) {
-        if (expired)
-            recordDeadline();
-        else if (options.allowRetrievalFallback) {
+        if (expired && judgePool.length)
+            admitsClaim();
+        tally(Boolean(expired) && !signal?.aborted);
+        if (!expired && options.allowRetrievalFallback) {
             return fallback(conversation.status === "input_too_large" ? "input_too_large" : "key_unavailable");
         }
         if (trackTrace)
@@ -421,9 +471,14 @@ export async function searchMemory(manager, queries, options) {
     }
     const apiKey = options.apiKey;
     const endJudge = startTiming("judgeMs", timings, signal);
+    const isParentTimeout = () => signal?.aborted && signal.reason instanceof Error && signal.reason.name === "TimeoutError";
+    // Host cancellation can finish the outer hook before the workers unwind. Snapshot settled and pending slots now.
+    const onCancel = () => tally(Boolean((judgmentSignal?.aborted && judgmentSignal.reason !== signal?.reason) || isParentTimeout()));
+    signal?.addEventListener("abort", onCancel, { once: true });
     let judged;
     try {
-        judged = (await mapConcurrent(judgePool, options.maxConcurrentJudgments ?? DEFAULT_MAX_CONCURRENT_JUDGMENTS, () => budgetExpired(options), async ({ hit, topicRanks }, candidateIndex) => {
+        judged = (await mapConcurrent(judgePool, options.maxConcurrentJudgments ?? DEFAULT_MAX_CONCURRENT_JUDGMENTS, admitsClaim, async ({ hit, topicRanks }, candidateIndex) => {
+            dispositions[candidateIndex] = "inFlight";
             const requestStarted = performance.now();
             const trace = trackTrace ? traceByCandidate.get(hit) : undefined;
             try {
@@ -442,7 +497,7 @@ export async function searchMemory(manager, queries, options) {
                     observation.outputTokens = (observation.outputTokens ?? 0) + usage.output_tokens;
                 }
                 signal?.throwIfAborted();
-                observation.requestsSucceeded++;
+                dispositions[candidateIndex] = "succeeded";
                 options.onJudgment?.({ candidateIndex, elapsedMs: performance.now() - requestStarted });
                 if (trace) {
                     trace.usefulnessScore = probability;
@@ -454,9 +509,11 @@ export async function searchMemory(manager, queries, options) {
                 return [{ result: scored, trace, topicRanks }];
             }
             catch (error) {
-                if (judgmentSignal?.aborted)
+                if (signal?.aborted || (judgmentSignal?.aborted && error === judgmentSignal.reason))
                     return [];
-                observation.requestsFailed++;
+                const timedOut = error instanceof DecisionRequestError &&
+                    (error.code === "timeout" || error.status === 408 || error.status === 504 || error.status === 524);
+                dispositions[candidateIndex] = timedOut ? "providerTimeout" : "failed";
                 if (trace)
                     trace.disposition = "judge_failed";
                 options.onJudgment?.({ candidateIndex, elapsedMs: performance.now() - requestStarted, error });
@@ -465,13 +522,13 @@ export async function searchMemory(manager, queries, options) {
         })).flat();
     }
     finally {
+        signal?.removeEventListener("abort", onCancel);
         endJudge();
     }
     signal?.throwIfAborted();
-    if (budgetExpired(options))
-        recordDeadline();
+    tally(Boolean(stageSignal?.aborted));
     observation.judgeMs = timings.judgeMs ?? 0;
-    if (options.allowRetrievalFallback && judgePool.length && !observation.requestsSucceeded)
+    if (options.allowRetrievalFallback && observation.requestsFailed && !observation.requestsSucceeded && !observation.judgmentsDeadline)
         return fallback("all_judgments_failed");
     const ranked = await rankActive(judged.filter(({ result }) => result.score >= minUsefulness), entry => entry.result, trackTrace ? entry => entry.trace : undefined);
     const maxResults = (options.maxResults ?? 5) || Infinity;

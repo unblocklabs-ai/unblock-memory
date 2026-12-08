@@ -89,6 +89,7 @@ export declare function fleetCitationsActive(db: DatabaseSync, sources: readonly
 export declare function filterActiveFleetCitations<T>(path: string, items: readonly T[], sources: (item: T) => readonly string[], allowExpired?: boolean): T[];
 /** Purge-capable (`internal`): a withdrawn entry is acknowledged only after its verified purge. */
 type FleetCommonsProjectionStore = Pick<QMDStore, "syncProjectedCollection" | "internal"> & Partial<Pick<QMDStore, "listCollections" | "addCollection">>;
+type EnqueueProjection = <T>(run: () => Promise<T>) => Promise<T>;
 export type FleetCommonsSyncOptions = Pick<FleetCommonsHygieneOptions, "forbiddenTerms"> & {
     config: FleetCommonsConfig;
     storePath: string;
@@ -102,7 +103,7 @@ export type FleetCommonsSyncOptions = Pick<FleetCommonsHygieneOptions, "forbidde
      * Runs only the SQLite replace and QMD projection (e.g. inside a manager's write queue). The feed fetch and its
      * validation complete before `commit` is called, so a slow feed never holds the caller's queue.
      */
-    commit: (apply: (store: FleetCommonsProjectionStore) => Promise<FleetCommonsSyncResult>) => Promise<FleetCommonsSyncResult>;
+    commit: (apply: (store: FleetCommonsProjectionStore, enqueue?: EnqueueProjection, embed?: () => Promise<void>) => Promise<FleetCommonsSyncResult>) => Promise<FleetCommonsSyncResult>;
 });
 export type FleetCommonsSyncResult = {
     status: "disabled";

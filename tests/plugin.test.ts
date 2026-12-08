@@ -13,6 +13,7 @@ import type {
   OpenClawPluginToolContext,
 } from "openclaw/plugin-sdk/plugin-entry";
 import { deepThoughtAudienceKey, DeepThoughtStore } from "../src/deep-thought-store.js";
+import { DEFAULTS } from "../src/defaults.js";
 import { EXTRACTED_COLLECTION, extractedPath } from "../src/extraction-index.js";
 import { ExtractionStore } from "../src/extraction-store.js";
 import { MemoryCrystalsStore } from "../src/memory-crystals.js";
@@ -339,6 +340,22 @@ test("transcript tools use the host agent DB and caller, with configured default
   }
   const hostDefault = await call("memory_events_sessions", {});
   assert.deepEqual((hostDefault.sessions as Array<{ sessionId: string }>).map(w => w.sessionId), ["host-default"]);
+});
+
+test("transcript search explains skipped cold windows even alongside hot hits", async t => {
+  const store = join(await tempDir(t, "plugin-events-cold-"), "shared.sqlite");
+  using db = createEventsDatabase(store);
+  insertEventSession(db, { id: "hot", rows: [{ seq: 0, id: "hit", message: { role: "user", content: "receipt" } }] });
+  for (const id of ["cold1", "cold2"]) {
+    insertEventSession(db, { id });
+    db.prepare("INSERT INTO session_transcript_cold_archives VALUES (?,'gen',0)").run(id);
+  }
+  const tool = captureEventToolFactories().get("memory_events_search")!({ agentId: "main", sessionId: "hot",
+    sessionKey: "agent:main:slack:channel:hot", config: { session: { store }, tools: { sessions: { visibility: "agent" } } } })!;
+  const result = parseJsonResult(await tool.execute("event", { query: "receipt" }));
+  assert.equal(result.totalMatched, 1);
+  assert.deepEqual(result.skipped, { cold: 2, stale: 0 });
+  assert.equal(result.note, "2 cold session windows were not searched. Use memory_events_sessions to list them (isCold: true). Their messages are unavailable through memory_events_read while cold.");
 });
 
 test("transcript tools use the configured host store and filter host visibility before paging", async t => {
@@ -1192,6 +1209,7 @@ test("integration: an active crystal is whispered on a matching turn, counts its
   const plugin = await integrationPlugin(t, {
     corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] }, { name: "knowledge", kind: "files", paths: ["KNOWLEDGE.md"] }],
     decisionModel: { apiKey: "fake-secret", timeoutMs: 1000 },
+    recallLedger: { enabled: false },
     memoryWhisperer: { enabled: true, corpora: ["memory"], mode: "legacy", api: { endpoint: "" }, crystalMaxHints: 0 },
     expectationsWhisperer: { enabled: false },
   });
@@ -1224,7 +1242,8 @@ test("integration: an active crystal is whispered on a matching turn, counts its
       return Object.fromEntries(db.prepare("SELECT id, hit_count FROM memory_crystals ORDER BY id").all().map(row => [row.id, row.hit_count]));
     } finally { db.close(); }
   };
-  const settleHits = () => new Promise(resolve => setImmediate(resolve));
+  using lock = new DatabaseSync(plugin.dbPath);
+  lock.exec("BEGIN IMMEDIATE");
   const turn = { prompt: "Who owns the Acme launch checklist?", messages: [] };
 
   const result = await plugin.prompt(turn, channelTurn("crystal-1"));
@@ -1233,11 +1252,7 @@ test("integration: an active crystal is whispered on a matching turn, counts its
     "only this channel's and workspace crystals over allowed corpora, LTM first");
   assert.deepEqual(entries[0], { source: "memory_crystal:c-workspace", tier: "ltm", title: "Acme launch checklist owner",
     summary: "Mira owns the Acme launch checklist and signs off QA before launch.", revision: 1 });
-  await settleHits();
-  assert.deepEqual(hits(), { "c-channel": 1, "c-knowledge": 0, "c-other-channel": 0, "c-retired": 0, "c-unrelated": 0, "c-workspace": 1 });
   assert.deepEqual(await plugin.prompt(turn, channelTurn("crystal-1")), result);
-  await settleHits();
-  assert.deepEqual([hits()["c-workspace"], hits()["c-channel"]], [1, 1], "replay does not count a second hit");
 
   // Per-session cooldown: the same session does not see the same crystals again right away.
   assert.equal(await plugin.prompt(turn, channelTurn("crystal-2")), undefined);
@@ -1245,9 +1260,13 @@ test("integration: an active crystal is whispered on a matching turn, counts its
   const dm = await plugin.prompt(turn, { trigger: "user", agentId: "bill", sessionKey: "agent:bill:slack:direct:u-bob", sessionId: "s-dm",
     runId: "crystal-dm", messageProvider: "slack", accountId: "workspace", senderId: "U-bob" });
   assert.deepEqual(memoryEntries(dm).map(entry => entry.source), ["memory_crystal:c-workspace"]);
-  await settleHits();
-  assert.equal(hits()["c-workspace"], 2);
-  assert.equal(hits()["c-channel"], 1);
+  const tick = performance.now();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(performance.now() - tick < DEFAULTS.sqlite.hotPathBusyTimeoutMs, "finalized accounting must not wait on the gateway");
+  lock.exec("ROLLBACK");
+  await plugin.stop(); // The host must flush crystal-only work, even with the recall ledger disabled.
+  assert.deepEqual(hits(), { "c-channel": 1, "c-knowledge": 0, "c-other-channel": 0, "c-retired": 0, "c-unrelated": 0, "c-workspace": 2 });
+  assert.equal(lock.prepare("SELECT name FROM sqlite_schema WHERE name='recall_queries'").get(), undefined);
   assert.equal(fetch.mock.callCount(), 0, "crystal matching is local: zero model calls");
 });
 

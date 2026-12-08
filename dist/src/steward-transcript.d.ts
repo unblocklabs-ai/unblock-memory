@@ -1,6 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { AgentTranscriptReader } from "./agent-transcript.js";
 import type { ChatType } from "./config.js";
+import { isSqliteBusy } from "./sqlite-busy.js";
+export { isSqliteBusy };
 import { classifySyntheticInput, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { type OodaTranscriptSource } from "./ooda-transcript-reader.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
@@ -88,7 +90,6 @@ export type SweepSnapshotInput = Pick<StewardExcerptInput, "databasePath" | "tra
     consumed: Readonly<Record<string, number>>;
     automation: RegExp;
 };
-export declare function isSqliteBusy(error: unknown): boolean;
 type FileIdentity = {
     ino: bigint;
     dev: bigint;
@@ -238,4 +239,3 @@ export declare function budgetSequencePrefix<T extends {
 };
 /** A redacted, human-readable channel label (`#name` when present); never for DMs or opaque native ids. */
 export declare function humanChannelLabel(chatType: ChatType, rawLabel: string | null | undefined): string | undefined;
-export {};

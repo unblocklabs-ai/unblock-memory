@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdir, realpath, rename, utimes, writeFile } from "node:fs/promises";
+import { mkdir, realpath, rename, symlink, utimes, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -17,7 +17,7 @@ import { registerInsideOut } from "../src/inside-out-runtime.js";
 import { INSIDE_OUT_PRECLASSIFIED, liveTranscriptMessageId, readInsideOutSources } from "../src/inside-out-sources.js";
 import { PeopleStore } from "../src/people-store.js";
 import type { SyntheticInputFilterConfig } from "../src/synthetic-input.js";
-import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
+import { createAgentDatabase, createEventsDatabase, insertSession } from "./helpers/session-database.js";
 import { tempDir } from "./helpers/temp-dir.js";
 
 const emotions = ["joy", "sadness", "fear", "anger", "disgust", "surprise"];
@@ -64,6 +64,9 @@ test("Inside Out judges visible replies, not replay metadata, and leaves unsafe 
     return Response.json({ answers: Object.fromEntries(emotions.map(e => [e, { type: "noul", noul: 0.4 }])) });
   });
   const storePath = join(root, "unblock-memory.sqlite");
+  const limited = await runInsideOut({ agentId: "main", databasePath, storePath, config: cfg(), sessionId: "native",
+    limits: { maxEvents: 1 } });
+  assert.deepEqual("sourceUnavailable" in limited && limited.sourceUnavailable, { oversized: 1, unreadable: 0, cold: 0, stale: 0 });
   await runInsideOut({ agentId: "main", databasePath, storePath, config: cfg() });
   assert.deepEqual(requests.map(r => r.target.text).sort(), ["Short reply", "Legacy thanks", "Safe follow-up", literal].sort());
   assert.ok(!JSON.stringify(requests).includes("PRIVATE_"), "replay metadata and transport context never reach the decision model");
@@ -558,6 +561,13 @@ test("legacy files keep whole messages, unknown identities, broad formatting, br
   events[1] = { ...events[1], parentId: null };
   for (let i = 2; i < 5; i++) events[i] = { ...events[i], parentId: events[i - 1]!.id };
   await writeFile(join(sessionsDir, "old.jsonl.reset.test.zst"), zstdCompressSync(Buffer.from(events.map(e => JSON.stringify(e)).join("\n"))));
+  for (const suffix of ["jsonl.codex-app-server.json", "jsonl.codex-app-server.json.migrated", "jsonl.lock",
+    "jsonl.bak-123", "jsonl.tmp.1", "jsonl.corrupt", "trajectory.jsonl", "compaction.jsonl",
+    "checkpoint.12345678-abcd-4321-9876-123456789abc.jsonl", "jsonl.reset.test.bak"]) {
+    await writeFile(join(sessionsDir, "sidecar." + suffix), "not-json{");
+  }
+  await symlink(join(sessionsDir, "sidecar.jsonl.lock"), join(sessionsDir, "link.jsonl"));
+  await mkdir(join(sessionsDir, "directory.jsonl"));
   const requests: { history: { text: string }[]; target: { text: string } }[] = [];
   t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
     const { state: [state] } = JSON.parse(String(init.body)); requests.push(state);
@@ -565,7 +575,8 @@ test("legacy files keep whole messages, unknown identities, broad formatting, br
   });
   const options = { agentId: "main", databasePath: join(root, "absent.sqlite"), sessionsDir,
     storePath: join(root, "unblock-memory.sqlite"), config: cfg({ maxContextTokens: 256 }) };
-  await runInsideOut(options);
+  const initial = await runInsideOut(options);
+  assert.deepEqual("errors" in initial && initial.errors, [], "sidecars, symlinks and directories are never parsed");
   assert.equal(requests.length, 2);
   assert.ok(requests.every(s => ![...s.history, s.target].some(m => m.text === "Abandoned branch" || m.text.includes("xxx"))));
   assert.ok(requests[0]!.history.some(m => m.text === "Done.\n\nDone."));
@@ -602,6 +613,7 @@ test("a changed file cannot publish a late grade or complete an obsolete source 
   assert.deepEqual(targets, ["Obsolete reply"]);
   assert.deepEqual(reportInsideOut(storePath), [], "a grade for the superseded file never becomes visible");
   assert.deepEqual("errors" in stale && stale.errors, ["file:s.jsonl: transcript deferred (stale)"]);
+  assert.equal("sourceUnavailable" in stale && stale.sourceUnavailable.stale, 1);
   using db = new DatabaseSync(storePath, { readOnly: true });
   assert.deepEqual(db.prepare("SELECT * FROM inside_out_checkpoints").all(), []);
 
@@ -1046,16 +1058,46 @@ function gatewayHarness(root: string) {
   const instance = () => {
     const hooks: Record<string, () => void | Promise<void>> = {};
     const warnings: string[] = [];
+    const debug: string[] = [];
     const api = {
       config: hostConfig, registrationMode: "full", registerCli: () => {},
       on: (name: string, fn: () => void | Promise<void>) => { hooks[name] = fn; },
-      logger: { warn: (msg: string) => warnings.push(msg) },
+      logger: { warn: (msg: string) => warnings.push(msg), debug: (msg: string) => debug.push(msg) },
     } as unknown as OpenClawPluginApi;
     registerInsideOut(api, resolveConfig({ insideOut: { enabled: true, intervalMinutes: 5 },
       decisionModel: { enabled: true, apiKey: "fake", timeoutMs: 10_000 } }));
-    return { start: () => hooks.gateway_start!(), stop: () => hooks.gateway_stop!(), warnings };
+    return { start: () => hooks.gateway_start!(), stop: () => hooks.gateway_stop!(), warnings, debug };
   };
   return { agentDir, storePath, sessionsDir: join(root, "agents/main/sessions"), instance };
+}
+
+for (const unreadable of [false, true]) {
+  test(`scheduled Inside Out logs only counts for cold sources (unreadable=${unreadable})`, async t => {
+    const root = await tempDir(t, "inside-out-gateway-counts-");
+    const previous = process.env.OPENCLAW_STATE_DIR;
+    process.env.OPENCLAW_STATE_DIR = root;
+    t.after(() => { if (previous === undefined) delete process.env.OPENCLAW_STATE_DIR; else process.env.OPENCLAW_STATE_DIR = previous; });
+    const harness = gatewayHarness(root);
+    await mkdir(harness.agentDir, { recursive: true });
+    using db = createEventsDatabase(join(harness.agentDir, "openclaw-agent.sqlite"));
+    insertSession(db, { sessionId: "private-session-id", chatType: "direct" });
+    db.exec("INSERT INTO session_transcript_cold_archives VALUES ('private-session-id','gen',0)");
+    if (unreadable) {
+      await mkdir(harness.sessionsDir, { recursive: true });
+      await writeFile(join(harness.sessionsDir, "private-filename.jsonl"), "not-json{");
+    }
+    const gateway = harness.instance();
+    gateway.start();
+    try {
+      await eventually(() => gateway.warnings.length || gateway.debug.length);
+      const messages = unreadable ? gateway.warnings : gateway.debug;
+      assert.deepEqual(unreadable ? gateway.debug : gateway.warnings, []);
+      assert.equal(messages.length, 1);
+      for (const count of ["failedReviews=0", `unreadableSources=${Number(unreadable)}`, "oversizedSources=0",
+        "staleSources=0", "coldSources=1"]) assert.ok(messages[0]!.includes(count), messages[0]);
+      assert.doesNotMatch(messages[0]!, /private-|sample=|export/i);
+    } finally { await gateway.stop(); }
+  });
 }
 
 test("scheduled gateway passes respect due_at: restarts and replacements inside the interval do not re-run", async t => {
@@ -1469,7 +1511,8 @@ test("a configured insideOut.leaseMs sets the live work lease", async t => {
 test("Inside Out sources prioritize live activity, then newest archives, then newest legacy files", async t => {
   const root = await tempDir(t, "inside-out-source-order-"), sessionsDir = join(root, "sessions");
   await mkdir(sessionsDir);
-  for (const [name, mtime] of [["z-old.jsonl", 100], ["a-new.jsonl", 200], ["b-new.jsonl", 200], ["published.jsonl", 300]] as const) {
+  const deleted = "dotted.id.jsonl.deleted.2026-12-08T12-00-00.123Z.0123456789abcdef0123456789abcdef.zst";
+  for (const [name, mtime] of [[deleted, 50], ["z-old.jsonl", 100], ["a-new.jsonl", 200], ["b-new.jsonl", 200], ["published.jsonl", 300]] as const) {
     const path = join(sessionsDir, name);
     await writeFile(path, JSON.stringify({ type: "session", id: name }));
     await utimes(path, mtime, mtime);
@@ -1495,7 +1538,7 @@ test("Inside Out sources prioritize live activity, then newest archives, then ne
     return sources;
   };
   const remaining = ["live:recent-b", "live:recent-a", "archive:b:2", "archive:b:1", "archive:a:1", "archive:z:1",
-    "file:b-new.jsonl", "file:a-new.jsonl", "file:z-old.jsonl"];
+    "file:b-new.jsonl", "file:a-new.jsonl", "file:z-old.jsonl", "file:" + deleted];
   assert.deepEqual(await order(), ["live:active", ...remaining], "legacy schemas use transcript activity");
   db.exec(`ALTER TABLE session_windows ADD COLUMN updated_at INTEGER;
     UPDATE session_windows SET updated_at=3500 WHERE session_id='active';

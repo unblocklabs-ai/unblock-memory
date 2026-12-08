@@ -167,6 +167,8 @@ test("one failed candidate preserves other judgments, score alignment, and safe 
       assert.equal(summary.eligible, 12);
       assert.equal(summary.requestsSucceeded, 5);
       assert.equal(summary.requestsFailed, 1);
+      assert.equal(summary.providerTimeout, failure === "timeout" ? 1 : 0);
+      assert.equal(summary.judgmentsDeadline, 0);
       assert.equal(summary.judgedCandidates, 5);
       assert.ok(summary.judgeMs >= 0);
       assert.equal(h.diagnostics.snapshot("bill").memory.judge_candidate_failed, 1);
@@ -180,10 +182,15 @@ test("one failed candidate preserves other judgments, score alignment, and safe 
   }
 });
 
-test("all failed candidates emit nothing even with zero threshold and log a failed run", async t => {
+test("six provider failures at the deadline with zero deadline losses are a failed run", async t => {
   t.mock.method(ApiQueryGenerator.prototype, "generate", async () => ({ lex: "query", vec: "query" }));
-  t.mock.method(globalThis, "fetch", async () => new Response("private", { status: 403 }));
-  const h = harness([], { config: { minUsefulness: 0 },
+  let now = 0, dispatched = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.method(globalThis, "fetch", async () => {
+    if (++dispatched === 6) now = 1000;
+    return new Response("private", { status: 524 });
+  });
+  const h = harness([], { config: { minUsefulness: 0, timeoutMs: 1000 },
     hybrid: async () => Array.from({ length: 17 }, (_, i) => hit(`evidence ${i}`)) });
   t.after(() => h.stop());
   assert.equal(await h.before(event, context), undefined);
@@ -192,6 +199,8 @@ test("all failed candidates emit nothing even with zero threshold and log a fail
   assert.equal(summary.reason, "all_candidates_failed");
   assert.equal(summary.eligible, 17);
   assert.equal(summary.requestsFailed, 6);
+  assert.equal(summary.providerTimeout, 6);
+  assert.equal(summary.judgmentsDeadline, 0);
   assert.equal(summary.judgedCandidates, 0);
   assert.equal(h.diagnostics.snapshot("bill").memory.failed, 1);
   assert.equal(h.diagnostics.snapshot("bill").memory.emitted, undefined);
@@ -211,7 +220,7 @@ test("judgment deadline delivers completed evidence, but session cancellation dr
         }
         return pendingBatch.promise;
       });
-      const h = harness([], { config: { timeoutMs: action === "deadline" ? 30 : 1000, maxJudgeCandidates: 4 },
+      const h = harness([], { config: { timeoutMs: action === "deadline" ? 30 : 1000, minJudgeBudgetMs: 0, maxJudgeCandidates: 4 },
         recallLedger: sink,
         hybrid: async () => Array.from({ length: 6 }, (_, i) => hit(`evidence ${i}`)) });
       t.after(() => h.stop());
@@ -225,6 +234,8 @@ test("judgment deadline delivers completed evidence, but session cancellation dr
       else assert.equal(result, undefined);
       const summary = JSON.parse(h.logs.at(-1)!.slice(logPrefix.length));
       assert.equal(summary.requestsSucceeded, 1);
+      assert.equal(summary.abortedInFlight, 3);
+      assert.equal(summary.skippedBeforeDispatch, 0);
       assert.equal(summary.judgmentsDeadline, action === "deadline" ? 3 : 0, "the two capped candidates were not deadline losses");
       assert.equal(summary.partial, action === "deadline");
       if (action === "deadline") {
@@ -254,7 +265,7 @@ test("query API failures and inner timeouts fall back to deterministic lex/vec q
         throw new QueryApiError(mode);
       });
       t.mock.method(globalThis, "fetch", async () => response(0.85));
-      const h = harness([hit("Monday MCP deck note")], { config: { timeoutMs: mode === "inner_timeout" ? 80 : 3000 } });
+      const h = harness([hit("Monday MCP deck note")], { config: { timeoutMs: mode === "inner_timeout" ? 80 : 3000, minJudgeBudgetMs: 0 } });
       t.after(() => h.stop());
       const result = await h.before({ prompt: "Whats the best way to make you an MCP connector?", messages: [] }, context);
       assert.ok(result);
@@ -301,8 +312,11 @@ test("query API failures and inner timeouts fall back to deterministic lex/vec q
 test("oversized input is reported as skipped before provider calls, including prompt rebuilds", async t => {
   const fetch = t.mock.method(globalThis, "fetch", async () => { assert.fail("Oversized input reached decision model"); });
   const generation = t.mock.method(ApiQueryGenerator.prototype, "generate", async () => { assert.fail("Oversized input reached query generation"); });
-  for (const prompt of ["private ".repeat(3001), "🚀 ".repeat(2200)]) {
-    const h = harness();
+  for (const [prompt, capHit, budgetSource] of [
+    ["private ".repeat(3001), "bytes", "judge_context"], ["🚀 ".repeat(2200), "tokens", "judge_context"],
+    ["private<".repeat(2000), "bytes", "legacy_query_contract"],
+  ] as const) {
+    const h = harness([], { config: budgetSource === "legacy_query_contract" ? { judgeConversationMaxTokens: 0 } : {} });
     t.after(() => h.stop());
     const oversized = { prompt, messages: [] };
     assert.equal(await h.before(oversized, context), undefined);
@@ -316,6 +330,12 @@ test("oversized input is reported as skipped before provider calls, including pr
     assert.equal(completed.stage, "input");
     assert.equal(completed.outcome, "skipped");
     assert.equal(completed.reason, "input_too_large");
+    assert.equal(completed.capHit, capHit);
+    assert.equal(completed.budgetSource, budgetSource);
+    assert.equal(completed.inputFamily, "unknown");
+    assert.ok(completed.serializedBytes > 0);
+    if (capHit === "bytes") assert.equal(completed.estimatedTokens, null);
+    else assert.ok(completed.estimatedTokens > 4096);
     assert.equal(h.warnings.length, 0);
     assert.equal(h.lookups(), 0);
     assert.doesNotMatch(JSON.stringify(snapshot) + h.logs.join(""), /private|🚀/);
@@ -460,7 +480,7 @@ test("one complementary review covers six directional pairs and keeps contradict
   assert.equal(summary.stage, "render");
   assert.equal(summary.outcome, "ok");
   assert.ok(summary.redundancyMs > 0 && summary.renderMs > 0);
-  const measured = ["setupMs", "generationMs", "retrievalMs", "candidatePrepMs", "judgeMs", "redundancyMs", "renderMs"]
+  const measured = ["setupMs", "generationMs", "retrievalMs", "candidatePrepMs", "judgeMs", "brightnessMs", "activeCheckMs", "redundancyMs", "renderMs", "derivedWaitMs"]
     .reduce((sum, field) => sum + (summary[field] ?? 0), 0);
   assert.equal(summary.otherMs, Math.max(0, summary.elapsedMs - measured));
   const sample = h.diagnostics.snapshot("bill").telemetry.operations.memoryWhisperer!.slowestRecent[0]!;
@@ -513,7 +533,7 @@ test("redundancy uncertainty or failure preserves baseline hints and stays insid
   for (const value of ["uncertain", "failure", "request-timeout", "wait"]) {
     mode = value;
     const h = harness([hit("first fact"), hit("second fact")], {
-      config: { complementaryHints: true, timeoutMs: value === "wait" ? 30 : 500 },
+      config: { complementaryHints: true, timeoutMs: value === "wait" ? 30 : 500, minJudgeBudgetMs: 0 },
       decisionModel: value === "request-timeout" ? { ...decisionModel, timeoutMs: 20 } : decisionModel,
     });
     const result = await h.before(event, context);
@@ -833,25 +853,36 @@ test("retrieval deadline returns promptly and late hits cannot trigger decision 
     "late work cannot rewrite an already recorded deadline sample");
 });
 
-test("retrieval that blocks the timer past the turn budget never dispatches doomed judgments", async t => {
+test("late retrieval refuses the first judgment at the default floor, even before the deadline timer runs", async t => {
   t.mock.method(ApiQueryGenerator.prototype, "generate", async () => ({ lex: "q", vec: "q" }));
   const fetch = t.mock.method(globalThis, "fetch", async () => response(0.99));
-  const h = harness([], { config: { timeoutMs: 30 }, search: async () => {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);
-    return [hit("too late")];
-  } });
-  t.after(h.stop);
-  assert.equal(await h.before(event, context), undefined);
-  assert.equal(fetch.mock.callCount(), 0);
-  const summary = JSON.parse(h.logs.at(-1)!.slice(logPrefix.length));
-  assert.equal(summary.outcome, "timed_out");
-  assert.equal(summary.stage, "judgment");
-  assert.equal(summary.judgmentsDeadline, 1);
-  assert.equal(summary.requestsFailed, 0);
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  for (const [retrievalMs, remaining] of [[600, 375], [1100, 0]]) {
+    const h = harness([], { config: { timeoutMs: 1000 }, search: async () => {
+      now += retrievalMs;
+      return [hit("too late")];
+    } });
+    t.after(h.stop);
+    assert.equal(await h.before(event, context), undefined);
+    assert.equal(fetch.mock.callCount(), 0);
+    const summary = JSON.parse(h.logs.at(-1)!.slice(logPrefix.length));
+    assert.equal(summary.outcome, "timed_out");
+    assert.equal(summary.reason, "judgment_deadline");
+    assert.equal(summary.stage, "judgment");
+    assert.equal(summary.judgmentsDeadline, 1);
+    assert.equal(summary.requestsFailed, 0);
+    assert.equal(summary.remainingJudgeBudgetMs, remaining);
+    const sample = h.diagnostics.snapshot("bill").telemetry.operations.memoryWhisperer!.slowestRecent[0]!;
+    assert.deepEqual([sample.remainingJudgeBudgetMs, sample.skippedBeforeDispatch, sample.abortedInFlight, sample.providerTimeout],
+      [remaining, 1, 0, 0]);
+  }
 });
 
 test("unexpected failures log only the validated error name and direct or nested code", async t => {
-  for (const [error, name, code] of [
+  for (const [error, name, code, errorCode = "unexpected"] of [
+    [new DOMException("private upstream body", "TimeoutError"), undefined, undefined, "timeout"],
+    [new DOMException("private upstream body", "AbortError"), "AbortError", undefined],
     [Object.assign(new TypeError("private upstream body"), { code: "ECONNRESET" }), "TypeError", "ECONNRESET"],
     [new Error("private upstream body", { cause: { code: "UND_ERR_CONNECT_TIMEOUT", message: "private token" } }), "Error", "UND_ERR_CONNECT_TIMEOUT"],
     [Object.assign(new Error("private upstream body"), { name: "private name", code: "Bearer private-token" }), undefined, undefined],
@@ -861,7 +892,7 @@ test("unexpected failures log only the validated error name and direct or nested
     t.after(h.stop);
     await h.before(event, context);
     const fields = JSON.parse(h.warnings.find(line => line.includes('"stage_failed"'))!.slice(logPrefix.length));
-    assert.equal(fields.errorCode, "unexpected");
+    assert.equal(fields.errorCode, errorCode);
     assert.equal(fields.errorName, name);
     assert.equal(fields.causeCode, code);
     assert.doesNotMatch([...h.warnings, ...h.logs].join(), /private|Bearer|AKIA/u);
@@ -1162,6 +1193,10 @@ test("opted-in scheduled recall and mixed human turns send only their task to th
   await dispatch!({ prompt: "ignored", messages: [], currentUserMessage: `${human}\n\n<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>\nprivate result\n<<<END_OPENCLAW_INTERNAL_CONTEXT>>>` },
     { ...context, runId: "human" });
   assert.deepEqual(requests, [task, task, human].map(text => `Current request: ${text}`));
+  const extracted = h.logs.map(line => JSON.parse(line.slice(logPrefix.length))).filter(log => log.event === "topics_extracted");
+  assert.deepEqual(extracted.map(log => [log.inputFamily, log.returnedCount, log.matchedCount, log.keptCount]),
+    [["cron_wrapper", 1, 1, 1], ["heartbeat_control", 1, 1, 1], ["internal_context", 1, 1, 1]]);
+  assert.doesNotMatch(JSON.stringify(extracted), /api\/accounts|private result/u);
   assert.equal(h.searches.length, 3);
   assert.deepEqual(records.map(row => row.record.inputFamily), ["cron_wrapper", "heartbeat_control", undefined]);
 });
@@ -1319,8 +1354,14 @@ test("v2: gate or extraction failure degrades to deterministic fallback queries 
       const queries = JSON.parse(h.searches[0]!.query) as QueryPair;
       assert.match(queries.lex, /Sarah/u, "deterministic fallback lexical terms come from the request");
       assert.equal(records[0]?.record.queryFallback, true);
-      assert.ok(h.warnings.some(line => JSON.parse(line.slice(logPrefix.length)).event === outcome));
-      assert.doesNotMatch(h.warnings.join("\n"), /Sarah|Pearl|upstream down/u, "fallback logs stay content-free");
+      const warning = h.warnings.map(line => JSON.parse(line.slice(logPrefix.length))).find(log => log.event === outcome);
+      assert.equal(warning?.stage, outcome === "gate_fallback" ? "gate" : "extraction");
+      if (name.endsWith("timeout")) assert.equal(warning.errorCode, "timeout");
+      if (name === "no grounded topics") {
+        assert.deepEqual([warning.reason, warning.groundingSubreason, warning.returnedCount, warning.matchedCount, warning.keptCount, warning.inputFamily],
+          ["no_grounded_topics", "all_anchors_ungrounded", 1, 0, 0, "unknown"]);
+      }
+      assert.doesNotMatch(h.warnings.join("\n"), /Sarah|Pearl|Invented|upstream down/u, "fallback logs stay content-free");
     });
   }
 });
@@ -1409,6 +1450,30 @@ function derivedEntries(result: { appendContext: string } | void) {
 const turnCtx = (n: number, extra: Context & { senderId?: string } = {}) =>
   ({ ...context, senderId: "U-me", runId: `derived-run-${n}`, ...extra });
 
+test("waiting one loop for derived evidence splits render time when raw hints did not fit", async t => {
+  const fx = derivedFixture(t);
+  fx.store.saveDerivedObservation(LAUNCH_OBS);
+  let now = 0, lookups = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.method(globalThis, "fetch", async () => response(0.95));
+  const { sink } = ledgerSink();
+  const h = harness([hit("Useful but too large")], { config: { maxInjectedChars: 1 },
+    recallLedger: { ...sink!, dbPathForAgent: () => { now += 3; return "/unused/ledger.sqlite"; } },
+    whisperer: { derivedObservations: { ...fx.derivedObservations, getCollectionGenerations: () => {
+      if (++lookups === 1) return new Promise<typeof LAUNCH_OBS.collectionGenerations>(resolve =>
+        setImmediate(() => { now += 17; resolve(LAUNCH_OBS.collectionGenerations); }));
+      now += 7;
+      return LAUNCH_OBS.collectionGenerations;
+    } } } });
+  t.after(h.stop);
+  assert.equal(await h.before({ prompt: LAUNCH_OBS.question, messages: [] }, turnCtx(1)), undefined);
+  const sample = h.diagnostics.snapshot("bill").telemetry.operations.memoryWhisperer!.slowestRecent[0]!;
+  assert.equal(sample.elapsedMs, 27);
+  assert.equal(sample.derivedWaitMs, 17);
+  assert.equal(sample.renderMs, 10);
+  assert.equal(sample.otherMs, 0);
+});
+
 test("a same-run shared-main rebuild cannot replay the previous sender's synthesis", async t => {
   const fx = derivedFixture(t);
   const alice = turnCtx(1, { sessionKey: "agent:bill:main", senderId: "ALICE" });
@@ -1439,11 +1504,13 @@ test("crystal whispers see cross-process WAL retirement, deletion, and gateway s
     if (sql === "PRAGMA data_version") readers.add(this);
     return prepare.call(this, sql);
   });
-  const h = harness([], { whisperer: { crystals: { dbPathForAgent: () => path, recordHits() {} } } });
+  const recordHits = t.mock.fn();
+  const h = harness([], { whisperer: { crystals: { dbPathForAgent: () => path, recordHits } } });
   t.after(() => h.stop());
   const prompt = { prompt: "When did the Acme launch move?", messages: [] };
   const turn = (n: number) => h.before(prompt, turnCtx(n, { sessionId: `crystal-session-${n}` }));
   assert.match((await turn(1))?.appendContext ?? "", /Acme launch moved to Friday/u);
+  assert.deepEqual(recordHits.mock.calls[0]?.arguments, ["bill", ["acme-plan"]]);
   assert.match((await turn(2))?.appendContext ?? "", /Acme launch moved to Friday/u);
   assert.equal(readers.size, 1);
   runPlainNode(`

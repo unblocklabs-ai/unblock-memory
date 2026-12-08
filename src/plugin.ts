@@ -1,4 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { resolveAgentIdentity } from "openclaw/plugin-sdk/agent-runtime";
 import { parseAgentSessionKey, parseThreadSessionSuffix } from "openclaw/plugin-sdk/routing";
 import type {
@@ -223,33 +224,29 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
     api.on("gateway_stop", () => peopleStores.closeAll());
   }
   const diagnostics = WhispererDiagnostics.shared();
-  const recallLedger: RecallLedgerSink | undefined = config.recallLedger.enabled
-    ? {
-        writer: new RecallLedgerWriter({
-          retentionDays: config.recallLedger.retentionDays,
-          ...(config.recallLedger.maxQueueSize !== undefined ? { maxQueueSize: config.recallLedger.maxQueueSize } : {}),
-          ...(config.recallLedger.shutdownTimeoutMs !== undefined ? { shutdownTimeoutMs: config.recallLedger.shutdownTimeoutMs } : {}),
-          onError: (error) => api.logger.warn(`unblock-memory recall_ledger write failed: ${String(error)}`),
-          onDrop: () => api.logger.warn("unblock-memory recall_ledger queue full; dropped event"),
-        }),
-        dbPathForAgent: (agentId) => runtime.memoryDatabasePath(agentId),
-      }
-    : undefined;
-  if (recallLedger) {
-    api.on("gateway_stop", () => recallLedger.writer.close());
-  }
+  const whisperer = config.memoryWhisperer;
+  const trackCrystals = whisperer.enabled && config.decisionModel.enabled && whisperer.crystalsEnabled;
+  const writer = config.recallLedger.enabled || trackCrystals ? new RecallLedgerWriter({
+    ...config.recallLedger,
+    onError: error => api.logger.warn(`unblock-memory recall_ledger write failed: ${String(error)}`),
+    onDrop: () => api.logger.warn("unblock-memory recall_ledger queue full; dropped event"),
+    onCrystalDrop: ({ reason, count, errcode, primaryErrcode }) => api.logger.warn(
+      "unblock-memory crystal_hits_unrecorded " + JSON.stringify({ reason, count, ...(errcode !== undefined ? { errcode } : {}), ...(primaryErrcode !== undefined ? { primaryErrcode } : {}) }),
+    ),
+  }) : undefined;
+  const memoryDatabasePath = (agentId: string) => runtime.memoryDatabasePath(agentId);
+  const recallLedger: RecallLedgerSink | undefined = config.recallLedger.enabled && writer
+    ? { writer, dbPathForAgent: memoryDatabasePath } : undefined;
   // The manifest sets no default for `enabled`, so true here was written by the operator.
   const skillSettings = (api.pluginConfig as { skillWhisperer?: { enabled?: unknown } } | undefined)?.skillWhisperer;
   if (skillSettings?.enabled === true && !config.skillWhisperer.enabled) {
     api.logger.warn('unblock-memory skillWhisperer.enabled is true but no corpus has kind "skills"; Skill Whisperer is inactive');
   }
-  const memoryDatabasePath = (agentId: string) => runtime.memoryDatabasePath(agentId);
   const collectionGenerations = async (cfg: OpenClawConfig, agentId: string, corpora: readonly string[]) => {
     const { manager, error } = await runtime.getMemorySearchManager({ cfg, agentId });
     if (!manager) throw new Error(error ?? "memory manager unavailable");
     return manager.getCollectionGenerations(corpora);
   };
-  const whisperer = config.memoryWhisperer;
   // Mirror the host's effective prompt-hook timeout when a whisperer has no separate timeout.
   const hooks = api.config?.plugins?.entries?.["unblock-memory"]?.hooks;
   const hostDeadlineMs = hooks?.timeouts?.before_prompt_build || hooks?.timeoutMs || 15_000;
@@ -280,7 +277,10 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
   });
   registerWhispererPrompt(api, {
     memory: registerMemoryWhisperer(api, runtime, {
-      ...whisperer, maxHints: whisperer.maxHints || Infinity, timeoutMs: whisperer.timeoutMs || whispererDeadlineMs,
+      ...whisperer,
+      maxHints: whisperer.maxHints || Infinity,
+      timeoutMs: whisperer.timeoutMs || whispererDeadlineMs,
+      minJudgeBudgetMs: whisperer.timeoutMs === 0 ? 0 : whisperer.minJudgeBudgetMs,
     }, config.decisionModel, diagnostics, recallLedger, {
       syntheticInput: config.syntheticInput,
       ...(whisperer.derivedObservations ? {
@@ -294,10 +294,11 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
           getCollectionGenerations: (agentId, corpora) => runtime.committedCollectionGenerations({ cfg: api.config, agentId }, corpora),
         },
       } : {}),
-      ...(whisperer.crystalsEnabled ? {
+      ...(trackCrystals && writer ? {
         // Read-only, zero-model lookup of active crystals; hit counts feed STM→LTM promotion.
         crystals: {
           dbPathForAgent: memoryDatabasePath,
+          recordHits: (agentId, ids) => writer.incrementCrystalHits(memoryDatabasePath(agentId), agentId, ids),
           maxHints: whisperer.crystalMaxHints,
           maxPayloadChars: whisperer.maxInjectedChars,
           minTokenOverlap: whisperer.crystalMinTokenOverlap,
@@ -338,6 +339,11 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
   // sweeps the expired observed-run marker.
   fallbackSearch && (context => fallbackSearch.beginTurn(context.agentId, nonBlank(context.runId))),
   () => promptDecisionCredential(config.decisionModel));
+  if (writer) api.on("gateway_stop", async () => {
+    // Admission has stopped. Let already-finalized deliveries enqueue their setImmediate callbacks.
+    if (trackCrystals) await nextTurn();
+    await writer.close();
+  });
   api.on("gateway_stop", () => runtime.close());
   // memory_search never applies Brightness, so it never carries a label derived from the whisperer's brightness recipe.
   const searchRecipeHash = brightness && whisperer.recipeHash === brightnessRecipeHash(brightness.recipe)

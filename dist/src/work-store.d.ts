@@ -1,4 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
+import { isSqliteBusy } from "./sqlite-busy.js";
+export { isSqliteBusy };
 export type WorkMode = "run" | "item";
 export type WorkStatus = "pending" | "running" | "staged" | "completed" | "quarantined";
 export type WorkClaim = {
@@ -39,8 +41,6 @@ export declare class WorkFenceLostError extends Error {
     readonly attempt: number;
     constructor(claim: Pick<WorkClaim, "kind" | "scope" | "attempt">, action: string);
 }
-/** Transient lock contention: the caller may simply try again later. */
-export declare function isSqliteBusy(error: unknown): boolean;
 /** `at + ms` clamped to the safe integer range (a lease or delay near `MAX_SAFE_INTEGER` means "effectively never"). */
 export declare function safeDeadline(at: number, ms: number, field?: string): number;
 export declare class WorkStore {

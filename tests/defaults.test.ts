@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { loadOperationalDefaults } from "../src/defaults.js";
+import bundledDefaults from "../defaults.json" with { type: "json" };
 
 function overrideFixture(t: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), "unblock-defaults-"));
@@ -61,48 +62,46 @@ test("operational override files reject malformed JSON, unknown keys and invalid
   }
 });
 
-test("operational zero sentinels survive importing defaults with an override file", t => {
+test("every numeric operational default accepts zero unless explicitly positive", t => {
   const { file, write } = overrideFixture(t);
-  const overrides = {
-    startup: { jitterMaxMs: 0 },
-    extraction: { intervalMinutes: 0, historyMessages: 0, maxBatches: 0,
-      maxProposals: 0, maxFactChars: 0, maxQuoteChars: 0, maxEvidencePerProposal: 0 },
-    manager: { watchRetries: 0, maxDuplicateGroups: 0 },
-    retrieval: { maxResults: 0, candidatesPerLane: 0 },
-    skillWhisperer: { timeoutMs: 0, maxCandidates: 0, maxDirectCatalogSkills: 0, maxMatchesPerTurn: 0, maxInjectedChars: 0,
-      defaultHistoryMessages: 0, defaultCooldownTurns: 0 },
-    memoryWhisperer: { maxFinalists: 0, maxJudgeCandidates: 0, maxInjectedChars: 0, maxTopics: 0,
-      maxTrackedSessions: 0, maxRunsPerSession: 0,
-      planningTimeoutMs: 0, gateTimeoutMs: 0, extractTimeoutMs: 0, planningTurnShare: 0,
-      defaultMaxHints: 0, defaultCooldownTurns: 0, defaultTimeoutMs: 0 },
-    safetyWhisperer: { defaultHistoryMessages: 0, defaultTimeoutMs: 0 },
-    people: { slackMaxEntriesPerRun: 0, defaultWhispererMaxChars: 0, defaultTodosMaxOpen: 0, dossierMaxBytes: 0 },
-    insideOut: { defaultIntervalMinutes: 0, defaultMaxInteractions: 0 },
-    responseAudit: { defaultHistoryMessages: 0, defaultLookbackDays: 0, defaultMaxEpisodes: 0, maxSessionsPerPass: 0, defaultIntervalMinutes: 0,
-      maxSessionEvents: 0, maxSessionBytes: 0, maxEpisodeChars: 0, maxFollowupChars: 0, maxFollowupMessages: 0, maxFeedbackMessages: 0,
-      memoryCandidateMaxDocChars: 0, memoryCandidateLimit: 0 },
-    recallLedger: { defaultRetentionDays: 0, maxQueueSize: 0, shutdownTimeoutMs: 0 },
-    sqlite: { hotPathBusyTimeoutMs: 0 },
-    steward: { shutdownGraceMs: 0, work: { maxStrikes: 0 },
-      provider: { maxTransientRetries: 0, retryBaseMs: 0, maxSchemaRetries: 0, maxResponseBytes: 0 } },
-    fleetOrganism: { maxAliasLength: 0 },
-    queryContract: { conversationBytes: 0, conversationTokens: 0 },
-    myTurn: { maxTrackedSessions: 0, maxRunsPerSession: 0 },
-    review: { maxCitations: 0, maxCitationPathChars: 0 },
-    transcripts: { maxEvents: 0, maxBytes: 0, maxCompressedEventBytes: 0 },
-    syntheticInput: { headerScanChars: 0 },
-    loggie: { maxSpeakerLabelChars: 0 },
+  // Existing consumers of these exact paths need positive values: timers/leases, forward progress
+  // in pages/batches, or literal slice/payload bounds. No section-wide or name-pattern exemptions.
+  const positive: Record<string, string> = {
+    decisionModel: "timeoutMs unboundedTimeoutMs",
+    extraction: "proposalTimeoutMs validationTimeoutMs inputTargetTokens inputLimitTokens historyTokenBudget promptReserveTokens " +
+      "perMessageTokenOverhead validatorBatchSize validatorBatchMaxStateBytes runTimeoutMs leaseMs heartbeatMs pollIntervalMs",
+    retrieval: "defaultResults",
+    memoryWhisperer: "maxQueryGenMs queryClientTimeoutMs queryResponseMaxBytes judgmentExcerptChars memoryGetDefaultLines " +
+      "memoryGetMaxChars memoryGetMaxLines fallbackMaxLexTerms fallbackMaxTermChars fallbackMaxLexChars fallbackMaxVecChars fallbackHistoryUserMessages",
+    skillWhisperer: "catalogBatchSize maxActiveSkillsPerSession maxDescriptionChars sessionRetentionDays contextMaxChars",
+    myTurn: "timeoutMs stateMaxTokens defaultHistoryMessages",
+    safetyWhisperer: "stateMaxTokens",
+    review: "maxRedundancyCandidates maxRedundancyPairs maxRedundancyStateBytes clusterCenterSamples clusterEdgeSamples " +
+      "minClusterAgreeingExamples toolTimeoutMs maxClaimChars maxCombinedCitationChars maxCitationLines",
+    quality: "gradeMaxChars judgeBatchSize judgeBatchMaxStateBytes previewChars",
+    people: "backgroundMaxWords primerExcerptChars primerBatchSize primerBatchMaxStateBytes primerWorkers primerTimeoutMs primerRequestTimeoutMs " +
+      "slackTimeoutMs slackTokenMaxChars slackIdMaxChars slackHandleMaxChars slackCursorMaxChars slackAvatarUrlMaxChars slackDisplayNameMaxChars " +
+      "learningStartupRetryMs learningReconcileRetryMs learningStartupRetryLimit learningNightlyTimeoutSec learningWeeklyTimeoutSec",
+    responseAudit: "deadlineMs leaseMs maxRetries retryBackoffMs pollIntervalMs memoryQueryMaxTerms memoryQueryMinTermChars",
+    insideOut: "retryFloorMs baselineRefreshMs batchSize readPageSize defaultMaxContextTokens defaultBaselineMinInteractions",
+    sqlite: "mainBusyTimeoutMs skillSessionBusyTimeoutMs peopleInventoryBusyTimeoutMs readerBusyTimeoutMs watchDebounceMs watchRetryMs flushReserveTokensFloor",
+    analysis: "memberExcerptMaxBytes totalExcerptMaxBytes clusterPreviewMaxBytes",
+    recallLedger: "pruneIntervalMs",
+    steward: "outcomePublicationChunkSize leaseMs",
+    sessionSync: "leaseMs heartbeatMs",
+    transcripts: "oodaPageEvents oodaPageBytes",
   };
-  Object.assign(overrides.skillWhisperer, { maxTrackedSessions: 0, maxRunsPerSession: 0, maxEndedSessions: 0, maxRedactionChars: 0 });
-  Object.assign(overrides.safetyWhisperer, { maxTrackedSessions: 0, maxRunsPerSession: 0 });
-  Object.assign(overrides.steward, { skillApply: { lockWaitMs: 0, lockStaleMs: 0 }, peopleShadow: { maxClaimChars: 0, maxReasonChars: 0,
-    maxScopeChars: 0, maxHandleChars: 0, maxSummaryChars: 0, maxClaimEvidenceRefs: 0, maxDossierReasonChars: 0 } });
+  function zeroOverrides(section: Record<string, unknown>, path = ""): Record<string, unknown> {
+    const overrides: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(section)) {
+      if (typeof value === "number" && !positive[path]?.split(" ").includes(key)) overrides[key] = 0;
+      else if (value && typeof value === "object") overrides[key] = zeroOverrides(value as Record<string, unknown>, path ? `${path}.${key}` : key);
+    }
+    return overrides;
+  }
+  const overrides = zeroOverrides(bundledDefaults);
   write(JSON.stringify(overrides));
-  const run = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
-    `import { DEFAULTS } from "./src/defaults.ts"; console.log(JSON.stringify(DEFAULTS));`],
-  { env: { ...process.env, UNBLOCK_MEMORY_DEFAULTS_FILE: file }, encoding: "utf8" });
-  assert.equal(run.status, 0, run.stderr);
-  assert.partialDeepStrictEqual(JSON.parse(run.stdout), overrides);
+  assert.partialDeepStrictEqual(loadOperationalDefaults(file), overrides);
 });
 
 test("inside-out interval and baseline defaults accept values above the former 10080 / 10000 ceilings", t => {

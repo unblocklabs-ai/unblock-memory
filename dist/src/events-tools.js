@@ -68,9 +68,23 @@ export function registerEventsTools(api, config, access, alwaysRegister = false)
         const page = { ...params, limit: params.limit ?? config.defaultSessionsLimit };
         return "transcriptSource" in context ? listOodaEventSessions({ ...page, ...context, signal }) : listEventSessions({ ...page, ...context });
     });
-    register("memory_events_search", "Search Transcript Messages", "Find exact IDs, error strings, or quoted phrases in conversation history. FTS5 supports AND/OR/NOT and prefix*. Use sort oldest/newest for first/latest, then read around the hit. Local SQLite, zero LLM cost; use memory_search for semantic or workspace Markdown recall.", { ...search, ...chatTypes, ...automationFilter }, (context, params, signal) => {
+    register("memory_events_search", "Search Transcript Messages", "Find exact IDs, error strings, or quoted phrases in conversation history. FTS5 supports AND/OR/NOT and prefix*. Use sort oldest/newest for first/latest, then read around the hit. Local SQLite, zero LLM cost; use memory_search for semantic or workspace Markdown recall.", { ...search, ...chatTypes, ...automationFilter }, async (context, params, signal) => {
         const page = { ...params, limit: params.limit ?? config.defaultSearchLimit, maxExcerptChars: params.maxExcerptChars ?? config.defaultSnippetMaxChars };
-        return "transcriptSource" in context ? searchOodaEventTranscripts({ ...page, ...context, signal }) : searchEventTranscripts({ ...page, ...context });
+        const result = "transcriptSource" in context
+            ? await searchOodaEventTranscripts({ ...page, ...context, signal })
+            : searchEventTranscripts({ ...page, ...context }, { diagnostics: true });
+        if (result.status !== "ok")
+            return result;
+        const diagnostics = "diagnostics" in result ? result.diagnostics : undefined;
+        const payload = "diagnostics" in result ? (({ diagnostics: _, ...rest }) => rest)(result) : result;
+        if (diagnostics) {
+            api.logger?.debug?.("unblock-memory memory_events_search " + JSON.stringify({
+                ...diagnostics, hits: payload.hits.length, skipped: payload.skipped,
+            }));
+        }
+        if (!payload.skipped.cold)
+            return payload;
+        return { ...payload, note: `${payload.skipped.cold} cold session windows were not searched. Use memory_events_sessions to list them (isCold: true). Their messages are unavailable through memory_events_read while cold.` };
     });
     register("memory_events_read", "Read Transcript Context", "Read the active thread around a search hit (aroundMessageId + radius), by inclusive event sequence, or from the latest events. Tool calls and results are opt-in. Local SQLite, zero LLM cost."
         + (alwaysRegister ? " On rewritten branches, sequence and latest reads report the sequence range instead of active positions." : ""), { ...read, ...automationFilter }, (context, params, signal) => {

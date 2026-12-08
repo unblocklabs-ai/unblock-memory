@@ -582,7 +582,7 @@ test("complete() retries transient 408/429/5xx and connection resets, never 400/
   // Retry classification only: no exponential backoff between attempts (backoff, deadline and Retry-After have their own tests).
   const instant = { ...deps, config: { ...config, provider: { ...config.provider, retryBaseMs: 0 } } };
   const scripted = (...responses: Response[]) => scriptedWith(instant, ...responses);
-  for (const status of [408, 429, 500, 502, 503, 504]) {
+  for (const status of [408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524]) {
     const { runner, sent } = scripted(Response.json({}, { status, headers: { "Retry-After": "0" } }), collected(message('{"answer":"ok"}')));
     const result = await runner.complete(complete);
     assert.ok(result.ok, `HTTP ${status} retried`);

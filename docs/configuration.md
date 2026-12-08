@@ -518,6 +518,9 @@ contract; these tables explain their effects.
 | `memoryWhisperer.cooldownTurns` | `10` | Turns before recently injected evidence can appear again. |
 | `memoryWhisperer.timeoutMs` | `5000` | Total whisper deadline in ms; `0` = host prompt-hook deadline. |
 | `memoryWhisperer.maxJudgeCandidates` / `maxFinalists` / `maxInjectedChars` | `6` / `4` / `5000` | Judge, finalist and payload budgets; `0` = unlimited. |
+| `memoryWhisperer.minJudgeBudgetMs` | `500` | Minimum time left before the soft deadline to start another judgment. Does not cancel work in flight. Ignored when this floor or the turn timeout is `0`. |
+| `memoryWhisperer.renderReserveMs` | `25` | Reserve the lesser of this many milliseconds and 5% of the turn (rounded up) for rendering. `0` = no reserve. |
+| `memoryWhisperer.judgeConversationMaxBytes` / `judgeConversationMaxTokens` | `24000` / `4096` | Fit the newest whole history messages around the intact request. Each cap is independent; `0` disables it. |
 | `memoryWhisperer.maxTopics` / `planningTurnShare` | `3` / `0.5` | Grounded v2 query topics and fraction of the turn budget for planning; `0` removes the corresponding limit. |
 | `memoryWhisperer.planningTimeoutMs` / `gateTimeoutMs` / `extractTimeoutMs` | `2000` / `1500` / `1500` | V2 planning and per-stage deadlines; `0` inherits enclosing deadlines. |
 | `memoryWhisperer.complementaryHints` | `false` | Optional extra redundancy judgment; does not expand retrieval or enable the feature |

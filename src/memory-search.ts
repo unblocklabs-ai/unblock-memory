@@ -5,6 +5,7 @@ import { selectJudgeConversation } from "./judge-context.js";
 import { DEFAULT_BRIGHTNESS_CONFIG, memorySubjectId, type BrightnessRecipe, type BrightnessScore } from "./memory-brightness.js";
 import { MEMORY_PASSAGE_CHARS } from "./memory-passage.js";
 import { judgeMemoryPassage, memoryUsefulnessRequest } from "./decision-ranking.js";
+import { DecisionRequestError, type TurnBudget } from "./decision-client.js";
 import { abortable } from "./abortable.js";
 import { startTiming, retrievalParts, timingFields, unaccounted, type RetrievalTimings } from "./retrieval-timing.js";
 import { parseDailyFilenameDateMs, type RecallBrightnessTrace, type RecallHitDisposition, type RecallHitLocator } from "./recall-ledger.js";
@@ -69,7 +70,9 @@ export type MemorySearchObservation = RetrievalTimings & {
   retrievalMs: number; judgeMs: number; candidates: number; eligible: number;
   requestsSucceeded: number; requestsFailed: number;
   /** Judgments interrupted or never dispatched because the soft stage deadline elapsed. */
-  judgmentsDeadline?: number;
+  judgmentsDeadline: number;
+  skippedBeforeDispatch: number; abortedInFlight: number; providerTimeout: number;
+  remainingJudgeBudgetMs?: number;
   /** Multi-topic searches only: topic searches that failed while at least one other topic succeeded. */
   topicsFailed?: number;
   /** Decision-model tokens summed across every judged candidate that reported usage. */
@@ -103,7 +106,7 @@ type SearchBrightness = {
 };
 
 async function rankHits<T>(entries: T[], hitOf: (entry: T) => CorpusMemorySearchResult, brightness?: SearchBrightness,
-  traceOf?: (entry: T) => RecallCandidateTrace | undefined, signal?: AbortSignal): Promise<T[]> {
+  traceOf?: (entry: T) => RecallCandidateTrace | undefined, signal?: AbortSignal, timings?: RetrievalTimings): Promise<T[]> {
   const baseline = (a: T, b: T) => hitOf(b).score - hitOf(a).score;
   const baselineOrder = traceOf ? entries.toSorted(baseline) : undefined;
   baselineOrder?.forEach((entry, index) => {
@@ -118,11 +121,12 @@ async function rankHits<T>(entries: T[], hitOf: (entry: T) => CorpusMemorySearch
         return memorySubjectId(corpus, path);
       });
       let evidence: Map<string, SearchBrightnessEvidence> | undefined;
+      const endBrightness = startTiming("brightnessMs", timings, signal);
       try {
         evidence = await abortable(Promise.resolve(lookup([...new Set(subjects)])), signal);
       } catch {
         // Brightness is optional; a failed lookup keeps the baseline ranking.
-      }
+      } finally { endBrightness(); }
       if (evidence?.size) {
         const scores = new Map(entries.map((entry, index) => {
           const score = evidence.get(subjects[index]!);
@@ -315,13 +319,13 @@ function reserveTopicFinalists<T extends Pick<SearchEntry, "topicRanks">>(
 export const DEFAULT_MAX_CONCURRENT_JUDGMENTS = 8;
 
 /** Order-preserving `map` with at most `concurrency` calls in flight (`0` = unlimited). */
-async function mapConcurrent<T, R>(items: readonly T[], concurrency: number, expired: () => boolean,
+async function mapConcurrent<T, R>(items: readonly T[], concurrency: number, admits: () => boolean,
   fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
   if (!Number.isSafeInteger(concurrency) || concurrency < 0) throw new RangeError("maxConcurrentJudgments must be a non-negative integer");
   const results: R[] = new Array(items.length);
   let next = 0;
   const worker = async () => {
-    while (next < items.length && !expired()) {
+    while (next < items.length && admits()) {
       const index = next++;
       results[index] = await fn(items[index]!, index);
     }
@@ -331,6 +335,7 @@ async function mapConcurrent<T, R>(items: readonly T[], concurrency: number, exp
 }
 export async function searchMemory(manager: MemoryCandidateManager, queries: QueryPair | readonly QueryPair[], options: CandidateSearchOptions & {
   apiKey?: string; endpoint?: string; model?: string; timeoutMs: number;
+  turnBudget?: TurnBudget; minJudgeBudgetMs?: number;
   conversation: QueryConversation | ReturnType<typeof selectJudgeConversation>; asOf?: string;
   /** Only explicit, agent-requested search opts in. Automatic injection stays strict. */
   allowRetrievalFallback?: boolean;
@@ -354,7 +359,8 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
   if (!topics.length) throw new RangeError("searchMemory requires at least one query pair");
   const searchOptions: CandidateSearchOptions = {
     corpora: options.corpora, sessionFilter: options.sessionFilter, requestContext: options.requestContext,
-    judgmentSignal: options.judgmentSignal, turnDeadlineAt: options.turnDeadlineAt,
+    judgmentSignal: options.turnBudget?.softAt !== undefined ? options.turnBudget.signal : options.judgmentSignal,
+    turnDeadlineAt: options.turnBudget?.hardAt ?? options.turnDeadlineAt,
     sources: options.sources, signal, maxSnippetChars: MEMORY_PASSAGE_CHARS, timings,
   };
   let hits: SearchEntry[];
@@ -367,7 +373,7 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
       const settled = await searchTopics(manager, topics, searchOptions);
       signal?.throwIfAborted();
       // One failed topic must not hide the others; fail only when every topic search failed.
-      if (settled.every(result => result.status === "rejected") && !budgetExpired(options)) throw (settled[0] as PromiseRejectedResult).reason;
+      if (settled.every(result => result.status === "rejected") && !budgetExpired(searchOptions)) throw (settled[0] as PromiseRejectedResult).reason;
       topicsFailed = settled.filter(result => result.status === "rejected").length;
       topicCount = settled.length;
       hits = fuseTopicHits(settled.map(result => result.status === "fulfilled" ? result.value : []));
@@ -379,6 +385,7 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
   signal?.throwIfAborted();
   const observation: MemorySearchObservation = { retrievalMs: timings.retrievalMs ?? 0, judgeMs: 0,
     candidates: hits.length, eligible: 0, requestsSucceeded: 0, requestsFailed: 0,
+    skippedBeforeDispatch: 0, abortedInFlight: 0, providerTimeout: 0, judgmentsDeadline: 0,
     ...(topicsFailed !== undefined ? { topicsFailed } : {}) };
   const trackTrace = Boolean(options.onTrace);
   const candidates: SearchEntry[] = [];
@@ -437,14 +444,17 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
     const check = manager.activeMemoryHits ?? manager.activeFleetHits;
     if (!check || !entries.length) return entries;
     // Ranked results are copies of the retrieved hits.
-    const active = new Set(check.call(manager, entries.map(hitOf)));
-    return entries.filter(entry => active.has(hitOf(entry)));
+    const endActiveCheck = startTiming("activeCheckMs", timings, signal);
+    try {
+      const active = new Set(check.call(manager, entries.map(hitOf)));
+      return entries.filter(entry => active.has(hitOf(entry)));
+    } finally { endActiveCheck(); }
   };
-  const judgmentSignal = signal && options.judgmentSignal ? AbortSignal.any([signal, options.judgmentSignal])
-    : options.judgmentSignal ?? signal;
+  const stageSignal = searchOptions.judgmentSignal;
+  const judgmentSignal = signal && stageSignal ? AbortSignal.any([signal, stageSignal]) : stageSignal ?? signal;
   const rankActive = async <T>(entries: T[], hitOf: (entry: T) => CorpusMemorySearchResult,
     traceOf?: (entry: T) => RecallCandidateTrace | undefined) => {
-    const ranked = await rankHits(entries, hitOf, budgetExpired(options) ? undefined : options.brightness, traceOf, judgmentSignal);
+    const ranked = await rankHits(entries, hitOf, budgetExpired(searchOptions) ? undefined : options.brightness, traceOf, judgmentSignal, timings);
     signal?.throwIfAborted();
     // The lookup can now yield to a withdrawal. Validate after it, before truncating or returning hits.
     return stillActive(ranked, hitOf);
@@ -477,18 +487,45 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
       ? reserveTopicCandidates(candidates, topicCount, maxJudge)
       : [...candidates].sort((a, b) => b.hit.score - a.hit.score).slice(0, maxJudge);
   const minUsefulness = options.minUsefulness ?? 0.7;
-  const recordDeadline = () => {
-    observation.judgmentsDeadline = judgePool.length - observation.requestsSucceeded - observation.requestsFailed;
-    if (trackTrace) for (const { hit } of judgePool) {
-      const trace = traceByCandidate.get(hit);
-      if (trace?.disposition === "unjudged_cap") trace.disposition = "unjudged_deadline";
+  type Disposition = "queued" | "inFlight" | "succeeded" | "failed" | "providerTimeout";
+  const dispositions: Disposition[] = judgePool.map(() => "queued");
+  let refusedForBudget = false;
+  const tally = (stageExpired: boolean) => {
+    let skippedBeforeDispatch = 0, abortedInFlight = 0, requestsSucceeded = 0, requestsFailed = 0, providerTimeout = 0, judgmentsDeadline = 0;
+    for (const [i, disposition] of dispositions.entries()) {
+      switch (disposition) {
+        case "succeeded": requestsSucceeded++; continue;
+        case "providerTimeout": providerTimeout++; requestsFailed++; continue;
+        case "failed": requestsFailed++; continue;
+        case "queued": skippedBeforeDispatch++; break;
+        case "inFlight": abortedInFlight++; break;
+      }
+      if (stageExpired || (disposition === "queued" && refusedForBudget)) {
+        judgmentsDeadline++;
+        const trace = traceByCandidate.get(judgePool[i]!.hit);
+        if (trace) trace.disposition = "unjudged_deadline";
+      }
     }
+    Object.assign(observation, { skippedBeforeDispatch, abortedInFlight, requestsSucceeded, requestsFailed,
+      providerTimeout, judgmentsDeadline });
+  };
+  const budget = options.turnBudget;
+  const stageExpired = () => budgetExpired(searchOptions) || budget?.remainingSoftMs() === 0;
+  const admitsClaim = () => {
+    if (signal?.aborted || refusedForBudget) return false;
+    const admits = !stageExpired() && (!budget || budget.admits(options.minJudgeBudgetMs ?? 0));
+    if (budget?.softAt !== undefined && (observation.remainingJudgeBudgetMs === undefined || !admits)) {
+      observation.remainingJudgeBudgetMs = budget.remainingSoftMs();
+    }
+    refusedForBudget = !admits;
+    return admits;
   };
   const conversation = "status" in options.conversation ? options.conversation : selectJudgeConversation(options.conversation);
-  const expired = budgetExpired(options);
+  const expired = stageExpired();
   if (expired || conversation.status === "input_too_large" || !options.apiKey) {
-    if (expired) recordDeadline();
-    else if (options.allowRetrievalFallback) {
+    if (expired && judgePool.length) admitsClaim();
+    tally(Boolean(expired) && !signal?.aborted);
+    if (!expired && options.allowRetrievalFallback) {
       return fallback(conversation.status === "input_too_large" ? "input_too_large" : "key_unavailable");
     }
     if (trackTrace) options.onTrace?.(traces);
@@ -496,10 +533,15 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
   }
   const apiKey = options.apiKey;
   const endJudge = startTiming("judgeMs", timings, signal);
+  const isParentTimeout = () => signal?.aborted && signal.reason instanceof Error && signal.reason.name === "TimeoutError";
+  // Host cancellation can finish the outer hook before the workers unwind. Snapshot settled and pending slots now.
+  const onCancel = () => tally(Boolean((judgmentSignal?.aborted && judgmentSignal.reason !== signal?.reason) || isParentTimeout()));
+  signal?.addEventListener("abort", onCancel, { once: true });
   let judged: { result: CorpusMemorySearchResult; trace?: RecallCandidateTrace; topicRanks?: SearchEntry["topicRanks"] }[];
   try {
     judged = (await mapConcurrent(judgePool, options.maxConcurrentJudgments ?? DEFAULT_MAX_CONCURRENT_JUDGMENTS,
-      () => budgetExpired(options), async ({ hit, topicRanks }, candidateIndex) => {
+      admitsClaim, async ({ hit, topicRanks }, candidateIndex) => {
+      dispositions[candidateIndex] = "inFlight";
       const requestStarted = performance.now();
       const trace = trackTrace ? traceByCandidate.get(hit) : undefined;
       try {
@@ -519,7 +561,7 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
           observation.outputTokens = (observation.outputTokens ?? 0) + usage.output_tokens;
         }
         signal?.throwIfAborted();
-        observation.requestsSucceeded++;
+        dispositions[candidateIndex] = "succeeded";
         options.onJudgment?.({ candidateIndex, elapsedMs: performance.now() - requestStarted });
         if (trace) {
           trace.usefulnessScore = probability;
@@ -530,18 +572,23 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
         const scored: CorpusMemorySearchResult = { ...result, score: probability };
         return [{ result: scored, trace, topicRanks }];
       } catch (error) {
-        if (judgmentSignal?.aborted) return [];
-        observation.requestsFailed++;
+        if (signal?.aborted || (judgmentSignal?.aborted && error === judgmentSignal.reason)) return [];
+        const timedOut = error instanceof DecisionRequestError &&
+          (error.code === "timeout" || error.status === 408 || error.status === 504 || error.status === 524);
+        dispositions[candidateIndex] = timedOut ? "providerTimeout" : "failed";
         if (trace) trace.disposition = "judge_failed";
         options.onJudgment?.({ candidateIndex, elapsedMs: performance.now() - requestStarted, error });
         return [];
       }
     })).flat();
-  } finally { endJudge(); }
+  } finally {
+    signal?.removeEventListener("abort", onCancel);
+    endJudge();
+  }
   signal?.throwIfAborted();
-  if (budgetExpired(options)) recordDeadline();
+  tally(Boolean(stageSignal?.aborted));
   observation.judgeMs = timings.judgeMs ?? 0;
-  if (options.allowRetrievalFallback && judgePool.length && !observation.requestsSucceeded)
+  if (options.allowRetrievalFallback && observation.requestsFailed && !observation.requestsSucceeded && !observation.judgmentsDeadline)
     return fallback("all_judgments_failed");
   const ranked = await rankActive(judged.filter(({ result }) => result.score >= minUsefulness),
     entry => entry.result, trackTrace ? entry => entry.trace : undefined);

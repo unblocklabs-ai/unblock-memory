@@ -8,6 +8,8 @@ import { redactSecrets } from "./expectations-store.js";
 import { detachString, record } from "./guards.js";
 import { liveTranscriptMessageId } from "./inside-out-sources.js";
 import { readTableColumns } from "./memory-database.js";
+import { isSqliteBusy } from "./sqlite-busy.js";
+export { isSqliteBusy };
 import { classifySyntheticInput, isSyntheticEvidence, syntheticFamilyEnabled, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { resolveWorkerSpec, spawnWorker } from "./worker-threads.js";
 import { oodaTranscriptEvent, visibleOodaEvent, type OodaBranch, type OodaTranscriptSource } from "./ooda-transcript-reader.js";
@@ -214,11 +216,6 @@ export type SweepSnapshotInput = Pick<StewardExcerptInput, "databasePath" | "tra
   consumed: Readonly<Record<string, number>>;
   automation: RegExp;
 };
-
-export function isSqliteBusy(error: unknown): boolean {
-  const code = record(error)?.errcode;
-  return typeof code === "number" && (code & 255) === 5;
-}
 
 type FileIdentity = { ino: bigint; dev: bigint };
 export function sameSweepFile(path: string, file: FileIdentity): boolean {

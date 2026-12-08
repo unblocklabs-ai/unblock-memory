@@ -7,10 +7,10 @@ import { complementaryIndices, reviewMemoryRedundancy } from "./decision-review.
 import type { WhispererDiagnostics } from "./diagnostics.js";
 import { ApiQueryGenerator, fallbackQueries, QueryApiError, visibleQueryConversation } from "./query-generator.js";
 import { queryUserText } from "./response-text.js";
-import { classifySyntheticInput, type SyntheticInputFilterConfig } from "./synthetic-input.js";
+import { classifySyntheticInput, type SyntheticInputFamily, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { selectJudgeConversation } from "./judge-context.js";
 import { prepareQueryConversation, QueryInputBudgetError, type QueryConversation, type QueryPair } from "./query-contract.js";
-import { searchMemory, memoryPassageId, type MemoryCandidateManager, type RecallCandidateTrace } from "./memory-search.js";
+import { searchMemory, memoryPassageId, type MemoryCandidateManager, type MemorySearchObservation, type RecallCandidateTrace } from "./memory-search.js";
 import { startTiming, timeStage, unaccounted } from "./retrieval-timing.js";
 import { abortable, abortedByTimeout } from "./abortable.js";
 import { setImmediate as yieldTurn } from "node:timers/promises";
@@ -228,6 +228,7 @@ function failureFields(error: unknown) {
   }
   const fields = record(error);
   const name = fields?.name;
+  if (name === "TimeoutError") return { errorCode: "timeout" };
   const causeCode = [fields?.code, record(fields?.cause)?.code].find((code): code is string =>
     typeof code === "string" && (systemErrorCodes.has(code) || /^(?:UND_ERR|ERR|SQLITE)_[A-Z][A-Z0-9_]{0,55}$/u.test(code)));
   return { errorCode: "unexpected",
@@ -269,13 +270,12 @@ type TurnTelemetry = {
   queryFallback: boolean;
   gateScore?: number;
   topicCount?: number;
-  requestsSucceeded: number;
-  requestsFailed: number;
-  judgmentsDeadline?: number;
+  search?: MemorySearchObservation;
+  oversize?: QueryInputBudgetError;
   measurement: Parameters<WhispererDiagnostics["measureMemory"]>[1];
 };
 
-type TurnLogger = (level: "info" | "warn", event: string, fields: Record<string, string | number | boolean | undefined>) => void;
+type TurnLogger = (level: "info" | "warn", event: string, fields: Record<string, string | number | boolean | null | undefined>) => void;
 
 function startOptionalLookup<T>(signal: AbortSignal, log: TurnLogger, event: string, lookup?: () => T[] | Promise<T[]>) {
   const result = { matches: [] as T[], pending: Boolean(lookup) };
@@ -342,6 +342,7 @@ function definedLimits<T extends Record<string, number | undefined>>(limits: T):
 /** v2: d1.2 recall gate + corpus router, then grounded topic extraction. Never calls a query-model API. */
 async function planQueriesV2(params: {
   conversation: QueryConversation;
+  inputFamily: SyntheticInputFamily | "unknown";
   corpora: readonly string[];
   asOf: string;
   apiKey: string;
@@ -374,17 +375,19 @@ async function planQueriesV2(params: {
   turn.queryFallback = plan.queryFallback;
   if (plan.gateFallback) {
     diagnostics?.record(agentId, "memory", "gate_fallback");
-    log("warn", "gate_fallback", { ...failureFields(plan.gateFallback.cause), elapsedMs: performance.now() - started });
+    log("warn", "gate_fallback", { stage: "gate", ...failureFields(plan.gateFallback.cause), elapsedMs: performance.now() - started });
   }
   if (plan.extractionFallback) {
     diagnostics?.record(agentId, "memory", "extraction_fallback");
     log("warn", "extraction_fallback", {
-      reason: plan.extractionFallback.reason,
+      stage: "extraction", reason: plan.extractionFallback.reason, ...plan.grounding, inputFamily: params.inputFamily,
       ...(plan.extractionFallback.cause !== undefined ? failureFields(plan.extractionFallback.cause) : {}),
       elapsedMs: performance.now() - started,
     });
+  } else if (plan.shouldRecall) {
+    diagnostics?.record(agentId, "memory", "topics_extracted");
+    log("info", "topics_extracted", { stage: "extraction", ...plan.grounding, inputFamily: params.inputFamily });
   }
-  if (plan.shouldRecall && !plan.queryFallback) diagnostics?.record(agentId, "memory", "topics_extracted");
   return plan;
 }
 
@@ -567,14 +570,13 @@ export function registerMemoryWhisperer(
     const currentRequest = queryUserText(input.text);
     if (!currentRequest) return;
     const inputFamily = surface === "cron" ? "cron_wrapper" : surface === "heartbeat" ? "heartbeat_control" : undefined;
+    const classifiedFamily = input.family ?? inputFamily ?? (surface === "subagent" ? "intersession_subagent" : "unknown");
     const started = performance.now();
     const asOf = new Date().toISOString();
     const turn: TurnTelemetry = {
       stage: "input",
       reason: "completed",
       queryFallback: false,
-      requestsSucceeded: 0,
-      requestsFailed: 0,
       measurement: { outcome: "skipped", elapsedMs: 0 },
     };
     const log: TurnLogger = (level, eventName, fields) =>
@@ -587,8 +589,9 @@ export function registerMemoryWhisperer(
     pruneCooldown(passages, state.turn, config.cooldownTurns);
     pruneCooldown(recentCrystals, state.turn, config.cooldownTurns);
     const signal = hostSignal instanceof AbortSignal ? AbortSignal.any([state.signal, hostSignal]) : state.signal;
-    const judgment = decisionStageDeadline(signal, config.timeoutMs);
-    const clearDeadline = config.timeoutMs ? sessions.deadline(state, config.timeoutMs, "Memory deadline") : () => {};
+    const judgment = decisionStageDeadline(signal, config.timeoutMs, config.renderReserveMs, started);
+    const clearDeadline = judgment.hardAt === undefined ? () => {} :
+      sessions.deadline(state, Math.max(0, Math.ceil(judgment.hardAt - performance.now())), "Memory deadline");
     const createdAtMs = Date.now();
     const rawMessageId = nonBlank((event as Record<string, unknown>).currentUserMessageId);
     const eventKey = `whisperer:${scope}:${rawMessageId ?? runId}`;
@@ -671,8 +674,11 @@ export function registerMemoryWhisperer(
     };
     const run = async () => {
       const visible = visibleQueryConversation(event.prompt, event.messages, currentRequest, options.syntheticInput);
-      const judgeConversation = selectJudgeConversation(visible);
-      if (judgeConversation.status === "input_too_large") throw new QueryInputBudgetError();
+      const judgeConversation = selectJudgeConversation(visible, {
+        maxBytes: config.judgeConversationMaxBytes ?? DEFAULTS.memoryWhisperer.judgeConversationMaxBytes,
+        maxTokens: config.judgeConversationMaxTokens ?? DEFAULTS.memoryWhisperer.judgeConversationMaxTokens,
+      });
+      if (judgeConversation.status === "input_too_large") throw new QueryInputBudgetError(judgeConversation, "judge_context");
       // Legacy only: the query-model contract has its own token budget. v2 plans from the bounded judge context.
       const legacyConversation = legacy
         ? prepareQueryConversation(visible.history, visible.currentRequest).conversation
@@ -698,6 +704,7 @@ export function registerMemoryWhisperer(
       } else {
         const plan = await planQueriesV2({
           conversation: judgeConversation.conversation, corpora, asOf, apiKey, decisionModel, turnTimeoutMs: config.timeoutMs,
+          inputFamily: classifiedFamily,
           limits: planningLimits, signal, turn, agentId, diagnostics, log,
         });
         if (signal.aborted) return;
@@ -729,7 +736,7 @@ export function registerMemoryWhisperer(
       const search = await searchMemory(manager, queries, {
         ...(context.ooda ? { requestContext: { oodaConversationId: context.ooda.conversationId, sessionId, sessionKey } } : {}),
         corpora: searchedCorpora, signal, apiKey, endpoint: decisionModel.endpoint, model: decisionModel.model, timeoutMs: decisionModel.timeoutMs, conversation: judgeConversation,
-        ...(config.timeoutMs ? { judgmentSignal: judgment.signal, turnDeadlineAt: started + config.timeoutMs } : {}),
+        turnBudget: judgment, minJudgeBudgetMs: config.minJudgeBudgetMs ?? DEFAULTS.memoryWhisperer.minJudgeBudgetMs,
         asOf, timings: turn.measurement, minUsefulness: config.minUsefulness, maxResults: maxFinalists,
         ...(maxJudgeCandidates !== undefined ? { maxJudgeCandidates } : {}), excludedPassages: passages,
         ...(brightness && brightnessPool ? { brightness: {
@@ -741,6 +748,7 @@ export function registerMemoryWhisperer(
           }, config.timeoutMs ? judgment.signal : signal),
         } } : {}),
         onCandidates: observation => {
+          turn.search = observation;
           turn.measurement.retrievalMs = observation.retrievalMs;
           turn.measurement.candidates = observation.candidates;
           turn.measurement.eligible = observation.eligible;
@@ -753,11 +761,9 @@ export function registerMemoryWhisperer(
         onJudgment: ({ candidateIndex, elapsedMs, error }) => {
           const fields = { stage: "judgment", candidateIndex, elapsedMs, timeoutMs: decisionModel.timeoutMs };
           if (error !== undefined) {
-            turn.requestsFailed++;
             diagnostics?.record(agentId, "memory", "judge_candidate_failed");
             log("warn", "candidate_failed", { ...fields, ...failureFields(error) });
           } else {
-            turn.requestsSucceeded++;
             log("info", "candidate_completed", fields);
           }
         },
@@ -765,7 +771,6 @@ export function registerMemoryWhisperer(
       });
       if (signal.aborted || !sessions.isCurrent(state)) return;
       turn.measurement.judgeMs = search.judgeMs;
-      turn.judgmentsDeadline = search.judgmentsDeadline;
       judgeUsage = {
         ...(search.inputTokens !== undefined ? { inputTokens: search.inputTokens } : {}),
         ...(search.outputTokens !== undefined ? { outputTokens: search.outputTokens } : {}),
@@ -774,7 +779,7 @@ export function registerMemoryWhisperer(
         diagnostics?.record(agentId, "memory", "topic_search_failed");
         log("warn", "topic_search_failed", { topicsFailed: search.topicsFailed, topicCount: turn.topicCount });
       }
-      if (!search.requestsSucceeded && search.judgmentsDeadline !== undefined) {
+      if (!search.requestsSucceeded && (search.judgmentsDeadline ?? 0) > 0) {
         turn.reason = "judgment_deadline"; turn.measurement.outcome = "timed_out";
         diagnostics?.record(agentId, "memory", "timed_out");
         recordLedger("timed_out", search.rankingMode);
@@ -900,10 +905,14 @@ export function registerMemoryWhisperer(
           if (!countedCrystals.has(crystal.id)) ids.push(crystal.id);
           countedCrystals.add(crystal.id);
         }
-        if (ids.length) setImmediate(() => {
-          try { recordCrystalHits(agentId, ids); }
-          catch (error) { log("warn", "crystal_hits_unrecorded", failureFields(error)); }
-        });
+        if (ids.length) {
+          const record = () => {
+            try { recordCrystalHits(agentId, ids); }
+            catch (error) { log("warn", "crystal_hits_unrecorded", failureFields(error)); }
+          };
+          if (crystals?.recordHits) record();
+          else setImmediate(record);
+        }
         if (!delivered) {
           delivered = true;
           diagnostics?.record(agentId, "memory", "emitted");
@@ -922,7 +931,9 @@ export function registerMemoryWhisperer(
         // With nothing ready, let an already-started local snapshot settle on this loop turn (including a cached
         // dynamic import). Never wait for the lookup itself, and never hold ready raw hints or crystals for it.
         if (!rawEmitted.length && !crystalLookup.matches.length && derivedLookup?.pending) {
-          await yieldTurn(undefined, { signal });
+          endRender?.();
+          endRender = undefined;
+          await timeStage("derivedWaitMs", turn.measurement, signal, () => yieldTurn(undefined, { signal }));
         }
         if (derivedLookup?.matches.length || crystalLookup.matches.length) {
           endRender ??= startTiming("renderMs", turn.measurement, signal);
@@ -931,6 +942,7 @@ export function registerMemoryWhisperer(
       } catch (error) {
         if (signal.aborted) return;
         if (error instanceof QueryInputBudgetError) {
+          turn.oversize = error;
           turn.reason = "input_too_large";
           turn.measurement.outcome = "skipped";
           diagnostics?.record(agentId, "memory", "input_too_large");
@@ -947,13 +959,18 @@ export function registerMemoryWhisperer(
         endRender?.();
         turn.measurement.elapsedMs = performance.now() - started;
         turn.measurement.otherMs = unaccounted(turn.measurement.elapsedMs, turn.measurement,
-          ["setupMs", "generationMs", "retrievalMs", "candidatePrepMs", "judgeMs", "redundancyMs", "renderMs"]);
+          ["setupMs", "generationMs", "retrievalMs", "candidatePrepMs", "judgeMs", "brightnessMs", "activeCheckMs",
+            "redundancyMs", "renderMs", "derivedWaitMs"]);
         const timedOut = abortedByTimeout(signal);
         if (signal.aborted) {
           turn.measurement.outcome = timedOut ? "timed_out" : "cancelled";
           turn.reason = timedOut ? "deadline" : "cancelled";
           if (sessions.isCurrent(state)) recordLedger(timedOut ? "timed_out" : "cancelled");
         }
+        const { requestsSucceeded = 0, requestsFailed = 0, skippedBeforeDispatch = 0, abortedInFlight = 0,
+          providerTimeout = 0, judgmentsDeadline = 0, remainingJudgeBudgetMs } = turn.search ?? {};
+        Object.assign(turn.measurement, { requestsSucceeded, requestsFailed, skippedBeforeDispatch, abortedInFlight,
+          providerTimeout, judgmentsDeadline, remainingJudgeBudgetMs });
         diagnostics?.measureMemory(agentId, turn.measurement);
         log("info", "completed", {
           ...turn.measurement,
@@ -963,11 +980,11 @@ export function registerMemoryWhisperer(
           topicCount: turn.topicCount,
           queryCount: turn.queryCount,
           queryFallback: turn.queryFallback,
-          requestsSucceeded: turn.requestsSucceeded,
-          requestsFailed: turn.requestsFailed,
-          judgedCandidates: turn.requestsSucceeded,
-          judgmentsDeadline: turn.judgmentsDeadline ?? 0,
-          partial: turn.requestsSucceeded > 0 && (turn.requestsFailed > 0 || (turn.judgmentsDeadline ?? 0) > 0),
+          judgedCandidates: requestsSucceeded,
+          partial: requestsSucceeded > 0 && (requestsFailed > 0 || judgmentsDeadline > 0),
+          ...(turn.oversize && { budgetSource: turn.oversize.source, capHit: turn.oversize.diagnostics.capHit,
+            serializedBytes: turn.oversize.diagnostics.serializedBytes, estimatedTokens: turn.oversize.diagnostics.estimatedTokens,
+            inputFamily: classifiedFamily }),
           timeoutMs: config.timeoutMs,
           requestTimeoutMs: decisionModel.timeoutMs,
           ...(derivedObservations ? { derivedEmitted } : {}),

@@ -404,9 +404,13 @@ async function reviewSource(reader, transcriptReader, context, retryPass) {
     const after = !retryPass && sameRevision ? Number(prior.last_seq) : 0;
     const loaded = await transcriptReader.request({ op: "load", budget: config.insideOut.maxContextTokens,
         after, rubric, retryIds: retryPass?.retryIds, reconcile });
+    const unavailable = (reason) => {
+        result.sourceUnavailable[reason]++;
+        result.errors.push(sourceDiagnostic(reader.source, reason));
+    };
     if (loaded.kind === "unavailable") {
-        result.errors.push(sourceDiagnostic(reader.source, loaded.reason));
-        return;
+        const { reason } = loaded;
+        return unavailable(reason === "cold" || reason === "stale" || reason === "oversized" ? reason : "unreadable");
     }
     if (loaded.kind !== "loaded")
         throw new Error("Invalid Inside Out transcript response");
@@ -422,7 +426,6 @@ async function reviewSource(reader, transcriptReader, context, retryPass) {
             return matchesInsideOutFileSignature(reader.filePath, reader.signature);
         return !reader.source.startsWith("live:") || context.hostGeneration?.get(sessionId)?.generation === reader.revision;
     };
-    const stale = () => { result.errors.push(sourceDiagnostic(reader.source, "stale")); };
     result.sources++;
     if (loaded.staleGrades.length) {
         signal?.throwIfAborted();
@@ -434,10 +437,8 @@ async function reviewSource(reader, transcriptReader, context, retryPass) {
                 statements.markReconcile.run(reader.source, JSON.stringify([...new Set(rows.map(row => row.rubric))]));
             return rows.length;
         });
-        if (retired === null) {
-            stale();
-            return;
-        }
+        if (retired === null)
+            return unavailable("stale");
         context.rewrote ||= retired > 0;
     }
     for (;;) {
@@ -451,10 +452,8 @@ async function reviewSource(reader, transcriptReader, context, retryPass) {
             break;
         if (budgetExhausted())
             return;
-        if (!current()) {
-            stale();
-            return;
-        }
+        if (!current())
+            return unavailable("stale");
         // Recheck retry eligibility immediately before inference so purged grades are never re-sent to the decision model.
         if (retryPass && !statements.retryable.get(interaction.id, rubric, ...retryableGradeArgs(retry, retryPass.retryCutoff, config.insideOut.maxContextTokens))) {
             continue;
@@ -469,10 +468,8 @@ async function reviewSource(reader, transcriptReader, context, retryPass) {
         signal?.throwIfAborted();
         // Fenced on the lease attempt: a pass that lost its lease (hot replacement, expiry) can never publish late.
         const saved = work.withFence(claim, () => !current() ? null : statements.purged(sessionId, interaction.messageId) ? undefined : statements.save.run(interaction.id, rubric, sessionId, interaction.messageId, interaction.assistantId, interaction.human, interaction.sender, interaction.channel, reader.source, interaction.targetAt, Date.now(), model, Number(interaction.trimmed), ...probabilities, error, statements.person?.get(interaction.channel, interaction.human, interaction.sender)?.person_id ?? null, intensity?.score ?? null, intensity ? JSON.stringify(intensity.probabilities) : null, intensity ? INTENSITY_RUBRIC : null, error ? null : insideOutValence(probabilities), inputHash, PURGED_GRADE));
-        if (saved === null) {
-            stale();
-            return;
-        }
+        if (saved === null)
+            return unavailable("stale");
         if (saved && Number(saved.changes) > 0) {
             if (error)
                 result.failed++;
@@ -484,10 +481,8 @@ async function reviewSource(reader, transcriptReader, context, retryPass) {
     if (!retryPass) {
         signal?.throwIfAborted();
         work.withFence(claim, () => {
-            if (!current()) {
-                stale();
-                return;
-            }
+            if (!current())
+                return unavailable("stale");
             statements.finish.run(reader.source, rubric, sessionId, reader.signature, reader.revision, lastSeq);
             context.rewrote ||= reconcile && !!prior;
         });
@@ -516,7 +511,8 @@ export async function runInsideOut(options) {
     const owned = activeWork.get(owner) ?? new Set();
     const fence = new AbortController();
     const signal = options.signal ? AbortSignal.any([options.signal, fence.signal]) : fence.signal;
-    const result = { reviewed: 0, cached: 0, failed: 0, sources: 0, skippedSources: 0, errors: [] };
+    const result = { reviewed: 0, cached: 0, failed: 0, sources: 0, skippedSources: 0, errors: [],
+        sourceUnavailable: { cold: 0, stale: 0, oversized: 0, unreadable: 0 } };
     let context;
     try {
         const env_1 = { stack: [], error: void 0, hasError: false };
@@ -607,7 +603,7 @@ export async function runInsideOut(options) {
             const { agentId, databasePath, transcriptSource, reasoningModule, sessionsDir, sessionId, limits } = options;
             transcriptReader = openInsideOutTranscriptReader({ agentId, databasePath, transcriptSource, reasoningModule, sessionsDir, sessionId,
                 limits, syntheticInput: config.syntheticInput }, storePath, signal);
-            for await (const reader of transcriptReader.sources(result.errors)) {
+            for await (const reader of transcriptReader.sources(result.errors, result.sourceUnavailable)) {
                 await reviewSource(reader, transcriptReader, context);
                 if (budgetExhausted())
                     break;
@@ -617,7 +613,7 @@ export async function runInsideOut(options) {
                 const pending = loadRetryTargets(store, rubric, { retry: options.retry, sessionId: options.sessionId, retryCutoff,
                     maxContextTokens: config.insideOut.maxContextTokens });
                 if (pending.size) {
-                    for await (const reader of transcriptReader.sources(result.errors)) {
+                    for await (const reader of transcriptReader.sources(result.errors, result.sourceUnavailable)) {
                         signal.throwIfAborted();
                         const retryIds = pending.get(reader.source);
                         if (!retryIds)

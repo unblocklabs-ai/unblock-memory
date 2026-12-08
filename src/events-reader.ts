@@ -326,7 +326,7 @@ function decodeCandidate(row: Parameters<typeof decodeStoredTranscriptRow>[0]) {
 
 export function searchEventTranscripts(input: Access & Filters & Page & {
   sessionId?: string; query: string; role?: Role; sort?: "relevance" | "newest" | "oldest"; maxExcerptChars?: number;
-}) {
+}, options?: { diagnostics: boolean }) {
   const query = input.query.trim();
   if (!query) throw new Error("query must not be blank");
   const { since, until } = dateBounds(input);
@@ -337,9 +337,6 @@ export function searchEventTranscripts(input: Access & Filters & Page & {
     if (!columns(index).has("text")) {
       return { status: "unavailable", reason: "session_transcript_fts_unavailable" } satisfies Unavailable;
     }
-    using scratch = new DatabaseSync(":memory:");
-    const matcher = transcriptMatcher(scratch, query);
-    const { sql: allWindowsSql, params: allWindowsParams } = authorizedWindows(input, columns);
     const transcripts = new AgentTranscriptReader(db, input.databaseAgentId ?? input.agentId, undefined, columns);
     const eventColumns = columns("transcript_events");
     const payload = "e.event_json eventJson," + (eventColumns.has("event_zstd")
@@ -347,13 +344,19 @@ export function searchEventTranscripts(input: Access & Filters & Page & {
     const hasRoleColumn = eventColumns.has("message_role");
     const roleFilter = hasRoleColumn ? (input.role ? " AND e.message_role=?" : " AND e.message_role IN ('user','assistant')") : "";
     const roleParams: SQLInputValue[] = hasRoleColumn && input.role ? [input.role] : [];
+    const skipStart = performance.now();
     const hasCold = transcripts.hasColdArchives();
     const hasPendingContext = transcripts.hasPendingContext();
     const coldExpr = hasCold ? transcripts.coldSql("w.sessionId") : "0";
     const readyExpr = transcripts.currentProjectionSql("w.sessionId", { checkContext: hasPendingContext });
-    const skipped = db.prepare("SELECT COUNT(*) FILTER (WHERE " + coldExpr + ") cold,"
-      + "COUNT(*) FILTER (WHERE NOT (" + coldExpr + ") AND NOT (" + readyExpr + ")) stale "
-      + "FROM (" + allWindowsSql + ") w").get(...allWindowsParams)!;
+    const exceptions = authorizedWindows(input, columns, "(" + transcripts.exceptionalSessionIdsSql(hasPendingContext)
+      + ") x CROSS JOIN session_windows w ON w.session_id=x.session_id");
+    const skipped = db.prepare("SELECT COUNT(*) total, COUNT(*) FILTER (WHERE " + coldExpr + ") cold FROM ("
+      + exceptions.sql + ") w").get(...exceptions.params)!;
+    const matchStart = performance.now();
+    const skipCountMs = matchStart - skipStart;
+    using scratch = new DatabaseSync(":memory:");
+    const matcher = transcriptMatcher(scratch, query);
     const activeJoin = " CROSS JOIN session_transcript_active_events a ON a.session_id=w.sessionId";
     const payloadJoin = " CROSS JOIN transcript_events e ON e.session_id=a.session_id AND e.seq=a.event_seq";
     // Redaction can reverse an exclusion. Ignore quoted NOTs, which are ordinary search terms.
@@ -398,6 +401,7 @@ export function searchEventTranscripts(input: Access & Filters & Page & {
         + tail + " WHERE a.message_position IS NOT NULL" + roleFilter + identityCheck;
       bindings = [ftsCandidateQuery, ...matchedWindowsParams, ...roleParams];
     } else {
+      const { sql: allWindowsSql, params: allWindowsParams } = authorizedWindows(input, columns);
       mainSql = "WITH ready_windows AS MATERIALIZED (SELECT w.* FROM (" + allWindowsSql + ") w "
         + "WHERE NOT (" + coldExpr + ") AND (" + readyExpr + ")) "
         + "SELECT w.sessionId,w.channel,w.chatType,w.displayName,a.event_seq seq," + payload
@@ -408,23 +412,36 @@ export function searchEventTranscripts(input: Access & Filters & Page & {
     }
     const rows = db.prepare(mainSql);
     const candidates = [];
+    let authorizedRawCount = 0, decodeVerifyMs = 0;
     for (const row of rows.iterate(...bindings)) {
-      const event = decodeCandidate(row);
-      if (!event) continue;
-      const visible = visibleText(event);
-      const messageId = trimmed(event.id);
-      if (!visible?.text || !messageId || (input.role !== undefined && visible.role !== input.role)) continue;
-      if (hasProjectedId && row.projectedId !== messageId) continue;
-      const time = eventTimestamp(event, row.createdAt);
-      if ((since !== undefined && time < since) || (until !== undefined && time > until)) continue;
-      const match = matcher.match(visible.text);
-      if (!match) continue;
-      candidates.push({
-        sessionId: String(row.sessionId), seq: Number(row.seq), messageId, role: visible.role, timestamp: time,
-        score: match.count / Math.log2(2 + visible.text.length), text: visible.text, match,
-        channel: row.channel, chatType: row.chatType, displayName: row.displayName,
-      });
+      const decodeStart = options?.diagnostics ? performance.now() : 0;
+      authorizedRawCount++;
+      try {
+        const event = decodeCandidate(row);
+        if (!event) continue;
+        const visible = visibleText(event);
+        const messageId = trimmed(event.id);
+        if (!visible?.text || !messageId || (input.role !== undefined && visible.role !== input.role)) continue;
+        if (hasProjectedId && row.projectedId !== messageId) continue;
+        const time = eventTimestamp(event, row.createdAt);
+        if ((since !== undefined && time < since) || (until !== undefined && time > until)) continue;
+        const match = matcher.match(visible.text);
+        if (!match) continue;
+        candidates.push({
+          sessionId: String(row.sessionId), seq: Number(row.seq), messageId, role: visible.role, timestamp: time,
+          score: match.count / Math.log2(2 + visible.text.length), text: visible.text, match,
+          channel: row.channel, chatType: row.chatType, displayName: row.displayName,
+        });
+      } finally {
+        if (options?.diagnostics) decodeVerifyMs += performance.now() - decodeStart;
+      }
     }
+    // Raw candidates can contain redacted text. Only a trusted reader caller may opt in, never tool input.
+    const diagnostics = options?.diagnostics ? {
+      planKind: ftsCandidateQuery !== undefined ? "fts_prefilter" as const : "active_scan" as const,
+      skipCountMs, matchMs: performance.now() - matchStart - decodeVerifyMs, decodeVerifyMs,
+      authorizedRawCount, visibleCount: candidates.length,
+    } : undefined;
     candidates.sort((a, b) =>
       (input.sort === "newest" || input.sort === "oldest" ? 0 : b.score - a.score)
       || (input.sort === "oldest" ? a.timestamp - b.timestamp : b.timestamp - a.timestamp)
@@ -438,7 +455,8 @@ export function searchEventTranscripts(input: Access & Filters & Page & {
       }));
     return { status: "ok" as const, hits, totalMatched: candidates.length,
       hasMore: offset + hits.length < candidates.length, queryMode: matcher.mode,
-      skipped: { cold: Number(skipped.cold), stale: Number(skipped.stale) } };
+      skipped: { cold: Number(skipped.cold), stale: Number(skipped.total) - Number(skipped.cold) },
+      ...(diagnostics ? { diagnostics } : {}) };
   });
 }
 

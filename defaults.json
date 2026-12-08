@@ -40,6 +40,8 @@
   "memoryWhisperer": {
     "defaultApiEndpoint": "",
     "maxJudgeCandidates": 6,
+    "minJudgeBudgetMs": 500,
+    "renderReserveMs": 25,
     "maxFinalists": 4,
     "maxQueryGenMs": 1500,
     "queryClientTimeoutMs": 10000,
@@ -221,6 +223,7 @@
   "recallLedger": {
     "defaultRetentionDays": 90,
     "maxQueueSize": 256,
+    "maxBusyRetries": 40,
     "pruneIntervalMs": 3600000,
     "shutdownTimeoutMs": 3500,
     "defaultFallbackPreviewMaxChars": 240,

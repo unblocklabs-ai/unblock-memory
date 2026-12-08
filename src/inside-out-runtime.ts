@@ -149,6 +149,7 @@ export function registerInsideOut(api: OpenClawPluginApi, config: UnblockMemoryC
     if (timer) { timer.clear(); timer = undefined; }
     if (baselineTimer) { clearInterval(baselineTimer); baselineTimer = undefined; }
   };
+  const staleStreak = new Map<string, number>();
   const tick = () => {
     if (running || lifetime.signal.aborted) return;
     const { signal } = lifetime;
@@ -158,9 +159,16 @@ export function registerInsideOut(api: OpenClawPluginApi, config: UnblockMemoryC
         try {
           // Scheduled passes respect the persisted due time, so restarts inside the interval do not re-run.
           const result = await runInsideOut({ ...paths(api.config, agentId), config, signal, owner });
-          if ("failed" in result && (result.failed || result.errors.length)) api.logger.warn("Inside Out: some reviews or sources failed; inspect memory-emotions export");
-          if ("baselineError" in result && result.baselineError) api.logger.warn(`Inside Out baselines: ${result.baselineError}`);
-        } catch (error) { if (!signal.aborted) api.logger.warn(`Inside Out: ${String(error)}`); }
+          if ("sourceUnavailable" in result) {
+            const { cold, stale, oversized, unreadable } = result.sourceUnavailable;
+            const repeatedStale = stale > 0 ? (staleStreak.get(agentId) ?? 0) + 1 : 0;
+            if (repeatedStale) staleStreak.set(agentId, repeatedStale); else staleStreak.delete(agentId);
+            const counts = `Inside Out: failedReviews=${result.failed}, unreadableSources=${unreadable}, oversizedSources=${oversized}, staleSources=${stale}, coldSources=${cold}`;
+            if (result.failed || unreadable || oversized || repeatedStale >= 2) api.logger.warn(counts);
+            else if (cold || stale) api.logger.debug?.(counts);
+          }
+          if ("baselineError" in result && result.baselineError) api.logger.warn("Inside Out: baseline refresh failed");
+        } catch { if (!signal.aborted) api.logger.warn("Inside Out: scheduled pass failed"); }
       }
     })().finally(() => { running = undefined; });
   };
@@ -171,7 +179,7 @@ export function registerInsideOut(api: OpenClawPluginApi, config: UnblockMemoryC
       for (const agentId of listAgentIds(api.config)) {
         if (signal.aborted) break;
         try { await refreshInsideOutBaselinesAsync(paths(api.config, agentId).storePath, { minInteractions: config.insideOut.baselineMinInteractions }, signal); }
-        catch (error) { if (!signal.aborted) api.logger.warn(`Inside Out baselines: ${String(error)}`); }
+        catch { if (!signal.aborted) api.logger.warn("Inside Out: baseline refresh failed"); }
       }
     })().finally(() => { refreshing = undefined; });
   };

@@ -1,5 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
-import { createReadStream, existsSync, readFileSync, readdirSync, statSync, type Stats } from "node:fs";
+import { createReadStream, existsSync, lstatSync, readFileSync, readdirSync, type Stats } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createZstdDecompress, zstdDecompressSync } from "node:zlib";
@@ -166,10 +166,12 @@ export function openInsideOutTranscriptReader(paths: InsideOutSourcePaths, store
     });
   return {
     ...reader,
-    async *sources(errors: string[]) {
+    async *sources(errors: string[], unavailable?: { unreadable: number }) {
       for (;;) {
         const result = await reader.request({ op: "next_source" });
         if (result.kind !== "source") throw new Error("Invalid Inside Out source response");
+        // Enumeration errors are failed file inspections; load failures carry a separate reason.
+        if (unavailable) unavailable.unreadable += result.errors.length;
         errors.push(...result.errors);
         if (!result.source) return;
         yield result.source;
@@ -199,8 +201,20 @@ function parseLines(text: string): InsideOutEvent[] {
 
 const fileSignature = (stat: Stats) => JSON.stringify([stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
 
+function isTranscriptFilename(name: string): boolean {
+  const suffix = name.indexOf(".jsonl");
+  if (suffix < 1) return false;
+  const stem = name.slice(0, suffix);
+  const ext = name.slice(suffix);
+  // Reject trajectory/compaction/checkpoint stems (e.g. "a.trajectory.jsonl", "checkpoint.1.jsonl")
+  // without blocking ordinary session IDs like "project.bakery.jsonl" or "project.trajectory-planning.jsonl".
+  if (/(?:^|\.)(?:trajectory|compaction|checkpoint)(?:\.|$)/.test(stem)) return false;
+  // Positive whitelist for supported transcript extensions only (rejects .codex-app-server.json*, .lock, .tmp, .bak*, .corrupt).
+  return /^\.jsonl(?:\.(?:reset|deleted)\.[\w-]+(?:\.\d{3}Z)?(?:\.[\da-fA-F]+)?)?(?:\.zst)?$/.test(ext);
+}
+
 export function matchesInsideOutFileSignature(path: string, signature: string): boolean {
-  try { return fileSignature(statSync(path)) === signature; }
+  try { const stat = lstatSync(path); return stat.isFile() && fileSignature(stat) === signature; }
   catch { return false; }
 }
 
@@ -313,14 +327,16 @@ export async function* readInsideOutSources(paths: Paths, errors: string[]): Asy
   if (paths.sessionsDir && existsSync(paths.sessionsDir)) {
     const files: { name: string; path: string; sessionId: string; stat: Stats }[] = [];
     for (const name of readdirSync(paths.sessionsDir)) {
-      if (!/\.jsonl(?:$|\.)/.test(name) || name.endsWith(".tmp") || published.has(name)) continue;
+      if (!isTranscriptFilename(name) || published.has(name)) continue;
       try {
         const path = join(paths.sessionsDir, name), filenameId = name.split(".jsonl")[0]!;
         if (paths.sessionId && filenameId !== paths.sessionId &&
           /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(filenameId)) continue;
+        const stat = lstatSync(path);
+        if (!stat.isFile()) continue;
         const sessionId = paths.sessionId && filenameId !== paths.sessionId ? await fileSessionId(path, filenameId) : filenameId;
         if (paths.sessionId && sessionId !== paths.sessionId) continue;
-        files.push({ name, path, sessionId, stat: statSync(path) });
+        files.push({ name, path, sessionId, stat });
       } catch { errors.push(`file:${name}: unreadable transcript`); }
     }
     files.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs || (a.path < b.path ? 1 : a.path > b.path ? -1 : 0));

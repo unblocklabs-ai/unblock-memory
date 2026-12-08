@@ -12,6 +12,7 @@ import { searchMemory, type RecallCandidateTrace } from "./memory-search.js";
 import { prepareQueryConversation, QueryInputBudgetError } from "./query-contract.js";
 import { selectJudgeConversation } from "./judge-context.js";
 import type { RetrievalObservation } from "./retrieval-telemetry.js";
+import { unaccounted } from "./retrieval-timing.js";
 import { resolveDecisionCredential } from "./decision-client.js";
 import { QmdLaneQueryError, validateLaneQuery } from "./memory-candidates.js";
 import { abortedByTimeout } from "./abortable.js";
@@ -403,9 +404,8 @@ export function createSearchTool(
       } finally {
         measurement.elapsedMs = performance.now() - started;
         measurement.setupMs ??= measurement.elapsedMs;
-        // Residual overhead for manual search; whisperer tracks stage timings separately without a whole-run residual.
-        measurement.otherMs = Math.max(0, measurement.elapsedMs - measurement.setupMs -
-          (measurement.retrievalMs ?? 0) - (measurement.candidatePrepMs ?? 0) - (measurement.judgeMs ?? 0));
+        measurement.otherMs = unaccounted(measurement.elapsedMs, measurement,
+          ["setupMs", "retrievalMs", "candidatePrepMs", "judgeMs", "brightnessMs", "activeCheckMs"]);
         if (signal?.aborted) measurement.outcome = abortedByTimeout(signal) ? "timed_out" : "cancelled";
         diagnostics.measureSearch(active.agentId, measurement);
         recordFallbackCall(fallback, active, { tool: "memory_search", eventKey, createdAtMs, query: fallbackQuery,

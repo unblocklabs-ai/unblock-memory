@@ -54,11 +54,11 @@ export async function syncExtractedIndex(store: Parameters<typeof syncProjectedO
   return syncProjectedOwingPurge(store, EXTRACTED_COLLECTION, documents, { embed, chunkStrategy: "semantic", cleanup: true, signal });
 }
 
-/** The receipt lives with the index: rebuilding it or changing its collection invalidates prior acknowledgement. */
-export async function publishExtractedIndex(
+/** Project and purge first; the caller writes the returned receipt only after embedding succeeds. */
+export async function prepareExtractedPublication(
   store: Parameters<typeof syncProjectedOwingPurge>[0] & Pick<QMDStore, "getCollectionGeneration">,
   revision: string | undefined, records: () => ExtractedRecord[], signal?: AbortSignal, embed = true,
-): Promise<boolean> {
+) {
   const db = store.internal.db;
   db.exec(`CREATE TABLE IF NOT EXISTS ${PUBLICATION_TABLE} (
     id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL, generation INTEGER NOT NULL
@@ -68,14 +68,17 @@ export async function publishExtractedIndex(
   if (revision !== undefined && receipt?.revision === revision &&
       receipt.generation === await store.getCollectionGeneration(EXTRACTED_COLLECTION) &&
       !readPurgeDebt(db)) {
-    if (!embed) return false;
+    if (!embed) return;
     const { getHashesNeedingEmbedding } = await loadQmdEmbedding();
-    if (!getHashesNeedingEmbedding(db, EXTRACTED_COLLECTION, store.internal.llm?.embedModelName)) return false;
+    if (!getHashesNeedingEmbedding(db, EXTRACTED_COLLECTION, store.internal.llm?.embedModelName)) return;
   }
   signal?.throwIfAborted();
-  const result = await syncExtractedIndex(store, records(), signal, embed);
-  if (revision !== undefined) {
-    db.prepare(`INSERT OR REPLACE INTO ${PUBLICATION_TABLE} VALUES(1, ?, ?)`).run(revision, result.generation);
-  }
-  return true;
+  // Purge may clear the last reason to retry this same revision before embedding fails.
+  if (receipt) db.exec(`DELETE FROM ${PUBLICATION_TABLE} WHERE id=1`);
+  const result = await syncExtractedIndex(store, records(), signal, false);
+  return () => {
+    if (revision !== undefined) {
+      db.prepare(`INSERT OR REPLACE INTO ${PUBLICATION_TABLE} VALUES(1, ?, ?)`).run(revision, result.generation);
+    }
+  };
 }

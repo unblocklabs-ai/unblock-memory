@@ -66,6 +66,10 @@ declare const SKILL_LIMITS: {
 declare const MEMORY_LIMITS: {
     maxJudgeCandidates: number;
     maxFinalists: number;
+    minJudgeBudgetMs: number;
+    renderReserveMs: number;
+    judgeConversationMaxBytes: number;
+    judgeConversationMaxTokens: number;
     maxInjectedChars: number;
     maxTopics: number;
     planningTimeoutMs: number;

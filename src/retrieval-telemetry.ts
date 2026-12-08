@@ -4,7 +4,8 @@ type RetrievalOperation = "vector" | "memoryWhisperer" | "memorySearch";
 type RetrievalOutcome = "ok" | "partial" | "empty" | "failed" | "cancelled" | "timed_out" | "skipped" | "degraded";
 const fields = ["elapsedMs", "retrievalMs", "judgeMs", "generationMs", ...timingFields,
   "metadataReloads", "vectorScanAttempts", "topicsPlanned", "topicsCompleted", "candidates", "eligible", "results", "contextChars",
-  "requestsSucceeded", "requestsFailed", "fallbackKeyUnavailable", "fallbackAllJudgmentsFailed"] as const;
+  "requestsSucceeded", "requestsFailed", "skippedBeforeDispatch", "abortedInFlight", "providerTimeout",
+  "judgmentsDeadline", "remainingJudgeBudgetMs", "fallbackKeyUnavailable", "fallbackAllJudgmentsFailed"] as const;
 type Field = typeof fields[number];
 export type RetrievalObservation = { outcome: RetrievalOutcome; elapsedMs: number } & RetrievalTimings & Partial<Record<Field, number>>;
 type Entry = {

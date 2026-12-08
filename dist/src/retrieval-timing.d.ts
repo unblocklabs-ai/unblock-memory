@@ -1,5 +1,5 @@
 import type { VectorSearchTrace } from "@unblocklabs/qmd";
-export declare const timingFields: readonly ["setupMs", "queueWaitMs", "metadataMs", "storeSetupMs", "bm25Ms", "vectorMs", "vectorIndexCheckMs", "vectorScopeMs", "embeddingMs", "vectorScanMs", "hydrationMs", "vectorMappingMs", "vectorOtherMs", "passageMs", "candidatePrepMs", "retrievalOtherMs", "redundancyMs", "renderMs", "otherMs"];
+export declare const timingFields: readonly ["setupMs", "queueWaitMs", "metadataMs", "storeSetupMs", "bm25Ms", "vectorMs", "vectorIndexCheckMs", "vectorScopeMs", "embeddingMs", "vectorScanMs", "hydrationMs", "vectorMappingMs", "vectorOtherMs", "passageMs", "candidatePrepMs", "retrievalOtherMs", "brightnessMs", "activeCheckMs", "redundancyMs", "renderMs", "derivedWaitMs", "otherMs"];
 type TimingField = typeof timingFields[number] | "retrievalMs" | "judgeMs" | "generationMs";
 export type RetrievalTimings = Partial<Record<TimingField | "metadataReloads" | "vectorScanAttempts", number>> & {
     /** Active queue holder at arrival, or the queued predecessor if dispatch hasn't started. */

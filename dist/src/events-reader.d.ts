@@ -60,15 +60,20 @@ export declare function searchEventTranscripts(input: Access & Filters & Page & 
     role?: Role;
     sort?: "relevance" | "newest" | "oldest";
     maxExcerptChars?: number;
+}, options?: {
+    diagnostics: boolean;
 }): Unavailable | {
     status: "unavailable";
     reason: string;
-    hits?: undefined;
-    totalMatched?: undefined;
-    hasMore?: undefined;
-    queryMode?: undefined;
-    skipped?: undefined;
 } | {
+    diagnostics?: {
+        planKind: "fts_prefilter" | "active_scan";
+        skipCountMs: number;
+        matchMs: number;
+        decodeVerifyMs: number;
+        authorizedRawCount: number;
+        visibleCount: number;
+    } | undefined;
     status: "ok";
     hits: {
         messageId: string | null;

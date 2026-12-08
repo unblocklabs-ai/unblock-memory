@@ -90,6 +90,8 @@ export declare class AgentTranscriptReader {
     currentProjectionSql(sessionId: string, options?: {
         checkContext?: boolean;
     }): string;
+    /** Distinct windows that need a skip decision, before invoking host visibility. */
+    exceptionalSessionIdsSql(checkContext: boolean): string;
     /**
      * `0` while hot, else the archive's identity `cold:<generation>:<last_seq>` (absent columns read as empty), so an
      * incremental fingerprint stays stable while a session stays archived and changes when it is re-archived or restored.

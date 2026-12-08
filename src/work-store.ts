@@ -1,6 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { DEFAULTS } from "./defaults.js";
 import { setPeriodicTimer } from "./long-timer.js";
+import { isSqliteBusy } from "./sqlite-busy.js";
+export { isSqliteBusy };
 import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase, withBusyTimeout } from "./memory-database.js";
 
 // Loaded by plain-Node workers and offline tools: keep this module (and its imports) free of `openclaw`.
@@ -56,8 +58,6 @@ function strikeLimit(maxStrikes = DEFAULTS.steward.work.maxStrikes): number | nu
 const HEARTBEAT_BUSY_TIMEOUT_MS = 100;
 /** `gateway_stop` must never stall on a held write lock: a busy release lets the lease expire instead. */
 const INTERRUPT_BUSY_TIMEOUT_MS = 200;
-const SQLITE_BUSY = 5;
-const SQLITE_LOCKED = 6;
 
 export type WorkMode = "run" | "item";
 export type WorkStatus = "pending" | "running" | "staged" | "completed" | "quarantined";
@@ -92,14 +92,6 @@ export class WorkFenceLostError extends Error {
     this.name = "WorkFenceLostError";
     this.kind = claim.kind; this.scope = claim.scope; this.attempt = claim.attempt;
   }
-}
-
-/** Transient lock contention: the caller may simply try again later. */
-export function isSqliteBusy(error: unknown): boolean {
-  if (!(error instanceof Error) || !("errcode" in error)) return false;
-  // Extended result codes keep the primary code in the low byte.
-  const code = Number(error.errcode) & 0xff;
-  return code === SQLITE_BUSY || code === SQLITE_LOCKED;
 }
 
 function text(value: unknown): string | null { return value === null || value === undefined ? null : String(value); }

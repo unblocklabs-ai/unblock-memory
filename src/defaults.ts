@@ -42,6 +42,8 @@ const DAYS = Math.floor(Number.MAX_SAFE_INTEGER / 86_400_000); // Day counts sta
 const unlimited = new Set([
   "queryContract.conversationBytes", "queryContract.conversationTokens",
   "memoryWhisperer.maxTrackedSessions", "memoryWhisperer.maxRunsPerSession",
+  "memoryWhisperer.minJudgeBudgetMs", "memoryWhisperer.renderReserveMs",
+  "memoryWhisperer.judgeConversationMaxBytes", "memoryWhisperer.judgeConversationMaxTokens",
   "skillWhisperer.maxTrackedSessions", "skillWhisperer.maxRunsPerSession", "skillWhisperer.maxEndedSessions",
   "skillWhisperer.maxRedactionChars", "myTurn.maxTrackedSessions", "myTurn.maxRunsPerSession",
   "safetyWhisperer.maxTrackedSessions", "safetyWhisperer.maxRunsPerSession",
@@ -53,7 +55,7 @@ const unlimited = new Set([
   "responseAudit.maxFollowupChars", "responseAudit.maxFollowupMessages", "responseAudit.maxFeedbackMessages",
   "responseAudit.memoryCandidateMaxDocChars", "responseAudit.memoryCandidateLimit",
   "people.defaultWhispererMaxChars", "people.defaultTodosMaxOpen", "people.dossierMaxBytes",
-  "recallLedger.maxQueueSize",
+  "recallLedger.maxQueueSize", "recallLedger.maxBusyRetries",
   "transcripts.maxEvents", "transcripts.maxBytes", "transcripts.maxCompressedEventBytes",
   "syntheticInput.headerScanChars", "loggie.maxSpeakerLabelChars", "sessionSync.maxConcurrentWorkers",
 ]);

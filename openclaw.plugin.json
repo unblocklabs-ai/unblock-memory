@@ -1,7 +1,7 @@
 {
   "id": "unblock-memory",
   "name": "Unblock Memory",
-  "version": "0.28.1",
+  "version": "0.29.0",
   "description": "Indexes, retrieves, and analyzes configured workspace memory with existing QMD vectors.",
   "kind": "memory",
   "activation": {
@@ -1148,6 +1148,26 @@
             "minimum": 0,
             "description": "Maximum candidates judged per turn; 0 is unlimited."
           },
+          "minJudgeBudgetMs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Minimum remaining judge time to start a candidate; 0 disables the floor."
+          },
+          "renderReserveMs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Maximum milliseconds of the turn's final 5% reserved for rendering; 0 disables the reserve."
+          },
+          "judgeConversationMaxBytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Serialized judge conversation byte limit; 0 is unlimited."
+          },
+          "judgeConversationMaxTokens": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Serialized judge conversation token limit; 0 skips tokenization."
+          },
           "maxFinalists": {
             "type": "integer",
             "minimum": 0,
@@ -1723,6 +1743,11 @@
             "minimum": 0,
             "maximum": 2147483647,
             "description": "How long shutdown waits to flush queued recall events, in ms. 0 = drain everything."
+          },
+          "maxBusyRetries": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "SQLite BUSY/LOCKED retries before dropping a queued background write. 0 = unlimited (still cancelled on shutdown)."
           },
           "fallbackPreviewMaxChars": {
             "type": "integer",

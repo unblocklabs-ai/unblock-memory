@@ -156,7 +156,11 @@ test("FTS phrases, Boolean operators, prefixes, literal punctuation, filters, or
   insertEventSession(db, { id: "elsewhere", type: "group", rows: [message(1, "other", "deploy beta")] });
   const ids = (params: Omit<Parameters<typeof searchEventTranscripts>[0], keyof typeof access>) =>
     ok(searchEventTranscripts({ ...access, ...params })).hits.map(hit => hit.messageId);
-  assert.deepEqual(ids({ query: '"deploy alpha" NOT quarantined' }), ["strong", "first"]);
+  const scan = ok(searchEventTranscripts({ ...access, query: '"deploy alpha" NOT quarantined' }, { diagnostics: true }));
+  assert.deepEqual(scan.hits.map(h => h.messageId), ["strong", "first"]);
+  assert.deepEqual([scan.diagnostics?.planKind, scan.diagnostics?.authorizedRawCount, scan.diagnostics?.visibleCount],
+    ["active_scan", 5, 2]);
+  assert.ok(scan.diagnostics!.decodeVerifyMs > 0);
   assert.deepEqual(ids({ query: '"deploy alpha" AND quaran*' }), ["latest"]);
   assert.deepEqual(ids({ query: 'quaran* OR "deploy beta"', sort: "oldest" }), ["other", "latest"]);
   for (const query of ["ORD-1234", "ORD-12*", "prc_v2", "foo/bar.ts", "user@domain", "foo__bar", "_foo", "foo_", "++", "🚀", '"🚀"']) {
@@ -180,6 +184,52 @@ test("FTS phrases, Boolean operators, prefixes, literal punctuation, filters, or
   const tail = ok(searchEventTranscripts({ ...access, query: "deploy", sort: "newest", limit: 0, offset: 1 }));
   assert.equal(tail.hits.length, 3);
   assert.equal(tail.hasMore, false);
+});
+
+test("skip counts classify distinct accessible windows independently of message filters", t => {
+  const { db, access } = fixture(t);
+  for (const id of ["visible", "cold", "dirty", "lag", "events-only", "active-only", "pending", "hidden", "hidden-cold", "other-channel"]) {
+    insertEventSession(db, { id, dirty: ["dirty", "cold", "other-channel"].includes(id),
+      rows: [message(1, id, "needle")] });
+  }
+  insertEventSession(db, { id: "empty" });
+  db.exec(`INSERT INTO session_transcript_cold_archives VALUES ('cold','gen',1),('hidden-cold','gen',1);
+    UPDATE session_transcript_index_state SET indexed_seq=2 WHERE session_id='lag';
+    DELETE FROM session_transcript_index_state WHERE session_id IN ('empty','events-only','active-only');
+    DELETE FROM session_transcript_active_events WHERE session_id='events-only';
+    DELETE FROM transcript_events WHERE session_id='active-only';
+    UPDATE session_transcript_active_events SET context_eligible=NULL WHERE session_id IN ('pending','dirty','cold');
+    UPDATE session_windows SET channel='imessage' WHERE session_id='other-channel';`);
+  const view = { ...access, query: "needle", channel: "slack",
+    sessionVisible: ({ key }: { key: string }) => !key.includes(":hidden") };
+  for (const filters of [{}, { role: "assistant" as const }, { since: iso(2) }]) {
+    const result = ok(searchEventTranscripts({ ...view, ...filters }, { diagnostics: true }));
+    assert.deepEqual(result.skipped, { cold: 1, stale: 5 });
+    assert.deepEqual(result.hits.map(h => h.messageId), filters.role || filters.since ? [] : ["visible"]);
+    assert.equal(result.diagnostics?.authorizedRawCount, filters.role ? 0 : 1);
+    assert.equal(result.diagnostics?.visibleCount, result.totalMatched);
+  }
+  assert.deepEqual(ok(searchEventTranscripts({ ...view, sessionId: "empty" })).skipped, { cold: 0, stale: 0 });
+});
+
+test("a Pearl-sized FTS miss only checks host visibility for exceptional sessions", t => {
+  const { db, access } = fixture(t);
+  db.exec("BEGIN");
+  for (let i = 0; i < 7770; i++) {
+    insertEventSession(db, { id: String(i), dirty: i === 1, rows: [message(1, "m", "ordinary")] });
+  }
+  db.exec("INSERT INTO session_transcript_cold_archives VALUES ('0','gen',1); COMMIT");
+  const checked = new Set<string>();
+  const result = ok(searchEventTranscripts({ ...access, query: "absent",
+    sessionVisible: ({ key }) => { checked.add(key); return true; } }, { diagnostics: true }));
+  assert.deepEqual(result.skipped, { cold: 1, stale: 1 });
+  assert.deepEqual(result.hits, []);
+  assert.equal(checked.size, 2, "a miss must not authorize the 7,768 ready windows");
+  const d = result.diagnostics!;
+  assert.deepEqual([d.planKind, d.authorizedRawCount, d.visibleCount, d.decodeVerifyMs], ["fts_prefilter", 0, 0, 0]);
+  assert.ok(d.matchMs > 0);
+  assert.ok(d.skipCountMs > 0 && d.skipCountMs < 2_000, `skip count took ${d.skipCountMs} ms`);
+  t.diagnostic(`7,770 windows: skip=${d.skipCountMs.toFixed(2)} ms, match=${d.matchMs.toFixed(2)} ms`);
 });
 
 test("positive FTS and punctuated literals decode only FTS matches; v38 fallback scans skip tool blobs", t => {

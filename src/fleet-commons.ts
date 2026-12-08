@@ -7,6 +7,7 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { abortable } from "./abortable.js";
+import { isSqliteBusy } from "./sqlite-busy.js";
 import type { CorpusMemorySearchResult } from "./contracts.js";
 import { isRecord, nonBlank } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
@@ -457,6 +458,7 @@ export function filterActiveFleetCitations<T>(path: string, items: readonly T[],
 
 /** Purge-capable (`internal`): a withdrawn entry is acknowledged only after its verified purge. */
 type FleetCommonsProjectionStore = Pick<QMDStore, "syncProjectedCollection" | "internal"> & Partial<Pick<QMDStore, "listCollections" | "addCollection">>;
+type EnqueueProjection = <T>(run: () => Promise<T>) => Promise<T>;
 
 export type FleetCommonsSyncOptions = Pick<FleetCommonsHygieneOptions, "forbiddenTerms"> & {
   config: FleetCommonsConfig;
@@ -469,7 +471,8 @@ export type FleetCommonsSyncOptions = Pick<FleetCommonsHygieneOptions, "forbidde
    * Runs only the SQLite replace and QMD projection (e.g. inside a manager's write queue). The feed fetch and its
    * validation complete before `commit` is called, so a slow feed never holds the caller's queue.
    */
-  commit: (apply: (store: FleetCommonsProjectionStore) => Promise<FleetCommonsSyncResult>) => Promise<FleetCommonsSyncResult>;
+  commit: (apply: (store: FleetCommonsProjectionStore, enqueue?: EnqueueProjection, embed?: () => Promise<void>) =>
+    Promise<FleetCommonsSyncResult>) => Promise<FleetCommonsSyncResult>;
 });
 
 export type FleetCommonsSyncResult =
@@ -720,7 +723,7 @@ async function withProjectionLock<T>(path: string, signal: AbortSignal | undefin
       signal?.throwIfAborted();
       try { lock.exec("BEGIN IMMEDIATE"); break; }
       catch (error) {
-        if (!(error instanceof Error) || !("errcode" in error) || error.errcode !== 5) throw error;
+        if (!isSqliteBusy(error)) throw error;
         await delay(25, undefined, { signal });
       }
     }
@@ -728,8 +731,8 @@ async function withProjectionLock<T>(path: string, signal: AbortSignal | undefin
   } finally { lock.close(); }
 }
 
-async function commitSync(options: FleetCommonsSyncOptions, db: DatabaseSync, prepared: PreparedSync,
-  store: FleetCommonsProjectionStore, origin: string, generation: string | undefined): Promise<FleetCommonsSyncResult> {
+async function projectSync(options: FleetCommonsSyncOptions, db: DatabaseSync, prepared: PreparedSync,
+  store: FleetCommonsProjectionStore, origin: string, generation: string | undefined, inlineEmbed: boolean) {
   options.signal?.throwIfAborted();
   const { now } = prepared;
   const digestOf = (entries: readonly FleetCommonsEntry[]) => jsonHash(entries.map(({ expiresAt, ...entry }) => ({ ...entry, expiresAt: expiresAt ?? null })));
@@ -765,27 +768,19 @@ async function commitSync(options: FleetCommonsSyncOptions, db: DatabaseSync, pr
     writeMeta(db, "allow_expired", options.config.allowExpired ? "1" : "0");
     return { fenced: false, project, entries, rejected, digest, committedGeneration } as const;
   });
-  if (commit.fenced) return { status: "not_modified", count: commit.count, changed: false, rejected: [] };
-  const { entries, rejected, digest } = commit;
-  if (commit.project) {
+  if (!commit.fenced && commit.project) {
     if (register) await store.addCollection?.(FLEET_COMMONS_COLLECTION, { projected: true, includeByDefault: false });
-    const documents = entries.map(entry => {
+    const documents = commit.entries.map(entry => {
       const date = new Date(entry.updatedAt).toISOString();
       return { path: fleetCommonsPath(entry), title: entry.title, content: entry.body, createdAt: date, modifiedAt: date };
     });
     // Owes and runs the verified `removed` purge BEFORE `feed_digest` acknowledges the withdrawal below.
     await syncProjectedOwingPurge(store, FLEET_COMMONS_COLLECTION, documents, {
-      embed: options.embed ?? true, chunkStrategy: "semantic", cleanup: true, ...(options.signal ? { signal: options.signal } : {}),
+      embed: inlineEmbed, chunkStrategy: "semantic", cleanup: true, ...(options.signal ? { signal: options.signal } : {}),
     });
     options.signal?.throwIfAborted();
   }
-  immediateTransaction(db, () => {
-    // Policy activation can invalidate this snapshot while the projection is embedding.
-    if (readMeta(db, "sync_generation") !== commit.committedGeneration) return;
-    if (commit.project) writeMeta(db, "feed_digest", digest);
-    writeMeta(db, "last_sync_at_ms", String(now));
-  });
-  return { status: prepared.status, count: entries.length, changed: commit.project, rejected };
+  return commit;
 }
 
 async function syncOnce(options: FleetCommonsSyncOptions, path: string): Promise<FleetCommonsSyncResult> {
@@ -794,8 +789,22 @@ async function syncOnce(options: FleetCommonsSyncOptions, path: string): Promise
     const origin = feedOrigin(options.config), terms = forbiddenTerms(options);
     const generation = activatePolicy(cache.db, options.config, origin, terms);
     const prepared = await prepareSync(options, cache.db, terms);
-    const apply = (store: FleetCommonsProjectionStore) => withProjectionLock(path, options.signal,
-      () => commitSync(options, cache.db, prepared, store, origin, generation));
+    const apply = (store: FleetCommonsProjectionStore, enqueue: EnqueueProjection = run => run(), embed?: () => Promise<void>) =>
+      withProjectionLock(path, options.signal, async (): Promise<FleetCommonsSyncResult> => {
+        const commit = await enqueue(() => projectSync(options, cache.db, prepared, store, origin, generation, !embed && (options.embed ?? true)));
+        if (commit.fenced) return { status: "not_modified", count: commit.count, changed: false, rejected: [] };
+        if (commit.project && options.embed !== false) await embed?.();
+        return enqueue(async () => {
+          options.signal?.throwIfAborted();
+          immediateTransaction(cache.db, () => {
+            // Policy activation can invalidate this snapshot while the projection is embedding.
+            if (readMeta(cache.db, "sync_generation") !== commit.committedGeneration) return;
+            if (commit.project) writeMeta(cache.db, "feed_digest", commit.digest);
+            writeMeta(cache.db, "last_sync_at_ms", String(prepared.now));
+          });
+          return { status: prepared.status, count: commit.entries.length, changed: commit.project, rejected: commit.rejected };
+        });
+      });
     return await ("commit" in options ? options.commit(apply) : apply(options.store));
   } finally { cache.close(); }
 }
@@ -805,14 +814,24 @@ const pendingSyncs = new Map<string, Promise<FleetCommonsSyncResult>>();
 /** The caller owns scheduling and the projected QMD store; serialize syncs for each cache within this process. */
 export async function syncFleetCommons(options: FleetCommonsSyncOptions): Promise<FleetCommonsSyncResult> {
   if (!options.config.enabled) return { status: "disabled" };
+  options.signal?.throwIfAborted();
   const path = resolve(options.storePath);
   const pending = pendingSyncs.get(path);
+  let started = false;
   const run = (async () => {
-    if (pending) await pending.catch(() => {});
+    if (pending) {
+      const wait = pending.catch(() => {});
+      await (options.signal ? abortable(wait, options.signal) : wait);
+    }
     options.signal?.throwIfAborted();
+    started = true;
     return syncOnce(options, path);
   })();
-  pendingSyncs.set(path, run);
-  try { return await run; }
-  finally { if (pendingSyncs.get(path) === run) pendingSyncs.delete(path); }
+  const barrier = run.then(
+    () => undefined,
+    () => (started ? undefined : pending?.catch(() => {})),
+  ) as Promise<FleetCommonsSyncResult>;
+  pendingSyncs.set(path, barrier);
+  void barrier.finally(() => { if (pendingSyncs.get(path) === barrier) pendingSyncs.delete(path); });
+  return await run;
 }

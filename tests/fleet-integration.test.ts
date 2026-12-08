@@ -129,6 +129,7 @@ test("Fleet hits selected by an early topic are revalidated when the whole searc
     dbPath, curationPath: join(dir.path, "cache.sqlite"), workspaceDir: dir.path, sources: [],
     storeFactory: async () => ({
       ...qmd,
+      embed: async () => ({ docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 }),
       syncProjectedCollection: (collection, docs, options) => qmd.syncProjectedCollection(collection, docs, { ...options, embed: false }),
       async discoverCandidates(options: Parameters<typeof qmd.discoverCandidates>[0]) {
         if (options.query === "advance clock") { clock = expiring.expiresAt!; return []; }

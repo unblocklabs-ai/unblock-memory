@@ -138,10 +138,11 @@ test("grounded extraction yields one query pair per verbatim topic and discards 
       assert.equal(fields.topics.type, "list");
       assert.equal(fields.topics.items, "text");
       assert.match(fields.topics.instructions, /verbatim/u);
-      return list(["Sarah's invoice", "Pearl's disk", "Q3 board deck"]);
+      return list(["Sarah's invoice", "Pearl's disk", "Q3 board deck", "PEARL'S DISK", "INV-2207"]);
     },
   });
-  const plan = await planRecall({ ...access, conversation, asOf, corpora: ["memory"], signal: signal() });
+  const plan = await planRecall({ ...access, conversation, asOf, corpora: ["memory"], signal: signal(), maxTopics: 2 });
+  assert.deepEqual(plan.grounding, { returnedCount: 5, matchedCount: 4, keptCount: 2 });
   assert.equal(plan.queryFallback, false);
   assert.deepEqual(plan.anchors, ["Sarah's invoice", "Pearl's disk"]);
   assert.deepEqual(plan.topics.map(topic => topic.lex), ["Sarah's invoice", "Pearl's disk"]);
@@ -212,17 +213,22 @@ test("gate and extraction failures fail open to deterministic fallback queries",
     assert.equal(plan.extractionFallback?.reason, "error");
     assert.deepEqual(plan.topics, fallback);
   });
-  for (const [name, payload] of [
-    ["only hallucinated anchors", list(["Totally invented project"])],
-    ["empty list", list([])],
-    ["null list", list(null, { p_null: 1 })],
+  for (const [name, payload, groundingSubreason, returnedCount, matchedCount] of [
+    ["only hallucinated anchors", list(["Current request", "!"]), "all_anchors_ungrounded", 2, 0],
+    ["empty list", list([]), "model_returned_empty", 0, 0],
+    ["null list", list(null), "model_returned_empty", 0, 0],
+    ["null prediction overrides values", list(["Sarah"], { p_null: 1 }), "model_returned_empty", 1, 0],
+    ["no eligible text", list([42, " ", "!!!"]), "filtered_to_empty", 3, 0],
+    ["only a trivial match", list(["the", "invented"]), "filtered_to_empty", 2, 1],
   ] as const) {
     await t.test(name, async t => {
       mockModel(t, { gate: () => noul({ need_recall: 0.9 }), extract: () => payload.clone() });
-      const plan = await planRecall({ ...access, conversation, asOf, corpora: ["memory"], signal: signal() });
+      const query = { ...conversation, currentRequest: "Check the invoice" };
+      const plan = await planRecall({ ...access, conversation: query, asOf, corpora: ["memory"], signal: signal() });
       assert.equal(plan.extractionFallback?.reason, "no_grounded_topics");
+      assert.deepEqual(plan.grounding, { groundingSubreason, returnedCount, matchedCount, keptCount: 0 });
       assert.equal(plan.queryFallback, true);
-      assert.deepEqual(plan.topics, fallback);
+      assert.deepEqual(plan.topics, [fallbackQueries(query)]);
     });
   }
 });

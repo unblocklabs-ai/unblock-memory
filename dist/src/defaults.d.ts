@@ -47,6 +47,8 @@ export declare const DEFAULTS: ReadonlyDefaults<{
     memoryWhisperer: {
         defaultApiEndpoint: string;
         maxJudgeCandidates: number;
+        minJudgeBudgetMs: number;
+        renderReserveMs: number;
         maxFinalists: number;
         maxQueryGenMs: number;
         queryClientTimeoutMs: number;
@@ -228,6 +230,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
     recallLedger: {
         defaultRetentionDays: number;
         maxQueueSize: number;
+        maxBusyRetries: number;
         pruneIntervalMs: number;
         shutdownTimeoutMs: number;
         defaultFallbackPreviewMaxChars: number;

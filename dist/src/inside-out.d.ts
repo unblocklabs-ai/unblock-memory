@@ -1,7 +1,7 @@
 import type { TranscriptReadLimits } from "./agent-transcript.js";
 import { DatabaseSync } from "node:sqlite";
 import type { UnblockMemoryConfig } from "./config.js";
-import { type InsideOutSource, type InsideOutSourcePaths, type UserTurnClassifier } from "./inside-out-sources.js";
+import { type InsideOutSource, type InsideOutSourcePaths, type InsideOutTranscriptUnavailable, type UserTurnClassifier } from "./inside-out-sources.js";
 import { emotionBaselineHistory, type SentimentDriftOptions } from "./emotion-baselines.js";
 import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
 export { linkInsideOutPeople, purgeInsideOutPerson, refreshInsideOutBaselines, refreshInsideOutBaselinesAsync } from "./inside-out-store.js";
@@ -54,6 +54,7 @@ type InsideOutRunResult = {
     sources: number;
     skippedSources: number;
     errors: string[];
+    sourceUnavailable: Record<InsideOutTranscriptUnavailable["reason"], number>;
     baselineError?: string;
 };
 type InsideOutRunOptions = InsideOutSourcePaths & {

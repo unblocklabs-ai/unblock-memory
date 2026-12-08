@@ -1,7 +1,8 @@
 import { timingFields } from "./retrieval-timing.js";
 const fields = ["elapsedMs", "retrievalMs", "judgeMs", "generationMs", ...timingFields,
     "metadataReloads", "vectorScanAttempts", "topicsPlanned", "topicsCompleted", "candidates", "eligible", "results", "contextChars",
-    "requestsSucceeded", "requestsFailed", "fallbackKeyUnavailable", "fallbackAllJudgmentsFailed"];
+    "requestsSucceeded", "requestsFailed", "skippedBeforeDispatch", "abortedInFlight", "providerTimeout",
+    "judgmentsDeadline", "remainingJudgeBudgetMs", "fallbackKeyUnavailable", "fallbackAllJudgmentsFailed"];
 const recentLimit = 256;
 const outcomes = ["ok", "partial", "empty", "failed", "cancelled", "timed_out", "skipped", "degraded"];
 const boundedAdd = (left, right) => Math.min(Number.MAX_SAFE_INTEGER, left + right);

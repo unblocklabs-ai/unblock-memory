@@ -1,7 +1,7 @@
 import { type RetrievalTimings } from "./retrieval-timing.js";
 type RetrievalOperation = "vector" | "memoryWhisperer" | "memorySearch";
 type RetrievalOutcome = "ok" | "partial" | "empty" | "failed" | "cancelled" | "timed_out" | "skipped" | "degraded";
-declare const fields: readonly ["elapsedMs", "retrievalMs", "judgeMs", "generationMs", "setupMs", "queueWaitMs", "metadataMs", "storeSetupMs", "bm25Ms", "vectorMs", "vectorIndexCheckMs", "vectorScopeMs", "embeddingMs", "vectorScanMs", "hydrationMs", "vectorMappingMs", "vectorOtherMs", "passageMs", "candidatePrepMs", "retrievalOtherMs", "redundancyMs", "renderMs", "otherMs", "metadataReloads", "vectorScanAttempts", "topicsPlanned", "topicsCompleted", "candidates", "eligible", "results", "contextChars", "requestsSucceeded", "requestsFailed", "fallbackKeyUnavailable", "fallbackAllJudgmentsFailed"];
+declare const fields: readonly ["elapsedMs", "retrievalMs", "judgeMs", "generationMs", "setupMs", "queueWaitMs", "metadataMs", "storeSetupMs", "bm25Ms", "vectorMs", "vectorIndexCheckMs", "vectorScopeMs", "embeddingMs", "vectorScanMs", "hydrationMs", "vectorMappingMs", "vectorOtherMs", "passageMs", "candidatePrepMs", "retrievalOtherMs", "brightnessMs", "activeCheckMs", "redundancyMs", "renderMs", "derivedWaitMs", "otherMs", "metadataReloads", "vectorScanAttempts", "topicsPlanned", "topicsCompleted", "candidates", "eligible", "results", "contextChars", "requestsSucceeded", "requestsFailed", "skippedBeforeDispatch", "abortedInFlight", "providerTimeout", "judgmentsDeadline", "remainingJudgeBudgetMs", "fallbackKeyUnavailable", "fallbackAllJudgmentsFailed"];
 type Field = typeof fields[number];
 export type RetrievalObservation = {
     outcome: RetrievalOutcome;
@@ -19,11 +19,11 @@ export declare class RetrievalTelemetry {
                 outcomes: {
                     partial?: number | undefined;
                     ok?: number | undefined;
+                    cancelled?: number | undefined;
                     skipped?: number | undefined;
                     empty?: number | undefined;
                     degraded?: number | undefined;
                     timed_out?: number | undefined;
-                    cancelled?: number | undefined;
                     failed?: number | undefined;
                 };
                 slowestRecent: {
@@ -44,8 +44,11 @@ export declare class RetrievalTelemetry {
                     passageMs?: number | undefined;
                     candidatePrepMs?: number | undefined;
                     retrievalOtherMs?: number | undefined;
+                    brightnessMs?: number | undefined;
+                    activeCheckMs?: number | undefined;
                     redundancyMs?: number | undefined;
                     renderMs?: number | undefined;
+                    derivedWaitMs?: number | undefined;
                     otherMs?: number | undefined;
                     retrievalMs?: number | undefined;
                     judgeMs?: number | undefined;
@@ -61,6 +64,11 @@ export declare class RetrievalTelemetry {
                     contextChars?: number | undefined;
                     requestsSucceeded?: number | undefined;
                     requestsFailed?: number | undefined;
+                    skippedBeforeDispatch?: number | undefined;
+                    abortedInFlight?: number | undefined;
+                    providerTimeout?: number | undefined;
+                    judgmentsDeadline?: number | undefined;
+                    remainingJudgeBudgetMs?: number | undefined;
                     fallbackKeyUnavailable?: number | undefined;
                     fallbackAllJudgmentsFailed?: number | undefined;
                 }[];

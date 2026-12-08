@@ -508,10 +508,11 @@ test("an acknowledged extraction revision skips replacement, but pending embeddi
   const manager = new QmdMemoryManager({ dbPath: qmd.dbPath, curationPath: f.storePath, workspaceDir: f.dir,
     sources: [], extraction: { ...config().extraction, publish: true }, storeFactory: async () => qmd });
   const publish = qmd.syncProjectedCollection.bind(qmd);
+  const embed = t.mock.method(qmd, "embed", async () => ({ docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 }));
   let fail = false;
   const replace = t.mock.method(qmd, "syncProjectedCollection", (...[collection, documents, options]: Parameters<typeof publish>) => {
     if (fail) throw new Error("interrupted publication");
-    return publish(collection, documents, { ...options, embed: false });
+    return publish(collection, documents, options);
   });
   try {
     await manager.syncExtracted();
@@ -548,10 +549,11 @@ test("an acknowledged extraction revision skips replacement, but pending embeddi
     assert.equal(qmd.internal.getActiveDocumentPaths(EXTRACTED_COLLECTION).length, 0);
     assert.equal(readPurgeDebt(qmd.internal.db), undefined);
     recordPurgeDebt(qmd.internal.db, "removed");
-    await manager.syncExtracted();
+    embed.mock.mockImplementationOnce(async () => { throw new Error("interrupted embedding"); });
+    await assert.rejects(manager.syncExtracted(), /interrupted embedding/);
     assert.equal(readPurgeDebt(qmd.internal.db), undefined, "same revision still settles unresolved debt");
     await manager.syncExtracted();
-    assert.equal(replace.mock.callCount(), 8);
+    assert.equal(replace.mock.callCount(), 9, "the old receipt cannot suppress retry once purge debt is settled");
   } finally { store.close(); await manager.close(); }
 });
 
@@ -589,11 +591,7 @@ test("disabling publication prunes the collection and re-enabling restores the s
   const params = { dbPath, curationPath: f.storePath, workspaceDir: f.dir, sources: [] };
   const openPublisher = async () => {
     const index = await createStore({ dbPath, config: { collections: { [EXTRACTED_COLLECTION]: { projected: true } } } });
-    const sync = index.syncProjectedCollection.bind(index);
-    t.mock.method(index, "syncProjectedCollection", (...[collection, docs, options]: Parameters<typeof sync>) =>
-      sync(collection, docs, { ...options, embed: false }));
-    index.internal.db.prepare("INSERT OR REPLACE INTO store_config(key,value) VALUES('embedding_chunk_strategy','semantic')").run();
-    const manager = new QmdMemoryManager({ ...params, extraction: { ...config().extraction, publish: true }, storeFactory: async () => index });
+    const manager = new QmdMemoryManager({ ...params, extraction: { ...config().extraction, publish: true }, embeddings: false, storeFactory: async () => index });
     return { index, manager };
   };
   const first = await openPublisher();
@@ -626,13 +624,13 @@ test("an extraction run without credentials still retries a previously failed wi
   const index = await createStore({ dbPath: join(f.dir, "index.sqlite"),
     config: { collections: { [EXTRACTED_COLLECTION]: { projected: true } } } });
   const manager = new QmdMemoryManager({ dbPath: index.dbPath, curationPath: storePath,
-    workspaceDir: f.dir, sources: [], extraction: cfg.extraction, storeFactory: async () => index });
+    workspaceDir: f.dir, sources: [], extraction: cfg.extraction, embeddings: false, storeFactory: async () => index });
   t.after(async () => { facts.close(); await manager.close(); });
   const sync = index.syncProjectedCollection.bind(index);
   let fail = false;
   t.mock.method(index, "syncProjectedCollection", (...[collection, docs, options]: Parameters<typeof sync>) => {
     if (fail) throw new Error("publication interrupted");
-    return sync(collection, docs, { ...options, embed: false });
+    return sync(collection, docs, options);
   });
   facts.checkpoint(session, owner);
   facts.commit({ session, expected: null, cursor: "c1", context: [], accepted: [{ proposal, observedAt: 1000, judgment: {} }], owner, version: "test" });

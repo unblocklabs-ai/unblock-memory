@@ -32,10 +32,15 @@ export declare function resolveDecisionCredential(config: Pick<UnblockMemoryConf
 /** One build's consumers share credential I/O, but their abort signals and later builds stay independent. */
 export declare function promptDecisionCredential(config: Parameters<typeof resolveDecisionCredential>[0]): () => Promise<string | undefined>;
 /** Stop inference before the delivery deadline so completed answers can be ranked and rendered. */
-export declare function decisionStageDeadline(signal: AbortSignal, budgetMs: number): {
+export declare function decisionStageDeadline(signal: AbortSignal, budgetMs: number, renderReserveMs?: number, started?: number): {
     signal: AbortSignal;
     clear: () => void;
+    hardAt: number | undefined;
+    softAt: number | undefined;
+    remainingSoftMs: () => number;
+    admits: (floorMs: number) => boolean;
 };
+export type TurnBudget = ReturnType<typeof decisionStageDeadline>;
 /** Typed extraction call backed directly by @unblocklabs/decisions. */
 export declare function extractWithModel<const F extends FieldMap>(params: DecisionRequestOptions, state: string, fields: F, options?: {
     validateModel?: boolean;

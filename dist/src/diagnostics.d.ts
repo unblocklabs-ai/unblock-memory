@@ -13,11 +13,11 @@ export declare class WhispererDiagnostics {
     snapshot(agentId: string): {
         skill: {
             unavailable?: number | undefined;
+            cancelled?: number | undefined;
             emitted?: number | undefined;
             rejected?: number | undefined;
             missing_key?: number | undefined;
             timed_out?: number | undefined;
-            cancelled?: number | undefined;
             failed?: number | undefined;
             payload_limit?: number | undefined;
             decision_disabled?: number | undefined;
@@ -43,11 +43,11 @@ export declare class WhispererDiagnostics {
         };
         memory: {
             unavailable?: number | undefined;
+            cancelled?: number | undefined;
             emitted?: number | undefined;
             rejected?: number | undefined;
             missing_key?: number | undefined;
             timed_out?: number | undefined;
-            cancelled?: number | undefined;
             failed?: number | undefined;
             payload_limit?: number | undefined;
             decision_disabled?: number | undefined;
@@ -73,11 +73,11 @@ export declare class WhispererDiagnostics {
         };
         myTurn: {
             unavailable?: number | undefined;
+            cancelled?: number | undefined;
             emitted?: number | undefined;
             rejected?: number | undefined;
             missing_key?: number | undefined;
             timed_out?: number | undefined;
-            cancelled?: number | undefined;
             failed?: number | undefined;
             payload_limit?: number | undefined;
             decision_disabled?: number | undefined;
@@ -106,11 +106,11 @@ export declare class WhispererDiagnostics {
                 [k: string]: number;
             };
             unavailable?: number | undefined;
+            cancelled?: number | undefined;
             emitted?: number | undefined;
             rejected?: number | undefined;
             missing_key?: number | undefined;
             timed_out?: number | undefined;
-            cancelled?: number | undefined;
             failed?: number | undefined;
             payload_limit?: number | undefined;
             decision_disabled?: number | undefined;
@@ -142,15 +142,15 @@ export declare class WhispererDiagnostics {
                     outcomes: {
                         partial?: number | undefined;
                         ok?: number | undefined;
+                        cancelled?: number | undefined;
                         skipped?: number | undefined;
                         empty?: number | undefined;
                         degraded?: number | undefined;
                         timed_out?: number | undefined;
-                        cancelled?: number | undefined;
                         failed?: number | undefined;
                     };
                     slowestRecent: {
-                        outcome: "partial" | "ok" | "skipped" | "empty" | "degraded" | "timed_out" | "cancelled" | "failed";
+                        outcome: "partial" | "ok" | "cancelled" | "skipped" | "empty" | "degraded" | "timed_out" | "failed";
                         setupMs?: number | undefined;
                         queueWaitMs?: number | undefined;
                         metadataMs?: number | undefined;
@@ -167,8 +167,11 @@ export declare class WhispererDiagnostics {
                         passageMs?: number | undefined;
                         candidatePrepMs?: number | undefined;
                         retrievalOtherMs?: number | undefined;
+                        brightnessMs?: number | undefined;
+                        activeCheckMs?: number | undefined;
                         redundancyMs?: number | undefined;
                         renderMs?: number | undefined;
+                        derivedWaitMs?: number | undefined;
                         otherMs?: number | undefined;
                         retrievalMs?: number | undefined;
                         judgeMs?: number | undefined;
@@ -184,6 +187,11 @@ export declare class WhispererDiagnostics {
                         contextChars?: number | undefined;
                         requestsSucceeded?: number | undefined;
                         requestsFailed?: number | undefined;
+                        skippedBeforeDispatch?: number | undefined;
+                        abortedInFlight?: number | undefined;
+                        providerTimeout?: number | undefined;
+                        judgmentsDeadline?: number | undefined;
+                        remainingJudgeBudgetMs?: number | undefined;
                         fallbackKeyUnavailable?: number | undefined;
                         fallbackAllJudgmentsFailed?: number | undefined;
                     }[];

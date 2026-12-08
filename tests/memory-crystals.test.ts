@@ -347,6 +347,16 @@ test("findMatchingCrystalsReadOnly ranks by match × brightness with an LTM tie-
   assert.equal(listCoreMemories(db, { agentId: "main" }).length, 0);
 });
 
+test("a locked crystal schema is not a missing table", () => {
+  const dir = mkdtempSync(join(tmpdir(), "crystal-schema-"));
+  try {
+    using locker = new DatabaseSync(join(dir, "db"));
+    using reader = new DatabaseSync(join(dir, "db"));
+    locker.exec("BEGIN EXCLUSIVE");
+    assert.throws(() => recordCrystalHits(reader, ["hot"], "main"), { errcode: 5 });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("recordCrystalHits waits only the hot-path busy timeout on a busy ledger and restores a borrowed busy_timeout", t => {
   const { path, store } = fixture(t);
   store.upsertCrystal(base({ id: "hot", audienceKey: "workspace" }));

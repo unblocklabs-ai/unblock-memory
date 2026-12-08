@@ -54,6 +54,11 @@ export function assertAgentTranscriptIdentity(db: DatabaseSync, agentId: string,
 const ACTIVE_EVENTS_FROM = `FROM session_transcript_active_events a
   CROSS JOIN transcript_events e ON e.session_id=a.session_id AND e.seq=a.event_seq`;
 
+const indexedThroughLatestSql = (sessionId: string) => `s.needs_rebuild=0 AND s.indexed_seq=COALESCE(
+  (SELECT MAX(e.seq) FROM transcript_events e WHERE e.session_id=${sessionId}),-1)`;
+const emptyProjectionSql = (sessionId: string) => `NOT EXISTS (SELECT 1 FROM transcript_events e WHERE e.session_id=${sessionId})
+  AND NOT EXISTS (SELECT 1 FROM session_transcript_active_events a WHERE a.session_id=${sessionId})`;
+
 type AgentTranscriptRow = { seq: number; eventJson: string; createdAt: number };
 type TranscriptWindowRow = AgentTranscriptRow & { activePosition: number };
 /**
@@ -156,14 +161,29 @@ export class AgentTranscriptReader {
 
   /** Use the same projection fence for search candidates and individual reads. */
   currentProjectionSql(sessionId: string, options?: { checkContext?: boolean }): string {
-    const latest = `COALESCE((SELECT MAX(e.seq) FROM transcript_events e WHERE e.session_id=${sessionId}),-1)`;
-    const indexed = this.#indexed ? `COALESCE((SELECT s.needs_rebuild=0 AND s.indexed_seq=${latest}
-      FROM session_transcript_index_state s WHERE s.session_id=${sessionId}),
-      NOT EXISTS (SELECT 1 FROM transcript_events e WHERE e.session_id=${sessionId})
-      AND NOT EXISTS (SELECT 1 FROM session_transcript_active_events a WHERE a.session_id=${sessionId}))` : "1";
+    const indexed = this.#indexed ? `COALESCE((SELECT ${indexedThroughLatestSql(sessionId)}
+      FROM session_transcript_index_state s WHERE s.session_id=${sessionId}), ${emptyProjectionSql(sessionId)})` : "1";
     return this.#classified && options?.checkContext !== false
       ? `(${indexed}) AND NOT EXISTS (SELECT 1 FROM session_transcript_active_events a WHERE a.session_id=${sessionId} AND a.context_eligible IS NULL)`
       : indexed;
+  }
+
+  /** Distinct windows that need a skip decision, before invoking host visibility. */
+  exceptionalSessionIdsSql(checkContext: boolean): string {
+    const causes: string[] = [];
+    if (this.#cold) causes.push("SELECT session_id FROM session_transcript_cold_archives");
+    if (this.#indexed) {
+      causes.push(`SELECT s.session_id FROM session_transcript_index_state s
+        WHERE NOT COALESCE(${indexedThroughLatestSql("s.session_id")}, ${emptyProjectionSql("s.session_id")})`);
+      // Probe hot rows only for windows without state; don't scan entire transcript histories.
+      causes.push(`SELECT w.session_id FROM session_windows w WHERE NOT EXISTS
+        (SELECT 1 FROM session_transcript_index_state s WHERE s.session_id=w.session_id)
+        AND NOT (${emptyProjectionSql("w.session_id")})`);
+    }
+    if (this.#classified && checkContext) {
+      causes.push("SELECT session_id FROM session_transcript_active_events WHERE context_eligible IS NULL");
+    }
+    return causes.length ? `SELECT DISTINCT session_id FROM (${causes.join(" UNION ALL ")})` : "SELECT NULL session_id WHERE 0";
   }
 
   /**

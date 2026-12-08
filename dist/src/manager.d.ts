@@ -98,15 +98,15 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
                     outcomes: {
                         partial?: number | undefined;
                         ok?: number | undefined;
+                        cancelled?: number | undefined;
                         skipped?: number | undefined;
                         empty?: number | undefined;
                         degraded?: number | undefined;
                         timed_out?: number | undefined;
-                        cancelled?: number | undefined;
                         failed?: number | undefined;
                     };
                     slowestRecent: {
-                        outcome: "partial" | "ok" | "skipped" | "empty" | "degraded" | "timed_out" | "cancelled" | "failed";
+                        outcome: "partial" | "ok" | "cancelled" | "skipped" | "empty" | "degraded" | "timed_out" | "failed";
                         setupMs?: number | undefined;
                         queueWaitMs?: number | undefined;
                         metadataMs?: number | undefined;
@@ -123,8 +123,11 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
                         passageMs?: number | undefined;
                         candidatePrepMs?: number | undefined;
                         retrievalOtherMs?: number | undefined;
+                        brightnessMs?: number | undefined;
+                        activeCheckMs?: number | undefined;
                         redundancyMs?: number | undefined;
                         renderMs?: number | undefined;
+                        derivedWaitMs?: number | undefined;
                         otherMs?: number | undefined;
                         retrievalMs?: number | undefined;
                         judgeMs?: number | undefined;
@@ -140,6 +143,11 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
                         contextChars?: number | undefined;
                         requestsSucceeded?: number | undefined;
                         requestsFailed?: number | undefined;
+                        skippedBeforeDispatch?: number | undefined;
+                        abortedInFlight?: number | undefined;
+                        providerTimeout?: number | undefined;
+                        judgmentsDeadline?: number | undefined;
+                        remainingJudgeBudgetMs?: number | undefined;
                         fallbackKeyUnavailable?: number | undefined;
                         fallbackAllJudgmentsFailed?: number | undefined;
                     }[];
@@ -155,6 +163,11 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
                 };
             };
         };
+        lastSyncPhases: {
+            updateMs: number;
+            purgeMs: number;
+            embedMs: number;
+        } | undefined;
         scope: string;
     }>;
     constructor(params: {
@@ -194,13 +207,9 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
     committedCollectionGenerations(corpora: readonly string[]): Promise<Record<string, number> | undefined>;
     /** Synchronous delivery check on an already-started store; never opens an index. */
     currentCollectionGenerations(corpora: readonly string[]): Record<string, number> | undefined;
-    syncExtracted(signal?: AbortSignal): Promise<void>;
-    /**
-     * Pull the Fleet Commons feed into SQLite (authoritative) and its projected QMD collection. The HTTP fetch and
-     * validation run outside `#operationChain`; only the SQLite replace and QMD projection queue behind indexing like every
-     * other write. `disabled` when `fleetCommons.enabled` is false.
-     */
-    syncFleetCommons(signal?: AbortSignal): Promise<FleetCommonsSyncResult>;
+    syncExtracted(callerSignal?: AbortSignal): Promise<void>;
+    /** Fetch and embed outside the foreground queue; serialize projection, embedding and acknowledgement with other writers. */
+    syncFleetCommons(callerSignal?: AbortSignal): Promise<FleetCommonsSyncResult>;
     /**
      * Delivery-time recheck of already-selected hits (a raw Fleet entry can be retired or expire while a caller judges it):
      * Fleet hits not in the live cache under the running `allowExpired` policy are dropped. A cache that cannot be read

@@ -87,6 +87,8 @@ const SKILL_LIMITS = { maxCandidates: skill.maxCandidates, maxDirectCatalogSkill
   maxMatchesPerTurn: skill.maxMatchesPerTurn, maxInjectedChars: skill.maxInjectedChars, timeoutMs: skill.timeoutMs };
 const memory = DEFAULTS.memoryWhisperer;
 const MEMORY_LIMITS = { maxJudgeCandidates: memory.maxJudgeCandidates, maxFinalists: memory.maxFinalists,
+  minJudgeBudgetMs: memory.minJudgeBudgetMs, renderReserveMs: memory.renderReserveMs,
+  judgeConversationMaxBytes: memory.judgeConversationMaxBytes, judgeConversationMaxTokens: memory.judgeConversationMaxTokens,
   maxInjectedChars: memory.maxInjectedChars, maxTopics: memory.maxTopics, planningTimeoutMs: memory.planningTimeoutMs,
   gateTimeoutMs: memory.gateTimeoutMs, extractTimeoutMs: memory.extractTimeoutMs };
 
@@ -627,7 +629,7 @@ function resolveLimits<K extends string>(config: Record<string, unknown>, defaul
 
 function resolveRecallLedger(value: unknown): RecallLedgerConfig {
   const config = checkedConfig(value === undefined ? {} : value,
-    ["enabled", "retentionDays", "maxQueueSize", "shutdownTimeoutMs", "fallbackPreviewMaxChars", "turnContextTtlMs", "maxTurnContexts"],
+    ["enabled", "retentionDays", "maxQueueSize", "shutdownTimeoutMs", "fallbackPreviewMaxChars", "turnContextTtlMs", "maxTurnContexts", "maxBusyRetries"],
     "recallLedger");
   const enabled = config.enabled === undefined ? false : config.enabled;
   if (typeof enabled !== "boolean") throw new Error("unblock-memory recallLedger.enabled must be a boolean");
@@ -636,11 +638,12 @@ function resolveRecallLedger(value: unknown): RecallLedgerConfig {
     maxQueueSize: integer(config.maxQueueSize, DEFAULTS.recallLedger.maxQueueSize, "recallLedger.maxQueueSize"),
     shutdownTimeoutMs: integer(config.shutdownTimeoutMs, DEFAULTS.recallLedger.shutdownTimeoutMs, "recallLedger.shutdownTimeoutMs", 0,
       MAX_TIMER_MS),
-    // `0` = unlimited preview / turn contexts never expire / unlimited turn contexts.
+    // `0` = unlimited preview / turn contexts never expire / unlimited turn contexts / unlimited busy retries.
     fallbackPreviewMaxChars: integer(config.fallbackPreviewMaxChars, DEFAULTS.recallLedger.defaultFallbackPreviewMaxChars,
       "recallLedger.fallbackPreviewMaxChars", 0),
     turnContextTtlMs: integer(config.turnContextTtlMs, DEFAULTS.recallLedger.defaultTurnContextTtlMs, "recallLedger.turnContextTtlMs", 0),
-    maxTurnContexts: integer(config.maxTurnContexts, DEFAULTS.recallLedger.defaultMaxTurnContexts, "recallLedger.maxTurnContexts", 0) };
+    maxTurnContexts: integer(config.maxTurnContexts, DEFAULTS.recallLedger.defaultMaxTurnContexts, "recallLedger.maxTurnContexts", 0),
+    maxBusyRetries: integer(config.maxBusyRetries, DEFAULTS.recallLedger.maxBusyRetries, "recallLedger.maxBusyRetries", 0) };
 }
 
 function resolveChatTypes(value: unknown, ooda: boolean, field: string): ChatType[] {

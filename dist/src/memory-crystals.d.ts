@@ -272,6 +272,9 @@ export declare function updateCrystalBrightness(db: DatabaseSync, id: string, ag
  * the Gateway event loop. A borrowed connection's own busy timeout is restored afterwards.
  */
 export declare function recordCrystalHits(db: DatabaseSync, ids: readonly string[], agentId: string): number;
+type CrystalHitCounts = ReadonlyMap<string, ReadonlyMap<string, number>>;
+/** Crystal-only accounting must never initialize the shared ledger or migrate its schema. */
+export declare function writeCrystalHitCounts(path: string, counts: CrystalHitCounts): number;
 /**
  * Hot-path hit counter for the Memory Whisperer: opens an EXISTING database file (never creating or migrating it),
  * bumps `hit_count` for `ids`, and closes. Returns 0 for a missing file/table; a busy or locked ledger throws, so the

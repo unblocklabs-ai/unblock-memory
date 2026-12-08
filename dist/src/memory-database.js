@@ -55,6 +55,7 @@ import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync } from
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+import { isSqliteBusy } from "./sqlite-busy.js";
 // Loaded by the Inside Out baseline worker (see inside-out-store.ts): keep this module free of `openclaw`.
 export const MEMORY_DATABASE = "unblock-memory.sqlite";
 /**
@@ -120,7 +121,7 @@ function enableWal(db, busyTimeoutMs) {
             return;
         }
         catch (error) {
-            if (!(error instanceof Error) || !("errcode" in error) || error.errcode !== 5 || Date.now() >= deadline)
+            if (!isSqliteBusy(error) || Date.now() >= deadline)
                 throw error;
             Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(25, Math.max(0, deadline - Date.now())));
         }

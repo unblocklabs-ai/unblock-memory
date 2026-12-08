@@ -20,14 +20,26 @@ test("judge context admits the intact request and the newest whole-message suffi
     const serialized = JSON.stringify(tooLarge);
     assert.equal(Buffer.byteLength(serialized) > bytes, limit === "bytes");
     assert.equal(queryTokenIds(serialized).length > tokens, limit === "tokens");
-    assert.deepEqual(selectJudgeConversation({
+    assert.partialDeepStrictEqual(selectJudgeConversation({
       ...tooLarge, history: [{ role: "assistant", content: "small but older than the blocked message" }, ...tooLarge.history],
     }), { status: "ok", conversation: { history: recent, currentRequest } });
   }
 });
 
-test("judge context reports overflow rather than clipping a current request", () => {
-  for (const currentRequest of ["🚀 ".repeat(2200), `before${" ".repeat(24_000)}after`]) {
-    assert.deepEqual(selectJudgeConversation({ history: [], currentRequest }), { status: "input_too_large" });
+test("judge caps are independent and report only sizes of the intact request", () => {
+  const conversation = { history: [], currentRequest: "🚀 ".repeat(6000) };
+  const json = JSON.stringify(conversation);
+  const serializedBytes = Buffer.byteLength(json);
+  const tokens = queryTokenIds(json).length;
+  for (const maxTokens of [0, 1]) {
+    assert.deepEqual(selectJudgeConversation(conversation, { maxBytes: 1, maxTokens }), {
+      status: "input_too_large", capHit: "bytes", serializedBytes, estimatedTokens: null,
+    });
+  }
+  assert.deepEqual(selectJudgeConversation(conversation, { maxBytes: 0, maxTokens: tokens - 1 }), {
+    status: "input_too_large", capHit: "tokens", serializedBytes, estimatedTokens: tokens,
+  });
+  for (const limits of [{ maxBytes: 0, maxTokens: 0 }, { maxBytes: 0, maxTokens: tokens }, { maxBytes: serializedBytes, maxTokens: 0 }]) {
+    assert.partialDeepStrictEqual(selectJudgeConversation(conversation, limits), { status: "ok", conversation });
   }
 });

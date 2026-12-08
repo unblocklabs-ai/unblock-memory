@@ -143,11 +143,12 @@ function instance(host, settings, diagnostics) {
             }),
         };
     };
-    const ledger = config.recallLedger.enabled ? {
-        writer: new RecallLedgerWriter({ ...config.recallLedger, onError: warn }),
-        dbPathForAgent,
-    } : undefined;
     const w = config.memoryWhisperer;
+    const trackCrystals = w.enabled && config.decisionModel.enabled && w.crystalsEnabled;
+    const writer = config.recallLedger.enabled || trackCrystals ? new RecallLedgerWriter({
+        ...config.recallLedger, onError: warn, onCrystalDrop: drop => host.logger.warn("crystal_hits_unrecorded", drop),
+    }) : undefined;
+    const ledger = config.recallLedger.enabled && writer ? { writer, dbPathForAgent } : undefined;
     const brightness = w.brightness;
     const searchRecipeHash = brightness && w.recipeHash === brightnessRecipeHash(brightness.recipe) ? undefined : w.recipeHash;
     const { hooks, emit } = wakeHooks(host);
@@ -211,7 +212,8 @@ function instance(host, settings, diagnostics) {
                     getCollectionGenerations: (agentId, corpora) => runtime.committedCollectionGenerations({ cfg: i.cfg, agentId }, corpora),
                 } } : {}),
             ...(brightness ? { brightness: { ...brightness, dbPathForAgent, baselineMinInteractions: config.insideOut.baselineMinInteractions } } : {}),
-            ...(w.crystalsEnabled ? { crystals: {
+            ...(trackCrystals && writer ? { crystals: {
+                    recordHits: (agentId, ids) => writer.incrementCrystalHits(dbPathForAgent(), agentId, ids),
                     dbPathForAgent, maxHints: w.crystalMaxHints, maxPayloadChars: w.maxInjectedChars,
                     minTokenOverlap: w.crystalMinTokenOverlap, minSharedTokens: w.crystalMinSharedTokens, ltmRankBoost: w.crystalLtmRankBoost,
                     allAudiences: id => !settings.scopeFor(id),
@@ -416,7 +418,11 @@ function instance(host, settings, diagnostics) {
         await cleanup(() => stores.closeAll());
         await cleanup(() => reader?.[Symbol.dispose]());
         await cleanup(() => deepThoughtStore?.close());
-        await cleanup(() => ledger?.writer.close());
+        await cleanup(async () => {
+            if (trackCrystals)
+                await nextTurn(); // Finalized deliveries enqueue on setImmediate.
+            await writer?.close();
+        });
         return { errors, ...(runtimeClose.status === "rejected" ? { runtimeClose } : {}) };
     }
     function observeTool({ toolName, params, result, ctx }) {

@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { SqliteWriteFailure, type WriteReply } from "./sqlite-write-lane.js";
 import type { SyntheticInputFamily } from "./synthetic-input.js";
 /**
  * Stays 1: skill event tables, token columns, and recipe stamps are purely additive, so a rollback to v0.16.0
@@ -16,6 +17,8 @@ export type RecallLedgerConfig = {
     turnContextTtlMs?: number;
     /** Turn contexts kept in memory (oldest evicted first); `0` = unlimited. */
     maxTurnContexts?: number;
+    /** SQLite BUSY/LOCKED retries before dropping a write; `0` = unlimited (still cancelled on shutdown). */
+    maxBusyRetries?: number;
 };
 /** Who started a turn: a person, a scheduled/heartbeat automation, or a parent agent. */
 export declare const TURN_SOURCES: readonly ["interactive", "cron", "subagent"];
@@ -275,6 +278,10 @@ type WorkerRequestPayload = {
         prune: boolean;
     };
 } | {
+    kind: "crystal_hits";
+    path: string;
+    counts: Map<string, Map<string, number>>;
+} | {
     kind: "purge";
     path: string;
     identity: RecallPersonIdentity;
@@ -286,17 +293,9 @@ type WorkerRequest = WorkerRequestPayload & {
 };
 type WorkerResponse = {
     id: number;
-    ok: true;
-    result: {
-        written: number;
-        pruned: number;
-    } | RecallPurgeResult | null;
-} | {
-    id: number;
-    ok: false;
-    error: string;
-    busy?: boolean;
-};
+} & WriteReply<{
+    written: number;
+} | RecallPurgeResult | null>;
 /**
  * Persistent worker handler exported by name so the single background worker thread
  * reuses open SQLite connections across batches without spinning up a V8 isolate per event.
@@ -306,8 +305,17 @@ export declare function createRecallWorkerHandler(): {
     handle: (request: WorkerRequest) => WorkerResponse;
     closeAll: () => void;
 };
+type CrystalHitDrop = {
+    operation: "crystal_hits";
+    dbPath: string;
+    count: number;
+    reason: "overflow" | SqliteWriteFailure["reason"];
+    errcode?: number;
+    primaryErrcode?: number;
+    message?: string;
+};
 /**
- * Off-event-loop recall ledger writer backed by a single lazy persistent Worker thread.
+ * Per-path SQLite write lane backed by a single lazy persistent Worker thread.
  * `enqueue` is strictly O(1) and synchronous with zero SQLite I/O on the Gateway thread.
  */
 export declare class RecallLedgerWriter {
@@ -315,9 +323,12 @@ export declare class RecallLedgerWriter {
     constructor(options?: Pick<RecallLedgerConfig, "maxQueueSize" | "shutdownTimeoutMs"> & {
         retentionDays?: number;
         pruneIntervalMs?: number;
+        maxBusyRetries?: number;
+        onCrystalDrop?: (drop: CrystalHitDrop) => void;
         onError?: (error: unknown) => void;
         onDrop?: () => void;
     });
+    incrementCrystalHits(dbPath: string, agentId: string, ids: readonly string[]): void;
     enqueue(dbPath: string, event: RecallLedgerEvent): boolean;
     /** One turn (prompt build); non-blocking, written by the background worker. */
     recordTurn(dbPath: string, record: RecallTurnRecord): void;

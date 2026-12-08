@@ -1,10 +1,12 @@
 import { existsSync } from "node:fs";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import { setTimeout as retryDelay } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
 import { immediateTransaction, openMemoryDatabase, tableExists } from "./memory-database.js";
+import { writeCrystalHitCounts } from "./memory-crystals.js";
+import { isSqliteBusy } from "./sqlite-busy.js";
+import { runSqliteWrite, SqliteWriteFailure, writeFailure, writeTransaction, type WriteReply } from "./sqlite-write-lane.js";
 import type { SyntheticInputFamily } from "./synthetic-input.js";
 
 // Loaded by the background writer worker with plain Node resolution:
@@ -27,6 +29,8 @@ export type RecallLedgerConfig = {
   turnContextTtlMs?: number;
   /** Turn contexts kept in memory (oldest evicted first); `0` = unlimited. */
   maxTurnContexts?: number;
+  /** SQLite BUSY/LOCKED retries before dropping a write; `0` = unlimited (still cancelled on shutdown). */
+  maxBusyRetries?: number;
 };
 
 /** Who started a turn: a person, a scheduled/heartbeat automation, or a parent agent. */
@@ -704,7 +708,7 @@ function writeRecallBatchIntoDb(
   let written = 0;
   let pruned = 0;
   const fallbackNow = Math.trunc(options.nowMs ?? Date.now());
-  immediateTransaction(db, () => {
+  writeTransaction(db, () => {
     for (const event of events) {
       switch (event.kind) {
         case "query":
@@ -908,7 +912,7 @@ function purgeRecallPersonInDb(
   const hasTurns = tableExists(db, "recall_turns"), hasFallback = tableExists(db, "fallback_search_events");
   if (!hasQueries && !hasRouting && !hasTurns && !hasFallback) return emptyPurge();
   const result = emptyPurge();
-  immediateTransaction(db, () => {
+  writeTransaction(db, () => {
     const match = accountId ? "provider = ? AND account_id = ? AND sender_id = ?" : "provider = ? AND sender_id = ?";
     const args = accountId ? [provider, accountId, senderId] : [provider, senderId];
     // Older ledgers (opened read-write by this purge, never healed) may lack the sender columns on a table.
@@ -1049,14 +1053,13 @@ export function purgeRecallPerson(path: string, identity: RecallPersonIdentity, 
 
 type WorkerRequestPayload =
   | { kind: "batch"; path: string; events: readonly RecallLedgerEvent[]; options: { retentionDays: number; nowMs: number; prune: boolean } }
+  | { kind: "crystal_hits"; path: string; counts: Map<string, Map<string, number>> }
   | { kind: "purge"; path: string; identity: RecallPersonIdentity }
   | { kind: "shutdown" };
 
 type WorkerRequest = WorkerRequestPayload & { id: number };
 
-type WorkerResponse =
-  | { id: number; ok: true; result: { written: number; pruned: number } | RecallPurgeResult | null }
-  | { id: number; ok: false; error: string; busy?: boolean };
+type WorkerResponse = { id: number } & WriteReply<{ written: number } | RecallPurgeResult | null>;
 
 /**
  * Persistent worker handler exported by name so the single background worker thread
@@ -1089,6 +1092,10 @@ export function createRecallWorkerHandler(): {
       return { id: request.id, ok: true, result: null };
     }
     try {
+      if (request.kind === "crystal_hits") {
+        const written = writeCrystalHitCounts(request.path, request.counts);
+        return { id: request.id, ok: true, result: { written } };
+      }
       if (request.kind === "batch") {
         const db = getDb(request.path);
         const result = writeRecallBatchIntoDb(db, request.events, request.options);
@@ -1100,15 +1107,14 @@ export function createRecallWorkerHandler(): {
       }
       return { id: request.id, ok: true, result: purgeRecallPerson(request.path, request.identity, 0) };
     } catch (error) {
-      const busy = error instanceof Error && "errcode" in error && typeof error.errcode === "number" && (error.errcode & 255) === 5;
+      const failure = writeFailure(request.kind, error);
       // Drop potentially broken handle so the next batch reopens cleanly.
       const broken = openDbs.get(request.path);
-      if (!busy && broken) {
+      if (request.kind !== "crystal_hits" && (failure.unknownOutcome || !isSqliteBusy(failure)) && broken) {
         openDbs.delete(request.path);
         try { broken.close(); } catch { /* ignore */ }
       }
-      return { id: request.id, ok: false, error: error instanceof Error ? error.message : String(error),
-        busy };
+      return { id: request.id, ok: false, failure };
     }
   };
   return { handle, closeAll };
@@ -1116,6 +1122,7 @@ export function createRecallWorkerHandler(): {
 
 type PendingTask =
   | { kind: "batch"; dbPath: string; events: RecallLedgerEvent[] }
+  | { kind: "crystal_hits"; dbPath: string; counts: Map<string, Map<string, number>>; size: number }
   | { kind: "purge"; dbPath: string; identity: RecallPersonIdentity; resolve: (value: RecallPurgeResult) => void; reject: (error: unknown) => void };
 
 type WorkerHandle = {
@@ -1124,8 +1131,14 @@ type WorkerHandle = {
   terminated: boolean;
 };
 
+type CrystalHitDrop = {
+  operation: "crystal_hits"; dbPath: string; count: number;
+  reason: "overflow" | SqliteWriteFailure["reason"];
+  errcode?: number; primaryErrcode?: number; message?: string;
+};
+
 /**
- * Off-event-loop recall ledger writer backed by a single lazy persistent Worker thread.
+ * Per-path SQLite write lane backed by a single lazy persistent Worker thread.
  * `enqueue` is strictly O(1) and synchronous with zero SQLite I/O on the Gateway thread.
  */
 export class RecallLedgerWriter {
@@ -1139,10 +1152,12 @@ export class RecallLedgerWriter {
   #closePromise?: Promise<void>;
   #retentionDays: number;
   #maxQueueSize: number;
+  #maxBusyRetries: number;
   #pruneIntervalMs: number;
   #shutdownTimeoutMs: number;
   #onError?: (error: unknown) => void;
   #onDrop?: () => void;
+  #onCrystalDrop?: (drop: CrystalHitDrop) => void;
   #enqueued = 0;
   #written = 0;
   #dropped = 0;
@@ -1154,17 +1169,51 @@ export class RecallLedgerWriter {
   constructor(options: Pick<RecallLedgerConfig, "maxQueueSize" | "shutdownTimeoutMs"> & {
     retentionDays?: number;
     pruneIntervalMs?: number;
+    maxBusyRetries?: number;
+    onCrystalDrop?: (drop: CrystalHitDrop) => void;
     onError?: (error: unknown) => void;
     onDrop?: () => void;
   } = {}) {
     this.#retentionDays = options.retentionDays ?? DEFAULTS.recallLedger.defaultRetentionDays;
     const maxQueueSize = options.maxQueueSize ?? DEFAULTS.recallLedger.maxQueueSize;
     this.#maxQueueSize = maxQueueSize === 0 ? Infinity : Math.max(1, maxQueueSize);
+    this.#maxBusyRetries = options.maxBusyRetries ?? DEFAULTS.recallLedger.maxBusyRetries;
+    if (!Number.isSafeInteger(this.#maxBusyRetries) || this.#maxBusyRetries < 0) throw new RangeError("Invalid maxBusyRetries");
     this.#pruneIntervalMs = Math.max(1, options.pruneIntervalMs ?? DEFAULTS.recallLedger.pruneIntervalMs);
     const shutdownTimeoutMs = options.shutdownTimeoutMs ?? DEFAULTS.recallLedger.shutdownTimeoutMs;
     this.#shutdownTimeoutMs = shutdownTimeoutMs === 0 ? 0 : Math.max(100, shutdownTimeoutMs);
     this.#onError = options.onError;
     this.#onDrop = options.onDrop;
+    this.#onCrystalDrop = options.onCrystalDrop;
+  }
+
+  incrementCrystalHits(dbPath: string, agentId: string, ids: readonly string[]): void {
+    const unique = new Set(ids); // A crystal counts once per finalized delivery.
+    if (!unique.size) return;
+    if (this.#closed || this.#queuedEvents + this.#inFlightEvents + unique.size > this.#maxQueueSize) {
+      this.#dropCrystalHits(dbPath, unique.size, this.#closed ? "shutdown" : "overflow");
+      return;
+    }
+    const queue = this.#queueFor(dbPath);
+    let task = queue.at(-1);
+    if (task?.kind !== "crystal_hits") {
+      task = { kind: "crystal_hits", dbPath, counts: new Map(), size: 0 };
+      queue.push(task);
+    }
+    let hits = task.counts.get(agentId);
+    if (!hits) task.counts.set(agentId, hits = new Map());
+    for (const id of unique) hits.set(id, (hits.get(id) ?? 0) + 1);
+    task.size += unique.size;
+    this.#queuedEvents += unique.size;
+    this.#enqueued += unique.size;
+    this.#scheduleDrain(dbPath);
+  }
+
+  #dropCrystalHits(dbPath: string, count: number, reason: CrystalHitDrop["reason"], error?: unknown) {
+    this.#dropped += count;
+    const failure = error instanceof SqliteWriteFailure ? error.failure : writeFailure("crystal_hits", error);
+    this.#onCrystalDrop?.({ operation: "crystal_hits", dbPath, count, reason,
+      errcode: failure.errcode, primaryErrcode: failure.primaryErrcode, ...(error ? { message: failure.message } : {}) });
   }
 
   enqueue(dbPath: string, event: RecallLedgerEvent): boolean {
@@ -1224,7 +1273,8 @@ export class RecallLedgerWriter {
           parentPort.postMessage(response);
           if (request.kind === "shutdown") parentPort.close();
         }).catch((error) => {
-          parentPort.postMessage({ id: request.id, ok: false, error: error instanceof Error ? error.message : String(error) });
+          parentPort.postMessage({ id: request.id, ok: false, failure: { operation: request.kind,
+            message: error instanceof Error ? error.message : String(error), unknownOutcome: true } });
           if (request.kind === "shutdown") parentPort.close();
         });
       });
@@ -1281,6 +1331,8 @@ export class RecallLedgerWriter {
       if (task.kind === "batch") {
         this.#dropped += task.events.length;
         for (let i = 0; i < task.events.length; i++) this.#onDrop?.();
+      } else if (task.kind === "crystal_hits") {
+        this.#dropCrystalHits(task.dbPath, task.size, "shutdown");
       } else {
         task.reject(reason);
       }
@@ -1307,42 +1359,36 @@ export class RecallLedgerWriter {
   }
 
   async #rpcWithBusyRetry(request: WorkerRequestPayload) {
-    for (let attempt = 0; ; attempt++) {
-      const response = await this.#rpc(request);
-      if (response.ok) return response;
-      if (!response.busy || attempt >= 40 || this.#aborted) throw new Error(response.error);
-      const signal = this.#retryAbort.signal;
-      try { await retryDelay(Math.min(10 * 2 ** attempt, 150), undefined, { signal }); }
-      catch (error) { signal.throwIfAborted(); throw error; }
-    }
+    return runSqliteWrite(() => this.#rpc(request), this.#maxBusyRetries, this.#retryAbort.signal);
   }
 
   async #drainLoop(queue: PendingTask[]): Promise<void> {
     while (queue.length > 0 && !this.#aborted) {
       const task = queue.shift()!;
-      if (task.kind === "batch") {
-        this.#queuedEvents = Math.max(0, this.#queuedEvents - task.events.length);
-        this.#inFlightEvents += task.events.length;
-        const nowMs = Date.now();
-        const lastPruned = this.#lastPrunedAt.get(task.dbPath) ?? 0;
-        const prune = nowMs - lastPruned >= this.#pruneIntervalMs;
+      if (task.kind !== "purge") {
+        const size = task.kind === "batch" ? task.events.length : task.size;
+        this.#queuedEvents -= size;
+        this.#inFlightEvents += size;
         try {
-          const response = await this.#rpcWithBusyRetry({
-            kind: "batch",
-            path: task.dbPath,
-            events: task.events,
-            options: { retentionDays: this.#retentionDays, nowMs, prune },
-          });
-          if (response.result && "written" in response.result) {
-            this.#written += response.result.written;
+          const nowMs = Date.now();
+          const prune = task.kind === "batch" && nowMs - (this.#lastPrunedAt.get(task.dbPath) ?? 0) >= this.#pruneIntervalMs;
+          const result = await this.#rpcWithBusyRetry(task.kind === "batch" ? {
+            kind: "batch", path: task.dbPath, events: task.events, options: { retentionDays: this.#retentionDays, nowMs, prune },
+          } : { kind: "crystal_hits", path: task.dbPath, counts: task.counts });
+          if (result && "written" in result) {
+            this.#written += result.written;
           }
           if (prune) this.#lastPrunedAt.set(task.dbPath, nowMs);
         } catch (error) {
           this.#errors++;
-          this.#dropped += task.events.length;
-          this.#onError?.(error);
+          if (task.kind === "crystal_hits") {
+            this.#dropCrystalHits(task.dbPath, size, error instanceof SqliteWriteFailure ? error.reason : "unknown_outcome", error);
+          } else {
+            this.#dropped += size;
+            this.#onError?.(error);
+          }
         } finally {
-          this.#inFlightEvents = Math.max(0, this.#inFlightEvents - task.events.length);
+          this.#inFlightEvents -= size;
         }
       } else {
         try {
@@ -1351,7 +1397,7 @@ export class RecallLedgerWriter {
             path: task.dbPath,
             identity: task.identity,
           });
-          task.resolve((response.result as RecallPurgeResult | null) ?? emptyPurge());
+          task.resolve((response as RecallPurgeResult | null) ?? emptyPurge());
         } catch (error) {
           this.#errors++;
           this.#onError?.(error);
