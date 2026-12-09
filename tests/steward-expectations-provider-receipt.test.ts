@@ -79,24 +79,27 @@ test("expectations sweep chunks large session evidence by maxSweepEvidenceChars"
   assert.equal(sweeps.length, 2, "two 80-char messages split across two <=100-char sweep calls");
 });
 
-test("multi-batch sweep shares a byte-identical cached sessions prefix, prompt_cache_key, and session_id header", async t => {
+test("multi-batch sweep runs chunk-outer / batch-inner with byte-identical cached prefix, prompt_cache_key, and session_id header", async t => {
   const f = fixture(t, { sweep: noEvidence });
-  // Staggered creation times ensure the shared audience evidence prefix stays byte-identical across batches.
+  // Staggered creation times + 2 evidence chunks ensure chunk 0 runs all batches back-to-back before chunk 1.
   f.expect({ dedupKey: "b1", summary: "Batch 1 item A", nowMs: START - 3 * 60_000, dueAtMs: START - 30_000 });
   f.expect({ dedupKey: "b2", summary: "Batch 1 item B", nowMs: START - 2 * 60_000, dueAtMs: START - 20_000 });
-  f.expect({ dedupKey: "b3", summary: "Batch 2 item C", nowMs: START - 60_000, dueAtMs: START - 10_000 });
-  f.seed("ops", "Earlier context.", "channel", START - 2 * 60_000 - 1_000, 1);
-  f.seed("ops", "Later update.", "channel", START - 5_000, 2);
-  const res = await f.run({ extract: false, sweepBatchSize: 2, maxSweepEvidenceChars: 100_000 });
+  f.expect({ dedupKey: "b3", summary: "Batch 2 item C", nowMs: START - 3 * 60_000, dueAtMs: START - 10_000 });
+  f.seed("ops", "A".repeat(80), "channel", START - 2 * 60_000 - 1_000, 1);
+  f.seed("ops", "B".repeat(80), "channel", START - 5_000, 2);
+  const res = await f.run({ extract: false, sweepBatchSize: 2, maxSweepEvidenceChars: 100 });
   assert.equal(res.status, "completed");
-  assert.equal(f.requests.length, 2);
-  const [r1, r2] = f.requests;
-  assert.equal(r1!.body.input.length, 2);
-  assert.equal(r2!.body.input.length, 2);
-  assert.equal(r1!.body.input[0]!.content, r2!.body.input[0]!.content, "static sessions message is byte-identical across batches");
-  assert.notEqual(r1!.body.input[1]!.content, r2!.body.input[1]!.content, "expectations message varies per batch");
-  assert.match(r1!.body.prompt_cache_key ?? "", /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u);
-  assert.equal(r1!.body.prompt_cache_key, r2!.body.prompt_cache_key);
-  assert.equal(r1!.headers["session_id"], r1!.body.prompt_cache_key);
-  assert.equal(r2!.headers["session_id"], r2!.body.prompt_cache_key);
+  assert.equal(f.requests.length, 4);
+  const [c0b1, c0b2, c1b1, c1b2] = f.requests;
+  for (const [first, second] of [[c0b1!, c0b2!], [c1b1!, c1b2!]] as const) {
+    assert.equal(first.body.input.length, 2);
+    assert.equal(second.body.input.length, 2);
+    assert.equal(first.body.input[0]!.content, second.body.input[0]!.content, "consecutive batches on the same chunk share an identical sessions prefix");
+    assert.notEqual(first.body.input[1]!.content, second.body.input[1]!.content, "expectations message varies per batch");
+    assert.match(first.body.prompt_cache_key ?? "", /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u);
+    assert.equal(first.body.prompt_cache_key, second.body.prompt_cache_key);
+    assert.equal(first.headers["session_id"], first.body.prompt_cache_key);
+    assert.equal(second.headers["session_id"], second.body.prompt_cache_key);
+  }
+  assert.notEqual(c0b1!.body.prompt_cache_key, c1b1!.body.prompt_cache_key, "distinct chunks use distinct cache keys");
 });

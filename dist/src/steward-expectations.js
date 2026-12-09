@@ -662,10 +662,10 @@ export async function runExpectationsPass(options) {
                     });
                     if (!audienceBucket.length)
                         continue;
-                    const batches = chunkItems(activeItems, sweepBatchSize);
-                    // Precompute shared evidence chunks once per audience so multi-batch sweeps send a byte-identical
-                    // leading `sessions` message with a UUID-formatted `session_id` / `prompt_cache_key` for KV-cache hits.
-                    const preparedChunks = chunkEvidence(audienceBucket, maxSweepEvidenceChars).map(chunk => {
+                    const batches = chunkItems(activeItems, sweepBatchSize).map(batchItems => ({ items: batchItems, from: earliest(batchItems) }));
+                    // Precompute shared evidence chunks once per audience, then iterate chunk-outer / batch-inner so every
+                    // batch hitting a chunk runs back-to-back with 0s gap on a byte-identical `sessions` prefix and sticky key.
+                    const preparedChunks = chunkEvidence(audienceBucket, maxSweepEvidenceChars).map((chunk, chunkIndex) => {
                         const sessions = promptSessions(chunk);
                         let maxAtMs = -Infinity;
                         for (const session of chunk) {
@@ -673,29 +673,30 @@ export async function runExpectationsPass(options) {
                                 if (message.atMs > maxAtMs)
                                     maxAtMs = message.atMs;
                         }
+                        const applicableBatches = batches.filter(batch => maxAtMs >= batch.from);
                         let cache;
-                        if (batches.length > 1) {
+                        if (applicableBatches.length > 1) {
                             const cachedPrefix = JSON.stringify({ nowIso, timezone, sessions });
                             const h = hash(JSON.stringify([agentId, audienceKey, cachedPrefix]));
                             const promptCacheKey = `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
                             cache = { cachedPrefix, promptCacheKey };
                         }
-                        return { chunk, sessions, maxAtMs, cache };
+                        return { chunkIndex, chunk, sessions, applicableBatches, cache };
                     });
+                    const lastChunkForBatch = new Map();
+                    for (const entry of preparedChunks) {
+                        for (const batch of entry.applicableBatches)
+                            lastChunkForBatch.set(batch, entry.chunkIndex);
+                    }
+                    const completedBatches = new Set();
                     let audienceAbortedByError = false;
-                    for (const batchItems of batches) {
-                        if (audienceAbortedByError) {
+                    for (const { chunkIndex, chunk: evidenceChunk, sessions, applicableBatches, cache } of preparedChunks) {
+                        if (audienceAbortedByError)
+                            break;
+                        for (const batch of applicableBatches) {
+                            const batchItems = batch.items;
                             for (const item of batchItems)
-                                failedSweepItems.add(item.id);
-                            continue;
-                        }
-                        const batchFrom = earliest(batchItems);
-                        const batchChunks = preparedChunks.filter(entry => entry.maxAtMs >= batchFrom);
-                        if (!batchChunks.length)
-                            continue;
-                        for (const item of batchItems)
-                            attempted.add(item.id);
-                        for (const { chunk: evidenceChunk, sessions, cache } of batchChunks) {
+                                attempted.add(item.id);
                             sweepCalls++;
                             const expectationsPayload = batchItems.map((item, i) => {
                                 const prior = provisional.get(item.id);
@@ -713,8 +714,6 @@ export async function runExpectationsPass(options) {
                                 return release("aborted");
                             if ("failed" in data) {
                                 failedSweeps.add(audienceKey);
-                                for (const item of batchItems)
-                                    failedSweepItems.add(item.id);
                                 modelError ??= data.failed;
                                 audienceAbortedByError = true;
                                 break;
@@ -739,6 +738,15 @@ export async function runExpectationsPass(options) {
                                 provisional.set(verdict.id, prior.status !== verdict.status ? winner
                                     : { ...winner, sessionRefs: [...new Set([...prior.sessionRefs, ...verdict.sessionRefs])] });
                             }
+                            if (lastChunkForBatch.get(batch) === chunkIndex)
+                                completedBatches.add(batch);
+                        }
+                    }
+                    if (audienceAbortedByError) {
+                        for (const batch of batches) {
+                            if (!completedBatches.has(batch))
+                                for (const item of batch.items)
+                                    failedSweepItems.add(item.id);
                         }
                     }
                 }
