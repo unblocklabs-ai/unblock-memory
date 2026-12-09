@@ -1,4 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
+import { emitFleetEvent } from "./fleet-events.js";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { resolveAgentIdentity } from "openclaw/plugin-sdk/agent-runtime";
 import { parseAgentSessionKey, parseThreadSessionSuffix } from "openclaw/plugin-sdk/routing";
@@ -228,11 +229,9 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
   const trackCrystals = whisperer.enabled && config.decisionModel.enabled && whisperer.crystalsEnabled;
   const writer = config.recallLedger.enabled || trackCrystals ? new RecallLedgerWriter({
     ...config.recallLedger,
-    onError: error => api.logger.warn(`unblock-memory recall_ledger write failed: ${String(error)}`),
-    onDrop: () => api.logger.warn("unblock-memory recall_ledger queue full; dropped event"),
-    onCrystalDrop: ({ reason, count, errcode, primaryErrcode }) => api.logger.warn(
-      "unblock-memory crystal_hits_unrecorded " + JSON.stringify({ reason, count, ...(errcode !== undefined ? { errcode } : {}), ...(primaryErrcode !== undefined ? { primaryErrcode } : {}) }),
-    ),
+    onError: error => emitFleetEvent(api, "recall_ledger_write_failed", { error }),
+    onDrop: () => emitFleetEvent(api, "recall_ledger_queue_full", {}),
+    onCrystalDrop: drop => emitFleetEvent(api, "crystal_hits_unrecorded", drop),
   }) : undefined;
   const memoryDatabasePath = (agentId: string) => runtime.memoryDatabasePath(agentId);
   const recallLedger: RecallLedgerSink | undefined = config.recallLedger.enabled && writer

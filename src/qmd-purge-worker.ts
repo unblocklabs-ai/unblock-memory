@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import type { QMDStore } from "@unblocklabs/qmd";
 import { resolveWorkerSpec, spawnWorker } from "./worker-threads.js";
+import { withVectorReadFence } from "./vector-read-worker.js";
 
 /**
  * Secure QMD purge maintenance (inactive/orphan cleanup, FTS optimize, VACUUM, verified WAL truncate). On a 100+ MiB index the
@@ -123,8 +124,6 @@ function spawnPurge(task: PurgeTask): Promise<{ reply?: PurgeReply; failure?: Er
   });
 }
 
-const chains = new Map<string, Promise<unknown>>();
-
 /**
  * Run purge maintenance for a store, off the main thread whenever the store is file-backed. Purges of one database are
  * serialized; the promise settles only after the worker committed (or failed), so callers can certify afterwards.
@@ -139,19 +138,13 @@ export function purgeQmdStore(store: MaintenanceStore, mode: QmdPurgeMode, chang
     !existsSync(dbPath)) {
     return Promise.resolve().then(() => runMaintenance(store, task));
   }
-  const run = async () => {
+  return withVectorReadFence(dbPath, async () => {
     const { reply, failure } = await spawnPurge({ kind: TASK_KIND, dbPath, ...task });
     if (reply && "outcome" in reply) return reply.outcome;
     if (reply) throw new Error(reply.error);
     if (!workerEntry().compiled) return runMaintenance(store, task);
     throw failure!;
-  };
-  const previous = chains.get(dbPath) ?? Promise.resolve();
-  const result = previous.then(run, run);
-  const settled = result.then(() => undefined, () => undefined);
-  chains.set(dbPath, settled);
-  void settled.then(() => { if (chains.get(dbPath) === settled) chains.delete(dbPath); });
-  return result;
+  });
 }
 
 if (!isMainThread && parentPort && (workerData as Partial<PurgeTask> | undefined)?.kind === TASK_KIND) {

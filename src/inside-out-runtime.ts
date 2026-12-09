@@ -1,4 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
+import { emitFleetEvent } from "./fleet-events.js";
 import { randomUUID } from "node:crypto";
 import { join, dirname } from "node:path";
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
@@ -163,12 +164,12 @@ export function registerInsideOut(api: OpenClawPluginApi, config: UnblockMemoryC
             const { cold, stale, oversized, unreadable } = result.sourceUnavailable;
             const repeatedStale = stale > 0 ? (staleStreak.get(agentId) ?? 0) + 1 : 0;
             if (repeatedStale) staleStreak.set(agentId, repeatedStale); else staleStreak.delete(agentId);
-            const counts = `Inside Out: failedReviews=${result.failed}, unreadableSources=${unreadable}, oversizedSources=${oversized}, staleSources=${stale}, coldSources=${cold}`;
-            if (result.failed || unreadable || oversized || repeatedStale >= 2) api.logger.warn(counts);
-            else if (cold || stale) api.logger.debug?.(counts);
+            const counts = { failedReviews: result.failed, unreadableSources: unreadable, oversizedSources: oversized, staleSources: stale, coldSources: cold };
+            if (result.failed || unreadable || oversized || repeatedStale >= 2) emitFleetEvent(api, "inside_out_degraded", counts);
+            else if (cold || stale) emitFleetEvent(api, "inside_out_deferred", counts);
           }
-          if ("baselineError" in result && result.baselineError) api.logger.warn("Inside Out: baseline refresh failed");
-        } catch { if (!signal.aborted) api.logger.warn("Inside Out: scheduled pass failed"); }
+          if ("baselineError" in result && result.baselineError) emitFleetEvent(api, "inside_out_baseline_failed", {});
+        } catch (error) { if (!signal.aborted) emitFleetEvent(api, "inside_out_pass_failed", { error }); }
       }
     })().finally(() => { running = undefined; });
   };
@@ -179,7 +180,7 @@ export function registerInsideOut(api: OpenClawPluginApi, config: UnblockMemoryC
       for (const agentId of listAgentIds(api.config)) {
         if (signal.aborted) break;
         try { await refreshInsideOutBaselinesAsync(paths(api.config, agentId).storePath, { minInteractions: config.insideOut.baselineMinInteractions }, signal); }
-        catch { if (!signal.aborted) api.logger.warn("Inside Out: baseline refresh failed"); }
+        catch (error) { if (!signal.aborted) emitFleetEvent(api, "inside_out_baseline_failed", { error }); }
       }
     })().finally(() => { refreshing = undefined; });
   };

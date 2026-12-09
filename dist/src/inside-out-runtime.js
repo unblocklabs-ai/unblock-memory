@@ -1,4 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
+import { emitFleetEvent } from "./fleet-events.js";
 import { randomUUID } from "node:crypto";
 import { join, dirname } from "node:path";
 import { resolveAgentDir } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
@@ -165,18 +166,18 @@ export function registerInsideOut(api, config) {
                             staleStreak.set(agentId, repeatedStale);
                         else
                             staleStreak.delete(agentId);
-                        const counts = `Inside Out: failedReviews=${result.failed}, unreadableSources=${unreadable}, oversizedSources=${oversized}, staleSources=${stale}, coldSources=${cold}`;
+                        const counts = { failedReviews: result.failed, unreadableSources: unreadable, oversizedSources: oversized, staleSources: stale, coldSources: cold };
                         if (result.failed || unreadable || oversized || repeatedStale >= 2)
-                            api.logger.warn(counts);
+                            emitFleetEvent(api, "inside_out_degraded", counts);
                         else if (cold || stale)
-                            api.logger.debug?.(counts);
+                            emitFleetEvent(api, "inside_out_deferred", counts);
                     }
                     if ("baselineError" in result && result.baselineError)
-                        api.logger.warn("Inside Out: baseline refresh failed");
+                        emitFleetEvent(api, "inside_out_baseline_failed", {});
                 }
-                catch {
+                catch (error) {
                     if (!signal.aborted)
-                        api.logger.warn("Inside Out: scheduled pass failed");
+                        emitFleetEvent(api, "inside_out_pass_failed", { error });
                 }
             }
         })().finally(() => { running = undefined; });
@@ -192,9 +193,9 @@ export function registerInsideOut(api, config) {
                 try {
                     await refreshInsideOutBaselinesAsync(paths(api.config, agentId).storePath, { minInteractions: config.insideOut.baselineMinInteractions }, signal);
                 }
-                catch {
+                catch (error) {
                     if (!signal.aborted)
-                        api.logger.warn("Inside Out: baseline refresh failed");
+                        emitFleetEvent(api, "inside_out_baseline_failed", { error });
                 }
             }
         })().finally(() => { refreshing = undefined; });

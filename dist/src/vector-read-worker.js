@@ -1,0 +1,124 @@
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { isMainThread, parentPort, workerData } from "node:worker_threads";
+import { abortable } from "./abortable.js";
+import { resolveWorkerSpec, spawnWorker } from "./worker-threads.js";
+const KIND = "unblock-memory:vector-read";
+const readers = new Map();
+const queues = new Map();
+let nextId = 0;
+// Reads, closes and purges share one FIFO, including callers using a symlink to the index.
+function enqueue(dbPath, run) {
+    let path;
+    try {
+        path = realpathSync.native(dbPath);
+    }
+    catch (error) {
+        if (error.code !== "ENOENT")
+            throw error;
+        path = resolve(dbPath); // An index may already have been removed at shutdown.
+    }
+    const result = (queues.get(path) ?? Promise.resolve()).then(() => run(path));
+    const settled = result.then(() => { }, () => { });
+    queues.set(path, settled);
+    void settled.then(() => { if (queues.get(path) === settled)
+        queues.delete(path); });
+    return result;
+}
+function openReader(dbPath) {
+    const worker = spawnWorker(resolveWorkerSpec(new URL("./vector-read-worker.ts", import.meta.url)), { workerData: { kind: KIND, dbPath } });
+    let pending;
+    let failure;
+    worker.once("error", error => { failure = error; }); // Node emits exit after error.
+    worker.once("messageerror", error => { failure = error; void worker.terminate(); });
+    const exited = new Promise(done => worker.once("exit", code => {
+        readers.delete(dbPath);
+        if (pending || code !== 0)
+            failure ??= new Error(`Vector read worker exited (code ${code})`);
+        if (failure)
+            pending?.reject(failure);
+        done();
+    }));
+    worker.on("message", (reply) => {
+        if (pending?.id !== reply.id)
+            return;
+        worker.unref();
+        pending.resolve(reply);
+        pending = undefined;
+    });
+    const reader = {
+        scan(request) {
+            return new Promise((resolve, reject) => {
+                worker.ref();
+                pending = { id: request.id, resolve, reject };
+                try {
+                    worker.postMessage(request);
+                }
+                catch (error) {
+                    pending = undefined;
+                    worker.unref();
+                    reject(error);
+                }
+            });
+        },
+        async close() {
+            worker.ref();
+            worker.postMessage(null);
+            await exited;
+            if (failure)
+                throw failure;
+        },
+    };
+    readers.set(dbPath, reader);
+    return reader;
+}
+export async function scanVectorInWorker(dbPath, { signal, trace, ...options }) {
+    signal?.throwIfAborted();
+    // An aborted caller detaches immediately. The queue still owns the real reply, so a purge cannot overtake it.
+    return abortable(enqueue(dbPath, async (path) => {
+        signal?.throwIfAborted();
+        const reader = readers.get(path) ?? openReader(path);
+        const reply = await reader.scan({ ...options, id: ++nextId, collectTrace: !!trace });
+        signal?.throwIfAborted();
+        if ("error" in reply)
+            throw new Error(reply.error);
+        if (trace)
+            for (const timing of reply.traces)
+                trace(timing);
+        return reply.hits;
+    }), signal);
+}
+export async function withVectorReadFence(dbPath, fn) {
+    return enqueue(dbPath, async (path) => {
+        try {
+            await readers.get(path)?.close();
+        }
+        catch { /* The reader has exited; never let a crashed reader block purge maintenance. */ }
+        return fn();
+    });
+}
+export function closeVectorReadWorker(dbPath) {
+    return enqueue(dbPath, async (path) => { await readers.get(path)?.close(); });
+}
+async function serve(port, dbPath) {
+    const { openReadOnlyVectorScanner } = await import("@unblocklabs/qmd");
+    const scanner = openReadOnlyVectorScanner(dbPath);
+    port.on("message", (request) => {
+        if (!request) {
+            scanner.close();
+            port.close();
+            return;
+        }
+        const { id, collectTrace, ...options } = request;
+        try {
+            const traces = [];
+            const hits = scanner.scanVector({ ...options, trace: collectTrace ? timing => traces.push(timing) : undefined });
+            port.postMessage({ id, hits, traces });
+        }
+        catch (error) {
+            port.postMessage({ id, error: error instanceof Error ? error.message : String(error) });
+        }
+    });
+}
+if (!isMainThread && parentPort && workerData?.kind === KIND)
+    void serve(parentPort, workerData.dbPath);

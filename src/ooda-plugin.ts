@@ -29,6 +29,7 @@ import { HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
 import { nonBlank, record } from "./guards.js";
 import { createDisposableLongSignal, setLongInterval } from "./long-timer.js";
 import { DEFAULTS } from "./defaults.js";
+import { emitFleetEvent } from "./fleet-events.js";
 import { isSqliteBusy, WorkStore } from "./work-store.js";
 import type { MemoryToolContext } from "./tool-context.js";
 import { jsonResult } from "./tool-result.js";
@@ -153,7 +154,9 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
   const w = config.memoryWhisperer;
   const trackCrystals = w.enabled && config.decisionModel.enabled && w.crystalsEnabled;
   const writer = config.recallLedger.enabled || trackCrystals ? new RecallLedgerWriter({
-    ...config.recallLedger, onError: warn, onCrystalDrop: drop => host.logger.warn("crystal_hits_unrecorded", drop),
+    ...config.recallLedger,
+    onError: error => { if (!signal.aborted) emitFleetEvent(host, "recall_ledger_write_failed", { error }); },
+    onCrystalDrop: drop => emitFleetEvent(host, "crystal_hits_unrecorded", drop),
   }) : undefined;
   const ledger: RecallLedgerSink | undefined = config.recallLedger.enabled && writer ? { writer, dbPathForAgent } : undefined;
   const brightness = w.brightness;

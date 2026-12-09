@@ -1093,8 +1093,9 @@ for (const unreadable of [false, true]) {
       const messages = unreadable ? gateway.warnings : gateway.debug;
       assert.deepEqual(unreadable ? gateway.debug : gateway.warnings, []);
       assert.equal(messages.length, 1);
-      for (const count of ["failedReviews=0", `unreadableSources=${Number(unreadable)}`, "oversizedSources=0",
-        "staleSources=0", "coldSources=1"]) assert.ok(messages[0]!.includes(count), messages[0]);
+      const { event_type, failedReviews, unreadableSources, oversizedSources, staleSources, coldSources } = JSON.parse(messages[0]!);
+      assert.equal(event_type, unreadable ? "inside_out_degraded" : "inside_out_deferred");
+      assert.deepEqual([failedReviews, unreadableSources, oversizedSources, staleSources, coldSources], [0, Number(unreadable), 0, 0, 1]);
       assert.doesNotMatch(messages[0]!, /private-|sample=|export/i);
     } finally { await gateway.stop(); }
   });

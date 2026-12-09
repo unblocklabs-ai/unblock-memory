@@ -76,7 +76,8 @@ import { reviewIndexedClaim } from "./evidence-review.js";
 import { reviewClusterIngestion } from "./cluster-review.js";
 import { abortable } from "./abortable.js";
 import { RetrievalTelemetry } from "./retrieval-telemetry.js";
-import { discoverLaneCandidates } from "./memory-candidates.js";
+import { discoverLaneCandidates, scanQueryVector } from "./memory-candidates.js";
+import { closeVectorReadWorker } from "./vector-read-worker.js";
 import { expandSessionSearchHit, indexPassageLines, renderMemoryPassage } from "./memory-passage.js";
 import { indexMeetingPassages } from "./loggie-projection.js";
 import type { QueryPair } from "./query-contract.js";
@@ -527,6 +528,7 @@ function renderFleetHit(
 
 export class QmdMemoryManager implements MemorySearchManagerContract {
   readonly #dbPath: string;
+  #vectorDbPath?: string;
   readonly #workspaceDir: string;
   readonly #curationPath: string;
   /** Present only when extracted memories are published into search. */
@@ -872,6 +874,10 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
           await this.#pruneUnconfiguredCollections(opened.store);
         }
         this.#assertOpen();
+        const path = opened.store.internal.dbPath;
+        if (path && path !== ":memory:" && !path.startsWith("file::memory:") && statSync(path, { throwIfNoEntry: false })?.isFile()) {
+          this.#vectorDbPath = realpathSync(path);
+        }
       }
     } catch (error) {
       try {
@@ -1801,13 +1807,13 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
           ...hit, chunkPos: hit.bestChunkPos, chunkLen: hit.bestChunk.length, displayPath: hit.file, score: hit.bm25?.score ?? 0,
         })), store, opts);
       }
-      const hits = await store.vsearch(query, {
-        collection: collections,
-        limit: opts?.maxResults ?? 5,
-        minScore: opts?.minScore ?? 0.3,
-        allowedPaths,
-        expand: false,
-      });
+      const limit = opts?.maxResults ?? 5, minScore = opts?.minScore ?? 0.3;
+      const hits = this.#vectorDbPath
+        ? (await scanQueryVector(store as QMDStore, this.#vectorDbPath, query, limit, collections,
+          { allowedPaths, signal: opts?.signal })).filter(hit => hit.score >= minScore)
+          .map(({ filepath: file, displayPath, body = "", chunkPos = 0, chunkLen = 0, score, ref }) =>
+            ({ file, displayPath, body, bestChunk: body.slice(chunkPos, chunkPos + chunkLen), chunkPos, chunkLen, score, ref }))
+        : await store.vsearch(query, { collection: collections, limit, minScore, allowedPaths, expand: false });
       opts?.signal?.throwIfAborted();
       return this.#renderSearchHits(hits, store, opts);
     });
@@ -1901,7 +1907,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       try {
         candidates = await timeStage(lane === "lex" ? "bm25Ms" : "vectorMs", timings, signal,
           () => discoverLaneCandidates(store, queries[lane], collections, lane, {
-            signal: opts.signal, allowedPaths, ...(lane === "vec" ? { trace: vectorTrace(timings, signal) } : {}),
+            signal, allowedPaths, ...(lane === "vec" ? { vectorDbPath: this.#vectorDbPath, trace: vectorTrace(timings, signal) } : {}),
             ...(this.#candidatesPerLane !== undefined ? { candidatesPerLane: this.#candidatesPerLane } : {}),
           }));
       } finally {
@@ -2384,6 +2390,8 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     await this.#storePromise?.catch(() => undefined);
     await Promise.all(this.#skillBatches);
     await cleanup(() => this.#retireSkillStore());
+    const vectorDbPath = this.#vectorDbPath;
+    if (vectorDbPath) await cleanup(() => closeVectorReadWorker(vectorDbPath));
     await cleanup(() => this.#store?.close());
     this.#store = undefined;
     this.#storePromise = undefined;

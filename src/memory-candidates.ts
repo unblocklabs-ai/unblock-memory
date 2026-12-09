@@ -1,6 +1,7 @@
 import type { AllowedDocumentPaths, QMDStore, VectorSearchTrace } from "@unblocklabs/qmd";
 import { DEFAULTS } from "./defaults.js";
 import type { QueryLane } from "./query-contract.js";
+import { scanVectorInWorker } from "./vector-read-worker.js";
 
 /** Per-lane discovery depth when a caller omits `retrieval.candidatesPerLane` (`defaults.json`; bundled 10). */
 const DEFAULT_CANDIDATES_PER_LANE = DEFAULTS.retrieval.candidatesPerLane;
@@ -21,6 +22,8 @@ export type LaneCandidateOptions = {
   signal?: AbortSignal;
   allowedPaths?: AllowedDocumentPaths;
   trace?: VectorSearchTrace;
+  /** Set only for a native, file-backed store. */
+  vectorDbPath?: string;
   /** Passages per lane before fusing lane rankings (default 10; `0` = the backend maximum). */
   candidatesPerLane?: number;
 };
@@ -31,11 +34,45 @@ function laneDepth(candidatesPerLane = DEFAULT_CANDIDATES_PER_LANE): number {
   return Math.min(candidatesPerLane, MAX_CANDIDATES_PER_LANE);
 }
 
+export async function scanQueryVector(store: QMDStore, dbPath: string, query: string, limit: number,
+  collections: string | string[], { signal, allowedPaths, trace }: LaneCandidateOptions) {
+  signal?.throwIfAborted();
+  // Match QMD's cold-index fast path: don't load an embedding model for an index with no vectors.
+  if (!store.internal.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vectors_vec'").get()) return [];
+  const { formatQueryForEmbedding } = await import("@unblocklabs/qmd");
+  const llm = store.internal.llm!;
+  signal?.throwIfAborted();
+  const start = performance.now();
+  const result = await llm.embed(formatQueryForEmbedding(query, llm.embedModelName), { isQuery: true });
+  trace?.({ stage: "embedding", durationMs: performance.now() - start });
+  signal?.throwIfAborted();
+  return result ? scanVectorInWorker(dbPath, { embedding: result.embedding, model: llm.embedModelName,
+    limit, collections, allowedPaths, signal, trace }) : [];
+}
+
+async function discoverWorkerCandidates(store: QMDStore, dbPath: string, query: string, limit: number,
+  collections: string | string[], options: LaneCandidateOptions) {
+  if (!query.trim()) throw new Error("discovery query must not be blank");
+  const hits = await scanQueryVector(store, dbPath, query, limit, collections, options);
+  const seen = new Set<string>();
+  return hits.flatMap(({ filepath: file, body = "", chunkPos: pos, chunkLen: len, ref, score }, rank) => {
+    if (pos === undefined || len === undefined || pos < 0 || len <= 0 || pos + len > body.length) return [];
+    const bestChunk = body.slice(pos, pos + len);
+    const key = JSON.stringify([file, bestChunk.trim()]);
+    if (!bestChunk.trim() || bestChunk.length > MAX_QMD_LANE_QUERY_CHARS || seen.has(key)) return [];
+    seen.add(key);
+    return [{ file, body, bestChunk, bestChunkPos: pos, ref, score, rank, method: "vector" as const }];
+  });
+}
+
 /** Discover the top passages for one lane before fusing lane rankings; each carries only its own lane's rank. */
 export async function discoverLaneCandidates(qmd: QMDStore, query: string, collection: string | string[], lane: QueryLane,
   options: LaneCandidateOptions = {}) {
   validateLaneQuery(query, lane);
-  const hits = await qmd.discoverCandidates({ query, lane, collection, limit: laneDepth(options.candidatesPerLane),
+  const limit = laneDepth(options.candidatesPerLane);
+  const hits = lane === "vec" && options.vectorDbPath
+    ? await discoverWorkerCandidates(qmd, options.vectorDbPath, query, limit, collection, options)
+    : await qmd.discoverCandidates({ query, lane, collection, limit,
     signal: options.signal,
     // Preserve keyword chunk tie-breaking against this lane's own query.
     intent: query, allowedPaths: options.allowedPaths, trace: options.trace });
