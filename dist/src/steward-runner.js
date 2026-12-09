@@ -327,7 +327,7 @@ function providerFault(response, body) {
     if ([408, 504, 524].includes(response.status))
         return new Fault("gateway_timeout", diagnostic);
     const inStreamTransient = typeof code === "string" &&
-        /^(?:server_error|rate_limit_exceeded|overloaded|service_unavailable|internal_error|too_many_requests|upstream_error)$/iu.test(code);
+        /^(?:server_error|rate_limit_exceeded|turn_rate_limit_exceeded|overloaded|service_unavailable|internal_error|too_many_requests|bad_gateway|upstream_error|upstream_unavailable|proxy_network_unavailable|preferred_account_unavailable|model_source_error|model_source_unreachable)$/iu.test(code);
     if (response.status !== 400 && ([429, 500, 502, 503, 520, 521, 522, 523].includes(response.status) ||
         inStreamTransient || /stream_incomplete|upstream.*clos(?:ed|ing)|stream.*closed/i.test(detail))) {
         return new Fault("transient_provider", diagnostic, retryAfter(response.headers.get("retry-after")));

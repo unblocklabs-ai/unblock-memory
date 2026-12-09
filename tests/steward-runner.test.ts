@@ -663,8 +663,8 @@ test("SSE streaming decodes response.completed, response.failed, error, and prem
   assert.ok(!ov.ok && ov.code === "context_overflow");
   assert.equal(overflow.sent.length, 1);
 
-  // In-stream transient provider errors (HTTP 200 SSE with server_error / rate_limit_exceeded) retry and recover.
-  for (const errCode of ["server_error", "rate_limit_exceeded"] as const) {
+  // In-stream transient provider errors (HTTP 200 SSE with server_error / rate_limit_exceeded / upstream_unavailable) retry and recover.
+  for (const errCode of ["server_error", "rate_limit_exceeded", "upstream_unavailable", "turn_rate_limit_exceeded", "proxy_network_unavailable"] as const) {
     const inStream = scriptedWith(instant,
       sse([`data: ${JSON.stringify({ type: "response.failed", response: { status: "failed", error: { code: errCode } } })}\n\n`]),
       sse([`data: ${completedBody}\n\n`]),
