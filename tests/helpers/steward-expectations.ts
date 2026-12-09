@@ -54,6 +54,9 @@ function provider(responder: Responder) {
     if ("expectations" in parsed) {
       prompts.push({ kind: "sweep", prompt: parsed as SweepPrompt });
       value = await (responder.sweep?.(parsed as SweepPrompt) ?? { judgments: [] });
+    } else if (!("audience" in parsed)) {
+      // 1-message sweep prefix cache seed (`{ nowIso, timezone, sessions }`).
+      value = { judgments: [] };
     } else {
       prompts.push({ kind: "extract", prompt: parsed as ExtractionPrompt });
       value = await (responder.extract?.(parsed as ExtractionPrompt) ?? { expectations: [] });

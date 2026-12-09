@@ -103,3 +103,23 @@ test("multi-batch sweep runs chunk-outer / batch-inner with byte-identical cache
   }
   assert.notEqual(c0b1!.body.prompt_cache_key, c1b1!.body.prompt_cache_key, "distinct chunks use distinct cache keys");
 });
+
+test("large multi-batch sweep chunk (>=4k chars) sends a 1-message prefix cache seed before batch 1", async t => {
+  const f = fixture(t, { sweep: noEvidence });
+  f.expect({ dedupKey: "s1", summary: "Batch 1 A", nowMs: START - 3 * 60_000, dueAtMs: START - 30_000 });
+  f.expect({ dedupKey: "s2", summary: "Batch 1 B", nowMs: START - 2 * 60_000, dueAtMs: START - 20_000 });
+  f.expect({ dedupKey: "s3", summary: "Batch 2 C", nowMs: START - 3 * 60_000, dueAtMs: START - 10_000 });
+  f.seed("ops", "Z".repeat(4_500), "channel", START - 60_000, 1);
+  const res = await f.run({ extract: false, sweepBatchSize: 2, maxSweepEvidenceChars: 100_000 });
+  assert.equal(res.status, "completed");
+  assert.equal(f.requests.length, 3, "1 prefix seed + 2 expectation batches");
+  const [seed, b1, b2] = f.requests;
+  assert.equal(seed!.body.input.length, 1, "seed sends only the leading sessions prefix message");
+  assert.equal(b1!.body.input.length, 2);
+  assert.equal(b2!.body.input.length, 2);
+  assert.equal(seed!.body.input[0]!.content, b1!.body.input[0]!.content);
+  assert.equal(seed!.body.input[0]!.content, b2!.body.input[0]!.content);
+  assert.equal(seed!.body.prompt_cache_key, b1!.body.prompt_cache_key);
+  assert.equal(seed!.body.prompt_cache_key, b2!.body.prompt_cache_key);
+  assert.equal(seed!.headers["session_id"], seed!.body.prompt_cache_key);
+});
