@@ -78,3 +78,25 @@ test("expectations sweep chunks large session evidence by maxSweepEvidenceChars"
   const sweeps = f.prompts.filter(p => p.kind === "sweep");
   assert.equal(sweeps.length, 2, "two 80-char messages split across two <=100-char sweep calls");
 });
+
+test("multi-batch sweep shares a byte-identical cached sessions prefix, prompt_cache_key, and session_id header", async t => {
+  const f = fixture(t, { sweep: noEvidence });
+  // Staggered creation times ensure the shared audience evidence prefix stays byte-identical across batches.
+  f.expect({ dedupKey: "b1", summary: "Batch 1 item A", nowMs: START - 3 * 60_000, dueAtMs: START - 30_000 });
+  f.expect({ dedupKey: "b2", summary: "Batch 1 item B", nowMs: START - 2 * 60_000, dueAtMs: START - 20_000 });
+  f.expect({ dedupKey: "b3", summary: "Batch 2 item C", nowMs: START - 60_000, dueAtMs: START - 10_000 });
+  f.seed("ops", "Earlier context.", "channel", START - 2 * 60_000 - 1_000, 1);
+  f.seed("ops", "Later update.", "channel", START - 5_000, 2);
+  const res = await f.run({ extract: false, sweepBatchSize: 2, maxSweepEvidenceChars: 100_000 });
+  assert.equal(res.status, "completed");
+  assert.equal(f.requests.length, 2);
+  const [r1, r2] = f.requests;
+  assert.equal(r1!.body.input.length, 2);
+  assert.equal(r2!.body.input.length, 2);
+  assert.equal(r1!.body.input[0]!.content, r2!.body.input[0]!.content, "static sessions message is byte-identical across batches");
+  assert.notEqual(r1!.body.input[1]!.content, r2!.body.input[1]!.content, "expectations message varies per batch");
+  assert.match(r1!.body.prompt_cache_key ?? "", /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u);
+  assert.equal(r1!.body.prompt_cache_key, r2!.body.prompt_cache_key);
+  assert.equal(r1!.headers["session_id"], r1!.body.prompt_cache_key);
+  assert.equal(r2!.headers["session_id"], r2!.body.prompt_cache_key);
+});

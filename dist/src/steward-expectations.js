@@ -466,13 +466,14 @@ export async function runExpectationsPass(options) {
             sweepAfterMs: sweepAfter * 60_000, activeAudiences, heldItems }).sort((a, b) => (retryOrder.get(a.id) ?? retryOrder.size) - (retryOrder.get(b.id) ?? retryOrder.size)) : [];
         const timezone = resolveTimezone(options.timezone?.trim());
         const nowIso = new Date(startedAt).toISOString();
-        const complete = async (phase, userPrompt) => {
+        const complete = async (phase, userPrompt, cache) => {
             const extraction = phase === "extraction";
             const failure = (detail) => ({ failed: `provider_error(${phase}, ${redactSecrets(detail).split(/[\r\n]/u, 1)[0]})` });
             let completion;
             try {
                 completion = await abortable(runner.complete({ schema: extraction ? EXPECTATION_EXTRACTION_SCHEMA : EXPECTATION_SWEEP_SCHEMA,
                     systemPrompt: !extraction ? SWEEP_PROMPT : options.mirrorSelfWork === false ? EXTRACTION_PROMPT + OTHERS_ONLY : EXTRACTION_PROMPT, purpose: EXPECTATIONS_KIND, userPrompt,
+                    ...(cache ?? {}),
                     timeoutMs: options.timeoutMs ?? 0, signal }), signal);
             }
             catch (error) {
@@ -649,7 +650,38 @@ export async function runExpectationsPass(options) {
                             failedSweepItems.add(item.id);
                         continue;
                     }
-                    const batches = chunkItems(items.filter(item => !failedSweepItems.has(item.id)), sweepBatchSize);
+                    const activeItems = items.filter(item => !failedSweepItems.has(item.id));
+                    if (!activeItems.length)
+                        continue;
+                    const audienceFrom = earliest(activeItems);
+                    const audienceBucket = evidence
+                        .filter(session => sessionMatchesSweepAudience(session, audienceKey))
+                        .flatMap(session => {
+                        const messages = session.messages.filter(message => message.atMs >= audienceFrom);
+                        return messages.length ? [{ ...session, messages }] : [];
+                    });
+                    if (!audienceBucket.length)
+                        continue;
+                    const batches = chunkItems(activeItems, sweepBatchSize);
+                    // Precompute shared evidence chunks once per audience so multi-batch sweeps send a byte-identical
+                    // leading `sessions` message with a UUID-formatted `session_id` / `prompt_cache_key` for KV-cache hits.
+                    const preparedChunks = chunkEvidence(audienceBucket, maxSweepEvidenceChars).map(chunk => {
+                        const sessions = promptSessions(chunk);
+                        let maxAtMs = -Infinity;
+                        for (const session of chunk) {
+                            for (const message of session.messages)
+                                if (message.atMs > maxAtMs)
+                                    maxAtMs = message.atMs;
+                        }
+                        let cache;
+                        if (batches.length > 1) {
+                            const cachedPrefix = JSON.stringify({ nowIso, timezone, sessions });
+                            const h = hash(JSON.stringify([agentId, audienceKey, cachedPrefix]));
+                            const promptCacheKey = `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+                            cache = { cachedPrefix, promptCacheKey };
+                        }
+                        return { chunk, sessions, maxAtMs, cache };
+                    });
                     let audienceAbortedByError = false;
                     for (const batchItems of batches) {
                         if (audienceAbortedByError) {
@@ -658,32 +690,25 @@ export async function runExpectationsPass(options) {
                             continue;
                         }
                         const batchFrom = earliest(batchItems);
-                        const bucket = evidence
-                            .filter(session => sessionMatchesSweepAudience(session, audienceKey))
-                            .flatMap(session => {
-                            const messages = session.messages.filter(message => message.atMs >= batchFrom);
-                            return messages.length ? [{ ...session, messages }] : [];
-                        });
-                        if (!bucket.length)
+                        const batchChunks = preparedChunks.filter(entry => entry.maxAtMs >= batchFrom);
+                        if (!batchChunks.length)
                             continue;
                         for (const item of batchItems)
                             attempted.add(item.id);
-                        for (const evidenceChunk of chunkEvidence(bucket, maxSweepEvidenceChars)) {
+                        for (const { chunk: evidenceChunk, sessions, cache } of batchChunks) {
                             sweepCalls++;
-                            const data = await complete("sweep", JSON.stringify({
-                                nowIso, timezone,
-                                expectations: batchItems.map((item, i) => {
-                                    const prior = provisional.get(item.id);
-                                    return { ref: `e${i + 1}`, kind: item.kind, summary: item.summary, expectedState: item.expectedState,
-                                        ...(item.dueAtMs !== null ? { dueAt: new Date(item.dueAtMs).toISOString(), overdue: item.dueAtMs <= startedAt } : {}),
-                                        ...(item.channel ? { channel: item.channel } : {}), ...(item.subjectLabel ? { subject: item.subjectLabel } : {}),
-                                        openedAt: new Date(item.createdAtMs).toISOString(), evidenceSince: new Date(since(item)).toISOString(),
-                                        ...(prior ? { provisionalVerdict: { verdict: prior.status,
-                                                ...(prior.evidenceAtMs !== undefined ? { evidenceTimestamp: new Date(prior.evidenceAtMs).toISOString() } : {}),
-                                                summary: prior.note } } : {}) };
-                                }),
-                                sessions: promptSessions(evidenceChunk),
-                            }));
+                            const expectationsPayload = batchItems.map((item, i) => {
+                                const prior = provisional.get(item.id);
+                                return { ref: `e${i + 1}`, kind: item.kind, summary: item.summary, expectedState: item.expectedState,
+                                    ...(item.dueAtMs !== null ? { dueAt: new Date(item.dueAtMs).toISOString(), overdue: item.dueAtMs <= startedAt } : {}),
+                                    ...(item.channel ? { channel: item.channel } : {}), ...(item.subjectLabel ? { subject: item.subjectLabel } : {}),
+                                    openedAt: new Date(item.createdAtMs).toISOString(), evidenceSince: new Date(since(item)).toISOString(),
+                                    ...(prior ? { provisionalVerdict: { verdict: prior.status,
+                                            ...(prior.evidenceAtMs !== undefined ? { evidenceTimestamp: new Date(prior.evidenceAtMs).toISOString() } : {}),
+                                            summary: prior.note } } : {}) };
+                            });
+                            const data = await complete("sweep", cache ? JSON.stringify({ expectations: expectationsPayload })
+                                : JSON.stringify({ nowIso, timezone, sessions, expectations: expectationsPayload }), cache);
                             if (data === "aborted")
                                 return release("aborted");
                             if ("failed" in data) {

@@ -337,8 +337,9 @@ function providerFault(response, body) {
     if (body?.status !== undefined && body.status !== "completed")
         return invalid("Provider response did not complete");
 }
-async function post(deps, a, token, body, beforeSend) {
+async function post(deps, a, token, body, beforeSend, promptCacheKey) {
     const { stream, maxTransientRetries, retryBaseMs, maxResponseBytes } = deps.config.provider;
+    const sessionId = promptCacheKey?.trim();
     for (let retry = 0;; retry++) {
         a.check();
         beforeSend?.();
@@ -347,7 +348,8 @@ async function post(deps, a, token, body, beforeSend) {
         try {
             response = await abortable((deps.fetch ?? fetch)(deps.config.endpoint, { method: "POST", redirect: "error", signal: a.signal,
                 headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json",
-                    Accept: stream ? "text/event-stream, application/json" : "application/json" }, body }), a.signal);
+                    Accept: stream ? "text/event-stream, application/json" : "application/json",
+                    ...(sessionId ? { session_id: sessionId } : {}) }, body }), a.signal);
             const json = await envelope(response, a.signal, maxResponseBytes);
             const u = record(json?.usage);
             a.account({ inputTokens: u?.input_tokens, outputTokens: u?.output_tokens, cachedInputTokens: record(u?.input_tokens_details)?.cached_tokens,
@@ -382,8 +384,10 @@ async function post(deps, a, token, body, beforeSend) {
 }
 function baseRequest(req, config) {
     const effort = req.reasoning ?? config.reasoning;
+    const cacheKey = req.promptCacheKey?.trim();
     return { model: req.model ?? config.model, instructions: req.systemPrompt, stream: config.provider.stream, store: false,
-        ...(effort === "off" ? {} : { reasoning: { effort } }) };
+        ...(effort === "off" ? {} : { reasoning: { effort } }),
+        ...(cacheKey ? { prompt_cache_key: cacheKey } : {}) };
 }
 /**
  * Redacts a prompt or tool result. Serialized JSON is parsed and redacted leaf-by-leaf (the greedy plain-text redactor could
@@ -412,6 +416,7 @@ export function createStewardRunner(deps) {
                 a.check();
                 token = host ? undefined : await credential(deps, a);
                 const wireSchema = toStrictJsonSchema(req.schema);
+                const prefix = req.cachedPrefix ? redactRunnerText(req.cachedPrefix, token) : undefined;
                 const prompt = redactRunnerText(req.userPrompt, token);
                 const maxSchemaRetries = req.maxRetries ?? deps.config.provider.maxSchemaRetries;
                 if (!Number.isSafeInteger(maxSchemaRetries) || maxSchemaRetries < 0)
@@ -427,7 +432,8 @@ export function createStewardRunner(deps) {
                         let reply;
                         try {
                             reply = await abortable(host({ model: req.model ?? deps.config.model, systemPrompt: req.systemPrompt,
-                                messages: [{ role: "user", content: userPrompt }], responseFormat: json(req.schema), reasoning: req.reasoning ?? deps.config.reasoning,
+                                messages: [...(prefix ? [{ role: "user", content: prefix }] : []), { role: "user", content: userPrompt }],
+                                responseFormat: json(req.schema), reasoning: req.reasoning ?? deps.config.reasoning,
                                 purpose: req.purpose, signal: a.signal }), a.signal);
                         }
                         catch (error) {
@@ -452,8 +458,8 @@ export function createStewardRunner(deps) {
                     }
                     else {
                         const reply = await post(deps, a, token, JSON.stringify({ ...baseRequest(req, deps.config),
-                            input: [{ role: "user", content: userPrompt }], text: { format: { type: "json_schema", name: "steward_output",
-                                    schema: wireSchema, strict: true } } }));
+                            input: [...(prefix ? [{ role: "user", content: prefix }] : []), { role: "user", content: userPrompt }],
+                            text: { format: { type: "json_schema", name: "steward_output", schema: wireSchema, strict: true } } }), undefined, req.promptCacheKey);
                         text = reply.output.filter(i => i.type === "message" && Array.isArray(i.content))
                             .flatMap(i => i.content).map(record).filter(i => i?.type === "output_text" && typeof i.text === "string").map(i => i.text).join("");
                         model = reply.model;
@@ -517,7 +523,10 @@ async function run(deps, req) {
             parameters: toStrictJsonSchema(submit), strict: true };
         const tools = [...req.tools.map(({ name, description, parameters }) => ({ type: "function", name, description, parameters: toStrictJsonSchema(parameters), strict: true })), submitTool];
         const token = activeToken = await credential(deps, a);
-        const input = [{ role: "user", content: redactRunnerText(req.userPrompt, token) }];
+        const input = [
+            ...(req.cachedPrefix ? [{ role: "user", content: redactRunnerText(req.cachedPrefix, token) }] : []),
+            { role: "user", content: redactRunnerText(req.userPrompt, token) },
+        ];
         const seen = new Set();
         let model;
         /** One model turn. When `maxInputTokens > 0`, it bounds each request body; transient retries resend it uncharged. */
@@ -531,7 +540,7 @@ async function run(deps, req) {
             const reply = await post(deps, a, token, body, () => { if (!dispatched) {
                 dispatched = true;
                 turns++;
-            } });
+            } }, req.promptCacheKey);
             model = reply.model ?? model;
             // Replay whole output first, including encrypted reasoning; then append one output per call.
             for (const item of reply.output)

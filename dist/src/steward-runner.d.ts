@@ -24,6 +24,8 @@ type Prompt = {
     userPrompt: string;
     model?: string;
     reasoning?: StewardConfig["reasoning"];
+    cachedPrefix?: string;
+    promptCacheKey?: string;
     signal?: AbortSignal;
 };
 export type StewardCompleteRequest<T> = Prompt & {

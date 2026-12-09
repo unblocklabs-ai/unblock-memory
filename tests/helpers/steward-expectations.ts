@@ -34,13 +34,22 @@ type Responder = {
   sweep?: (prompt: SweepPrompt) => ExpectationSweep | Response | Promise<ExpectationSweep | Response>;
 };
 
+type CapturedRequest = { body: { instructions?: string; prompt_cache_key?: string; input: { role: string; content: string }[] };
+  headers: Record<string, string> };
+
 function provider(responder: Responder) {
   const prompts: Prompt[] = [];
   const systems: string[] = [];
+  const requests: CapturedRequest[] = [];
   const runner = createStewardRunner({ config, resolveApiKey: async () => "test-provider-credential", fetch: async (_url, init) => {
-    const request: { instructions?: string; input: [{ content: string }] } = JSON.parse(String(init?.body));
+    const request: CapturedRequest["body"] = JSON.parse(String(init?.body));
+    const headers: Record<string, string> = {};
+    if (init?.headers && typeof init.headers === "object" && !Array.isArray(init.headers)) {
+      for (const [k, v] of Object.entries(init.headers as Record<string, string>)) headers[k.toLowerCase()] = String(v);
+    }
+    requests.push({ body: request, headers });
     systems.push(request.instructions ?? "");
-    const parsed = JSON.parse(request.input[0].content) as Record<string, unknown>;
+    const parsed = Object.assign({}, ...request.input.map(msg => JSON.parse(msg.content) as Record<string, unknown>));
     let value: unknown;
     if ("expectations" in parsed) {
       prompts.push({ kind: "sweep", prompt: parsed as SweepPrompt });
@@ -52,7 +61,7 @@ function provider(responder: Responder) {
     if (value instanceof Response) return value;
     return Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(value) }] }] });
   } });
-  return { runner, prompts, systems };
+  return { runner, prompts, systems, requests };
 }
 
 /** A private workspace (removed after every other after-hook of `t`) with a work store, a transcript DB and a fake model. */
@@ -64,7 +73,7 @@ export function fixture(t: TestContext, responder: Responder = {}) {
   let time = START;
   t.after(() => { agentDb?.close(); workStore.close(); });
   const database = () => (agentDb ??= createAgentDatabase(databasePath));
-  const { runner, prompts, systems } = provider(responder);
+  const { runner, prompts, systems, requests } = provider(responder);
   const run = (overrides: Partial<ExpectationsPassOptions> = {}) => runExpectationsPass({
     agentId: "main", owner: "test-owner", workStore, runner, databasePath, timezone: "America/New_York", now: () => time, ...overrides,
   });
@@ -83,6 +92,6 @@ export function fixture(t: TestContext, responder: Responder = {}) {
   const rows = () => listExpectations(workStore.db, { agentId: "main" });
   const item = () => workStore.get(EXPECTATIONS_KIND, "main");
   const promptText = () => JSON.stringify(prompts);
-  return { root, databasePath, workStore, database, run, seed, expect, rows, item, prompts, systems, promptText,
+  return { root, databasePath, workStore, database, run, seed, expect, rows, item, prompts, systems, requests, promptText,
     advance: (ms: number) => { time += ms; } };
 }

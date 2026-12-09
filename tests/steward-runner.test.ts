@@ -701,7 +701,7 @@ test("SSE streaming decodes response.completed, response.failed, error, and prem
 });
 
 test("outbound user prompts are redacted for complete() and run()", async () => {
-  const secretPrompt = { ...prompt, userPrompt: `Use ${token} or Bearer abc.def and sk-live-123 xoxb-1-2 please
+  const secretPrompt = { ...prompt, cachedPrefix: `Prefix ${token} Bearer xyz.123`, userPrompt: `Use ${token} or Bearer abc.def and sk-live-123 xoxb-1-2 please
 password="literal password" postgresql://db-user:db-pass@localhost
 -----BEGIN PRIVATE KEY-----
 synthetic-key-material
@@ -710,8 +710,9 @@ synthetic-key-material
   await runner.complete({ ...secretPrompt, schema });
   await runner.run({ ...req, ...secretPrompt });
   for (const wire of sent) {
-    const text = JSON.stringify(wire.input[0]);
-    assert.doesNotMatch(text, /private-test-credential|abc\.def|sk-live|xoxb-|literal password|db-pass|synthetic-key-material/u);
+    assert.equal(wire.input.length, 2);
+    const text = JSON.stringify(wire.input);
+    assert.doesNotMatch(text, /private-test-credential|abc\.def|xyz\.123|sk-live|xoxb-|literal password|db-pass|synthetic-key-material/u);
     assert.match(text, /\[redacted\]/u);
   }
 });
