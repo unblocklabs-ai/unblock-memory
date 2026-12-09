@@ -11,7 +11,7 @@ import { conversationAudienceKey, directAudienceKey, redactSecrets } from "./exp
 import { immediateTransaction, tableExists } from "./memory-database.js";
 import { resolveTimezone } from "./session-projector.js";
 import { waitForPublicationLock } from "./skill-proposals-store.js";
-import { claimMissStatus, createStewardFence, isStrikeableScheduledFailure, mergeCompletionUsage, releaseFencedClaim, scheduledRetryDueAt } from "./steward-pass.js";
+import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
 import { budgetSequencePrefix, captureWindowStart, earliestOwed, humanChannelLabel, isCronSessionKey, outstandingAt, PARTIAL_MESSAGE_SCHEMA, parseTranscriptMessage, readActiveSessionWindows, readSessionCandidates, ROUTINE_PING, runStewardExcerptRead, UNSEEN_SEQUENCE, } from "./steward-transcript.js";
 export const CAPTAINS_LOG_KIND = "captains_log";
 export const CAPTAINS_LOG_SCHEMA = Type.Object({
@@ -586,18 +586,19 @@ export async function runCaptainsLogPass(options) {
     const result = (outcome) => ({ sessions, ...(usage ? { usage } : {}), ...(nextDueAt !== undefined ? { nextDueAt } : {}),
         ...(distillationError && outcome.status !== "failed" && outcome.status !== "aborted" ? { distillationError } : {}),
         ...(recoveredEntryIds.length ? { recoveredEntryIds } : {}), ...outcome });
-    const acquireClaim = (at) => workStore?.claim({ ...key, owner: options.owner, leaseMs, now: at, ignoreDueAt: options.ignoreDueAt });
-    const unavailable = (workStore) => {
-        const miss = claimMissStatus(workStore, key);
-        nextDueAt = miss.dueAt;
-        return result({ status: miss.status });
+    /** Claims the row (enqueueing it if absent); a miss records when it is next due. */
+    const acquire = (workStore, at) => {
+        const run = claimStewardRun(workStore, key, { owner: options.owner, leaseMs, now: at, ignoreDueAt: options.ignoreDueAt });
+        if (!run.claim)
+            nextDueAt = run.dueAt;
+        return run;
     };
     try {
         if (workStore && !dryRun) {
-            workStore.enqueue({ ...key, dueAt: 0, now: startedAt });
-            claim = acquireClaim(startedAt);
-            if (!claim)
-                return unavailable(workStore);
+            const run = acquire(workStore, startedAt);
+            if (!run.claim)
+                return result({ status: run.status });
+            claim = run.claim;
             priorStrikes = workStore.get(key.kind, key.scope)?.strikes ?? 0;
             fence?.startHeartbeat(claim);
             ensureCaptainsLogSchema(workStore.db);
@@ -635,9 +636,10 @@ export async function runCaptainsLogPass(options) {
                 const at = now();
                 finish(watermark, db => persistEntries(db, agentId, recovered), at);
                 recoveredEntryIds.push(...(recovered.entries ?? []).map((_, ordinal) => entryId(agentId, recovered, ordinal)));
-                claim = acquireClaim(at);
-                if (!claim)
-                    return unavailable(workStore);
+                const run = acquire(workStore, at);
+                if (!run.claim)
+                    return result({ status: run.status });
+                claim = run.claim;
                 fence?.startHeartbeat(claim);
                 snapshot = readWatermark();
             }
@@ -762,13 +764,8 @@ export async function runCaptainsLogPass(options) {
     }
     function release(status, reason = "aborted") {
         if (claim && workStore) {
-            const addStrike = status === "failed" && isStrikeableScheduledFailure(reason);
-            const retryAt = status === "failed"
-                ? (addStrike ? scheduledRetryDueAt(now(), baseRetryMs, priorStrikes) : retryDueAt())
-                : targetDueAt;
-            if (releaseFencedClaim(workStore, claim, { error: reason, retryAt, addStrike, usageJson: usage ? JSON.stringify(usage) : undefined, now: now() })) {
-                nextDueAt = retryAt;
-            }
+            nextDueAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, retryMs: baseRetryMs, priorStrikes, usage, now })
+                ?? nextDueAt;
         }
         return result(status === "aborted" ? { status } : { status, reason });
     }

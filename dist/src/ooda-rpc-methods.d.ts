@@ -11,7 +11,21 @@ export type OodaRpcMethod = "diagnostics" | {
     [K in Family]: `${K}.${typeof families[K][number]}`;
 }[Family];
 export declare const oodaRpcMethods: readonly ["diagnostics", ...OodaRpcMethod[]];
+export declare const OODA_RPC_ENUMS: {
+    readonly skillReviewDecision: readonly ["approved", "rejected"];
+    readonly fleetTelemetryFormat: readonly ["json", "prometheus"];
+    readonly fleetBriefFormat: readonly ["json", "markdown"];
+    readonly responseReviewStatus: readonly ["pending", "resolved", "dismissed", "deferred"];
+    readonly responseReviewer: readonly ["human", "agent"];
+    readonly peopleInventoryKind: readonly ["nightly", "weekly"];
+};
 export declare const oodaCancelMethod = "request.cancel";
+/** CLI flag categories derived from the RPC schema (excluding CLI-only transport flags and internal `agentId`/`requestId`/`timeoutMs`). */
+export declare const oodaCliFlags: {
+    readonly booleans: readonly string[];
+    readonly numbers: readonly string[];
+    readonly strings: readonly string[];
+};
 export declare function oodaCancellationId(input: unknown, agentId: string): string;
 export declare function validateOodaRpcArgs(method: OodaRpcMethod, input: unknown, agentId?: string): Record<string, unknown>;
 export {};

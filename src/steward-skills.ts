@@ -8,7 +8,7 @@ import { abortable } from "./abortable.js";
 import type { SkillCatalogEntry } from "./manager.js";
 import { scoreSkillCatalog } from "./decision-ranking.js";
 import { DEFAULTS } from "./defaults.js";
-import { redactSecrets, WORKSPACE_AUDIENCE } from "./expectations-store.js";
+import { redactSecrets, redactStructured, WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { tableExists } from "./memory-database.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import {
@@ -16,7 +16,7 @@ import {
   upsertSkillProposal, type SkillProposalInput, type SkillProposalKind, type SkillProposalUpsertResult, type SkillReplayMetrics,
   type SkillSource,
 } from "./skill-proposals-store.js";
-import { claimMissStatus, createStewardFence, mergeCompletionUsage, releaseFencedClaim } from "./steward-pass.js";
+import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
 import type { StewardCompleteResult, StewardRunner, StewardUsage } from "./steward-runner.js";
 import type { WorkClaim, WorkStore } from "./work-store.js";
 
@@ -218,18 +218,6 @@ const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/u;
 const clip = (text: string, max: number) => max > 0 && text.length > max ? `${text.slice(0, max)}…` : text;
 const clean = (text: string, max: number) => clip(redactSecrets(text).replace(/\s+/gu, " ").trim(), max);
 const capReached = (count: number, max: number) => max > 0 && count >= max;
-const SECRET_KEY = /api[_ -]?key|token|credential|password|passwd|secret/iu;
-/**
- * Field-wise redaction of a JSON value (strings through `redactSecrets`, credential-named scalar keys blanked), so the
- * serialized evidence stays valid JSON: redacting the serialized text instead could swallow its closing quotes.
- */
-function redactJson(value: unknown): unknown {
-  if (typeof value === "string") return redactSecrets(value);
-  if (Array.isArray(value)) return value.map(redactJson);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value).map(([key, item]) =>
-    [key, SECRET_KEY.test(key) && (typeof item === "string" || typeof item === "number") ? "[redacted]" : redactJson(item)]));
-}
 
 /**
  * A semaphore of `concurrency` slots (`0` = unlimited). A released slot is handed straight to the next waiter, so a caller
@@ -608,7 +596,7 @@ function readPitfallEvidence(db: DatabaseSync, agentId: string, since: number, s
       let signals: unknown;
       try { signals = JSON.parse(String(row.signals_json)); } catch { signals = {}; }
       evidence.push({ id: `outcome:${row.id}`, kind: "outcome", text: clip(JSON.stringify({ verdict: "hurt",
-        confidence: Number(row.confidence), signals: redactJson(signals),
+        confidence: Number(row.confidence), signals: redactStructured(signals),
         ...(turn ? { request: turn.prompt, ...(turn.queries.length ? { turnQueries: turn.queries } : {}) } : {}) }), maxChars) });
     }
   }
@@ -617,7 +605,7 @@ function readPitfallEvidence(db: DatabaseSync, agentId: string, since: number, s
     for (const row of db.prepare(`SELECT id,outcome_id,root_cause,diagnosis,recommended_fix,confidence FROM shortfall_postmortems
       WHERE agent_id=? AND analyzed_at_ms>=? AND outcome_id IN (SELECT value FROM json_each(?))
       ORDER BY analyzed_at_ms DESC, id`).all(agentId, since, JSON.stringify([...hurtIds]))) {
-      evidence.push({ id: `postmortem:${row.id}`, kind: "postmortem", text: clip(JSON.stringify(redactJson({ outcomeId: row.outcome_id,
+      evidence.push({ id: `postmortem:${row.id}`, kind: "postmortem", text: clip(JSON.stringify(redactStructured({ outcomeId: row.outcome_id,
         rootCause: row.root_cause, diagnosis: row.diagnosis, recommendedFix: row.recommended_fix, confidence: row.confidence })), maxChars) });
     }
   }
@@ -932,14 +920,12 @@ export async function runStewardSkillsPass(options: StewardSkillsPassOptions): P
   const { signal } = fence;
 
   try {
-    workStore.enqueue({ ...key, now: startedAt });
-    claim = workStore.claim({ ...key, owner: options.owner, leaseMs, now: startedAt, ...(options.ignoreDueAt ? { ignoreDueAt: true } : {}) });
-    if (!claim) {
-      const miss = claimMissStatus(workStore, key);
-      nextDueAt = miss.dueAt;
-      return result({ status: miss.status });
+    const run = claimStewardRun(workStore, key, { owner: options.owner, leaseMs, now: startedAt, ignoreDueAt: options.ignoreDueAt });
+    if (!run.claim) {
+      nextDueAt = run.dueAt;
+      return result({ status: run.status });
     }
-    const held = claim;
+    const held = claim = run.claim;
     fence.startHeartbeat(held);
     const prior: unknown = held.artifactJson === null ? undefined : JSON.parse(held.artifactJson);
     if (prior !== undefined && !Value.Check(WATERMARK, prior)) throw new Error("Invalid steward skills watermark");
@@ -1026,10 +1012,9 @@ export async function runStewardSkillsPass(options: StewardSkillsPassOptions): P
 
   function release(status: "failed" | "aborted", reason: string): StewardSkillsPassResult {
     if (claim) {
-      if (!releaseFencedClaim(workStore, claim, { error: reason, retryAt: targetDueAt, usageJson: usage && JSON.stringify(usage), now: now() })) {
-        return result({ status: "failed", reason: "fence_lost" });
-      }
-      nextDueAt = targetDueAt;
+      const retryAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, usage, now });
+      if (retryAt === undefined) return result({ status: "failed", reason: "fence_lost" });
+      nextDueAt = retryAt;
     }
     return result(status === "aborted" ? { status } : { status, reason });
   }

@@ -1,9 +1,8 @@
 import { DEFAULTS } from "./defaults.js";
-import { emitFleetEvent } from "./fleet-events.js";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { resolveAgentIdentity } from "openclaw/plugin-sdk/agent-runtime";
 import { parseAgentSessionKey, parseThreadSessionSuffix } from "openclaw/plugin-sdk/routing";
-import { resolveConfig } from "./config.js";
+import { HOST_PROMPT_HOOK_TIMEOUT_MS, resolveConfig } from "./config.js";
 import { registerPeopleHooks } from "./people-hooks.js";
 import { PeopleStores, peopleStoreOptions } from "./people-store.js";
 import { registerPeopleTools } from "./people-tools.js";
@@ -13,7 +12,7 @@ import { registerSkillWhisperer } from "./skill-whisperer.js";
 import { registerSafetyWhisperer } from "./safety-whisperer.js";
 import { registerMyTurn } from "./my-turn.js";
 import { registerMemoryWhisperer } from "./memory-whisperer.js";
-import { registerWhispererPrompt, trustedWhispererOrigin } from "./whisperer-prompt.js";
+import { registerWhispererPrompt } from "./whisperer-prompt.js";
 import { createExpectationsWhisperer } from "./expectations-whisperer.js";
 import { getContext, runtimeConfig } from "./tool-context.js";
 import { WhispererDiagnostics } from "./diagnostics.js";
@@ -27,20 +26,17 @@ import { scheduleO200kWarmup } from "./o200k.js";
 import { registerExtraction } from "./extraction-runtime.js";
 import { registerPeopleLearning, registerPeopleLearningCli } from "./people-learning-runtime.js";
 import { nonBlank } from "./guards.js";
+import { MAX_TIMEOUT_MS } from "./long-timer.js";
 import { cancelAllDeepThoughtJobs, createDeepThoughtTool } from "./deep-thought.js";
 import { DeepThoughtStore } from "./deep-thought-store.js";
 import { resolveStewardCredential } from "./steward-config.js";
 import { createStewardRunner } from "./steward-runner.js";
 import { registerStewardRuntime } from "./openclaw-steward-runtime.js";
-import { brightnessRecipeHash } from "./memory-brightness.js";
-import { RecallLedgerWriter } from "./recall-ledger.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
-import { FallbackSearchTracker } from "./fallback-search.js";
-import { classifySyntheticInput } from "./synthetic-input.js";
-import { queryUserText } from "./response-text.js";
 import { registerOpenClawEventsTools } from "./openclaw-events-tools.js";
 import { createOpenClawSlackDirectory } from "./slack-directory.js";
 import { createSearchTool, createGetTool, createSyncSessionsTool, createSyncStatusTool } from "./memory-tools.js";
+import { buildMemoryWhispererOptions, canonicalSkillCatalog, createRecallTelemetry } from "./host-wiring.js";
 function formatDateInTimezone(timestamp, timezone) {
     const parts = new Intl.DateTimeFormat("en-US", {
         timeZone: timezone,
@@ -213,16 +209,11 @@ export function registerUnblockMemory(api) {
     }
     const diagnostics = WhispererDiagnostics.shared();
     const whisperer = config.memoryWhisperer;
-    const trackCrystals = whisperer.enabled && config.decisionModel.enabled && whisperer.crystalsEnabled;
-    const writer = config.recallLedger.enabled || trackCrystals ? new RecallLedgerWriter({
-        ...config.recallLedger,
-        onError: error => emitFleetEvent(api, "recall_ledger_write_failed", { error }),
-        onDrop: () => emitFleetEvent(api, "recall_ledger_queue_full", {}),
-        onCrystalDrop: drop => emitFleetEvent(api, "crystal_hits_unrecorded", drop),
-    }) : undefined;
     const memoryDatabasePath = (agentId) => runtime.memoryDatabasePath(agentId);
-    const recallLedger = config.recallLedger.enabled && writer
-        ? { writer, dbPathForAgent: memoryDatabasePath } : undefined;
+    const telemetry = createRecallTelemetry({
+        config, host: api, dbPathForAgent: memoryDatabasePath, includeEventDisplay: true,
+    });
+    const { trackCrystals, writer, recallLedger, searchLedger, fallbackSearch, observeTurn } = telemetry;
     // The manifest sets no default for `enabled`, so true here was written by the operator.
     const skillSettings = api.pluginConfig?.skillWhisperer;
     if (skillSettings?.enabled === true && !config.skillWhisperer.enabled) {
@@ -236,67 +227,20 @@ export function registerUnblockMemory(api) {
     };
     // Mirror the host's effective prompt-hook timeout when a whisperer has no separate timeout.
     const hooks = api.config?.plugins?.entries?.["unblock-memory"]?.hooks;
-    const hostDeadlineMs = hooks?.timeouts?.before_prompt_build || hooks?.timeoutMs || 15_000;
-    const whispererDeadlineMs = Math.min(hostDeadlineMs, 2_147_483_647);
-    const brightness = whisperer.brightness && whisperer.brightness.recipe !== "off" ? whisperer.brightness : undefined;
-    // Fallback-search telemetry joins each turn's Memory Whisperer outcome to later manual memory tool calls. The recipe is
-    // the whisperer's own label (brightness:<recipe> or an operator label) only when Memory Whisperer can run at all.
-    const fallbackSearch = recallLedger ? new FallbackSearchTracker({
-        writer: recallLedger.writer, dbPathForAgent: memoryDatabasePath,
-        recipeHash: whisperer.enabled && config.decisionModel.enabled ? whisperer.recipeHash || "default" : "default",
-        previewMaxChars: config.recallLedger.fallbackPreviewMaxChars ?? DEFAULTS.recallLedger.defaultFallbackPreviewMaxChars,
-        ttlMs: config.recallLedger.turnContextTtlMs ?? DEFAULTS.recallLedger.defaultTurnContextTtlMs,
-        maxEntries: config.recallLedger.maxTurnContexts ?? DEFAULTS.recallLedger.defaultMaxTurnContexts,
-    }) : undefined;
-    // The turn's Memory Whisperer outcome is the one carried by exactly the memory contribution this prompt delivered.
-    const observeTurn = fallbackSearch && ((event, context, _surface, delivered) => {
-        const raw = event.currentUserMessage ?? event.prompt;
-        const input = classifySyntheticInput({
-            text: queryUserText(raw) ?? raw, inputProvenance: context.inputProvenance, display: event.display,
-        }, config.syntheticInput);
-        // Host-supplied sender only (never prompt claims); local-only attribution for person erasure.
-        const { provider, accountId, senderId } = trustedWhispererOrigin(context);
-        fallbackSearch.observeTurn({
-            agentId: context.agentId ?? "", runId: nonBlank(context.runId), sessionKey: nonBlank(context.sessionKey),
-            sessionId: nonBlank(context.sessionId), trigger: context.trigger, inputFamily: input.family, provider, accountId, senderId,
-            whisperer: delivered.memory,
-        });
-    });
+    const hostDeadlineMs = hooks?.timeouts?.before_prompt_build || hooks?.timeoutMs || HOST_PROMPT_HOOK_TIMEOUT_MS;
+    const whispererDeadlineMs = Math.min(hostDeadlineMs, MAX_TIMEOUT_MS);
     registerWhispererPrompt(api, {
         memory: registerMemoryWhisperer(api, runtime, {
             ...whisperer,
             maxHints: whisperer.maxHints || Infinity,
             timeoutMs: whisperer.timeoutMs || whispererDeadlineMs,
             minJudgeBudgetMs: whisperer.timeoutMs === 0 ? 0 : whisperer.minJudgeBudgetMs,
-        }, config.decisionModel, diagnostics, recallLedger, {
-            syntheticInput: config.syntheticInput,
-            ...(whisperer.derivedObservations ? {
-                derivedObservations: {
-                    dbPathForAgent: memoryDatabasePath,
-                    maxHints: whisperer.derivedMaxHints,
-                    maxPayloadChars: whisperer.maxInjectedChars,
-                    minTokenOverlap: whisperer.derivedMinTokenOverlap,
-                    minSharedTokens: whisperer.derivedMinSharedTokens,
-                    // Same per-agent index snapshot deep_thought stamps on a synthesis; any advance retires the whisper.
-                    getCollectionGenerations: (agentId, corpora) => runtime.committedCollectionGenerations({ cfg: api.config, agentId }, corpora),
-                },
-            } : {}),
-            ...(trackCrystals && writer ? {
-                // Read-only, zero-model lookup of active crystals; hit counts feed STM→LTM promotion.
-                crystals: {
-                    dbPathForAgent: memoryDatabasePath,
-                    recordHits: (agentId, ids) => writer.incrementCrystalHits(memoryDatabasePath(agentId), agentId, ids),
-                    maxHints: whisperer.crystalMaxHints,
-                    maxPayloadChars: whisperer.maxInjectedChars,
-                    minTokenOverlap: whisperer.crystalMinTokenOverlap,
-                    minSharedTokens: whisperer.crystalMinSharedTokens,
-                    ltmRankBoost: whisperer.crystalLtmRankBoost,
-                },
-            } : {}),
-            ...(brightness ? { brightness: { ...brightness, dbPathForAgent: memoryDatabasePath,
-                    baselineMinInteractions: config.insideOut.baselineMinInteractions } } : {}),
-            ...(whisperer.recipeHash ? { recipeHash: whisperer.recipeHash } : {}),
-        }),
+        }, config.decisionModel, diagnostics, recallLedger, buildMemoryWhispererOptions({
+            config,
+            dbPathForAgent: memoryDatabasePath,
+            getCollectionGenerations: (agentId, corpora) => runtime.committedCollectionGenerations({ cfg: api.config, agentId }, corpora),
+            telemetry,
+        })),
         skill: registerSkillWhisperer(api, runtime, config.skillWhisperer, config.decisionModel, diagnostics, recallLedger && {
             writer: recallLedger.writer, dbPathForAgent: memoryDatabasePath,
             ...(config.skillWhisperer.recipeHash ? { recipeHash: config.skillWhisperer.recipeHash } : {}),
@@ -337,10 +281,6 @@ export function registerUnblockMemory(api) {
             await writer.close();
         });
     api.on("gateway_stop", () => runtime.close());
-    // memory_search never applies Brightness, so it never carries a label derived from the whisperer's brightness recipe.
-    const searchRecipeHash = brightness && whisperer.recipeHash === brightnessRecipeHash(brightness.recipe)
-        ? undefined : whisperer.recipeHash;
-    const searchLedger = recallLedger && searchRecipeHash ? { ...recallLedger, recipeHash: searchRecipeHash } : recallLedger;
     api.registerTool((ctx) => createSearchTool(runtime, ctx, config.decisionModel, config.retrieval, diagnostics, searchLedger, fallbackSearch), { names: ["memory_search"] });
     api.registerTool((ctx) => createGetTool(runtime, ctx, recallLedger, fallbackSearch), { names: ["memory_get"] });
     registerOpenClawEventsTools(api, config.eventsTools);
@@ -354,16 +294,7 @@ export function registerUnblockMemory(api) {
         getMemorySearchManager: params => runtime.getMemorySearchManager(params),
         analysisExecutable: Boolean(config.analysis.executable),
         release: agentId => runtime.closeMemorySearchManager({ agentId }),
-        // Canonical paths only (what skill_open_events / memory_outcomes record), first entry per canonical file.
-        skillCatalog: async (params) => {
-            const canonical = new Map();
-            for (const entry of await runtime.listSkills(params)) {
-                const path = runtime.resolveSkillPath(params, entry.path);
-                if (path && !canonical.has(path))
-                    canonical.set(path, { ...entry, path });
-            }
-            return [...canonical.values()];
-        },
+        skillCatalog: params => canonicalSkillCatalog(runtime, params),
     };
     if (config.steward.enabled && config.steward.deepThought.enabled) {
         const deepThought = {

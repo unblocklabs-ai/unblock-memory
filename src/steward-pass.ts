@@ -1,5 +1,5 @@
 import type { StewardUsage } from "./steward-runner.js";
-import { startWorkHeartbeat, WorkFenceLostError, type WorkClaim, type WorkHeartbeat, type WorkStore } from "./work-store.js";
+import { startWorkHeartbeat, WorkFenceLostError, type WorkClaim, type WorkHeartbeat, type WorkMode, type WorkStore } from "./work-store.js";
 
 // Loaded by plain-Node workers and offline tools (`memory-steward overnight`): keep this module free of `openclaw`.
 
@@ -39,20 +39,39 @@ export function createStewardFence(workStore: WorkStore, options: {
   };
 }
 
-/** Why `claim()` came back empty: another live lease holds the row, or it is not due yet (and when it is due). */
-export function claimMissStatus(workStore: WorkStore, key: { kind: string; scope: string }):
-  { status: "already_running" | "not_due"; dueAt: number | undefined } {
+/**
+ * Enqueues (if absent) and claims a pass's scheduled row. On a miss, says why: another live lease holds the row
+ * (`already_running`) or it is not due yet (`not_due`, with when it is due). Arming the heartbeat stays with the pass.
+ */
+export function claimStewardRun(workStore: WorkStore, key: { kind: string; scope: string; mode: WorkMode }, options: {
+  owner: string; leaseMs: number; now: number; ignoreDueAt?: boolean;
+}): { claim: WorkClaim } | { claim?: undefined; status: "already_running" | "not_due"; dueAt: number | undefined } {
+  workStore.enqueue({ ...key, dueAt: 0, now: options.now });
+  const claim = workStore.claim({ ...key, ...options });
+  if (claim) return { claim };
   const item = workStore.get(key.kind, key.scope);
   return { status: item?.status === "running" ? "already_running" : "not_due", dueAt: item?.dueAt };
 }
 
-/** Releases a failed or aborted attempt. `false` when its fence was already lost (nothing left to release); other errors throw. */
-export function releaseFencedClaim(workStore: WorkStore, claim: WorkClaim, options: Parameters<WorkStore["fail"]>[1]): boolean {
+/**
+ * Releases a failed or aborted scheduled attempt and returns when it retries, or `undefined` when its fence was already
+ * lost (nothing left to release; other errors throw). Aborts, and failures without `retryMs`, retry at `targetDueAt`;
+ * other failures retry `retryMs` from now. Given `priorStrikes`, a strikeable failure adds a strike and backs off
+ * exponentially from it instead.
+ */
+export function releaseScheduledAttempt(workStore: WorkStore, claim: WorkClaim, options: {
+  status: "failed" | "aborted"; reason: string; targetDueAt: number; retryMs?: number; priorStrikes?: number;
+  usage: StewardUsage | undefined; now: () => number;
+}): number | undefined {
+  const { status, reason, retryMs, priorStrikes, usage, now } = options;
+  const addStrike = status === "failed" && priorStrikes !== undefined && isStrikeableScheduledFailure(reason);
+  const retryAt = status === "aborted" || retryMs === undefined ? options.targetDueAt
+    : addStrike ? scheduledRetryDueAt(now(), retryMs, priorStrikes) : now() + retryMs;
   try {
-    workStore.fail(claim, options);
-    return true;
+    workStore.fail(claim, { error: reason, retryAt, addStrike, usageJson: usage && JSON.stringify(usage), now: now() });
+    return retryAt;
   } catch (error) {
-    if (error instanceof WorkFenceLostError) return false;
+    if (error instanceof WorkFenceLostError) return undefined;
     throw error;
   }
 }
@@ -72,7 +91,7 @@ const STRIKEABLE_SCHEDULED_CODES = new Set([
  * and persistent provider errors back off; graceful aborts, missing credentials, auth denials, short-lived transient
  * provider blips and local filesystem guards stay at 0 strikes.
  */
-export function isStrikeableScheduledFailure(reason: string): boolean {
+function isStrikeableScheduledFailure(reason: string): boolean {
   if (!reason) return false;
   if (STRIKEABLE_SCHEDULED_CODES.has(reason)) return true;
   if (reason.startsWith("provider_error(")) {
@@ -82,7 +101,7 @@ export function isStrikeableScheduledFailure(reason: string): boolean {
 }
 
 /** Exponential retry timestamp for scheduled `mode='run'` stewards: baseDelayMs * 2^strikes, capped at maxBackoffMs (default 6h). */
-export function scheduledRetryDueAt(nowMs: number, baseDelayMs: number, consecutiveStrikes: number, maxBackoffMs = 6 * 60 * 60_000): number {
+function scheduledRetryDueAt(nowMs: number, baseDelayMs: number, consecutiveStrikes: number, maxBackoffMs = 6 * 60 * 60_000): number {
   const cap = Math.max(baseDelayMs, maxBackoffMs);
   return nowMs + Math.min(cap, baseDelayMs * 2 ** Math.min(Math.max(0, consecutiveStrikes), 10));
 }

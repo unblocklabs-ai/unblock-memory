@@ -1,5 +1,5 @@
 import type { StewardUsage } from "./steward-runner.js";
-import { type WorkClaim, type WorkStore } from "./work-store.js";
+import { type WorkClaim, type WorkMode, type WorkStore } from "./work-store.js";
 /**
  * Lease mechanics shared by the fenced Steward passes. Acquisition, publication and each pass's retry/abort precedence
  * stay with the pass.
@@ -21,24 +21,40 @@ export declare function createStewardFence(workStore: WorkStore, options: {
     heartbeatMs?: number;
     now: () => number;
 }): StewardFence;
-/** Why `claim()` came back empty: another live lease holds the row, or it is not due yet (and when it is due). */
-export declare function claimMissStatus(workStore: WorkStore, key: {
+/**
+ * Enqueues (if absent) and claims a pass's scheduled row. On a miss, says why: another live lease holds the row
+ * (`already_running`) or it is not due yet (`not_due`, with when it is due). Arming the heartbeat stays with the pass.
+ */
+export declare function claimStewardRun(workStore: WorkStore, key: {
     kind: string;
     scope: string;
+    mode: WorkMode;
+}, options: {
+    owner: string;
+    leaseMs: number;
+    now: number;
+    ignoreDueAt?: boolean;
 }): {
+    claim: WorkClaim;
+} | {
+    claim?: undefined;
     status: "already_running" | "not_due";
     dueAt: number | undefined;
 };
-/** Releases a failed or aborted attempt. `false` when its fence was already lost (nothing left to release); other errors throw. */
-export declare function releaseFencedClaim(workStore: WorkStore, claim: WorkClaim, options: Parameters<WorkStore["fail"]>[1]): boolean;
 /**
- * Whether a scheduled `mode='run'` failure should increment consecutive strikes for exponential backoff.
- * Provider timeouts (including Cloudflare 524 / 504 / 408), context overflows, malformed output, budget exhaustion
- * and persistent provider errors back off; graceful aborts, missing credentials, auth denials, short-lived transient
- * provider blips and local filesystem guards stay at 0 strikes.
+ * Releases a failed or aborted scheduled attempt and returns when it retries, or `undefined` when its fence was already
+ * lost (nothing left to release; other errors throw). Aborts, and failures without `retryMs`, retry at `targetDueAt`;
+ * other failures retry `retryMs` from now. Given `priorStrikes`, a strikeable failure adds a strike and backs off
+ * exponentially from it instead.
  */
-export declare function isStrikeableScheduledFailure(reason: string): boolean;
-/** Exponential retry timestamp for scheduled `mode='run'` stewards: baseDelayMs * 2^strikes, capped at maxBackoffMs (default 6h). */
-export declare function scheduledRetryDueAt(nowMs: number, baseDelayMs: number, consecutiveStrikes: number, maxBackoffMs?: number): number;
+export declare function releaseScheduledAttempt(workStore: WorkStore, claim: WorkClaim, options: {
+    status: "failed" | "aborted";
+    reason: string;
+    targetDueAt: number;
+    retryMs?: number;
+    priorStrikes?: number;
+    usage: StewardUsage | undefined;
+    now: () => number;
+}): number | undefined;
 /** Sums two completion receipts; a token or cost field appears once either side reported it. */
 export declare function mergeCompletionUsage(total: StewardUsage | undefined, next: StewardUsage): StewardUsage;

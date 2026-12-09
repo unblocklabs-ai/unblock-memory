@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import type { DatabaseSync } from "node:sqlite";
 import { detectSentimentDrift, type SentimentDriftMetric, type SentimentDriftOptions } from "./emotion-baselines.js";
 import { ExpectationsStore } from "./expectations-store.js";
+import { isHttpsOrLoopbackUrl } from "./guards.js";
 import { summarizeCrystals } from "./memory-crystals.js";
 import { readTableColumns, tableExists } from "./memory-database.js";
 import { summarizeOutcomeMetrics } from "./outcome-ledger.js";
@@ -475,8 +476,7 @@ export async function pushNodeSnapshot(snapshot: NodeTelemetrySnapshot | NodeBri
   const { apiKeyFile, timeoutMs = 0 } = options;
   const endpoint = new URL(options.endpoint);
   // Plain HTTP would expose the bearer and the operator payload: loopback only.
-  const loopback = endpoint.hostname === "localhost" || endpoint.hostname === "[::1]" || /^127(?:\.\d{1,3}){3}$/u.test(endpoint.hostname);
-  if (!(endpoint.protocol === "https:" || (endpoint.protocol === "http:" && loopback))) {
+  if (!isHttpsOrLoopbackUrl(endpoint)) {
     throw new Error("Fleet hub endpoint must use https:// (plain http:// is allowed for loopback only)");
   }
   const timeout = timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined;

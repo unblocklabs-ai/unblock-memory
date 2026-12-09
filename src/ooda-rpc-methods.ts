@@ -22,10 +22,20 @@ export type OodaRpcMethod = "diagnostics" | { [K in Family]: `${K}.${typeof fami
 export const oodaRpcMethods = ["diagnostics", ...Object.entries(families).flatMap(([family, names]) =>
   names.map(name => `${family}.${name}` as OodaRpcMethod))] as const;
 type Arg = "text" | "required" | "bool" | "int" | "number" | "probability" | "date" | "day" | readonly string[];
+export const OODA_RPC_ENUMS = {
+  skillReviewDecision: ["approved", "rejected"],
+  fleetTelemetryFormat: ["json", "prometheus"],
+  fleetBriefFormat: ["json", "markdown"],
+  responseReviewStatus: ["pending", "resolved", "dismissed", "deferred"],
+  responseReviewer: ["human", "agent"],
+  peopleInventoryKind: ["nightly", "weekly"],
+} as const;
+
+const buckets = ["day", "week"] as const;
 const session = { session: "text", sessionId: "text" } as const;
 const page = { limit: "int", offset: "int" } as const;
 const fleet = { agentAlias: "text", node: "text", push: "text", tokenFile: "text", pushTimeoutMs: "int" } as const;
-const emotionReport = { person: "text", session: "text", sender: "text", emotion: INSIDE_OUT_EMOTIONS, bucket: ["day", "week"],
+const emotionReport = { person: "text", session: "text", sender: "text", emotion: INSIDE_OUT_EMOTIONS, bucket: buckets,
   since: "date", min: "probability", deviationHistory: "bool" } as const;
 const stewardKinds = ["outcome_ledger", "expectations", "people_shadow", "captains_log", "memory_crystals", "overnight_thinking", "steward_skills"] as const;
 const rpcArgs: Record<OodaRpcMethod, Record<string, Arg>> = {
@@ -44,17 +54,17 @@ const rpcArgs: Record<OodaRpcMethod, Record<string, Arg>> = {
   "steward.crystals": { run: "bool", limit: "int", tier: CRYSTAL_TIERS },
   "steward.overnight": { run: "bool", limit: "int" },
   "steward.skills": { run: "bool", limit: "int", status: SKILL_PROPOSAL_STATUSES, kind: SKILL_PROPOSAL_KINDS },
-  "steward.skill-review": { id: "required", decision: ["approved", "rejected"], approve: "bool", reject: "bool", by: "text", note: "text" },
+  "steward.skill-review": { id: "required", decision: OODA_RPC_ENUMS.skillReviewDecision, approve: "bool", reject: "bool", by: "text", note: "text" },
   "steward.skill-apply": { id: "required", targetDir: "text", lockWaitMs: "int", lockStaleMs: "int" },
-  "steward.fleet-telemetry": { ...fleet, sinceHours: "number", format: ["json", "prometheus"] },
-  "steward.fleet-brief": { ...fleet, limit: "int", dueSoonHours: "number", format: ["json", "markdown"] },
+  "steward.fleet-telemetry": { ...fleet, sinceHours: "number", format: OODA_RPC_ENUMS.fleetTelemetryFormat },
+  "steward.fleet-brief": { ...fleet, limit: "int", dueSoonHours: "number", format: OODA_RPC_ENUMS.fleetBriefFormat },
   "steward.fleet-commons": { sync: "bool" },
   "steward.requeue": { kind: "text", scope: "required" },
   "responses.audit": {},
-  "responses.report": { since: "date", until: "date", episode: "text", bucket: ["day", "week"], sender: "text",
+  "responses.report": { since: "date", until: "date", episode: "text", bucket: buckets, sender: "text",
     account: "text", person: "text", taskType: "text", model: "text", maxRows: "int" },
   "responses.tasks": { ...page, id: "text" },
-  "responses.review": { id: "required", evidenceHash: "required", note: "required", status: ["pending", "resolved", "dismissed", "deferred"], reviewer: ["human", "agent"] },
+  "responses.review": { id: "required", evidenceHash: "required", note: "required", status: OODA_RPC_ENUMS.responseReviewStatus, reviewer: OODA_RPC_ENUMS.responseReviewer },
   "responses.annotate": { date: "date", kind: RESPONSE_ANNOTATION_KINDS, note: "required" },
   "responses.retry-failed": {},
   "emotions.link-people": {},
@@ -65,12 +75,30 @@ const rpcArgs: Record<OodaRpcMethod, Record<string, Arg>> = {
   "emotions.purge": { person: "required", grades: "bool" },
   "emotions.report": emotionReport,
   "emotions.export": emotionReport,
-  "people.inventory": { kind: ["nightly", "weekly"], day: "day" },
+  "people.inventory": { kind: OODA_RPC_ENUMS.peopleInventoryKind, day: "day" },
   "people.status": {},
 };
 const dryRunMethods = new Set<OodaRpcMethod>(["responses.audit", "emotions.purge", "steward.skill-apply", "steward.captains-log"]);
 const common: Record<string, Arg> = { agentId: "text", timeoutMs: "int", dryRun: "bool", requestId: "text" };
 export const oodaCancelMethod = "request.cancel";
+
+const toCliFlag = (key: string) => key.replace(/[A-Z]/gu, letter => `-${letter.toLowerCase()}`);
+
+/** CLI flag categories derived from the RPC schema (excluding CLI-only transport flags and internal `agentId`/`requestId`/`timeoutMs`). */
+export const oodaCliFlags = (() => {
+  const booleans = new Set<string>(["dry-run"]);
+  const numbers = new Set<string>();
+  const strings = new Set<string>();
+  for (const fields of Object.values(rpcArgs)) {
+    for (const [key, rule] of Object.entries(fields)) {
+      const flag = toCliFlag(key);
+      if (rule === "bool") booleans.add(flag);
+      else if (rule === "int" || rule === "number" || rule === "probability") numbers.add(flag);
+      else strings.add(flag);
+    }
+  }
+  return { booleans: [...booleans], numbers: [...numbers], strings: [...strings] } as const;
+})();
 const invalid = (message: string): never => { throw Object.assign(new Error(message), { status: 400 }); };
 const isRequestId = (value: unknown): value is string => typeof value === "string" &&
   /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/iu.test(value);

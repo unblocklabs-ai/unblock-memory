@@ -15,7 +15,7 @@ import { MEMORY_CRYSTALS_COMPONENT, MEMORY_CRYSTALS_SCHEMA_VERSION, recordCoreMe
 import { ensureSchemaUnderWriteLock, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
 import { resolveTimezone } from "./session-projector.js";
 import { appendDailyLogFile } from "./steward-captains-log.js";
-import { claimMissStatus, createStewardFence, mergeCompletionUsage, releaseFencedClaim } from "./steward-pass.js";
+import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import type { WorkClaim, WorkStore } from "./work-store.js";
 import { humanEvidenceText, syntheticFamilyEnabled, type SyntheticInputFilterConfig } from "./synthetic-input.js";
@@ -900,7 +900,7 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
   }
 
   const targetDueAt = startedAt + interval * 60_000;
-  const retryDueAt = () => now() + Math.min(interval * 60_000, 15 * 60_000);
+  const retryMs = Math.min(interval * 60_000, 15 * 60_000);
   const leaseMs = options.leaseMs ?? DEFAULTS.steward.leaseMs;
   const key = { kind: OVERNIGHT_KIND, scope: agentId, mode: "run" } as const;
   const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs: options.heartbeatMs, now });
@@ -908,14 +908,12 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
   let claim: WorkClaim | undefined;
 
   try {
-    workStore.enqueue({ ...key, dueAt: 0, now: startedAt });
-    claim = workStore.claim({ ...key, owner: options.owner, leaseMs, now: startedAt, ...(options.ignoreDueAt ? { ignoreDueAt: true } : {}) });
-    if (!claim) {
-      const miss = claimMissStatus(workStore, key);
-      nextDueAt = miss.dueAt;
-      return finishWith(miss.status);
+    const run = claimStewardRun(workStore, key, { owner: options.owner, leaseMs, now: startedAt, ignoreDueAt: options.ignoreDueAt });
+    if (!run.claim) {
+      nextDueAt = run.dueAt;
+      return finishWith(run.status);
     }
-    const held = claim;
+    const held = claim = run.claim;
     fence.startHeartbeat(held);
     ensureOvernightThinkingSchema(workStore.db);
     const db = workStore.db;
@@ -1104,10 +1102,7 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
 
   function release(status: "aborted" | "failed", reason = "aborted"): OvernightThinkingPassResult {
     if (claim) {
-      const retryAt = status === "failed" ? retryDueAt() : targetDueAt;
-      if (releaseFencedClaim(workStore, claim, { error: reason, retryAt, usageJson: usage ? JSON.stringify(usage) : undefined, now: now() })) {
-        nextDueAt = retryAt;
-      }
+      nextDueAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, retryMs, usage, now }) ?? nextDueAt;
       claim = undefined;
     }
     // Nothing was published: report zero writes.

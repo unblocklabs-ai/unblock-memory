@@ -3,7 +3,7 @@ import { resolveDecisionCredential } from "./decision-client.js";
 import type { ExpectationChatType } from "./expectations-store.js";
 import { isAbsolute } from "node:path";
 import { DEFAULT_EMOTIONAL_SALIENCE_OPTIONS } from "./emotional-salience.js";
-import { isRecord } from "./guards.js";
+import { isHttpsOrLoopbackUrl, isRecord } from "./guards.js";
 import { MAX_TIMEOUT_MS } from "./long-timer.js";
 import { CRYSTALS_DEFAULTS } from "./steward-crystals.js";
 import { SKILLS_DEFAULTS } from "./steward-skills.js";
@@ -473,8 +473,7 @@ function endpoint(value: unknown) {
   const url = typeof value === "string" && /^https?:\/\//iu.test(value) && !/[\s?#\\]/u.test(value) &&
     !value.split("/")[2]?.includes("@") && URL.canParse(value) ? new URL(value) : undefined;
   // Plain HTTP would expose the bearer credential: allow it for loopback only, matching decisionModel.endpoint.
-  const loopback = url && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-  if (!url || url.username || url.password || (url.protocol === "http:" && !loopback)) {
+  if (!url || url.username || url.password || !isHttpsOrLoopbackUrl(url)) {
     throw new Error("steward.endpoint must be an HTTPS (or loopback HTTP) URL without credentials, query or fragment");
   }
   return url.href.replace(/\/+$/u, "");

@@ -9,3 +9,5 @@ export declare function nonBlank(value: unknown): string | undefined;
  * their (possibly multi-MiB) parent alive; call this on any short text retained past the decode that produced it.
  */
 export declare function detachString(value: string): string;
+/** Whether `url` uses HTTPS, or plain HTTP to a loopback host (`localhost`, `[::1]`, `127.0.0.0/8`). */
+export declare function isHttpsOrLoopbackUrl(url: URL): boolean;

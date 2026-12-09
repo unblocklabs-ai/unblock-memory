@@ -709,6 +709,229 @@ export async function syncSessionProjections(params) {
     }
     throw new Error("Session collection kept changing during projection; retry session sync");
 }
+function createSyncPlan() {
+    return {
+        liveIds: new Set(),
+        sessions: {},
+        ignoredSessions: {},
+        failedSessions: {},
+        coldSessions: {},
+        preservedSessionPaths: {},
+        counts: { unchanged: 0, updated: 0, removed: 0, skipped: 0, failed: 0 },
+        diagnostics: { internalMessagesCleaned: 0, attachmentsCleaned: 0, attachmentBudgetSkipped: 0 },
+        documents: [],
+        upserts: [],
+        retractions: new Set(),
+        preservedPaths: new Set(),
+        unrecorded: [],
+    };
+}
+function recordUnrecordedWindow(plan, entry, previousManifest) {
+    plan.preservedSessionPaths[entry.row.sessionId] = entry.documentPath;
+    if (previousManifest.preservedSessionPaths?.[entry.row.sessionId] !== undefined)
+        return;
+    const metadata = windowMetadata(entry.row);
+    plan.unrecorded.push({ sessionId: entry.row.sessionId, documentPath: entry.documentPath,
+        filenames: new Set([false, true].map(hashed => posix.basename(sessionDocumentPath(metadata, hashed)))) });
+}
+/** Fold one window's outcome into the plan. Reconciling re-upserts even content-identical documents. */
+function addWindowOutcome(plan, entry, outcome, previousManifest, reconcile) {
+    const { sessionId } = entry.row;
+    switch (outcome.kind) {
+        case "failed":
+            plan.counts.failed += 1;
+            plan.failedSessions[sessionId] = entry.sourceFingerprint;
+            plan.preservedPaths.add(entry.documentPath);
+            if (outcome.session)
+                plan.sessions[sessionId] = outcome.session;
+            // Even with no manifest entry (a crash between QMD's write and the manifest's), QMD may hold its document:
+            // record that ownership so a later deletion or empty restore retracts it.
+            else
+                recordUnrecordedWindow(plan, entry, previousManifest);
+            break;
+        case "cold":
+            plan.coldSessions[sessionId] = entry.sourceFingerprint;
+            plan.preservedPaths.add(outcome.session?.documentPath ?? entry.documentPath);
+            if (outcome.session) {
+                plan.counts.unchanged += 1;
+                plan.sessions[sessionId] = outcome.session;
+            }
+            else {
+                plan.counts.skipped += 1;
+                recordUnrecordedWindow(plan, entry, previousManifest);
+            }
+            break;
+        case "unchanged":
+            plan.counts.unchanged += 1;
+            if (outcome.session)
+                plan.sessions[sessionId] = outcome.session;
+            else if (outcome.ignoredFingerprint !== undefined)
+                plan.ignoredSessions[sessionId] = outcome.ignoredFingerprint;
+            if (outcome.document) {
+                plan.documents.push(outcome.document);
+                // Reconciling cannot trust QMD to hold even content-identical documents.
+                if (reconcile)
+                    plan.upserts.push(outcome.document);
+            }
+            break;
+        case "skipped":
+            plan.counts.skipped += 1;
+            plan.ignoredSessions[sessionId] = outcome.ignoredFingerprint;
+            if (outcome.retract) {
+                plan.retractions.add(outcome.retract);
+                plan.counts.removed += 1;
+            }
+            break;
+        case "updated":
+            plan.counts.updated += 1;
+            plan.sessions[sessionId] = outcome.session;
+            plan.documents.push(outcome.document);
+            plan.upserts.push(outcome.document);
+            if (outcome.retract)
+                plan.retractions.add(outcome.retract);
+            break;
+    }
+}
+/**
+ * Manifest-less crash recovery: QMD may hold an unrecorded window's document at the path it was issued under, which
+ * can differ from today's (e.g. its conversation has since gained a native channel id). The filename depends only on
+ * the session id and start, so preserve the exact path, else the unique unowned active path with its filename.
+ */
+function adoptIssuedPaths(plan, previousManifest, activePaths) {
+    const active = new Set(activePaths);
+    const owned = new Set([...ownedDocumentPaths(previousManifest).map(([, path]) => path),
+        ...Object.values(plan.sessions).map(session => session.documentPath), ...plan.preservedPaths]);
+    for (const { sessionId, documentPath, filenames } of plan.unrecorded) {
+        if (active.has(documentPath))
+            continue;
+        const issued = activePaths.filter(path => !owned.has(path) && filenames.has(posix.basename(path)));
+        if (issued.length !== 1)
+            continue;
+        plan.preservedPaths.delete(documentPath);
+        plan.preservedPaths.add(issued[0]);
+        owned.add(issued[0]);
+        plan.preservedSessionPaths[sessionId] = issued[0];
+    }
+}
+const commitTo = (index, apply) => index.commit ? index.commit(apply) : apply();
+/** Write the batch's documents inside the index's commit queue and persist the manifest they produce. */
+async function commitSyncDocuments(batch) {
+    const { params, params: { index, signal }, plan, previousManifest, generationBefore, currentProjectionKey, reconcile, replaceAll, guardWrite } = batch;
+    const { documents, upserts, retractions, counts } = plan;
+    guardWrite();
+    // The source snapshot predates this slot; do not overwrite a newer committed projection with it.
+    let expectedGeneration = await index.generation();
+    if (expectedGeneration !== generationBefore)
+        return;
+    const writes = replaceAll || upserts.length > 0 || retractions.size > 0;
+    if (writes)
+        params.onIndexing?.();
+    signal?.throwIfAborted();
+    const mutate = async () => {
+        let changed = 0;
+        if (replaceAll) {
+            guardWrite();
+            const replaced = await index.replace(documents, signal, generationBefore);
+            if (!replaced)
+                return;
+            ({ changed, generation: expectedGeneration } = replaced);
+        }
+        else {
+            for (const document of upserts) {
+                guardWrite();
+                if (await index.upsert(document)) {
+                    changed += 1;
+                    expectedGeneration += 1;
+                }
+            }
+            for (const path of retractions) {
+                guardWrite();
+                if (await index.retract(path)) {
+                    changed += 1;
+                    expectedGeneration += 1;
+                }
+            }
+        }
+        return changed;
+    };
+    const changedDocuments = !writes ? 0 : index.mutateBatch
+        ? await index.mutateBatch(replaceAll || retractions.size ? "removed" : "superseded", mutate)
+        : await mutate();
+    if (changedDocuments === undefined)
+        return;
+    const needsIndex = reconcile || changedDocuments > 0 || !previousManifest.indexSignature || !index.path ||
+        previousManifest.indexSignature !== sessionIndexSignature(index.path) ||
+        previousManifest.projectionKey !== currentProjectionKey;
+    const { ignoredSessions, failedSessions, coldSessions, preservedSessionPaths, sessions } = plan;
+    const manifest = {
+        version: previousManifest.version,
+        lastSuccessfulSyncAt: previousManifest.lastSuccessfulSyncAt,
+        lastIndexedAt: previousManifest.lastIndexedAt,
+        projectionKey: counts.failed === 0 ? currentProjectionKey : previousManifest.projectionKey,
+        generation: expectedGeneration,
+        ignoredSessions,
+        ...(Object.keys(failedSessions).length ? { failedSessions } : {}),
+        ...(Object.keys(coldSessions).length ? { coldSessions } : {}),
+        ...(Object.keys(preservedSessionPaths).length ? { preservedSessionPaths } : {}),
+        sessions,
+    };
+    // Publish matching read metadata before yielding the FIFO. Without a signature this is readable, but
+    // never a quiet-check receipt: interrupted maintenance must still run on the next sync.
+    if (needsIndex) {
+        guardWrite();
+        params.state.write(manifest);
+    }
+    return { manifest, needsIndex, writes };
+}
+/** Commit the documents, embed, then certify and persist the final manifest (all fenced by `guardWrite`). */
+async function applySyncBatch(batch) {
+    const { params, params: { index, signal }, plan: { counts, liveIds, diagnostics }, previousManifest, guardWrite } = batch;
+    const applied = await commitTo(index, () => commitSyncDocuments(batch));
+    if (!applied)
+        return;
+    const { manifest: committed, needsIndex, writes } = applied;
+    if (needsIndex && !writes)
+        params.onIndexing?.();
+    if (needsIndex)
+        guardWrite();
+    else
+        signal?.throwIfAborted();
+    const embedded = needsIndex ? await index.embed({ ...(signal ? { signal } : {}), fence: guardWrite }) : 0;
+    signal?.throwIfAborted();
+    const checkedAt = Date.now();
+    // Never certify an index mutation that happened during a failed run or a readiness check.
+    let indexSignature = counts.failed > 0 ? undefined : await certifyIndex(index);
+    return commitTo(index, async () => {
+        // A generation past our own writes means a foreign mutation landed. Certify neither its generation nor the file.
+        const current = await index.generation() === committed.generation;
+        if (!current)
+            indexSignature = undefined;
+        const lastSuccessfulSyncAt = counts.failed === 0 ? checkedAt : previousManifest.lastSuccessfulSyncAt;
+        const lastIndexedAt = needsIndex ? checkedAt : previousManifest.lastIndexedAt;
+        const manifest = {
+            ...committed,
+            lastSuccessfulSyncAt,
+            lastIndexedAt,
+            ...(indexSignature !== undefined ? { indexSignature } : {}),
+        };
+        guardWrite();
+        if (current)
+            params.state.write(manifest);
+        return {
+            result: {
+                scanned: liveIds.size,
+                ...counts,
+                embedded,
+                ...(lastSuccessfulSyncAt !== undefined ? { lastSuccessfulSyncAt } : {}),
+                lastCheckedAt: checkedAt,
+                lastIndexedAt,
+                ...(!needsIndex ? { skipReason: "no_indexable_changes" } : {}),
+                diagnostics,
+            },
+            manifest,
+        };
+    });
+}
 async function syncSessionSnapshot(params) {
     const { index, signal } = params;
     const guardWrite = () => { params.beforeWrite?.(); signal?.throwIfAborted(); };
@@ -718,34 +941,12 @@ async function syncSessionSnapshot(params) {
     // Read (and validate) the manifest only once a worker slot is held: queued syncs must not each retain one.
     let previousManifest, reconcile = false;
     let revisionBefore;
-    const sessions = {};
-    const ignoredSessions = {};
-    const failedSessions = {};
-    const coldSessions = {};
-    const preservedSessionPaths = {};
-    const counts = { unchanged: 0, updated: 0, removed: 0, skipped: 0, failed: 0 };
-    const diagnostics = { internalMessagesCleaned: 0, attachmentsCleaned: 0, attachmentBudgetSkipped: 0 };
-    const documents = [];
-    const upserts = [];
-    const retractions = new Set();
-    // A failed or archived window keeps whatever QMD already holds for it, at its previous or current path.
-    const preservedPaths = new Set();
-    // Cold or failed windows the previous manifest records no path for, with the filenames their document may carry.
-    const unrecorded = [];
-    const unrecordedWindow = (entry) => {
-        preservedSessionPaths[entry.row.sessionId] = entry.documentPath;
-        if (previousManifest.preservedSessionPaths?.[entry.row.sessionId] !== undefined)
-            return;
-        const metadata = windowMetadata(entry.row);
-        unrecorded.push({ sessionId: entry.row.sessionId, documentPath: entry.documentPath,
-            filenames: new Set([false, true].map(hashed => posix.basename(sessionDocumentPath(metadata, hashed)))) });
-    };
-    const liveIds = new Set();
+    const plan = createSyncPlan();
     // Each window arrives already projected (off-thread), so decoded transcripts never accumulate across sessions.
     const consume = (entry) => {
         const window = entry.row;
         signal?.throwIfAborted();
-        liveIds.add(window.sessionId);
+        plan.liveIds.add(window.sessionId);
         const outcome = syncWindow({
             window: entry,
             previous: previousManifest.sessions[window.sessionId],
@@ -755,61 +956,9 @@ async function syncSessionSnapshot(params) {
                 previousManifest.failedSessions?.[window.sessionId] !== undefined,
             currentProjectionKey,
             previousManifestProjectionKey: previousManifest.projectionKey,
-            diagnostics,
+            diagnostics: plan.diagnostics,
         });
-        if (outcome.kind === "failed") {
-            counts.failed += 1;
-            failedSessions[window.sessionId] = entry.sourceFingerprint;
-            preservedPaths.add(entry.documentPath);
-            if (outcome.session)
-                sessions[window.sessionId] = outcome.session;
-            // Even with no manifest entry (a crash between QMD's write and the manifest's), QMD may hold its document:
-            // record that ownership so a later deletion or empty restore retracts it.
-            else
-                unrecordedWindow(entry);
-        }
-        else if (outcome.kind === "cold") {
-            coldSessions[window.sessionId] = entry.sourceFingerprint;
-            preservedPaths.add(outcome.session?.documentPath ?? entry.documentPath);
-            if (outcome.session) {
-                counts.unchanged += 1;
-                sessions[window.sessionId] = outcome.session;
-            }
-            else {
-                counts.skipped += 1;
-                unrecordedWindow(entry);
-            }
-        }
-        else if (outcome.kind === "unchanged") {
-            counts.unchanged += 1;
-            if (outcome.session)
-                sessions[window.sessionId] = outcome.session;
-            else if (outcome.ignoredFingerprint !== undefined) {
-                ignoredSessions[window.sessionId] = outcome.ignoredFingerprint;
-            }
-            if (outcome.document) {
-                documents.push(outcome.document);
-                // Reconciling cannot trust QMD to hold even content-identical documents.
-                if (reconcile)
-                    upserts.push(outcome.document);
-            }
-        }
-        else if (outcome.kind === "skipped") {
-            counts.skipped += 1;
-            ignoredSessions[window.sessionId] = outcome.ignoredFingerprint;
-            if (outcome.retract) {
-                retractions.add(outcome.retract);
-                counts.removed += 1;
-            }
-        }
-        else {
-            counts.updated += 1;
-            sessions[window.sessionId] = outcome.session;
-            documents.push(outcome.document);
-            upserts.push(outcome.document);
-            if (outcome.retract)
-                retractions.add(outcome.retract);
-        }
+        addWindowOutcome(plan, entry, outcome, previousManifest, reconcile);
     };
     await streamSnapshot(() => {
         const { manifestSource } = params.state;
@@ -842,30 +991,14 @@ async function syncSessionSnapshot(params) {
     // The worker and parent must have compared against the same persisted manifest.
     if (revisionBefore && params.state.revision?.() !== revisionBefore)
         return;
-    // Manifest-less crash recovery: QMD may hold an unrecorded window's document at the path it was issued under, which
-    // can differ from today's (e.g. its conversation has since gained a native channel id). The filename depends only on
-    // the session id and start, so preserve the exact path, else the unique unowned active path with its filename.
+    const { sessions, preservedPaths, retractions, counts } = plan;
     // Unrecorded windows are always preserved, so a reconcile with any is partial and lists QMD's active paths once.
     const activePaths = reconcile && preservedPaths.size > 0 ? await index.activePaths() : [];
-    if (unrecorded.length > 0 && activePaths.length > 0) {
-        const active = new Set(activePaths);
-        const owned = new Set([...ownedDocumentPaths(previousManifest).map(([, path]) => path),
-            ...Object.values(sessions).map(session => session.documentPath), ...preservedPaths]);
-        for (const { sessionId, documentPath, filenames } of unrecorded) {
-            if (active.has(documentPath))
-                continue;
-            const issued = activePaths.filter(path => !owned.has(path) && filenames.has(posix.basename(path)));
-            if (issued.length !== 1)
-                continue;
-            preservedPaths.delete(documentPath);
-            preservedPaths.add(issued[0]);
-            owned.add(issued[0]);
-            preservedSessionPaths[sessionId] = issued[0];
-        }
-    }
+    if (plan.unrecorded.length > 0 && activePaths.length > 0)
+        adoptIssuedPaths(plan, previousManifest, activePaths);
     // Deleted windows: retract every path the previous manifest owned for them, recorded or preserved.
     for (const [sessionId, path] of ownedDocumentPaths(previousManifest)) {
-        if (sessions[sessionId] || liveIds.has(sessionId))
+        if (sessions[sessionId] || plan.liveIds.has(sessionId))
             continue;
         retractions.add(path);
         counts.removed += 1;
@@ -874,128 +1007,18 @@ async function syncSessionSnapshot(params) {
     for (const path of kept)
         retractions.delete(path);
     signal?.throwIfAborted();
-    // Every snapshot window was read, so the desired set is complete: let QMD sweep anything else.
     const replaceAll = reconcile && preservedPaths.size === 0;
     if (reconcile && !replaceAll) {
         // Partial reconcile: sweep true strays explicitly, never a document a failed or archived window may still need.
-        for (const document of documents)
+        for (const document of plan.documents)
             kept.add(document.path);
         for (const path of activePaths)
             if (!kept.has(path))
                 retractions.add(path);
     }
-    const commit = (apply) => index.commit ? index.commit(apply) : apply();
-    const applyDocuments = async () => {
-        guardWrite();
-        // The source snapshot predates this slot; do not overwrite a newer committed projection with it.
-        let expectedGeneration = await index.generation();
-        if (expectedGeneration !== generationBefore)
-            return;
-        const writes = replaceAll || upserts.length > 0 || retractions.size > 0;
-        if (writes)
-            params.onIndexing?.();
-        signal?.throwIfAborted();
-        const mutate = async () => {
-            let changed = 0;
-            if (replaceAll) {
-                guardWrite();
-                const replaced = await index.replace(documents, signal, generationBefore);
-                if (!replaced)
-                    return;
-                ({ changed, generation: expectedGeneration } = replaced);
-            }
-            else {
-                for (const document of upserts) {
-                    guardWrite();
-                    if (await index.upsert(document)) {
-                        changed += 1;
-                        expectedGeneration += 1;
-                    }
-                }
-                for (const path of retractions) {
-                    guardWrite();
-                    if (await index.retract(path)) {
-                        changed += 1;
-                        expectedGeneration += 1;
-                    }
-                }
-            }
-            return changed;
-        };
-        const changedDocuments = !writes ? 0 : index.mutateBatch
-            ? await index.mutateBatch(replaceAll || retractions.size ? "removed" : "superseded", mutate)
-            : await mutate();
-        if (changedDocuments === undefined)
-            return;
-        const needsIndex = reconcile || changedDocuments > 0 || !previousManifest.indexSignature || !index.path ||
-            previousManifest.indexSignature !== sessionIndexSignature(index.path) ||
-            previousManifest.projectionKey !== currentProjectionKey;
-        const manifest = {
-            version: previousManifest.version,
-            lastSuccessfulSyncAt: previousManifest.lastSuccessfulSyncAt,
-            lastIndexedAt: previousManifest.lastIndexedAt,
-            projectionKey: counts.failed === 0 ? currentProjectionKey : previousManifest.projectionKey,
-            generation: expectedGeneration,
-            ignoredSessions,
-            ...(Object.keys(failedSessions).length ? { failedSessions } : {}),
-            ...(Object.keys(coldSessions).length ? { coldSessions } : {}),
-            ...(Object.keys(preservedSessionPaths).length ? { preservedSessionPaths } : {}),
-            sessions,
-        };
-        // Publish matching read metadata before yielding the FIFO. Without a signature this is readable, but
-        // never a quiet-check receipt: interrupted maintenance must still run on the next sync.
-        if (needsIndex) {
-            guardWrite();
-            params.state.write(manifest);
-        }
-        return { manifest, needsIndex, writes };
+    const batch = {
+        params, plan, previousManifest, generationBefore, currentProjectionKey, reconcile, replaceAll, guardWrite,
     };
-    const applyBatch = async () => {
-        const applied = await commit(applyDocuments);
-        if (!applied)
-            return;
-        const { manifest: committed, needsIndex, writes } = applied;
-        if (needsIndex && !writes)
-            params.onIndexing?.();
-        if (needsIndex)
-            guardWrite();
-        else
-            signal?.throwIfAborted();
-        const embedded = needsIndex ? await index.embed({ ...(signal ? { signal } : {}), fence: guardWrite }) : 0;
-        signal?.throwIfAborted();
-        const checkedAt = Date.now();
-        // Never certify an index mutation that happened during a failed run or a readiness check.
-        let indexSignature = counts.failed > 0 ? undefined : await certifyIndex(index);
-        return commit(async () => {
-            // A generation past our own writes means a foreign mutation landed. Certify neither its generation nor the file.
-            const current = await index.generation() === committed.generation;
-            if (!current)
-                indexSignature = undefined;
-            const lastSuccessfulSyncAt = counts.failed === 0 ? checkedAt : previousManifest.lastSuccessfulSyncAt;
-            const lastIndexedAt = needsIndex ? checkedAt : previousManifest.lastIndexedAt;
-            const manifest = {
-                ...committed,
-                lastSuccessfulSyncAt,
-                lastIndexedAt,
-                ...(indexSignature !== undefined ? { indexSignature } : {}),
-            };
-            guardWrite();
-            if (current)
-                params.state.write(manifest);
-            return {
-                result: {
-                    scanned: liveIds.size,
-                    ...counts,
-                    embedded,
-                    ...(lastSuccessfulSyncAt !== undefined ? { lastSuccessfulSyncAt } : {}),
-                    lastCheckedAt: checkedAt,
-                    lastIndexedAt,
-                    ...(!needsIndex ? { skipReason: "no_indexable_changes" } : {}),
-                    diagnostics,
-                },
-                manifest,
-            };
-        });
-    };
-    return index.writeBatch ? index.writeBatch(applyBatch) : applyBatch();
+    const apply = () => applySyncBatch(batch);
+    return index.writeBatch ? index.writeBatch(apply) : apply();
 }

@@ -8,7 +8,7 @@ import { parseArgs, parseEnv, type ParseArgsConfig } from "node:util";
 import manifest from "../ooda.plugin.json" with { type: "json" };
 import { nonBlank, record } from "./guards.js";
 import { resolveOodaConfig, resolveOodaPath } from "./ooda-config.js";
-import { oodaCancelMethod, oodaRpcMethods, validateOodaRpcArgs } from "./ooda-rpc-methods.js";
+import { oodaCancelMethod, oodaCliFlags, oodaRpcMethods, validateOodaRpcArgs } from "./ooda-rpc-methods.js";
 import { setLongTimeout } from "./long-timer.js";
 
 const OFFLINE_CODES = new Set(["ENOENT", "ECONNREFUSED"]);
@@ -55,16 +55,12 @@ function livePid(path: string) {
   catch (error) { if (record(error)?.code === "EPERM") return pid; }
 }
 
-const booleans = ["help", "version", "json", "run", "sync", "dry-run", "force", "wait", "retry", "approve", "reject", "grades",
-  "flagged-only", "deviation-history"];
-const numbers = ["limit", "offset", "max-rows", "since-hours", "due-soon-hours", "min", "lock-wait-ms", "lock-stale-ms",
-  "push-timeout-ms", "recent-weeks", "anchor-weeks"];
-const strings = ["config", "socket", "params", "agent", "id", "kind", "manifest", "scope", "status", "tier", "since", "until", "date",
-  "session", "session-id", "sender", "account", "person", "bucket", "model", "task-type", "episode", "reviewer", "evidence-hash",
-  "by", "decision", "note", "target-dir", "node", "agent-alias", "format", "push", "token-file", "recipe-hash", "day", "rubric", "cohort", "emotion", "after", "timeout-ms"];
+const cliBooleans = ["help", "version", "json"] as const;
+const cliStrings = ["config", "socket", "params", "agent", "timeout-ms"] as const;
+const numericFlags = new Set<string>(oodaCliFlags.numbers);
 const options: NonNullable<ParseArgsConfig["options"]> = {
-  ...Object.fromEntries(booleans.map(key => [key, { type: "boolean" } as const])),
-  ...Object.fromEntries([...numbers, ...strings].map(key => [key, { type: "string" } as const])),
+  ...Object.fromEntries([...cliBooleans, ...oodaCliFlags.booleans].map(key => [key, { type: "boolean" } as const])),
+  ...Object.fromEntries([...cliStrings, ...oodaCliFlags.numbers, ...oodaCliFlags.strings].map(key => [key, { type: "string" } as const])),
   help: { type: "boolean", short: "h" }, version: { type: "boolean", short: "v" },
 };
 
@@ -129,7 +125,7 @@ async function main(argv: string[]) {
   for (const [key, value] of Object.entries(flags)) {
     if (value === undefined) continue;
     const name = key.replace(/-([a-z])/gu, (_, letter: string) => letter.toUpperCase());
-    if (numbers.includes(key)) {
+    if (numericFlags.has(key)) {
       const number = Number(value);
       if (value === "" || !Number.isFinite(number)) throw new Error(`--${key} must be numeric`);
       params[name] = number;

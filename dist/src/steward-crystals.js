@@ -7,7 +7,7 @@ import { DEFAULTS } from "./defaults.js";
 import { readPathSalience } from "./emotional-salience.js";
 import { redactSecrets, WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { ensureMemoryCrystalsSchema, getCrystal, listCrystals, reverifyCrystal, upsertCrystal } from "./memory-crystals.js";
-import { claimMissStatus, createStewardFence, mergeCompletionUsage, releaseFencedClaim } from "./steward-pass.js";
+import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
 import { classifySyntheticInput, isSyntheticEvidence } from "./synthetic-input.js";
 export const CRYSTALS_KIND = "memory_crystals";
 export const CRYSTALS_DEFAULTS = {
@@ -364,14 +364,12 @@ export async function runCrystalsPass(options) {
     const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs, now });
     const { signal } = fence;
     try {
-        workStore.enqueue({ ...key, now: startedAt });
-        claim = workStore.claim({ ...key, owner: options.owner, leaseMs, now: startedAt, ...(options.ignoreDueAt ? { ignoreDueAt: true } : {}) });
-        if (!claim) {
-            const miss = claimMissStatus(workStore, key);
-            nextDueAt = miss.dueAt;
-            return result({ status: miss.status });
+        const run = claimStewardRun(workStore, key, { owner: options.owner, leaseMs, now: startedAt, ignoreDueAt: options.ignoreDueAt });
+        if (!run.claim) {
+            nextDueAt = run.dueAt;
+            return result({ status: run.status });
         }
-        const held = claim;
+        const held = claim = run.claim;
         fence.startHeartbeat(held);
         const watermark = held.artifactJson === null ? undefined : JSON.parse(held.artifactJson);
         if (watermark !== undefined && !Value.Check(WATERMARK, watermark))
@@ -571,10 +569,10 @@ export async function runCrystalsPass(options) {
     }
     function release(status, reason) {
         if (claim) {
-            if (!releaseFencedClaim(workStore, claim, { error: reason, retryAt: targetDueAt, usageJson: usage && JSON.stringify(usage), now: now() })) {
+            const retryAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, usage, now });
+            if (retryAt === undefined)
                 return result({ status: "failed", reason: "fence_lost" });
-            }
-            nextDueAt = targetDueAt;
+            nextDueAt = retryAt;
         }
         return result(status === "aborted" ? { status } : { status, reason });
     }

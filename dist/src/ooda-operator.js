@@ -4,7 +4,7 @@ import { afterStartupJitter } from "./startup-jitter.js";
 import { createDisposableLongSignal, setLongInterval } from "./long-timer.js";
 import { abortable } from "./abortable.js";
 import { DEFAULTS } from "./defaults.js";
-import { oodaCancellationId, validateOodaRpcArgs } from "./ooda-rpc-methods.js";
+import { OODA_RPC_ENUMS, oodaCancellationId, validateOodaRpcArgs } from "./ooda-rpc-methods.js";
 import { skillSources } from "./steward-runtime.js";
 import { buildPeopleShadowReport } from "./steward-people-shadow.js";
 import { listOpenBlockers } from "./steward-captains-log.js";
@@ -145,7 +145,7 @@ export function createOodaOperator({ settings, runtime, agentName, steward, peop
                 kind: enumParam(args, "kind", SKILL_PROPOSAL_KINDS), limit: numberParam(args, "limit", 0) }),
         })),
         "steward.skill-review": args => {
-            const decision = enumParam(args, "decision", ["approved", "rejected"]) ??
+            const decision = enumParam(args, "decision", OODA_RPC_ENUMS.skillReviewDecision) ??
                 (args.approve === true && args.reject !== true ? "approved" : args.reject === true && args.approve !== true ? "rejected" : undefined);
             if (!decision)
                 throw new Error("Specify exactly one of --approve or --reject");
@@ -174,13 +174,13 @@ export function createOodaOperator({ settings, runtime, agentName, steward, peop
         async "steward.fleet-telemetry"(args, abortSignal) {
             const snapshot = buildNodeTelemetrySnapshot(dbPath, { ...fleetIds(args), sinceHours: hours(args, "sinceHours", 24) });
             await push(args, snapshot, abortSignal);
-            return enumParam(args, "format", ["json", "prometheus"]) === "prometheus" ? formatPrometheusMetrics([snapshot]) : snapshot;
+            return enumParam(args, "format", OODA_RPC_ENUMS.fleetTelemetryFormat) === "prometheus" ? formatPrometheusMetrics([snapshot]) : snapshot;
         },
         async "steward.fleet-brief"(args, abortSignal) {
             const ids = fleetIds(args);
             const snapshot = buildNodeBriefSnapshot(dbPath, { ...ids, limit: numberParam(args, "limit", 0), dueSoonHours: hours(args, "dueSoonHours", 24) });
             await push(args, snapshot, abortSignal);
-            return enumParam(args, "format", ["json", "markdown"]) === "markdown"
+            return enumParam(args, "format", OODA_RPC_ENUMS.fleetBriefFormat) === "markdown"
                 ? renderFleetMorningBrief([snapshot], [buildNodeTelemetrySnapshot(dbPath, { ...ids, nowMs: snapshot.collectedAtMs })]) : snapshot;
         },
         "steward.fleet-commons": (args, abortSignal) => args.sync === true ? runtime.syncFleetCommons(agent, abortSignal)
@@ -200,8 +200,8 @@ export function createOodaOperator({ settings, runtime, agentName, steward, peop
         }),
         "responses.review": args => {
             const id = required(args, "id"), evidenceHash = required(args, "evidenceHash"), note = required(args, "note");
-            const status = enumParam(args, "status", ["pending", "resolved", "dismissed", "deferred"]);
-            const reviewer = enumParam(args, "reviewer", ["human", "agent"]);
+            const status = enumParam(args, "status", OODA_RPC_ENUMS.responseReviewStatus);
+            const reviewer = enumParam(args, "reviewer", OODA_RPC_ENUMS.responseReviewer);
             if (!status || !reviewer)
                 throw new Error("status and reviewer are required");
             return withResponses((store, cohort) => {
@@ -236,7 +236,7 @@ export function createOodaOperator({ settings, runtime, agentName, steward, peop
         },
         "emotions.export": args => read(db => reportInsideOut(db, { ...emotionReportOptions(args, false), ...baselineOptions })),
         "people.inventory": (args, abortSignal) => config.people.enabled
-            ? people.inventory(enumParam(args, "kind", ["nightly", "weekly"]) ?? "nightly", textParam(args, "day"), abortSignal)
+            ? people.inventory(enumParam(args, "kind", OODA_RPC_ENUMS.peopleInventoryKind) ?? "nightly", textParam(args, "day"), abortSignal)
             : { status: "disabled" },
     };
     function fleetIds(args) {

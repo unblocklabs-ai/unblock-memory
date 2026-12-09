@@ -10,7 +10,7 @@ import { isRecord, nonBlank } from "./guards.js";
 import { inTransaction } from "./memory-database.js";
 import { resolveTimezone } from "./session-projector.js";
 import { resolveCaptainsLogBlocker } from "./steward-captains-log.js";
-import { claimMissStatus, createStewardFence, isStrikeableScheduledFailure, mergeCompletionUsage, releaseFencedClaim, scheduledRetryDueAt } from "./steward-pass.js";
+import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
 import { providerExceptionDetail } from "./steward-runner.js";
 import { budgetSequencePrefix, captureWindowStart, earliestOwed, humanChannelLabel, isCronSessionKey, outstandingAt, PARTIAL_MESSAGE_SCHEMA, parseTranscriptMessage, readActiveSessionWindows, readSessionCandidates, ROUTINE_PING, runStewardExcerptRead, UNSEEN_SEQUENCE, verifySweepSnapshotUnchanged, } from "./steward-transcript.js";
 /**
@@ -540,15 +540,13 @@ export async function runExpectationsPass(options) {
     const result = (outcome) => ({ ...outcome, ...counts,
         ...(deterministic ? { deterministic } : {}), ...(usage ? { usage } : {}), ...(nextDueAt !== undefined ? { nextDueAt } : {}) });
     try {
-        workStore.enqueue({ ...key, dueAt: 0, now: startedAt });
-        claim = workStore.claim({ ...key, owner: options.owner, leaseMs, now: startedAt, ignoreDueAt: options.ignoreDueAt });
-        if (!claim) {
-            const miss = claimMissStatus(workStore, key);
-            nextDueAt = miss.dueAt;
-            return result({ status: miss.status });
+        const run = claimStewardRun(workStore, key, { owner: options.owner, leaseMs, now: startedAt, ignoreDueAt: options.ignoreDueAt });
+        if (!run.claim) {
+            nextDueAt = run.dueAt;
+            return result({ status: run.status });
         }
         priorStrikes = workStore.get(key.kind, key.scope)?.strikes ?? 0;
-        const held = claim;
+        const held = claim = run.claim;
         fence.startHeartbeat(held);
         // 1. Zero-cost deterministic ingestion, published under the fence before any model call.
         deterministic = workStore.withFence(held, db => {
@@ -914,14 +912,9 @@ export async function runExpectationsPass(options) {
     }
     function release(status, reason = "aborted", madeProgress = false) {
         if (claim) {
-            const addStrike = status === "failed" && !madeProgress && isStrikeableScheduledFailure(reason);
-            const retryAt = status === "failed"
-                ? (addStrike ? scheduledRetryDueAt(now(), baseRetryMs, priorStrikes) : now() + baseRetryMs)
-                : targetDueAt;
-            if (releaseFencedClaim(workStore, claim, { error: reason, retryAt, addStrike,
-                usageJson: usage ? JSON.stringify(usage) : undefined, now: now() })) {
-                nextDueAt = retryAt;
-            }
+            // Forward progress resets the strikes: retry at the base delay.
+            nextDueAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, retryMs: baseRetryMs,
+                priorStrikes: madeProgress ? undefined : priorStrikes, usage, now }) ?? nextDueAt;
             claim = undefined;
         }
         return result(status === "aborted" ? { status } : { status, reason });

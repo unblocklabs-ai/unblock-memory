@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { abortable } from "./abortable.js";
 import { isSqliteBusy } from "./sqlite-busy.js";
 import type { CorpusMemorySearchResult } from "./contracts.js";
-import { isRecord, nonBlank } from "./guards.js";
+import { isHttpsOrLoopbackUrl, isRecord, nonBlank } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
 import { syncProjectedOwingPurge } from "./qmd-purge-debt.js";
 import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase, tableExists } from "./memory-database.js";
@@ -84,8 +84,7 @@ export function resolveFleetCommonsConfig(value: unknown = undefined): FleetComm
     // Mirrors the manifest pattern: `@` may appear in the path, never in the authority (embedded credentials).
     const url = endpoint && /^(?:https:\/\/[^\s\\@/?#]+|http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?)(?:[/?#][^\s\\]*)?$/iu.test(endpoint)
       && URL.parse(endpoint);
-    if (!url || url.username || url.password ||
-        (url.protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) {
+    if (!url || url.username || url.password || !isHttpsOrLoopbackUrl(url)) {
       throw new Error("fleetCommons.endpoint must be an HTTPS (or loopback HTTP) URL without embedded credentials");
     }
   }

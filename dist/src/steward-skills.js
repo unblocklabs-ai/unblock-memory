@@ -5,11 +5,11 @@ import { Value } from "typebox/value";
 import { abortable } from "./abortable.js";
 import { scoreSkillCatalog } from "./decision-ranking.js";
 import { DEFAULTS } from "./defaults.js";
-import { redactSecrets, WORKSPACE_AUDIENCE } from "./expectations-store.js";
+import { redactSecrets, redactStructured, WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { tableExists } from "./memory-database.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { appendSkillPitfalls, ensureSkillProposalsSchema, isAdmittedSkillPath, replaceSkillDescription, sha256, SKILL_FILE_NAME, upsertSkillProposal, } from "./skill-proposals-store.js";
-import { claimMissStatus, createStewardFence, mergeCompletionUsage, releaseFencedClaim } from "./steward-pass.js";
+import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
 // Loaded by plain-Node workers and offline tools (`memory-steward skills`): keep this module free of `openclaw`.
 /**
  * Self-writing skills, review-only. One fenced, per-agent pass drafts three proposal kinds into `skill_proposals`
@@ -115,20 +115,6 @@ const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/u;
 const clip = (text, max) => max > 0 && text.length > max ? `${text.slice(0, max)}…` : text;
 const clean = (text, max) => clip(redactSecrets(text).replace(/\s+/gu, " ").trim(), max);
 const capReached = (count, max) => max > 0 && count >= max;
-const SECRET_KEY = /api[_ -]?key|token|credential|password|passwd|secret/iu;
-/**
- * Field-wise redaction of a JSON value (strings through `redactSecrets`, credential-named scalar keys blanked), so the
- * serialized evidence stays valid JSON: redacting the serialized text instead could swallow its closing quotes.
- */
-function redactJson(value) {
-    if (typeof value === "string")
-        return redactSecrets(value);
-    if (Array.isArray(value))
-        return value.map(redactJson);
-    if (!value || typeof value !== "object")
-        return value;
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, SECRET_KEY.test(key) && (typeof item === "string" || typeof item === "number") ? "[redacted]" : redactJson(item)]));
-}
 /**
  * A semaphore of `concurrency` slots (`0` = unlimited). A released slot is handed straight to the next waiter, so a caller
  * arriving in between can never overshoot the limit.
@@ -504,7 +490,7 @@ function readPitfallEvidence(db, agentId, since, skill, turns, routeRun, maxItem
                 signals = {};
             }
             evidence.push({ id: `outcome:${row.id}`, kind: "outcome", text: clip(JSON.stringify({ verdict: "hurt",
-                    confidence: Number(row.confidence), signals: redactJson(signals),
+                    confidence: Number(row.confidence), signals: redactStructured(signals),
                     ...(turn ? { request: turn.prompt, ...(turn.queries.length ? { turnQueries: turn.queries } : {}) } : {}) }), maxChars) });
         }
     }
@@ -513,7 +499,7 @@ function readPitfallEvidence(db, agentId, since, skill, turns, routeRun, maxItem
         for (const row of db.prepare(`SELECT id,outcome_id,root_cause,diagnosis,recommended_fix,confidence FROM shortfall_postmortems
       WHERE agent_id=? AND analyzed_at_ms>=? AND outcome_id IN (SELECT value FROM json_each(?))
       ORDER BY analyzed_at_ms DESC, id`).all(agentId, since, JSON.stringify([...hurtIds]))) {
-            evidence.push({ id: `postmortem:${row.id}`, kind: "postmortem", text: clip(JSON.stringify(redactJson({ outcomeId: row.outcome_id,
+            evidence.push({ id: `postmortem:${row.id}`, kind: "postmortem", text: clip(JSON.stringify(redactStructured({ outcomeId: row.outcome_id,
                     rootCause: row.root_cause, diagnosis: row.diagnosis, recommendedFix: row.recommended_fix, confidence: row.confidence })), maxChars) });
         }
     }
@@ -804,14 +790,12 @@ export async function runStewardSkillsPass(options) {
     const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs, now });
     const { signal } = fence;
     try {
-        workStore.enqueue({ ...key, now: startedAt });
-        claim = workStore.claim({ ...key, owner: options.owner, leaseMs, now: startedAt, ...(options.ignoreDueAt ? { ignoreDueAt: true } : {}) });
-        if (!claim) {
-            const miss = claimMissStatus(workStore, key);
-            nextDueAt = miss.dueAt;
-            return result({ status: miss.status });
+        const run = claimStewardRun(workStore, key, { owner: options.owner, leaseMs, now: startedAt, ignoreDueAt: options.ignoreDueAt });
+        if (!run.claim) {
+            nextDueAt = run.dueAt;
+            return result({ status: run.status });
         }
-        const held = claim;
+        const held = claim = run.claim;
         fence.startHeartbeat(held);
         const prior = held.artifactJson === null ? undefined : JSON.parse(held.artifactJson);
         if (prior !== undefined && !Value.Check(WATERMARK, prior))
@@ -905,10 +889,10 @@ export async function runStewardSkillsPass(options) {
     }
     function release(status, reason) {
         if (claim) {
-            if (!releaseFencedClaim(workStore, claim, { error: reason, retryAt: targetDueAt, usageJson: usage && JSON.stringify(usage), now: now() })) {
+            const retryAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, usage, now });
+            if (retryAt === undefined)
                 return result({ status: "failed", reason: "fence_lost" });
-            }
-            nextDueAt = targetDueAt;
+            nextDueAt = retryAt;
         }
         return result(status === "aborted" ? { status } : { status, reason });
     }

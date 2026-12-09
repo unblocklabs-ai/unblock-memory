@@ -12,21 +12,18 @@ import { peopleStoreOptions } from "./people-database.js";
 import { PeopleStorePool } from "./people-store-pool.js";
 import { oodaSlackDirectory } from "./ooda-slack-directory.js";
 import { WhispererDiagnostics } from "./diagnostics.js";
-import { createWhispererPrompt, trustedWhispererOrigin } from "./whisperer-prompt.js";
+import { createWhispererPrompt } from "./whisperer-prompt.js";
 import { registerMemoryWhisperer } from "./memory-whisperer.js";
 import { registerSkillWhisperer } from "./skill-whisperer.js";
 import { registerMyTurn } from "./my-turn.js";
 import { registerSafetyWhisperer } from "./safety-whisperer.js";
 import { createExpectationsWhisperer } from "./expectations-whisperer.js";
 import { createExpectationSignals } from "./ooda-signals-bridge.js";
-import { RecallLedgerWriter } from "./recall-ledger.js";
-import { brightnessRecipeHash } from "./memory-brightness.js";
 import { promptDecisionCredential } from "./decision-client.js";
 import { HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
 import { nonBlank, record } from "./guards.js";
 import { createDisposableLongSignal, setLongInterval } from "./long-timer.js";
 import { DEFAULTS } from "./defaults.js";
-import { emitFleetEvent } from "./fleet-events.js";
 import { isSqliteBusy, WorkStore } from "./work-store.js";
 import { jsonResult } from "./tool-result.js";
 import { registerCurationTools } from "./curation-tools.js";
@@ -40,9 +37,7 @@ import { createOodaPeopleInventory } from "./ooda-people-inventory.js";
 import { createOodaOperator } from "./ooda-operator.js";
 import { oodaCancelMethod, oodaRpcMethods } from "./ooda-rpc-methods.js";
 import { normalizeOodaToolInput, oodaToolSchema } from "./ooda-tool-schema.js";
-import { FallbackSearchTracker } from "./fallback-search.js";
-import { classifySyntheticInput } from "./synthetic-input.js";
-import { queryUserText } from "./response-text.js";
+import { buildMemoryWhispererOptions, canonicalSkillCatalog, createRecallTelemetry } from "./host-wiring.js";
 const COMMIT_COALESCE_MS = 50;
 const SYNC_RETRY_MS = 250;
 const MAX_SYNC_RETRY_MS = 30_000;
@@ -253,28 +248,11 @@ function instance(host, settings, diagnostics) {
         };
     };
     const w = config.memoryWhisperer;
-    const trackCrystals = w.enabled && config.decisionModel.enabled && w.crystalsEnabled;
-    const writer = config.recallLedger.enabled || trackCrystals ? new RecallLedgerWriter({
-        ...config.recallLedger,
-        onError: error => { if (!signal.aborted)
-            emitFleetEvent(host, "recall_ledger_write_failed", { error }); },
-        onCrystalDrop: drop => emitFleetEvent(host, "crystal_hits_unrecorded", drop),
-    }) : undefined;
-    const ledger = config.recallLedger.enabled && writer ? { writer, dbPathForAgent } : undefined;
-    const brightness = w.brightness;
-    const searchRecipeHash = brightness && w.recipeHash === brightnessRecipeHash(brightness.recipe) ? undefined : w.recipeHash;
-    const { hooks, emit } = wakeHooks(host);
-    const fallback = ledger && new FallbackSearchTracker({ ...ledger,
-        recipeHash: w.enabled && config.decisionModel.enabled ? w.recipeHash ?? "default" : "default",
-        previewMaxChars: config.recallLedger.fallbackPreviewMaxChars ?? DEFAULTS.recallLedger.defaultFallbackPreviewMaxChars,
-        ttlMs: config.recallLedger.turnContextTtlMs ?? DEFAULTS.recallLedger.defaultTurnContextTtlMs,
-        maxEntries: config.recallLedger.maxTurnContexts ?? DEFAULTS.recallLedger.defaultMaxTurnContexts });
-    const observeTurn = fallback && ((event, context, _surface, delivered) => {
-        const raw = event.currentUserMessage ?? event.prompt;
-        const input = classifySyntheticInput({ text: queryUserText(raw) ?? raw, inputProvenance: context.inputProvenance }, config.syntheticInput);
-        fallback.observeTurn({ agentId: env.agentId, runId: context.runId, sessionId: context.sessionId, sessionKey: context.sessionKey,
-            trigger: context.trigger, inputFamily: input.family, ...trustedWhispererOrigin(context), whisperer: delivered.memory });
+    const telemetry = createRecallTelemetry({
+        config, host, dbPathForAgent, agentId: env.agentId, signal,
     });
+    const { trackCrystals, writer, recallLedger: ledger, searchLedger, fallbackSearch: fallback, observeTurn } = telemetry;
+    const { hooks, emit } = wakeHooks(host);
     async function diagnose() {
         const { manager, error } = await runtime.getMemorySearchManager(i);
         return {
@@ -288,7 +266,7 @@ function instance(host, settings, diagnostics) {
         };
     }
     const tools = new Map([
-        ["memory_search", ctx => createSearchTool(runtime, ctx, config.decisionModel, config.retrieval, diagnostics, ledger && { ...ledger, recipeHash: searchRecipeHash }, fallback, "ooda")],
+        ["memory_search", ctx => createSearchTool(runtime, ctx, config.decisionModel, config.retrieval, diagnostics, searchLedger, fallback, "ooda")],
         ["memory_get", ctx => createGetTool(runtime, ctx, ledger, fallback, "ooda")],
         ["memory_sync_sessions", ctx => createSyncSessionsTool(runtime, ctx)],
         ["memory_sync_status", ctx => createSyncStatusTool(runtime, ctx)],
@@ -315,27 +293,21 @@ function instance(host, settings, diagnostics) {
     registerReviewTools({ ...registrar, config: i.cfg }, runtime, config, diagnostics, false);
     tools.set("deep_thought", ctx => createDeepThoughtTool(ctx, deepThought));
     const whisperers = {
-        memory: registerMemoryWhisperer(hooks, runtime, { ...w, maxHints: w.maxHints || Infinity }, config.decisionModel, diagnostics, ledger, {
-            syntheticInput: config.syntheticInput, recipeHash: w.recipeHash,
-            ...(w.derivedObservations ? { derivedObservations: {
-                    audienceKey: synthesisScope,
-                    dbPathForAgent, maxHints: w.derivedMaxHints, maxPayloadChars: w.maxInjectedChars,
-                    minTokenOverlap: w.derivedMinTokenOverlap, minSharedTokens: w.derivedMinSharedTokens,
-                    getCollectionGenerations: (agentId, corpora) => runtime.committedCollectionGenerations({ cfg: i.cfg, agentId }, corpora),
-                } } : {}),
-            ...(brightness ? { brightness: { ...brightness, dbPathForAgent, baselineMinInteractions: config.insideOut.baselineMinInteractions } } : {}),
-            ...(trackCrystals && writer ? { crystals: {
-                    recordHits: (agentId, ids) => writer.incrementCrystalHits(dbPathForAgent(), agentId, ids),
-                    dbPathForAgent, maxHints: w.crystalMaxHints, maxPayloadChars: w.maxInjectedChars,
-                    minTokenOverlap: w.crystalMinTokenOverlap, minSharedTokens: w.crystalMinSharedTokens, ltmRankBoost: w.crystalLtmRankBoost,
-                    allAudiences: id => !settings.scopeFor(id),
-                    audienceKey: identity => {
-                        const session = identity.sessionKey ? host.transcripts.getSessionByKey(identity.sessionKey) : undefined;
-                        const conversation = session && host.transcripts.getConversation(session.conversationId);
-                        return conversation ? oodaConversationAudience(conversation) : undefined;
-                    },
-                } } : {}),
-        }),
+        memory: registerMemoryWhisperer(hooks, runtime, { ...w, maxHints: w.maxHints || Infinity }, config.decisionModel, diagnostics, ledger, buildMemoryWhispererOptions({
+            config,
+            dbPathForAgent,
+            getCollectionGenerations: (agentId, corpora) => runtime.committedCollectionGenerations({ cfg: i.cfg, agentId }, corpora),
+            telemetry,
+            derivedAudienceKey: synthesisScope,
+            crystalAudience: {
+                allAudiences: id => !settings.scopeFor(id),
+                audienceKey: identity => {
+                    const session = identity.sessionKey ? host.transcripts.getSessionByKey(identity.sessionKey) : undefined;
+                    const conversation = session && host.transcripts.getConversation(session.conversationId);
+                    return conversation ? oodaConversationAudience(conversation) : undefined;
+                },
+            },
+        })),
         skill: registerSkillWhisperer(hooks, runtime, config.skillWhisperer, config.decisionModel, diagnostics, ledger && { ...ledger, recipeHash: config.skillWhisperer.recipeHash }),
         people: config.people.enabled && config.people.whisperer.enabled ? createOodaPeopleWhisperer(stores, config.people) : undefined,
         myTurn: registerMyTurn(hooks, config.myTurn, config.decisionModel, diagnostics, { agentName }),
@@ -362,15 +334,7 @@ function instance(host, settings, diagnostics) {
             getMemorySearchManager: params => runtime.getMemorySearchManager(params),
             analysisExecutable: !!config.analysis.executable,
             deepThought: () => config.steward.deepThought.enabled ? deepThought() : undefined,
-            async skillCatalog(params) {
-                const canonical = new Map();
-                for (const entry of await runtime.listSkills(params)) {
-                    const path = runtime.resolveSkillPath(params, entry.path);
-                    if (path && !canonical.has(path))
-                        canonical.set(path, { ...entry, path });
-                }
-                return [...canonical.values()];
-            },
+            skillCatalog: params => canonicalSkillCatalog(runtime, params),
         }),
     });
     const operator = createOodaOperator({ settings, runtime, agentName, steward, people: peopleInventory,

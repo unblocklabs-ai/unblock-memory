@@ -9,7 +9,7 @@ import { DEFAULTS } from "./defaults.js";
 import { readPathSalience } from "./emotional-salience.js";
 import { redactSecrets, WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { ensureMemoryCrystalsSchema, getCrystal, listCrystals, reverifyCrystal, upsertCrystal, type MemoryCrystal } from "./memory-crystals.js";
-import { claimMissStatus, createStewardFence, mergeCompletionUsage, releaseFencedClaim } from "./steward-pass.js";
+import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import { classifySyntheticInput, isSyntheticEvidence, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import type { WorkClaim, WorkStore } from "./work-store.js";
@@ -464,14 +464,12 @@ export async function runCrystalsPass(options: CrystalsPassOptions): Promise<Cry
   const { signal } = fence;
 
   try {
-    workStore.enqueue({ ...key, now: startedAt });
-    claim = workStore.claim({ ...key, owner: options.owner, leaseMs, now: startedAt, ...(options.ignoreDueAt ? { ignoreDueAt: true } : {}) });
-    if (!claim) {
-      const miss = claimMissStatus(workStore, key);
-      nextDueAt = miss.dueAt;
-      return result({ status: miss.status });
+    const run = claimStewardRun(workStore, key, { owner: options.owner, leaseMs, now: startedAt, ignoreDueAt: options.ignoreDueAt });
+    if (!run.claim) {
+      nextDueAt = run.dueAt;
+      return result({ status: run.status });
     }
-    const held = claim;
+    const held = claim = run.claim;
     fence.startHeartbeat(held);
     const watermark: unknown = held.artifactJson === null ? undefined : JSON.parse(held.artifactJson);
     if (watermark !== undefined && !Value.Check(WATERMARK, watermark)) throw new Error("Invalid crystals watermark");
@@ -633,10 +631,9 @@ export async function runCrystalsPass(options: CrystalsPassOptions): Promise<Cry
 
   function release(status: "failed" | "aborted", reason: string): CrystalsPassResult {
     if (claim) {
-      if (!releaseFencedClaim(workStore, claim, { error: reason, retryAt: targetDueAt, usageJson: usage && JSON.stringify(usage), now: now() })) {
-        return result({ status: "failed", reason: "fence_lost" });
-      }
-      nextDueAt = targetDueAt;
+      const retryAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, usage, now });
+      if (retryAt === undefined) return result({ status: "failed", reason: "fence_lost" });
+      nextDueAt = retryAt;
     }
     return result(status === "aborted" ? { status } : { status, reason });
   }
