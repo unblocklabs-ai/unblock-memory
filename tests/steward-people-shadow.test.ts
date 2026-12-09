@@ -396,7 +396,7 @@ test("runner failures: invalid output strikes toward quarantine, missing credent
   const store = new WorkStore(f.dbPath);
   t.after(() => store.close());
   let calls = 0;
-  const failWith = (code: "invalid_output" | "missing_credentials" | "auth_denied" | "transient_provider" | "lifecycle_reload" | "timeout"): CompleteRunner => ({
+  const failWith = (code: "invalid_output" | "missing_credentials" | "auth_denied" | "transient_provider" | "gateway_timeout" | "lifecycle_reload" | "timeout"): CompleteRunner => ({
     complete: async () => { calls += 1; return { ok: false, code, error: code, retryable: false, usage: { requests: code === "invalid_output" ? 1 : 0 } }; },
   });
   const invalid = await runPeopleShadowPass({ dbPath: f.dbPath, agentId: "main", workStore: store, runner: failWith("invalid_output"),
@@ -412,8 +412,8 @@ test("runner failures: invalid output strikes toward quarantine, missing credent
   assert.equal(missing.failed, 1);
   assert.ok(store.list(PEOPLE_SHADOW_KIND).every(item => item.status === "pending" && item.strikes === 0));
 
-  // Auth denial, rate limits/outages (after the runner's own retries) and host reloads stop the pass too.
-  for (const code of ["auth_denied", "transient_provider", "lifecycle_reload"] as const) {
+  // Auth denial, rate limits/outages, gateway timeouts (408/504/524) and host reloads stop the pass without striking items.
+  for (const code of ["auth_denied", "transient_provider", "gateway_timeout", "lifecycle_reload"] as const) {
     calls = 0;
     const stopped = await runPeopleShadowPass({ dbPath: f.dbPath, agentId: "main", workStore: store, runner: failWith(code),
       owner: "o", maxStrikes: 1, maxItems: 10 });

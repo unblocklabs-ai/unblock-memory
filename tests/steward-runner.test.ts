@@ -47,7 +47,7 @@ test("config defaults, nested overrides and strict boundaries", () => {
     enabled: true, model: "gpt-6.2-sol", reasoning: "medium", endpoint: "https://codex.unblocklabs.ai/v1/responses",
     maxActiveBackground: 1,
     shutdownGraceMs: 5000, work: { maxStrikes: 3 },
-    provider: { maxTransientRetries: 2, retryBaseMs: 100, maxSchemaRetries: 1, maxResponseBytes: 16 * 1024 * 1024 },
+    provider: { stream: true, maxTransientRetries: 2, retryBaseMs: 100, maxSchemaRetries: 1, maxResponseBytes: 16 * 1024 * 1024 },
     deepThought: {
       enabled: true, maxTurns: 0, maxToolCalls: 0, maxConcurrent: 0, timeoutMs: 0, syncWaitMs: 65_000, jobRetentionMs: 1_800_000,
       wrapUpReserveMs: 20_000, maxToolResultChars: 0, maxInputTokens: 0, searchRanking: "retrieval", searchMinUsefulness: 0,
@@ -68,7 +68,7 @@ test("config defaults, nested overrides and strict boundaries", () => {
     },
     expectations: {
       enabled: true, intervalMinutes: 60, lookbackMinutes: 70, dueLeadMinutes: 60, sweepAfterMinutes: 1440, maxSessionsPerRun: 0,
-      maxCharsPerSession: 0, maxSweepItems: 0, timeoutMs: 0, excludeChatTypes: ["direct"], workspaceSweepChatTypes: ["channel"],
+      maxCharsPerSession: 0, maxSweepItems: 0, sweepBatchSize: 25, maxSweepEvidenceChars: 100_000, timeoutMs: 0, excludeChatTypes: ["direct"], workspaceSweepChatTypes: ["channel"],
       extract: true, sweep: true, blockerAutoExpireMinutes: 4320,
       captainsLogDecisionResolve: true, captainsLogResolveChatTypes: ["workspace", "channel"],
       captainsLogResolveMinConfidence: 0.85, captainsLogResolveTimeoutMs: 15_000,
@@ -197,7 +197,7 @@ test("direct complete uses strict Responses JSON and corrects invalid structured
   assert.deepEqual(result.usage, { requests: 2 });
   assert.deepEqual(sent[0]?.text, { format: { type: "json_schema", name: "steward_output", schema, strict: true } });
   assert.equal(sent[0]?.reasoning, undefined);
-  assert.equal(sent[0]?.stream, false);
+  assert.equal(sent[0]?.stream, true);
   assert.equal(sent[0]?.store, false);
 });
 
@@ -257,7 +257,7 @@ test("three-turn HTTP run replays ordered reasoning, pairs exact call IDs and sa
   assert.deepEqual(urls, Array(3).fill("POST /v1/responses"));
   for (const wire of received) {
     assert.equal(wire.store, false);
-    assert.equal(wire.stream, false);
+    assert.equal(wire.stream, true);
     assert.deepEqual(wire.reasoning, { effort: "medium" });
     assert.deepEqual(wire.include, ["reasoning.encrypted_content"]);
   }
@@ -579,16 +579,23 @@ test("complete() defaults to the direct Responses path even when a host runtime 
   }
 });
 
-test("complete() retries transient 408/429/5xx and connection resets, never 400/401/403 or context overflow", async () => {
+test("complete() retries transient 429/5xx and connection resets, fails fast on 408/504/524 timeouts and 400/401/403", async () => {
   // Retry classification only: no exponential backoff between attempts (backoff, deadline and Retry-After have their own tests).
   const instant = { ...deps, config: { ...config, provider: { ...config.provider, retryBaseMs: 0 } } };
   const scripted = (...responses: Response[]) => scriptedWith(instant, ...responses);
-  for (const status of [408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524]) {
+  for (const status of [429, 500, 502, 503, 520, 521, 522, 523]) {
     const { runner, sent } = scripted(Response.json({}, { status, headers: { "Retry-After": "0" } }), collected(message('{"answer":"ok"}')));
     const result = await runner.complete(complete);
     assert.ok(result.ok, `HTTP ${status} retried`);
     assert.equal(result.usage.requests, 2);
     assert.equal(sent.length, 2);
+  }
+  for (const status of [408, 504, 524]) {
+    const { runner, sent } = scripted(new Response("timeout", { status }));
+    const result = await runner.complete(complete);
+    assert.ok(!result.ok && result.code === "gateway_timeout" && result.retryable, `HTTP ${status} classified as gateway_timeout`);
+    assert.equal(result.error, `http=${status}`);
+    assert.equal(sent.length, 1, `HTTP ${status} is NOT retried inside post()`);
   }
   let resets = 0;
   const reset = await createStewardRunner({ ...instant, fetch: async () => {
@@ -607,6 +614,90 @@ test("complete() retries transient 408/429/5xx and connection resets, never 400/
     assert.ok(!result.ok);
     assert.equal(sent.length, 1, `HTTP ${status} ${code} is not retried`);
   }
+});
+
+test("SSE streaming decodes response.completed, response.failed, error, and premature EOF cleanly", async () => {
+  const sse = (chunks: string[]) => new Response(new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
+      controller.close();
+    },
+  }), { status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8" } });
+
+  const completedBody = JSON.stringify({
+    type: "response.completed",
+    response: {
+      status: "completed", model: "gpt-6.2-sol", output: [message('{"answer":"streamed"}')],
+      usage: { input_tokens: 120, output_tokens: 15, input_tokens_details: { cached_tokens: 80 } },
+    },
+  });
+  const { runner, sent } = scripted(sse([
+    ": keepalive\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"ans\"}\r\n\r\n",
+    `event: response.completed\ndata: ${completedBody.slice(0, 40)}`,
+    `${completedBody.slice(40)}\n\n`,
+    "data: [DONE]\n\n",
+  ]));
+  const ok = await runner.complete(complete);
+  assert.ok(ok.ok);
+  assert.deepEqual(ok.data, { answer: "streamed" });
+  assert.equal(ok.usage.inputTokens, 120);
+  assert.equal(ok.usage.cachedInputTokens, 80);
+  assert.equal(sent[0]?.stream, true);
+
+  // Premature SSE EOF without terminal event retries as stream_incomplete and recovers.
+  const instant = { ...deps, config: { ...config, provider: { ...config.provider, retryBaseMs: 0 } } };
+  const recovered = scriptedWith(instant,
+    sse(["data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n"]),
+    sse([`data: ${completedBody}\n\n`]),
+  );
+  const res = await recovered.runner.complete(complete);
+  assert.ok(res.ok);
+  assert.deepEqual(res.data, { answer: "streamed" });
+  assert.equal(recovered.sent.length, 2);
+
+  // SSE error event surfaces context_overflow without retrying.
+  const overflow = scriptedWith(instant, sse([
+    'data: {"type":"error","error":{"code":"context_length_exceeded","message":"too long"}}\n\n',
+  ]));
+  const ov = await overflow.runner.complete(complete);
+  assert.ok(!ov.ok && ov.code === "context_overflow");
+  assert.equal(overflow.sent.length, 1);
+
+  // In-stream transient provider errors (HTTP 200 SSE with server_error / rate_limit_exceeded) retry and recover.
+  for (const errCode of ["server_error", "rate_limit_exceeded"] as const) {
+    const inStream = scriptedWith(instant,
+      sse([`data: ${JSON.stringify({ type: "response.failed", response: { status: "failed", error: { code: errCode } } })}\n\n`]),
+      sse([`data: ${completedBody}\n\n`]),
+    );
+    const recoveredErr = await inStream.runner.complete(complete);
+    assert.ok(recoveredErr.ok, `in-stream ${errCode} retried`);
+    assert.equal(inStream.sent.length, 2);
+  }
+
+  // Fallback to accumulated response.output_item.done items when terminal response.output is empty.
+  const emptyTerminal = scriptedWith(instant, sse([
+    `data: ${JSON.stringify({ type: "response.output_item.done", item: message('{"answer":"from_done"}') })}\n\n`,
+    `data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", model: "gpt-6.2-sol", output: [] } })}\n\n`,
+  ]));
+  const fromDone = await emptyTerminal.runner.complete(complete);
+  assert.ok(fromDone.ok);
+  assert.deepEqual(fromDone.data, { answer: "from_done" });
+
+  // SSE delta envelopes exceeding maxResponseBytes cumulatively still succeed when frame and terminal stay under limit.
+  const smallCap = { ...deps, config: resolveStewardConfig({ provider: { maxResponseBytes: 512 } }) };
+  const manyDeltas = Array.from({ length: 20 }, () => 'data: {"type":"response.output_text.delta","delta":"x"}\n\n');
+  const deltaStream = scriptedWith(smallCap, sse([...manyDeltas, `data: ${completedBody}\n\n`]));
+  const ds = await deltaStream.runner.complete(complete);
+  assert.ok(ds.ok);
+  assert.deepEqual(ds.data, { answer: "streamed" });
+
+  // Explicit provider.stream=false sends non-streaming wire flag.
+  const nonStream = scriptedWith({ ...deps, config: resolveStewardConfig({ provider: { stream: false } }) },
+    collected(message('{"answer":"buffered"}')));
+  const ns = await nonStream.runner.complete(complete);
+  assert.ok(ns.ok);
+  assert.deepEqual(ns.data, { answer: "buffered" });
+  assert.equal(nonStream.sent[0]?.stream, false);
 });
 
 test("outbound user prompts are redacted for complete() and run()", async () => {

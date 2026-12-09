@@ -1470,6 +1470,7 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 | `steward.maxActiveBackground` | `1` | Concurrent background Steward passes per Gateway process, with independent due times per agent and pass; `0` = unlimited |
 | `steward.shutdownGraceMs` | `5000` | Background drain grace in ms; `0` skips the wait. |
 | `steward.work.maxStrikes` | `3` | Deterministic failures before quarantine; `0` disables auto-quarantine. |
+| `steward.provider.stream` | `true` | Send `stream: true` and read SSE incrementally so long Responses calls avoid proxy idle timeouts (e.g., Cloudflare HTTP 524) |
 | `steward.provider.maxTransientRetries` / `retryBaseMs` | `2` / `100` | HTTP retry count and base backoff. Zero retries disables retries; zero backoff still honors Retry-After. |
 | `steward.provider.maxSchemaRetries` / `maxResponseBytes` | `1` / `16777216` | Structured-completion retries and HTTP response size limit. `0` disables schema retries or removes the byte limit, respectively. |
 | `steward.deepThought.enabled` | `true` | Registers `deep_thought` |
@@ -1616,11 +1617,12 @@ skill's `SKILL.md`, its missed or falsely-activated request prompts (from
 crystal titles, summaries and source paths to the Steward endpoint. It also approves
 replaying those prompts against both descriptions through the `decisionModel`
 endpoint.** Both
-features call `steward.endpoint` directly (`stream: false`, `store: false`) with
+features call `steward.endpoint` directly (`stream: true` by default, `store: false`) with
 OpenAI strict JSON schemas; the host LLM runtime is not used, because it denies
 plugin model overrides by default and would ignore the Steward endpoint and key.
-Transient failures (HTTP 408/429/5xx, interrupted streams, connection resets) are
-retried a bounded number of times; context overflow and HTTP 400/401/403 are not.
+Transient failures (HTTP 429/5xx except origin timeouts, interrupted streams, connection resets) are
+retried a bounded number of times; origin/gateway timeouts (HTTP 408/504/524), context overflow and
+HTTP 400/401/403 fail fast without inner retries so scheduled passes back off exponentially.
 Outbound prompts and tool results are scanned for bearer tokens and common API key
 formats before they are sent. A People shadow pass stops early on credential,
 rate-limit or provider outages; an item that keeps timing out strikes toward quarantine.

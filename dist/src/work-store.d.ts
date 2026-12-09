@@ -94,6 +94,7 @@ export declare class WorkStore {
         artifactJson: string;
         usageJson?: string | null;
         now?: number;
+        preserveStrikes?: boolean;
     }): WorkClaim;
     /** Run a fenced domain write without completing the work row (incremental publication by a live attempt). */
     withFence<T>(claim: WorkClaim, domainFn: (db: DatabaseSync) => T): T;

@@ -1,7 +1,7 @@
 {
   "id": "unblock-memory",
   "name": "Unblock Memory",
-  "version": "0.31.0",
+  "version": "0.31.1",
   "description": "Indexes, retrieves, and analyzes configured workspace memory with existing QMD vectors.",
   "kind": "memory",
   "activation": {
@@ -1885,6 +1885,10 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
+              "stream": {
+                "type": "boolean",
+                "description": "Stream Responses API replies over SSE (default true) so proxies such as Cloudflare do not time out long reasoning calls with HTTP 524."
+              },
               "maxTransientRetries": {
                 "type": "integer",
                 "minimum": 0,
@@ -2198,6 +2202,16 @@
                 "type": "integer",
                 "minimum": 0,
                 "description": "0 = unlimited."
+              },
+              "sweepBatchSize": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Open expectations judged per sweep model call; 0 = unlimited."
+              },
+              "maxSweepEvidenceChars": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Character budget of session evidence per sweep model call; 0 = unlimited."
               },
               "timeoutMs": {
                 "type": "integer",

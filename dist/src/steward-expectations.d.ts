@@ -81,6 +81,10 @@ export type ExpectationsPassOptions = {
     maxCharsPerSession?: number;
     /** Open expectations judged per pass; `0` = unlimited. */
     maxSweepItems?: number;
+    /** Open expectations judged per sweep model call (default 25; `0` = unlimited). */
+    sweepBatchSize?: number;
+    /** Character budget of session evidence per sweep model call (default 100000; `0` = unlimited). */
+    maxSweepEvidenceChars?: number;
     /** Per model call; `0` = unlimited. */
     timeoutMs?: number;
     /** Defaults to `["direct"]`. Opting DMs in keeps each DM in its own strict `direct:<provider>:<accountId>:<senderId>` audience. */

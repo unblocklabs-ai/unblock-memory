@@ -1076,7 +1076,7 @@ function commit(store, claim, publish) {
  * Codes that say nothing about this item: stop the pass instead of burning `maxItems` on every assertion.
  * `transient_provider` (429/5xx) arrives only after the runner's own bounded retries were exhausted.
  */
-const SYSTEMIC_FAILURES = new Set(["missing_credentials", "auth_denied", "lifecycle_reload", "transient_provider"]);
+const SYSTEMIC_FAILURES = new Set(["missing_credentials", "auth_denied", "lifecycle_reload", "transient_provider", "gateway_timeout"]);
 /** Codes that are this item's fault (bad output, oversized packet, a packet too slow to adjudicate): strike toward quarantine. */
 const ITEM_FAILURES = new Set(["invalid_output", "context_overflow", "timeout"]);
 async function ensureManifests(context, signal) {

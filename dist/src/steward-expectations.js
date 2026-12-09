@@ -10,7 +10,7 @@ import { isRecord } from "./guards.js";
 import { immediateTransaction } from "./memory-database.js";
 import { resolveTimezone } from "./session-projector.js";
 import { resolveCaptainsLogBlocker } from "./steward-captains-log.js";
-import { claimMissStatus, createStewardFence, mergeCompletionUsage, releaseFencedClaim } from "./steward-pass.js";
+import { claimMissStatus, createStewardFence, isStrikeableScheduledFailure, mergeCompletionUsage, releaseFencedClaim, scheduledRetryDueAt } from "./steward-pass.js";
 import { providerExceptionDetail } from "./steward-runner.js";
 import { budgetSequencePrefix, earliestOwed, humanChannelLabel, isCronSessionKey, outstandingAt, readActiveSessionWindows, readSessionCandidates, runStewardExcerptRead, UNSEEN_SEQUENCE, verifySweepSnapshotUnchanged, visibleTranscriptMessage, } from "./steward-transcript.js";
 /**
@@ -333,16 +333,57 @@ function selectSweepCandidates(db, options) {
         ((item.dueAtMs !== null && item.dueAtMs <= nowMs + dueLeadMs) || item.createdAtMs <= nowMs - sweepAfterMs ||
             activeAudiences.has(item.audienceKey) || options.heldItems.has(item.id)));
 }
+function chunkItems(items, batchSize) {
+    if (batchSize <= 0 || items.length <= batchSize)
+        return items.length ? [[...items]] : [];
+    const out = [];
+    for (let i = 0; i < items.length; i += batchSize)
+        out.push(items.slice(i, i + batchSize));
+    return out;
+}
+function chunkEvidence(bucket, maxChars) {
+    if (maxChars <= 0)
+        return bucket.length ? [[...bucket]] : [];
+    const chunks = [];
+    let current = [];
+    let currentChars = 0;
+    for (const session of bucket) {
+        let msgs = [];
+        for (const message of session.messages) {
+            const len = message.text.length;
+            if (currentChars > 0 && currentChars + len > maxChars) {
+                if (msgs.length) {
+                    current.push({ ...session, messages: msgs });
+                    msgs = [];
+                }
+                if (current.length) {
+                    chunks.push(current);
+                    current = [];
+                    currentChars = 0;
+                }
+            }
+            msgs.push(message);
+            currentChars += len;
+        }
+        if (msgs.length)
+            current.push({ ...session, messages: msgs });
+    }
+    if (current.length)
+        chunks.push(current);
+    return chunks;
+}
 /** Scheduled Expectations pass. Only a live WorkStore attempt may write expectations or move the watermark. */
 export async function runExpectationsPass(options) {
     const { agentId, workStore, now = Date.now } = options;
     const startedAt = now();
     const interval = options.intervalMinutes ?? 60, lookback = options.lookbackMinutes ?? 70;
     const dueLead = options.dueLeadMinutes ?? 60, sweepAfter = options.sweepAfterMinutes ?? 1440;
+    const sweepBatchSize = options.sweepBatchSize ?? 25, maxSweepEvidenceChars = options.maxSweepEvidenceChars ?? 100_000;
     for (const [name, value, min] of [["intervalMinutes", interval, 1], ["lookbackMinutes", lookback, 0],
         ["dueLeadMinutes", dueLead, 0], ["sweepAfterMinutes", sweepAfter, 0],
         ["maxSessionsPerRun", options.maxSessionsPerRun ?? 0, 0], ["maxCharsPerSession", options.maxCharsPerSession ?? 0, 0],
-        ["maxSweepItems", options.maxSweepItems ?? 0, 0], ["timeoutMs", options.timeoutMs ?? 0, 0],
+        ["maxSweepItems", options.maxSweepItems ?? 0, 0], ["sweepBatchSize", sweepBatchSize, 0],
+        ["maxSweepEvidenceChars", maxSweepEvidenceChars, 0], ["timeoutMs", options.timeoutMs ?? 0, 0],
         ["blockerAutoExpireMinutes", options.blockerAutoExpireMinutes ?? 0, 0], ["maxVerifyAttempts", options.maxVerifyAttempts ?? 0, 0]]) {
         nonNegative(name, value, min);
     }
@@ -350,7 +391,8 @@ export async function runExpectationsPass(options) {
     if (options.signal?.aborted)
         return { status: "aborted", ...base };
     const targetDueAt = startedAt + interval * 60_000;
-    const retryDueAt = () => now() + Math.min(interval * 60_000, 15 * 60_000);
+    const baseRetryMs = Math.min(interval * 60_000, 15 * 60_000);
+    let priorStrikes = 0;
     const leaseMs = options.leaseMs ?? DEFAULTS.steward.leaseMs;
     const key = { kind: EXPECTATIONS_KIND, scope: agentId, mode: "run" };
     const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs: options.heartbeatMs, now });
@@ -369,6 +411,7 @@ export async function runExpectationsPass(options) {
             nextDueAt = miss.dueAt;
             return result({ status: miss.status });
         }
+        priorStrikes = workStore.get(key.kind, key.scope)?.strikes ?? 0;
         const held = claim;
         fence.startHeartbeat(held);
         // 1. Zero-cost deterministic ingestion, published under the fence before any model call.
@@ -439,7 +482,7 @@ export async function runExpectationsPass(options) {
             if (!completion.ok) {
                 if (completion.code === "aborted")
                     return "aborted";
-                if (!["provider_error", "transient_provider", "timeout"].includes(completion.code))
+                if (!["provider_error", "transient_provider", "timeout", "gateway_timeout"].includes(completion.code))
                     return { failed: completion.code };
                 return failure([completion.backend && `backend=${completion.backend}`, completion.code !== "provider_error" && completion.code,
                     completion.error].filter(Boolean).join(", "));
@@ -450,6 +493,8 @@ export async function runExpectationsPass(options) {
         const sessionMaxSeq = { ...watermark.sessionMaxSeq };
         const sessionPartial = { ...watermark.sessionPartial };
         const failedSweeps = new Set();
+        const failedExtractionAudiences = new Set();
+        const failedSweepItems = new Set();
         let extractionFailed = false, modelError;
         for (const [audienceKey, bucket] of buckets) {
             const open = listExpectations(workStore.db, { agentId, status: "open", audienceKeys: [audienceKey] })
@@ -461,6 +506,7 @@ export async function runExpectationsPass(options) {
                 return release("aborted");
             if ("failed" in data) {
                 extractionFailed = true;
+                failedExtractionAudiences.add(audienceKey);
                 failedSweeps.add(audienceKey);
                 modelError ??= data.failed;
                 continue;
@@ -494,7 +540,7 @@ export async function runExpectationsPass(options) {
                     if (upsert.action !== "unchanged")
                         changed++;
                 }
-                workStore.stageArtifact(held, { stage: "watermark", now: at, artifactJson: JSON.stringify({
+                workStore.stageArtifact(held, { stage: "watermark", now: at, preserveStrikes: changed === 0, artifactJson: JSON.stringify({
                         ...watermark, sessionMaxSeq, sessionPartial, resumeAtMs: windowStart,
                         ...(sweepOn ? { pendingSweepAudiences: [...activeAudiences] } : {}),
                     }) });
@@ -598,63 +644,77 @@ export async function runExpectationsPass(options) {
                     grouped.set(item.audienceKey, [...(grouped.get(item.audienceKey) ?? []), item]);
                 }
                 for (const [audienceKey, items] of grouped) {
-                    if (failedSweeps.has(audienceKey))
-                        continue;
-                    const from = earliest(items);
-                    const bucket = evidence
-                        .filter(session => sessionMatchesSweepAudience(session, audienceKey))
-                        .flatMap(session => {
-                        const messages = session.messages.filter(message => message.atMs >= from);
-                        return messages.length ? [{ ...session, messages }] : [];
-                    });
-                    if (!bucket.length)
-                        continue;
-                    for (const item of items)
-                        attempted.add(item.id);
-                    sweepCalls++;
-                    const data = await complete("sweep", JSON.stringify({
-                        nowIso, timezone,
-                        expectations: items.map((item, i) => {
-                            const prior = provisional.get(item.id);
-                            return { ref: `e${i + 1}`, kind: item.kind, summary: item.summary, expectedState: item.expectedState,
-                                ...(item.dueAtMs !== null ? { dueAt: new Date(item.dueAtMs).toISOString(), overdue: item.dueAtMs <= startedAt } : {}),
-                                ...(item.channel ? { channel: item.channel } : {}), ...(item.subjectLabel ? { subject: item.subjectLabel } : {}),
-                                openedAt: new Date(item.createdAtMs).toISOString(), evidenceSince: new Date(since(item)).toISOString(),
-                                ...(prior ? { provisionalVerdict: { verdict: prior.status,
-                                        ...(prior.evidenceAtMs !== undefined ? { evidenceTimestamp: new Date(prior.evidenceAtMs).toISOString() } : {}),
-                                        summary: prior.note } } : {}) };
-                        }),
-                        sessions: promptSessions(bucket),
-                    }));
-                    if (data === "aborted")
-                        return release("aborted");
-                    if ("failed" in data) {
-                        failedSweeps.add(audienceKey);
-                        modelError ??= data.failed;
+                    if (failedExtractionAudiences.has(audienceKey)) {
+                        for (const item of items)
+                            failedSweepItems.add(item.id);
                         continue;
                     }
-                    // Pages are not chronological, so the provisional verdict is one atomic winning record (status, evidence time,
-                    // note, score): a page's verdict (still_open included) replaces it only when its cited supporting message is
-                    // strictly later than the event the winner rests on. An undated verdict only fills an empty slot, and an undated,
-                    // tied or older one never touches the winner's note or score; same-status corroboration only adds its refs.
-                    const checked = captureSweep(data, items, bucket, startedAt, since);
-                    for (const item of items) {
-                        const verdict = checked.get(item.id);
-                        if (!verdict) {
-                            heldItems.add(item.id);
+                    const batches = chunkItems(items.filter(item => !failedSweepItems.has(item.id)), sweepBatchSize);
+                    let audienceAbortedByError = false;
+                    for (const batchItems of batches) {
+                        if (audienceAbortedByError) {
+                            for (const item of batchItems)
+                                failedSweepItems.add(item.id);
                             continue;
                         }
-                        if (verdict === "no_evidence")
+                        const batchFrom = earliest(batchItems);
+                        const bucket = evidence
+                            .filter(session => sessionMatchesSweepAudience(session, audienceKey))
+                            .flatMap(session => {
+                            const messages = session.messages.filter(message => message.atMs >= batchFrom);
+                            return messages.length ? [{ ...session, messages }] : [];
+                        });
+                        if (!bucket.length)
                             continue;
-                        const prior = provisional.get(verdict.id);
-                        if (!prior) {
-                            provisional.set(verdict.id, verdict);
-                            continue;
+                        for (const item of batchItems)
+                            attempted.add(item.id);
+                        for (const evidenceChunk of chunkEvidence(bucket, maxSweepEvidenceChars)) {
+                            sweepCalls++;
+                            const data = await complete("sweep", JSON.stringify({
+                                nowIso, timezone,
+                                expectations: batchItems.map((item, i) => {
+                                    const prior = provisional.get(item.id);
+                                    return { ref: `e${i + 1}`, kind: item.kind, summary: item.summary, expectedState: item.expectedState,
+                                        ...(item.dueAtMs !== null ? { dueAt: new Date(item.dueAtMs).toISOString(), overdue: item.dueAtMs <= startedAt } : {}),
+                                        ...(item.channel ? { channel: item.channel } : {}), ...(item.subjectLabel ? { subject: item.subjectLabel } : {}),
+                                        openedAt: new Date(item.createdAtMs).toISOString(), evidenceSince: new Date(since(item)).toISOString(),
+                                        ...(prior ? { provisionalVerdict: { verdict: prior.status,
+                                                ...(prior.evidenceAtMs !== undefined ? { evidenceTimestamp: new Date(prior.evidenceAtMs).toISOString() } : {}),
+                                                summary: prior.note } } : {}) };
+                                }),
+                                sessions: promptSessions(evidenceChunk),
+                            }));
+                            if (data === "aborted")
+                                return release("aborted");
+                            if ("failed" in data) {
+                                failedSweeps.add(audienceKey);
+                                for (const item of batchItems)
+                                    failedSweepItems.add(item.id);
+                                modelError ??= data.failed;
+                                audienceAbortedByError = true;
+                                break;
+                            }
+                            // Pages and chunks are merged into one atomic winning provisional record per item.
+                            const checked = captureSweep(data, batchItems, evidenceChunk, startedAt, since);
+                            for (const item of batchItems) {
+                                const verdict = checked.get(item.id);
+                                if (!verdict) {
+                                    heldItems.add(item.id);
+                                    continue;
+                                }
+                                if (verdict === "no_evidence")
+                                    continue;
+                                const prior = provisional.get(verdict.id);
+                                if (!prior) {
+                                    provisional.set(verdict.id, verdict);
+                                    continue;
+                                }
+                                const newer = verdict.evidenceAtMs !== undefined && verdict.evidenceAtMs > (prior.evidenceAtMs ?? -Infinity);
+                                const winner = newer ? verdict : prior;
+                                provisional.set(verdict.id, prior.status !== verdict.status ? winner
+                                    : { ...winner, sessionRefs: [...new Set([...prior.sessionRefs, ...verdict.sessionRefs])] });
+                            }
                         }
-                        const newer = verdict.evidenceAtMs !== undefined && verdict.evidenceAtMs > (prior.evidenceAtMs ?? -Infinity);
-                        const winner = newer ? verdict : prior;
-                        provisional.set(verdict.id, prior.status !== verdict.status ? winner
-                            : { ...winner, sessionRefs: [...new Set([...prior.sessionRefs, ...verdict.sessionRefs])] });
                     }
                 }
             }
@@ -693,7 +753,8 @@ export async function runExpectationsPass(options) {
             }
             counts.swept = admitted.size;
             for (const item of due) {
-                if (stalled || holdAll || failedSweeps.has(item.audienceKey) || (withEvidence.has(item.id) && !admitted.has(item.id)) ||
+                if (stalled || holdAll || failedExtractionAudiences.has(item.audienceKey) || failedSweepItems.has(item.id) ||
+                    (withEvidence.has(item.id) && !admitted.has(item.id)) ||
                     unread.some(session => sessionMatchesSweepAudience(session, item.audienceKey)))
                     heldItems.add(item.id);
                 if (heldItems.has(item.id))
@@ -772,13 +833,21 @@ export async function runExpectationsPass(options) {
         };
         if (modelError) {
             signal.throwIfAborted();
+            let madeProgress = counts.extracted > 0;
             workStore.withFence(held, db => {
+                const beforeResolved = counts.resolved;
                 publish(db);
-                workStore.stageArtifact(held, { stage: "watermark", artifactJson: JSON.stringify(captured), now: now() });
+                if (counts.resolved > beforeResolved)
+                    madeProgress = true;
+                const nextArtifactJson = JSON.stringify(captured);
+                // Preserve consecutive strikes when staging a failure watermark with no forward progress so backoff escalates.
+                if (madeProgress || nextArtifactJson !== held.artifactJson) {
+                    workStore.stageArtifact(held, { stage: "watermark", artifactJson: nextArtifactJson, now: now(), preserveStrikes: !madeProgress });
+                }
             });
             if (published.length)
                 options.onResolved?.(published);
-            return release("failed", modelError);
+            return release("failed", modelError, madeProgress);
         }
         finish(publish, captured);
         if (published.length)
@@ -796,10 +865,14 @@ export async function runExpectationsPass(options) {
         snapshot?.close();
         fence.stopHeartbeat();
     }
-    function release(status, reason = "aborted") {
+    function release(status, reason = "aborted", madeProgress = false) {
         if (claim) {
-            const retryAt = status === "failed" ? retryDueAt() : targetDueAt;
-            if (releaseFencedClaim(workStore, claim, { error: reason, retryAt, usageJson: usage ? JSON.stringify(usage) : undefined, now: now() })) {
+            const addStrike = status === "failed" && !madeProgress && isStrikeableScheduledFailure(reason);
+            const retryAt = status === "failed"
+                ? (addStrike ? scheduledRetryDueAt(now(), baseRetryMs, priorStrikes) : now() + baseRetryMs)
+                : targetDueAt;
+            if (releaseFencedClaim(workStore, claim, { error: reason, retryAt, addStrike,
+                usageJson: usage ? JSON.stringify(usage) : undefined, now: now() })) {
                 nextDueAt = retryAt;
             }
             claim = undefined;

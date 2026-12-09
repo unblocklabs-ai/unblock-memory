@@ -247,6 +247,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
             maxStrikes: number;
         };
         provider: {
+            stream: boolean;
             maxTransientRetries: number;
             retryBaseMs: number;
             maxSchemaRetries: number;

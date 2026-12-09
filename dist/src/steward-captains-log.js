@@ -11,7 +11,7 @@ import { conversationAudienceKey, directAudienceKey, redactSecrets } from "./exp
 import { immediateTransaction, tableExists } from "./memory-database.js";
 import { resolveTimezone } from "./session-projector.js";
 import { waitForPublicationLock } from "./skill-proposals-store.js";
-import { claimMissStatus, createStewardFence, mergeCompletionUsage, releaseFencedClaim } from "./steward-pass.js";
+import { claimMissStatus, createStewardFence, isStrikeableScheduledFailure, mergeCompletionUsage, releaseFencedClaim, scheduledRetryDueAt } from "./steward-pass.js";
 import { budgetSequencePrefix, earliestOwed, humanChannelLabel, isCronSessionKey, outstandingAt, readActiveSessionWindows, readSessionCandidates, runStewardExcerptRead, UNSEEN_SEQUENCE, visibleTranscriptMessage, } from "./steward-transcript.js";
 export const CAPTAINS_LOG_KIND = "captains_log";
 export const CAPTAINS_LOG_SCHEMA = Type.Object({
@@ -589,7 +589,9 @@ export async function runCaptainsLogPass(options) {
         return { status: "aborted", sessions: 0 };
     const targetDueAt = startedAt + interval * 60_000;
     // A transient failure retries sooner than a full interval; its window is caught up from the watermark.
-    const retryDueAt = () => now() + Math.min(interval * 60_000, 15 * 60_000);
+    const baseRetryMs = Math.min(interval * 60_000, 15 * 60_000);
+    const retryDueAt = () => now() + baseRetryMs;
+    let priorStrikes = 0;
     const leaseMs = options.leaseMs ?? DEFAULTS.steward.leaseMs;
     const key = { kind: CAPTAINS_LOG_KIND, scope: agentId, mode: "run" };
     let claim;
@@ -612,6 +614,7 @@ export async function runCaptainsLogPass(options) {
             claim = acquireClaim(startedAt);
             if (!claim)
                 return unavailable(workStore);
+            priorStrikes = workStore.get(key.kind, key.scope)?.strikes ?? 0;
             fence?.startHeartbeat(claim);
             ensureCaptainsLogSchema(workStore.db);
         }
@@ -778,8 +781,11 @@ export async function runCaptainsLogPass(options) {
     }
     function release(status, reason = "aborted") {
         if (claim && workStore) {
-            const retryAt = status === "failed" ? retryDueAt() : targetDueAt;
-            if (releaseFencedClaim(workStore, claim, { error: reason, retryAt, usageJson: usage ? JSON.stringify(usage) : undefined, now: now() })) {
+            const addStrike = status === "failed" && isStrikeableScheduledFailure(reason);
+            const retryAt = status === "failed"
+                ? (addStrike ? scheduledRetryDueAt(now(), baseRetryMs, priorStrikes) : retryDueAt())
+                : targetDueAt;
+            if (releaseFencedClaim(workStore, claim, { error: reason, retryAt, addStrike, usageJson: usage ? JSON.stringify(usage) : undefined, now: now() })) {
                 nextDueAt = retryAt;
             }
         }

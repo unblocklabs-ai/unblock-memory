@@ -19,7 +19,7 @@ export type StewardToolDef<TParams = JsonObject> = { name: string; description: 
 type Prompt = { purpose: string; systemPrompt: string; userPrompt: string; model?: string;
   reasoning?: StewardConfig["reasoning"]; signal?: AbortSignal };
 export type StewardCompleteRequest<T> = Prompt & { schema: Schema; timeoutMs?: number; maxRetries?: number };
-type StewardErrorCode = "aborted" | "timeout" | "lifecycle_reload" | "missing_credentials" | "auth_denied" | "context_overflow" |
+type StewardErrorCode = "aborted" | "timeout" | "gateway_timeout" | "lifecycle_reload" | "missing_credentials" | "auth_denied" | "context_overflow" |
   "transient_provider" | "invalid_output" | "budget_exhausted" | "provider_error";
 type Backend = "host_llm" | "responses_api";
 type Failure = { ok: false; code: StewardErrorCode; error: string; retryable: boolean; usage: StewardUsage; backend?: Backend };
@@ -171,7 +171,7 @@ function attempt(timeoutMs: number, caller?: AbortSignal) {
       ? (abortedByTimeout(signal) || !signal.aborted ? new Fault("timeout", "Steward deadline elapsed") : new Fault("aborted", "Steward aborted"))
       : error instanceof Fault ? error : new Fault("provider_error", providerExceptionDetail(error));
     const detail = redactSecrets(token ? fault.message.replaceAll(token, "[redacted]") : fault.message).split(/[\r\n]/u, 1)[0]!;
-    return { ok: false, code: fault.code, error: detail, retryable: ["lifecycle_reload", "timeout", "transient_provider"].includes(fault.code),
+    return { ok: false, code: fault.code, error: detail, retryable: ["lifecycle_reload", "timeout", "gateway_timeout", "transient_provider"].includes(fault.code),
       usage: receipt() };
   }
   return { signal, deadline, check, usage, account, receipt, failure, close: () => timer?.clear() };
@@ -187,9 +187,86 @@ async function credential(deps: Deps, a: Attempt) {
   return token;
 }
 
+async function readSseEnvelope(reader: ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal, maxBytes: number): Promise<JsonObject | undefined> {
+  const decoder = new TextDecoder("utf-8");
+  let retainedBytes = 0;
+  let buffer = "";
+  let terminal: JsonObject | undefined;
+  let streamError: JsonObject | undefined;
+  const doneItems: JsonObject[] = [];
+  const consumeFrame = (frame: string) => {
+    const dataLines: string[] = [];
+    for (const line of frame.split("\n")) {
+      if (!line || line.startsWith(":")) continue;
+      if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+    }
+    if (!dataLines.length) return;
+    const payload = dataLines.join("\n").trim();
+    if (!payload || payload === "[DONE]") return;
+    const event = record(parse(payload));
+    if (!event) return;
+    const type = typeof event.type === "string" ? event.type : "";
+    if (type === "response.output_item.done") {
+      const item = record(event.item);
+      if (item) {
+        retainedBytes += Buffer.byteLength(payload, "utf8");
+        if (maxBytes > 0 && retainedBytes > maxBytes) throw invalid("Provider response exceeds byte limit");
+        doneItems.push(item);
+      }
+    } else if (type === "response.completed" || type === "response.failed" || type === "response.incomplete") {
+      if (maxBytes > 0 && Buffer.byteLength(payload, "utf8") > maxBytes) throw invalid("Provider response exceeds byte limit");
+      terminal = record(event.response);
+    } else if (type === "error") {
+      streamError = record(event.error) ?? event;
+    }
+  };
+  const drain = (flush: boolean) => {
+    const holdCr = !flush && buffer.endsWith("\r");
+    const work = holdCr ? buffer.slice(0, -1) : buffer;
+    buffer = work.replace(/\r\n/gu, "\n").replace(/\r/gu, "\n") + (holdCr ? "\r" : "");
+    for (;;) {
+      const split = buffer.indexOf("\n\n");
+      if (split === -1) break;
+      const frame = buffer.slice(0, split);
+      buffer = buffer.slice(split + 2);
+      consumeFrame(frame);
+    }
+    if (flush && buffer.trim()) {
+      consumeFrame(buffer);
+      buffer = "";
+    }
+    if (maxBytes > 0 && Buffer.byteLength(buffer, "utf8") > maxBytes) throw invalid("Provider response exceeds byte limit");
+  };
+  try {
+    for (;;) {
+      const { done, value } = await abortable(reader.read(), signal);
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      drain(false);
+    }
+    buffer += decoder.decode();
+    drain(true);
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  if (terminal) {
+    if ((!Array.isArray(terminal.output) || terminal.output.length === 0) && doneItems.length > 0) {
+      return { ...terminal, output: doneItems };
+    }
+    return terminal;
+  }
+  if (streamError) return { status: "failed", error: streamError };
+  return { status: "failed", error: { code: "stream_incomplete" } };
+}
+
 async function envelope(response: Response, signal: AbortSignal, maxBytes: number) {
   const reader = response.body?.getReader();
   if (!reader) return undefined;
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+  if (contentType.includes("text/event-stream")) {
+    return readSseEnvelope(reader, signal, maxBytes);
+  }
   const chunks: Uint8Array[] = [];
   let bytes = 0;
   try {
@@ -238,8 +315,14 @@ function providerFault(response: Response, body?: JsonObject) {
     return new Fault("context_overflow", "Provider context window exceeded");
   }
   if ([401, 403].includes(response.status)) return new Fault("auth_denied", `Provider denied the credential (HTTP ${response.status})`);
-  if (response.status !== 400 && ([408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524].includes(response.status) ||
-    /stream_incomplete|upstream.*clos(?:ed|ing)|stream.*closed/i.test(detail))) {
+  // Origin/gateway timeouts (408/504/524) mean the upstream may still be running and billing the POST:
+  // fail fast as `gateway_timeout` instead of burning immediate back-to-back retries inside `post()`, while keeping
+  // item-scoped callers (e.g. people-shadow) from mistaking a proxy outage for an item fault.
+  if ([408, 504, 524].includes(response.status)) return new Fault("gateway_timeout", diagnostic);
+  const inStreamTransient = typeof code === "string" &&
+    /^(?:server_error|rate_limit_exceeded|overloaded|service_unavailable|internal_error|too_many_requests|upstream_error)$/iu.test(code);
+  if (response.status !== 400 && ([429, 500, 502, 503, 520, 521, 522, 523].includes(response.status) ||
+    inStreamTransient || /stream_incomplete|upstream.*clos(?:ed|ing)|stream.*closed/i.test(detail))) {
     return new Fault("transient_provider", diagnostic, retryAfter(response.headers.get("retry-after")));
   }
   if (!response.ok || body?.error || body?.status === "failed") return new Fault("provider_error", diagnostic);
@@ -247,7 +330,7 @@ function providerFault(response: Response, body?: JsonObject) {
 }
 
 async function post(deps: Deps, a: Attempt, token: string, body: string, beforeSend?: () => void) {
-  const { maxTransientRetries, retryBaseMs, maxResponseBytes } = deps.config.provider;
+  const { stream, maxTransientRetries, retryBaseMs, maxResponseBytes } = deps.config.provider;
   for (let retry = 0; ; retry++) {
     a.check();
     beforeSend?.();
@@ -255,7 +338,8 @@ async function post(deps: Deps, a: Attempt, token: string, body: string, beforeS
     let response: Response | undefined;
     try {
       response = await abortable((deps.fetch ?? fetch)(deps.config.endpoint, { method: "POST", redirect: "error", signal: a.signal,
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body }), a.signal);
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json",
+          Accept: stream ? "text/event-stream, application/json" : "application/json" }, body }), a.signal);
       const json = await envelope(response, a.signal, maxResponseBytes);
       const u = record(json?.usage);
       a.account({ inputTokens: u?.input_tokens, outputTokens: u?.output_tokens, cachedInputTokens: record(u?.input_tokens_details)?.cached_tokens,
@@ -284,7 +368,7 @@ async function post(deps: Deps, a: Attempt, token: string, body: string, beforeS
 }
 function baseRequest(req: Prompt, config: StewardConfig) {
   const effort = req.reasoning ?? config.reasoning;
-  return { model: req.model ?? config.model, instructions: req.systemPrompt, stream: false, store: false,
+  return { model: req.model ?? config.model, instructions: req.systemPrompt, stream: config.provider.stream, store: false,
     ...(effort === "off" ? {} : { reasoning: { effort } }) };
 }
 /**

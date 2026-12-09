@@ -124,6 +124,10 @@ type StewardExpectationsConfig = {
     maxCharsPerSession: number;
     /** Open expectations judged per sweep (`0` = unlimited). */
     maxSweepItems: number;
+    /** Open expectations judged per sweep model call (`0` = unlimited). */
+    sweepBatchSize: number;
+    /** Character budget of session evidence per sweep model call (`0` = unlimited). */
+    maxSweepEvidenceChars: number;
     /** Per model call timeout in ms (`0` = unlimited). */
     timeoutMs: number;
     /** Chat types excluded from session extraction (default: `["direct"]`). Opted-in DMs stay in strict per-person audiences. */
@@ -262,6 +266,7 @@ export type StewardConfig = {
         maxStrikes: number;
     };
     provider: {
+        stream: boolean;
         maxTransientRetries: number;
         retryBaseMs: number;
         maxSchemaRetries: number;

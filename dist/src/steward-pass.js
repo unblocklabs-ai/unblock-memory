@@ -32,6 +32,35 @@ export function releaseFencedClaim(workStore, claim, options) {
         throw error;
     }
 }
+const STRIKEABLE_SCHEDULED_CODES = new Set([
+    "timeout",
+    "gateway_timeout",
+    "context_overflow",
+    "invalid_output",
+    "budget_exhausted",
+    "provider_error",
+]);
+/**
+ * Whether a scheduled `mode='run'` failure should increment consecutive strikes for exponential backoff.
+ * Provider timeouts (including Cloudflare 524 / 504 / 408), context overflows, malformed output, budget exhaustion
+ * and persistent provider errors back off; graceful aborts, missing credentials, auth denials, short-lived transient
+ * provider blips and local filesystem guards stay at 0 strikes.
+ */
+export function isStrikeableScheduledFailure(reason) {
+    if (!reason)
+        return false;
+    if (STRIKEABLE_SCHEDULED_CODES.has(reason))
+        return true;
+    if (reason.startsWith("provider_error(")) {
+        return !/,\s*(?:transient_provider|missing_credentials|auth_denied|aborted|lifecycle_reload)\b/u.test(reason);
+    }
+    return false;
+}
+/** Exponential retry timestamp for scheduled `mode='run'` stewards: baseDelayMs * 2^strikes, capped at maxBackoffMs (default 6h). */
+export function scheduledRetryDueAt(nowMs, baseDelayMs, consecutiveStrikes, maxBackoffMs = 6 * 60 * 60_000) {
+    const cap = Math.max(baseDelayMs, maxBackoffMs);
+    return nowMs + Math.min(cap, baseDelayMs * 2 ** Math.min(Math.max(0, consecutiveStrikes), 10));
+}
 /** Sums two completion receipts; a token or cost field appears once either side reported it. */
 export function mergeCompletionUsage(total, next) {
     if (!total)

@@ -137,6 +137,10 @@ type StewardExpectationsConfig = {
   maxCharsPerSession: number;
   /** Open expectations judged per sweep (`0` = unlimited). */
   maxSweepItems: number;
+  /** Open expectations judged per sweep model call (`0` = unlimited). */
+  sweepBatchSize: number;
+  /** Character budget of session evidence per sweep model call (`0` = unlimited). */
+  maxSweepEvidenceChars: number;
   /** Per model call timeout in ms (`0` = unlimited). */
   timeoutMs: number;
   /** Chat types excluded from session extraction (default: `["direct"]`). Opted-in DMs stay in strict per-person audiences. */
@@ -266,7 +270,7 @@ export type StewardConfig = {
   apiKey?: string; apiKeyFile?: string; maxActiveBackground: number;
   shutdownGraceMs: number;
   work: { maxStrikes: number };
-  provider: { maxTransientRetries: number; retryBaseMs: number; maxSchemaRetries: number; maxResponseBytes: number };
+  provider: { stream: boolean; maxTransientRetries: number; retryBaseMs: number; maxSchemaRetries: number; maxResponseBytes: number };
   deepThought: StewardDeepThoughtConfig; peopleShadow: StewardPeopleShadowConfig;
   captainsLog: StewardCaptainsLogConfig; outcomeLedger: StewardOutcomeLedgerConfig;
   expectations: StewardExpectationsConfig; crystals: StewardCrystalsConfig; overnight: StewardOvernightConfig;
@@ -343,6 +347,8 @@ const DEFAULT_STEWARD_CONFIG: StewardConfig = {
     maxSessionsPerRun: 0,
     maxCharsPerSession: 0,
     maxSweepItems: 0,
+    sweepBatchSize: 25,
+    maxSweepEvidenceChars: 100_000,
     timeoutMs: 0,
     excludeChatTypes: ["direct"],
     workspaceSweepChatTypes: ["channel"],
@@ -507,6 +513,7 @@ export function resolveStewardConfig(value: unknown): StewardConfig {
     shutdownGraceMs: integer(c.shutdownGraceMs, 0, "shutdownGraceMs", 2_147_483_647),
     work: { maxStrikes: integer(w.maxStrikes, 0, "work.maxStrikes") },
     provider: {
+      stream: boolean(provider.stream, "steward.provider.stream"),
       maxTransientRetries: integer(provider.maxTransientRetries, 0, "provider.maxTransientRetries"),
       retryBaseMs: integer(provider.retryBaseMs, 0, "provider.retryBaseMs", 2_147_483_647),
       maxSchemaRetries: integer(provider.maxSchemaRetries, 0, "provider.maxSchemaRetries"),
@@ -581,6 +588,8 @@ export function resolveStewardConfig(value: unknown): StewardConfig {
       maxSessionsPerRun: integer(e.maxSessionsPerRun, 0, "expectations.maxSessionsPerRun"),
       maxCharsPerSession: integer(e.maxCharsPerSession, 0, "expectations.maxCharsPerSession"),
       maxSweepItems: integer(e.maxSweepItems, 0, "expectations.maxSweepItems"),
+      sweepBatchSize: integer(e.sweepBatchSize, 0, "expectations.sweepBatchSize"),
+      maxSweepEvidenceChars: integer(e.maxSweepEvidenceChars, 0, "expectations.maxSweepEvidenceChars"),
       timeoutMs: integer(e.timeoutMs, 0, "expectations.timeoutMs"),
       excludeChatTypes: chatTypeList(e.excludeChatTypes, "expectations.excludeChatTypes"),
       workspaceSweepChatTypes: chatTypeList(e.workspaceSweepChatTypes, "expectations.workspaceSweepChatTypes"),

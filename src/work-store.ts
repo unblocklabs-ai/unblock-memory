@@ -241,13 +241,14 @@ export class WorkStore {
   }
 
   /** Persist validated progress; a crash after this resumes from the artifact without re-running inference. */
-  stageArtifact(claim: WorkClaim, options: { stage: string; artifactJson: string; usageJson?: string | null; now?: number }): WorkClaim {
+  stageArtifact(claim: WorkClaim, options: { stage: string; artifactJson: string; usageJson?: string | null; now?: number; preserveStrikes?: boolean }): WorkClaim {
     requireJson(options.artifactJson, "artifactJson");
     requireJson(options.usageJson, "usageJson");
     const now = safeTimestamp(options.now ?? Date.now(), "now");
+    const preserve = Number(options.preserveStrikes ?? false);
     const changed = this.db.prepare(`UPDATE work_items SET stage=?, artifact_json=?, usage_json=COALESCE(?, usage_json),
-        strikes=0, progressed_attempt=attempt, updated_at=? WHERE kind=? AND scope=? AND status='running' AND attempt=?`)
-      .run(options.stage, options.artifactJson, options.usageJson ?? null, now, claim.kind, claim.scope, claim.attempt).changes;
+        strikes=CASE WHEN ? THEN strikes ELSE 0 END, progressed_attempt=attempt, updated_at=? WHERE kind=? AND scope=? AND status='running' AND attempt=?`)
+      .run(options.stage, options.artifactJson, options.usageJson ?? null, preserve, now, claim.kind, claim.scope, claim.attempt).changes;
     if (!Number(changed)) throw new WorkFenceLostError(claim, "stageArtifact");
     return { ...claim, stage: options.stage, artifactJson: options.artifactJson };
   }

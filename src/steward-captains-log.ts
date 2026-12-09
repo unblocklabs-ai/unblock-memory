@@ -15,7 +15,7 @@ import { conversationAudienceKey, directAudienceKey, redactSecrets } from "./exp
 import { immediateTransaction, tableExists } from "./memory-database.js";
 import { resolveTimezone } from "./session-projector.js";
 import { waitForPublicationLock } from "./skill-proposals-store.js";
-import { claimMissStatus, createStewardFence, mergeCompletionUsage, releaseFencedClaim } from "./steward-pass.js";
+import { claimMissStatus, createStewardFence, isStrikeableScheduledFailure, mergeCompletionUsage, releaseFencedClaim, scheduledRetryDueAt } from "./steward-pass.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import {
   budgetSequencePrefix, earliestOwed, humanChannelLabel, isCronSessionKey, outstandingAt, readActiveSessionWindows, readSessionCandidates,
@@ -678,7 +678,9 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
   if (options.signal?.aborted) return { status: "aborted", sessions: 0 };
   const targetDueAt = startedAt + interval * 60_000;
   // A transient failure retries sooner than a full interval; its window is caught up from the watermark.
-  const retryDueAt = () => now() + Math.min(interval * 60_000, 15 * 60_000);
+  const baseRetryMs = Math.min(interval * 60_000, 15 * 60_000);
+  const retryDueAt = () => now() + baseRetryMs;
+  let priorStrikes = 0;
   const leaseMs = options.leaseMs ?? DEFAULTS.steward.leaseMs;
   const key = { kind: CAPTAINS_LOG_KIND, scope: agentId, mode: "run" } as const;
   let claim: WorkClaim | undefined;
@@ -701,6 +703,7 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
       workStore.enqueue({ ...key, dueAt: 0, now: startedAt });
       claim = acquireClaim(startedAt);
       if (!claim) return unavailable(workStore);
+      priorStrikes = workStore.get(key.kind, key.scope)?.strikes ?? 0;
       fence?.startHeartbeat(claim);
       ensureCaptainsLogSchema(workStore.db);
     }
@@ -850,8 +853,11 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
 
   function release(status: "aborted" | "failed", reason = "aborted"): CaptainsLogPassResult {
     if (claim && workStore) {
-      const retryAt = status === "failed" ? retryDueAt() : targetDueAt;
-      if (releaseFencedClaim(workStore, claim, { error: reason, retryAt, usageJson: usage ? JSON.stringify(usage) : undefined, now: now() })) {
+      const addStrike = status === "failed" && isStrikeableScheduledFailure(reason);
+      const retryAt = status === "failed"
+        ? (addStrike ? scheduledRetryDueAt(now(), baseRetryMs, priorStrikes) : retryDueAt())
+        : targetDueAt;
+      if (releaseFencedClaim(workStore, claim, { error: reason, retryAt, addStrike, usageJson: usage ? JSON.stringify(usage) : undefined, now: now() })) {
         nextDueAt = retryAt;
       }
     }

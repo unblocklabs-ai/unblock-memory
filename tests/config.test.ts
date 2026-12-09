@@ -599,7 +599,8 @@ test("steward is optional and enabled by default; host manifest and runtime reso
     }, "lateEvidenceRescanMs stays unset: the ledger's own two-day default applies");
     assert.deepEqual(steward.expectations, {
       enabled: true, intervalMinutes: 60, lookbackMinutes: 70, dueLeadMinutes: 60, sweepAfterMinutes: 1440, maxSessionsPerRun: 0,
-      maxCharsPerSession: 0, maxSweepItems: 0, timeoutMs: 0, excludeChatTypes: ["direct"], workspaceSweepChatTypes: ["channel"],
+      maxCharsPerSession: 0, maxSweepItems: 0, sweepBatchSize: 25, maxSweepEvidenceChars: 100_000, timeoutMs: 0,
+      excludeChatTypes: ["direct"], workspaceSweepChatTypes: ["channel"],
       extract: true, sweep: true, blockerAutoExpireMinutes: 4320,
       captainsLogDecisionResolve: true, captainsLogResolveChatTypes: ["workspace", "channel"],
       captainsLogResolveMinConfidence: 0.85, captainsLogResolveTimeoutMs: 15_000,
@@ -632,7 +633,8 @@ test("steward is optional and enabled by default; host manifest and runtime reso
       },
       expectations: {
         enabled: false, intervalMinutes: 30, lookbackMinutes: 40, dueLeadMinutes: 0, sweepAfterMinutes: 0, maxSessionsPerRun: 10,
-        maxCharsPerSession: 4_000, maxSweepItems: 25, timeoutMs: 45_000, excludeChatTypes: ["direct" as const, "group" as const],
+        maxCharsPerSession: 4_000, maxSweepItems: 25, sweepBatchSize: 0, maxSweepEvidenceChars: 0, timeoutMs: 45_000,
+        excludeChatTypes: ["direct" as const, "group" as const],
         workspaceSweepChatTypes: ["channel" as const, "group" as const, "direct" as const],
         extract: false, sweep: false, blockerAutoExpireMinutes: 0,
         captainsLogDecisionResolve: false,
@@ -672,6 +674,11 @@ test("steward is optional and enabled by default; host manifest and runtime reso
     { steward: { expectations: { blockerAutoExpireMinutes: 1.5 } } },
     { steward: { expectations: { maxCharsPerSession: 1.5 } } },
     { steward: { expectations: { maxSweepItems: -1 } } },
+    { steward: { expectations: { sweepBatchSize: -1 } } },
+    { steward: { expectations: { sweepBatchSize: 1.5 } } },
+    { steward: { expectations: { maxSweepEvidenceChars: -1 } } },
+    { steward: { expectations: { maxSweepEvidenceChars: 1.5 } } },
+    { steward: { provider: { stream: "yes" } } },
     { steward: { expectations: { timeoutMs: -1 } } },
     { steward: { expectations: { excludeChatTypes: ["dm"] } } },
     { steward: { expectations: { excludeChatTypes: "direct" } } },

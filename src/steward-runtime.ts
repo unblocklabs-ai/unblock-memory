@@ -267,6 +267,8 @@ function expectationsPassOptions(
     maxSessionsPerRun: config.maxSessionsPerRun,
     maxCharsPerSession: config.maxCharsPerSession,
     maxSweepItems: config.maxSweepItems,
+    sweepBatchSize: config.sweepBatchSize,
+    maxSweepEvidenceChars: config.maxSweepEvidenceChars,
     timeoutMs: config.timeoutMs,
     excludeChatTypes: config.excludeChatTypes,
     workspaceSweepChatTypes: config.workspaceSweepChatTypes,

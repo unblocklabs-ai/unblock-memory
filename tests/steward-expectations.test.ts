@@ -158,7 +158,7 @@ test("deterministic-only pass runs with no runner, no model cost, and survives a
   assert.equal(failed.status, "failed");
   assert.equal(failed.deterministic?.captainsLog.resolved, 1, "deterministic writes commit before the model call");
   assert.equal(f.rows().find(row => row.dedupKey === logKey("shopify quota"))?.status, "kept");
-  assert.equal(f.item()?.strikes, 0);
+  assert.equal(f.item()?.strikes, 1, "persistent provider_error increments strike for exponential backoff");
   assert.equal(JSON.parse(f.item()?.artifactJson ?? "{}").lastCapturedAtMs, 0, "capture time does not advance on failure");
 
   f.advance(INTERVAL);

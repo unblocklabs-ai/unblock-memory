@@ -238,6 +238,7 @@
     "shutdownGraceMs": 5000,
     "work": { "maxStrikes": 3 },
     "provider": {
+      "stream": true,
       "maxTransientRetries": 2,
       "retryBaseMs": 100,
       "maxSchemaRetries": 1,
