@@ -72,6 +72,7 @@ test("config defaults, nested overrides and strict boundaries", () => {
       extract: true, sweep: true, blockerAutoExpireMinutes: 4320,
       captainsLogDecisionResolve: true, captainsLogResolveChatTypes: ["workspace", "channel"],
       captainsLogResolveMinConfidence: 0.85, captainsLogResolveTimeoutMs: 15_000,
+      decisionBatchSize: 24, maxVerifyAttempts: 3, mirrorSelfWork: true, signalBridge: true,
     },
     crystals: {
       enabled: true, intervalMinutes: 360, reclusterMinIntervalMinutes: 720, autoRecluster: true, minClusterSize: 3,

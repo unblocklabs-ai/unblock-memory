@@ -29,6 +29,7 @@ export type ExpectationsQuery = TurnAudience & {
     personId?: string;
     dueLeadMs?: number;
     includeWorkspaceBlockers?: boolean;
+    /** Read every audience. Honored only on a direct (private) turn: a shared turn never sees another audience's rows. */
     allAudiences?: boolean;
 };
 type ExpectationKind = "commitment" | "prediction" | "blocker" | "decision_outcome" | "todo";

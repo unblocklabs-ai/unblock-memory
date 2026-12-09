@@ -381,3 +381,18 @@ test("no resolved status can fire even when every row is overdue", t => {
   })));
   assert.deepEqual(selectTriggeredExpectations(db, { agentId: AGENT, nowMs: NOW }).map(h => h.id), ["open"]);
 });
+
+test("session recall scope 'all' widens only the operator's DM: a private expectation never whispers into a shared turn", async t => {
+  const { db, whisper } = fixture(t, "file");
+  seed(db, { id: "boss-dm", audience: "direct:slack:team1:U_BOSS", chatType: "direct", summary: "Private raise for Alice",
+    trigger: { keywords: ["status"] } });
+  const hook = whisper({ cooldownTurns: 0, allAudiences: () => true } as Partial<ExpectationsWhispererConfig>);
+  const operator = { medium: "slack", chatType: "direct" as const, trustTier: "trusted_operator" as const };
+  const turn = (context: Partial<Context>, n: number, trustTier?: "trusted_operator") => hook(event, { ...shared, ...context,
+    runId: `scope-${n}`, ooda: { conversationId: "c1", principal: { ...operator, trustTier } } } as Context);
+  assert.deepEqual(hints(await turn({}, 1, "trusted_operator")), [], "the operator's shared-channel turn stays channel-scoped");
+  const dm = { sessionKey: "agent:bill:slack:direct:U_ALICE", chatId: "D_ALICE", senderId: "U_ALICE", chatType: "direct" };
+  assert.deepEqual(hints(await turn(dm, 2)), [], "another person's DM never sees the operator's DM");
+  const own = { sessionKey: "agent:bill:slack:direct:U_OWNER", chatId: "D_OWNER", senderId: "U_OWNER", chatType: "direct" };
+  assert.deepEqual(hints(await turn(own, 3, "trusted_operator")).map(item => item.id), ["boss-dm"], "the operator's own DM sees every audience");
+});

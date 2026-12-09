@@ -146,8 +146,9 @@ test("confirmed human commits and Slack directory feed the real People tools and
   assert.equal((await inspect("U_MIRA")).injectionEligible, true);
   const dbPath = join(h.state, MEMORY_DATABASE);
   using db = openMemoryDatabase(dbPath);
-  const expected = upsertExpectation(db, { agentId: "bill", kind: "commitment", dedupKey: "other-conversation",
-    sourceKind: "manual", sourceRef: "manual:1", audienceKey: directAudienceKey("slack", "other", "someone")!, chatType: "direct",
+  // Session recall scope `all` widens only the operator's DM (expectations-signals.test.ts); this is Mira's own DM.
+  const expected = upsertExpectation(db, { agentId: "bill", kind: "commitment", dedupKey: "mira-conversation",
+    sourceKind: "manual", sourceRef: "manual:1", audienceKey: directAudienceKey("slack", "work", "U_MIRA")!, chatType: "direct",
     summary: "Verify the velvet fuse", expectedState: "Fuse checked", dueAtMs: Date.now() - 1_000 });
   const builtins = [
     { name: "skills_read", params: { name: "does-not-match" }, result: { content: [], details: { skillPath } } },
@@ -182,7 +183,7 @@ test("confirmed human commits and Slack directory feed the real People tools and
     assert.equal(record(safety)?.kind, undefined);
     const internal = {
       ...h.wakeContext("", { runId: "child-completion", prompt: "Resume after the child completes." }),
-      internalWake: "child_completion",
+      internalWake: "child_completion" as const,
     };
     assert.equal(await retrieval.contribute({
       ...internal,
@@ -362,7 +363,7 @@ test("OODA wake identity observations are independent of injection and limited t
     const { personId, ...legacy } = principal;
     await h.wake("", { principal: legacy });
     assert.equal(record((await inspect()).person)?.corePersonId, personId);
-    const unlinked = { ...legacy, personId: null };
+    const unlinked = { ...legacy, personId: null } as unknown as typeof legacy; // Older hosts sent an explicit null.
     using db = openMemoryDatabase(join(h.state, MEMORY_DATABASE));
     db.exec("BEGIN IMMEDIATE");
     try {

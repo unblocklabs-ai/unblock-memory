@@ -547,8 +547,11 @@ const CAPTAINS_LOG_RESOLVED = "captains_log_resolved";
 const CAPTAINS_LOG_EXPIRED = "captains_log_auto_expired";
 /** `resolutionEvidence.source` of a post-Captain's-Log d1.2 resolution. */
 export const CAPTAINS_LOG_DECISION_SOURCE = "captains_log_decision";
+/** `resolutionEvidence.source` of an OODA Signal Bus d1.2 resolution. */
+export const SIGNAL_DECISION_SOURCE = "signal_decision";
 /** Resolutions that a fresh capture of the same topic may reopen (never an operator's dismissal). */
-const CAPTAINS_LOG_REOPENABLE = new Set([CAPTAINS_LOG_RESOLVED, CAPTAINS_LOG_EXPIRED, "steward_sweep", CAPTAINS_LOG_DECISION_SOURCE]);
+const CAPTAINS_LOG_REOPENABLE = new Set([CAPTAINS_LOG_RESOLVED, CAPTAINS_LOG_EXPIRED, "steward_sweep", CAPTAINS_LOG_DECISION_SOURCE,
+    SIGNAL_DECISION_SOURCE]);
 const PEOPLE_TODO_PREFIX = "people_todo:";
 const PEOPLE_TODO_RESOLVED = "people_todo_resolved";
 const PEOPLE_TODO_SUPPRESSED = "people_todo_suppressed";
@@ -604,13 +607,13 @@ function todoFields(kind, contextJson) {
     const senderIds = [...new Set(["senderId", "externalId"].flatMap(key => { const value = text(key); return value ? [value] : []; }))];
     return { personId, label, summary, expectedState, senderIds };
 }
-function syncCaptainsLog(db, agentId, nowMs, expireMinutes, result, changedIds) {
+function syncCaptainsLog(db, agentId, nowMs, expireMinutes, result, changedIds, mirror = true) {
     // Legacy ledger rows have no trustworthy conversation identity. Do not turn them into workspace expectations.
     const scoped = columnExists(db, "captains_log_entries", "audience_key");
     result.captainsLog.skipped = !scoped;
     const native = columnExists(db, "captains_log_entries", "native_channels_json") ? "native_channels_json" : "'[]'";
     const groups = new Map();
-    for (const row of !scoped ? [] : db.prepare(`SELECT id, topic, summary, channels_json, ${native} AS native_channels_json, session_refs_json,
+    for (const row of !scoped || !mirror ? [] : db.prepare(`SELECT id, topic, summary, channels_json, ${native} AS native_channels_json, session_refs_json,
       audience_key,
       captured_at_ms, day FROM captains_log_entries WHERE agent_id=? AND blocked=1 AND resolved_at_ms IS NULL
       AND TRIM(audience_key) NOT IN ('', 'workspace')
@@ -834,8 +837,9 @@ export function syncDeterministicExpectations(db, agentId, nowMs = Date.now(), o
         (audience_key='workspace' AND chat_type!='workspace')
         OR (chat_type IN ('channel', 'group', 'direct') AND audience_key NOT GLOB chat_type || ':?*:?*:?*'))`)
             .run("Retired: audience could not be proven for this conversation", JSON.stringify({ source: "audience_retired" }), nowMs, nowMs, agentId).changes);
-        if (tableExists(db, "captains_log_entries"))
-            syncCaptainsLog(db, agentId, nowMs, expireMinutes, result);
+        if (tableExists(db, "captains_log_entries")) {
+            syncCaptainsLog(db, agentId, nowMs, expireMinutes, result, undefined, options.mirrorCaptainsLog !== false);
+        }
         if (tableExists(db, "people_todos"))
             syncPeopleTodos(db, agentId, nowMs, result);
         return result;

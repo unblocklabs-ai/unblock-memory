@@ -503,3 +503,32 @@ test("an unattributed channel's unread 'Rolled back' is never consumed: its id a
   await f.run({ extract: false });
   assert.equal(f.rows().find(row => row.id === item.id)!.status, "broken", "the next pass reads B and judges the complete evidence");
 });
+
+/** One sweep whose host snapshot looks unstable (a changed `data_version`) for the first `unstable` verifications. */
+async function churningSnapshots(t: TestContext, maxVerifyAttempts: number, unstable: number) {
+  const f = fixture(t, { sweep: keywordJudge });
+  const item = f.expect({ dueAtMs: START - 10 * MINUTE });
+  f.seed("ops", "Shipped.", "channel", START - 30 * MINUTE);
+  const prepare = DatabaseSync.prototype.prepare;
+  let snapshots = 0;
+  t.mock.method(DatabaseSync.prototype, "prepare", function(this: DatabaseSync, sql: string) {
+    const statement = prepare.call(this, sql);
+    if (sql === "PRAGMA data_version" && this !== f.workStore.db) {
+      const get = statement.get.bind(statement), churning = ++snapshots <= unstable;
+      let reads = 0;
+      t.mock.method(statement, "get", () => ++reads > 1 && churning ? { data_version: -1 } : get());
+    }
+    return statement;
+  });
+  await f.run({ extract: false, maxVerifyAttempts });
+  return [snapshots, f.rows().find(row => row.id === item.id)!.status];
+}
+
+test("maxVerifyAttempts caps sweep snapshot re-verification; 0 re-verifies until the snapshot is stable", async t => {
+  await t.test("a capped churn holds the verdict", async t => {
+    assert.deepEqual(await churningSnapshots(t, 2, Infinity), [2, "open"]);
+  });
+  await t.test("0 = until stable commits it", async t => {
+    assert.deepEqual(await churningSnapshots(t, 0, 4), [5, "kept"]);
+  });
+});

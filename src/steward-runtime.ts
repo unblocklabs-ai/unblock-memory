@@ -30,7 +30,7 @@ import { CAPTAINS_LOG_KIND, listOpenBlockers, pendingCaptainsLogFollowUp, runCap
 import type { StewardConfig } from "./steward-config.js";
 import { CRYSTAL_WORTHINESS_QUESTION, CRYSTALS_KIND, runCrystalsPass, type CrystalsAnalysis, type CrystalsPassOptions, type CrystalsPassResult } from "./steward-crystals.js";
 import {
-  EXPECTATIONS_KIND, resolveExpectationsFromCaptainsLog, runExpectationsPass, type CaptainsLogDecide, type ExpectationsPassOptions, type ExpectationsPassResult,
+  EXPECTATIONS_KIND, resolveExpectationsFromCaptainsLog, runExpectationsPass, type CaptainsLogDecide, type OnExpectationsResolved, type ExpectationsPassOptions, type ExpectationsPassResult,
   type ResolveFromCaptainsLogResult,
 } from "./steward-expectations.js";
 import {
@@ -141,6 +141,8 @@ export type StewardRuntimeOptions = {
   startupJitterMaxMs?: number;
   /** Test seam for the post-Captain's-Log d1.2 expectation check (defaults to `@unblocklabs/decisions`). */
   captainsLogDecide?: CaptainsLogDecide;
+  /** Committed model resolutions (OODA: emitted onto the Signal Bus). */
+  onExpectationsResolved?: OnExpectationsResolved;
   /** Memory runtime bridge (lazy: the plugin builds its runtime after registering the Steward). Absent = Crystals skip. */
   memory?(): StewardMemoryAccess | undefined;
 };
@@ -210,7 +212,8 @@ async function drainCaptainsLogFollowUp(options: StewardRuntimeOptions, params: 
               chatTypes: expectations.captainsLogResolveChatTypes,
               workspaceSweepChatTypes: expectations.workspaceSweepChatTypes,
               minConfidence: expectations.captainsLogResolveMinConfidence, timeoutMs: expectations.captainsLogResolveTimeoutMs,
-              signal, decide: options.captainsLogDecide, withFence,
+              batchSize: expectations.decisionBatchSize, signal, decide: options.captainsLogDecide, withFence,
+              onResolved: options.onExpectationsResolved,
             }) : undefined;
           signal?.throwIfAborted();
           if (result) total = total ? { checked: total.checked + result.checked, resolved: total.resolved + result.resolved } : result;
@@ -227,7 +230,7 @@ async function drainCaptainsLogFollowUp(options: StewardRuntimeOptions, params: 
       if (!ids.length) continue;
       try {
         withFence(() => {
-          mirrorCaptainsLogAppend(store.db, agentId, ids);
+          if (expectations.mirrorSelfWork) mirrorCaptainsLogAppend(store.db, agentId, ids);
           settle("mirror_pending", ids);
         });
       } catch (error) {
@@ -250,7 +253,8 @@ function msOption(value: string, flag: string): number {
 /** One Expectations pass, shared by the background tick and `memory-steward expectations --run`. */
 function expectationsPassOptions(
   config: StewardConfig["expectations"],
-  base: Pick<ExpectationsPassOptions, "agentId" | "workStore" | "owner" | "timezone" | "signal" | "syntheticInput" | "transcriptSource" | "ignoreDueAt">,
+  base: Pick<ExpectationsPassOptions, "agentId" | "workStore" | "owner" | "timezone" | "signal" | "syntheticInput" | "transcriptSource" |
+    "ignoreDueAt" | "onResolved">,
   runner: Pick<StewardRunner, "complete"> | undefined,
   databasePath: () => string,
 ): ExpectationsPassOptions {
@@ -269,6 +273,8 @@ function expectationsPassOptions(
     extract: config.extract,
     sweep: config.sweep,
     blockerAutoExpireMinutes: config.blockerAutoExpireMinutes,
+    maxVerifyAttempts: config.maxVerifyAttempts,
+    mirrorSelfWork: config.mirrorSelfWork,
     // Without a runner the pass is deterministic-only and never reads transcripts.
     ...(runner ? { runner, databasePath: databasePath() } : {}),
   };
@@ -561,7 +567,7 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
         }));
       case EXPECTATIONS_KIND:
         return save(lastExpectationsResults, await runExpectationsPass(expectationsPassOptions(
-          expectations, { ...common, timezone, syntheticInput, transcriptSource }, runner, () => transcriptDbForAgent(api.config, agentId),
+          expectations, { ...common, timezone, syntheticInput, transcriptSource, onResolved: options.onExpectationsResolved }, runner, () => transcriptDbForAgent(api.config, agentId),
         )));
       case PEOPLE_SHADOW_KIND:
         if (!runner) break;

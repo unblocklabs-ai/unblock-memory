@@ -21,6 +21,7 @@ import { registerSkillWhisperer } from "./skill-whisperer.js";
 import { registerMyTurn } from "./my-turn.js";
 import { registerSafetyWhisperer } from "./safety-whisperer.js";
 import { createExpectationsWhisperer } from "./expectations-whisperer.js";
+import { createExpectationSignals } from "./ooda-signals-bridge.js";
 import { conversationAudienceKey, directAudienceKey } from "./expectations-store.js";
 import { RecallLedgerWriter } from "./recall-ledger.js";
 import { brightnessRecipeHash } from "./memory-brightness.js";
@@ -254,8 +255,15 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     config.whispererTriggers, undefined, undefined, credentialForBuild);
 
   const peopleInventory = createOodaPeopleInventory(settings);
+  const expectations = config.steward.expectations;
+  const signalsBridge = expectations.enabled && expectations.signalBridge ? createExpectationSignals({
+    signals: host.signals, agentId: env.agentId, dbPath: env.dbPath, logger: host.logger,
+    verify: config.decisionModel.enabled ? { decisionModel: config.decisionModel, minConfidence: expectations.captainsLogResolveMinConfidence,
+      timeoutMs: expectations.captainsLogResolveTimeoutMs, batchSize: expectations.decisionBatchSize,
+      allowedChatTypes: expectations.captainsLogResolveChatTypes } : undefined,
+  }) : undefined;
   const steward = createStewardRuntime({ ...hooks, registrationMode: "full" }, { config: config.steward, pluginConfig: config, timezone: env.timezone,
-    drainOnStop: true,
+    drainOnStop: true, onExpectationsResolved: signalsBridge?.emitResolved,
     transcriptSource: env.transcriptSource, transcriptDbForAgent: () => env.transcriptSource.dbPath,
     workspaceDirForAgent: () => env.workspaceDir, listAgents: () => [env.agentId], dbPathForAgent,
     openWorkStore: dbPath => new WorkStore(dbPath), createRunner: () => runner, peopleInventory: () => peopleInventory,
@@ -365,6 +373,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
       if (!signal.aborted) return emit("session_end", { ...event, messageCount: 0 }, { ...event, agentId: env.agentId });
     });
     if (unsubscribe) disposers.push(unsubscribe);
+    signalsBridge?.start();
     if (settings.intervalMs) {
       const interval = setLongInterval(() => queue(true), settings.intervalMs, { unref: true });
       disposers.push(() => interval.clear());
@@ -410,6 +419,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     await cleanup(() => stores.closeAll());
     await cleanup(() => reader?.[Symbol.dispose]());
     await cleanup(() => deepThoughtStore?.close());
+    await cleanup(() => signalsBridge?.stop());
     await cleanup(async () => {
       if (trackCrystals) await nextTurn(); // Finalized deliveries enqueue on setImmediate.
       await writer?.close();

@@ -42,12 +42,15 @@ export async function eventually<T>(read: () => T | Promise<T>, accept: (value: 
   assert.fail("Condition did not become true: " + JSON.stringify(await read()));
 }
 
-export async function oodaMemory(t: TestContext, pluginConfig: Record<string, unknown> = {}, medium = "slack") {
+export async function oodaMemory(t: TestContext, pluginConfig: Record<string, unknown> = {}, medium = "slack",
+  hostOverrides: Partial<OodaHostContext> = {}) {
   const root = mkdtempSync(join(tmpdir(), "unblock-ooda-phase2-"));
   const workspace = join(root, "workspace"), dbPath = join(root, "ooda.db");
   mkdirSync(workspace);
   const writer = new StateDb(dbPath);
-  const publicReader = openOodaTranscriptReader({ dbPath });
+  // ooda-core pins its own SDK copy; name the reader through ours so the fixture's inferred type stays portable.
+  const publicReader: Omit<OodaTranscriptReader, "agentId" | "dbPath" | "readerModuleUrl" | "getConversation" | "onCommitted" | "readActiveBranch"> &
+    { readBranch: OodaTranscriptReader["readActiveBranch"]; close(): void } = openOodaTranscriptReader({ dbPath });
   const listeners = new Set<(event: TranscriptCommitEvent) => void | Promise<void>>();
   const reader: OodaTranscriptReader = {
     ...publicReader, readActiveBranch: publicReader.readBranch,
@@ -74,6 +77,7 @@ export async function oodaMemory(t: TestContext, pluginConfig: Record<string, un
     registerRpc: (name, handler) => { assert.equal(rpcs.has(name), false); rpcs.set(name, handler); },
     commitIngress: notExpected, dispatchTurn: notExpected, isSessionRunning: notExpected,
     steerSession: notExpected, abortSession: notExpected, executeTool: notExpected, listTools: notExpected, recordOutboundIntent: notExpected,
+    ...hostOverrides,
   };
   await plugin.register({
     host, registerTool: tool => { tools.set(tool.name, tool); registry.register(tool); },

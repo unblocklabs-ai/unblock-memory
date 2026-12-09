@@ -93,6 +93,10 @@ const DEFAULT_STEWARD_CONFIG = {
         captainsLogResolveChatTypes: ["workspace", "channel"],
         captainsLogResolveMinConfidence: 0.85,
         captainsLogResolveTimeoutMs: 15_000,
+        decisionBatchSize: 24,
+        maxVerifyAttempts: 3,
+        mirrorSelfWork: true,
+        signalBridge: true,
     },
     crystals: { enabled: true, ...CRYSTALS_DEFAULTS, allowedCorpora: [...CRYSTALS_DEFAULTS.allowedCorpora] },
     overnight: {
@@ -339,6 +343,10 @@ export function resolveStewardConfig(value) {
             captainsLogResolveChatTypes: expectationChatTypeList(e.captainsLogResolveChatTypes, "expectations.captainsLogResolveChatTypes"),
             captainsLogResolveMinConfidence: unitInterval(e.captainsLogResolveMinConfidence, "expectations.captainsLogResolveMinConfidence"),
             captainsLogResolveTimeoutMs: integer(e.captainsLogResolveTimeoutMs, 0, "expectations.captainsLogResolveTimeoutMs"),
+            decisionBatchSize: integer(e.decisionBatchSize, 0, "expectations.decisionBatchSize"),
+            maxVerifyAttempts: integer(e.maxVerifyAttempts, 0, "expectations.maxVerifyAttempts"),
+            mirrorSelfWork: boolean(e.mirrorSelfWork, "steward.expectations.mirrorSelfWork"),
+            signalBridge: boolean(e.signalBridge, "steward.expectations.signalBridge"),
         },
         crystals: {
             enabled: enabled(cr.enabled, "steward.crystals"),

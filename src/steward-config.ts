@@ -163,6 +163,14 @@ type StewardExpectationsConfig = {
   captainsLogResolveMinConfidence: number;
   /** d1.2 request timeout in ms (`0` = no plugin-side limit; the decisions SDK still caps a request at 60 s). */
   captainsLogResolveTimeoutMs: number;
+  /** Open expectations per d1.2 verdict call (Captain's Log and Signal Bus checks; `0` = all in one call). */
+  decisionBatchSize: number;
+  /** Sweep evidence re-verification rounds before changed audiences are held (`0` = until stable). */
+  maxVerifyAttempts: number;
+  /** Mirror the agent's own blockers/commitments into expectations (OpenClaw default `true`; OODA default `false`: objectives own them). */
+  mirrorSelfWork: boolean;
+  /** Under OODA with `host.signals`: verify open expectations against Signal Bus signals and emit `expectation.resolved`. */
+  signalBridge: boolean;
 };
 /** Memory Crystals: cluster → STM crystal synthesis, STM→LTM promotion and STM decay (`steward-crystals.ts`). */
 type StewardCrystalsConfig = {
@@ -345,6 +353,10 @@ const DEFAULT_STEWARD_CONFIG: StewardConfig = {
     captainsLogResolveChatTypes: ["workspace", "channel"],
     captainsLogResolveMinConfidence: 0.85,
     captainsLogResolveTimeoutMs: 15_000,
+    decisionBatchSize: 24,
+    maxVerifyAttempts: 3,
+    mirrorSelfWork: true,
+    signalBridge: true,
   },
   crystals: { enabled: true, ...CRYSTALS_DEFAULTS, allowedCorpora: [...CRYSTALS_DEFAULTS.allowedCorpora] },
   overnight: {
@@ -579,6 +591,10 @@ export function resolveStewardConfig(value: unknown): StewardConfig {
       captainsLogResolveChatTypes: expectationChatTypeList(e.captainsLogResolveChatTypes, "expectations.captainsLogResolveChatTypes"),
       captainsLogResolveMinConfidence: unitInterval(e.captainsLogResolveMinConfidence, "expectations.captainsLogResolveMinConfidence"),
       captainsLogResolveTimeoutMs: integer(e.captainsLogResolveTimeoutMs, 0, "expectations.captainsLogResolveTimeoutMs"),
+      decisionBatchSize: integer(e.decisionBatchSize, 0, "expectations.decisionBatchSize"),
+      maxVerifyAttempts: integer(e.maxVerifyAttempts, 0, "expectations.maxVerifyAttempts"),
+      mirrorSelfWork: boolean(e.mirrorSelfWork, "steward.expectations.mirrorSelfWork"),
+      signalBridge: boolean(e.signalBridge, "steward.expectations.signalBridge"),
     },
     crystals: {
       enabled: enabled(cr.enabled, "steward.crystals"),

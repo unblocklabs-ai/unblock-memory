@@ -144,7 +144,7 @@ export function resolveOodaConfig(host: ConfigHost, raw = host.pluginConfig) {
       captainsLog: steward?.captainsLog === undefined || record(steward.captainsLog)
         ? { excludeChatTypes: [], ...record(steward?.captainsLog) } : steward.captainsLog,
       expectations: steward?.expectations === undefined || record(steward.expectations)
-        ? { excludeChatTypes: [], ...record(steward?.expectations) } : steward.expectations,
+        ? { excludeChatTypes: [], mirrorSelfWork: false, ...record(steward?.expectations) } : steward.expectations,
     } : full.steward,
     extraction: extraction || full.extraction === undefined ? { chatTypes: extractionTypes, ...extraction } : full.extraction,
     responseAudit: full.responseAudit === undefined || record(full.responseAudit)

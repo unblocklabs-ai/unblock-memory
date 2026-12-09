@@ -1,9 +1,11 @@
 {
     "id": "unblock-memory",
     "name": "Unblock Memory",
-    "version": "0.30.1",
+    "version": "0.31.0",
     "sdkApiVersion": 1,
     "minSdkMinor": 4,
-    "skills": ["./skills"],
+    "skills": [
+        "./skills"
+    ],
     "entry": "./dist/src/ooda-plugin.js"
 }

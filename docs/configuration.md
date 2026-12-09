@@ -1355,8 +1355,8 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
   run), with `captainsLogDecisionResolve` and `decisionModel.enabled`, one batched
   d1.2 `choice` call checks open expectations of eligible chat types against the
   new entries from the same audience (`still_open`/`resolved`/`broken`) and applies only explicit
-  `resolved` (→ `kept`/`right`, surprise 0.1) or `broken` (→ `broken`/`wrong`,
-  surprise 0.85) answers at `>= captainsLogResolveMinConfidence`, closing a mirrored
+  `resolved` (→ `kept`/`right`) or `broken` (→ `broken`/`wrong`) answers at
+  `>= captainsLogResolveMinConfidence` with surprise `1 - p(resolved)`, closing a mirrored
   blocker's ledger entries too. Group and DM expectations require an explicit
   `captainsLogResolveChatTypes` opt-in. A blocker still captured as `[BLOCKED]`
   is not judged. Follow-up is saved with the capture and retried after a failure
@@ -1540,6 +1540,10 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 | `steward.expectations.captainsLogResolveChatTypes` | `["workspace", "channel"]` | Expectation chat types (`"workspace"`, `"channel"`, `"group"`, `"direct"`) evaluated by the post-Captain's-Log d1.2 check; add `"group"` or `"direct"` to opt in |
 | `steward.expectations.captainsLogResolveMinConfidence` | `0.85` | `0`–`1` minimum probability of the chosen `resolved`/`broken` option before the post-Captain's-Log check applies it |
 | `steward.expectations.captainsLogResolveTimeoutMs` | `15000` | `>= 0` ms for the post-Captain's-Log d1.2 request (`0` = no plugin-side limit; the decisions SDK still caps one request at 60 s, and larger values are clamped to it) |
+| `steward.expectations.decisionBatchSize` | `24` | `>= 0` open expectations per d1.2 verdict call (post-Captain's-Log and OODA Signal Bus checks); `0` = all candidates in one call |
+| `steward.expectations.maxVerifyAttempts` | `3` | `>= 0` sweep evidence re-verification rounds before audiences whose transcripts changed are held for the next pass; `0` = repeat until stable |
+| `steward.expectations.mirrorSelfWork` | `true` (OODA: `false`) | Mirror the agent's own Captain's Log `[BLOCKED]` rows and self-commitments into expectations. Off, already-mirrored rows still reconcile and expire; world predictions and other people's commitments are unaffected |
+| `steward.expectations.signalBridge` | `true` | OODA hosts with `host.signals` only: tail the Signal Bus (consumer `unblock-memory:expectations`), d1.2-verify open expectations whose triggers match a signal the expectation's audience may see, and emit `expectation.resolved` (`surprise = 1 - p(held)`) back onto the bus |
 | `steward.crystals.enabled` | `true` | Starts the Memory Crystals loop on Gateway start; decay and promotion need no Steward credential |
 | `steward.crystals.intervalMinutes` | `360` | `>= 1` minutes between passes |
 | `steward.crystals.reclusterMinIntervalMinutes` | `720` | `>= 0` minutes between automatic reclusters |

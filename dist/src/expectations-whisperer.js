@@ -76,9 +76,11 @@ function priority(item) {
 export function selectTriggeredExpectations(db, query) {
     return matchTriggers(db, query, loadTriggers(db, query));
 }
+const widened = (query) => query.allAudiences === true && query.chatType === "direct";
 function loadTriggers(db, query, selectedIds) {
     if (!hasTable(db, "expectations"))
         return [];
+    const allAudiences = widened(query);
     // Workspace rows are workspace-approved and visible everywhere. A channel/group/direct row is visible ONLY inside
     // that exact conversation: a private group blocker is never broadcast into DMs or other channels.
     const rows = db.prepare(`
@@ -87,11 +89,11 @@ function loadTriggers(db, query, selectedIds) {
     FROM expectations
     WHERE agent_id = ? AND status = 'open'
     ${selectedIds === undefined ? "" : "AND id IN (SELECT value FROM json_each(?))"}
-    ${query.allAudiences ? "" : `AND NOT (source_kind = 'captains_log' AND TRIM(audience_key) IN ('', 'workspace')) AND (
+    ${allAudiences ? "" : `AND NOT (source_kind = 'captains_log' AND TRIM(audience_key) IN ('', 'workspace')) AND (
       (chat_type = 'workspace' AND audience_key = 'workspace')
       OR (chat_type = ? AND audience_key = ?)
     )`}
-  `).all(query.agentId, ...(selectedIds === undefined ? [] : [selectedIds]), ...(query.allAudiences ? [] : [query.chatType ?? null, scopedAudience(query)]));
+  `).all(query.agentId, ...(selectedIds === undefined ? [] : [selectedIds]), ...(allAudiences ? [] : [query.chatType ?? null, scopedAudience(query)]));
     return rows.map(row => ({ row, trigger: record(JSON.parse(row.trigger_spec_json)) }));
 }
 function matchTriggers(db, query, rows) {
@@ -122,7 +124,7 @@ function matchTriggers(db, query, rows) {
         // `includeWorkspaceBlockers` only ever widens workspace-approved blockers.
         const activeBlocker = row.kind === "blocker" &&
             (channelMatch || (row.chat_type === "workspace" ? workspaceBlockers
-                : !query.allAudiences || row.audience_key === scopedAudience(query)));
+                : !widened(query) || row.audience_key === scopedAudience(query)));
         const keywordMatch = !!prompt && strings(trigger?.keywords).some(keyword => hasKeyword(prompt, keyword));
         const reasons = [];
         if (channelMatch)
@@ -236,9 +238,10 @@ export function createExpectationsWhisperer(api, dbPathForAgent, config = {}) {
             ...audience, agentId, nowMs: Date.now(),
             prompt: event.currentUserMessage ?? queryUserText(event.prompt, audience.senderId),
             dueLeadMs, includeWorkspaceBlockers,
-            allAudiences: context.ooda && config.allAudiences?.(context.ooda.conversationId),
+            // Session recall scope `all` widens only the operator's own DM, never a shared turn or another person's DM.
+            allAudiences: context.ooda?.principal.trustTier === "trusted_operator" && config.allAudiences?.(context.ooda.conversationId),
         };
-        const readItems = (selectedIds) => readers.read(agentId, dbPathForAgent(agentId), JSON.stringify([query.allAudiences, query.chatType, scopedAudience(query)]), db => loadTriggers(db, query), (rows, db) => matchTriggers(db, { ...query, nowMs: Date.now() }, selectedIds === undefined ? rows : loadTriggers(db, query, selectedIds)), []);
+        const readItems = (selectedIds) => readers.read(agentId, dbPathForAgent(agentId), JSON.stringify([widened(query), query.chatType, scopedAudience(query)]), db => loadTriggers(db, query), (rows, db) => matchTriggers(db, { ...query, nowMs: Date.now() }, selectedIds === undefined ? rows : loadTriggers(db, query, selectedIds)), []);
         const selected = new Map();
         let chars = PREFIX.length + SUFFIX.length;
         for (const item of readItems()) {

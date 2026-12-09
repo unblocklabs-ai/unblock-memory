@@ -150,6 +150,14 @@ type StewardExpectationsConfig = {
     captainsLogResolveMinConfidence: number;
     /** d1.2 request timeout in ms (`0` = no plugin-side limit; the decisions SDK still caps a request at 60 s). */
     captainsLogResolveTimeoutMs: number;
+    /** Open expectations per d1.2 verdict call (Captain's Log and Signal Bus checks; `0` = all in one call). */
+    decisionBatchSize: number;
+    /** Sweep evidence re-verification rounds before changed audiences are held (`0` = until stable). */
+    maxVerifyAttempts: number;
+    /** Mirror the agent's own blockers/commitments into expectations (OpenClaw default `true`; OODA default `false`: objectives own them). */
+    mirrorSelfWork: boolean;
+    /** Under OODA with `host.signals`: verify open expectations against Signal Bus signals and emit `expectation.resolved`. */
+    signalBridge: boolean;
 };
 /** Memory Crystals: cluster → STM crystal synthesis, STM→LTM promotion and STM decay (`steward-crystals.ts`). */
 type StewardCrystalsConfig = {

@@ -182,7 +182,8 @@ async function drainCaptainsLogFollowUp(options, params) {
                             chatTypes: expectations.captainsLogResolveChatTypes,
                             workspaceSweepChatTypes: expectations.workspaceSweepChatTypes,
                             minConfidence: expectations.captainsLogResolveMinConfidence, timeoutMs: expectations.captainsLogResolveTimeoutMs,
-                            signal, decide: options.captainsLogDecide, withFence,
+                            batchSize: expectations.decisionBatchSize, signal, decide: options.captainsLogDecide, withFence,
+                            onResolved: options.onExpectationsResolved,
                         }) : undefined;
                     signal?.throwIfAborted();
                     if (result)
@@ -203,7 +204,8 @@ async function drainCaptainsLogFollowUp(options, params) {
                 continue;
             try {
                 withFence(() => {
-                    mirrorCaptainsLogAppend(store.db, agentId, ids);
+                    if (expectations.mirrorSelfWork)
+                        mirrorCaptainsLogAppend(store.db, agentId, ids);
                     settle("mirror_pending", ids);
                 });
             }
@@ -241,6 +243,8 @@ function expectationsPassOptions(config, base, runner, databasePath) {
         extract: config.extract,
         sweep: config.sweep,
         blockerAutoExpireMinutes: config.blockerAutoExpireMinutes,
+        maxVerifyAttempts: config.maxVerifyAttempts,
+        mirrorSelfWork: config.mirrorSelfWork,
         // Without a runner the pass is deterministic-only and never reads transcripts.
         ...(runner ? { runner, databasePath: databasePath() } : {}),
     };
@@ -488,7 +492,7 @@ export function createStewardRuntime(api, options) {
                     ...(outcomeCohort ? { responseCohort: outcomeCohort } : {}),
                 }));
             case EXPECTATIONS_KIND:
-                return save(lastExpectationsResults, await runExpectationsPass(expectationsPassOptions(expectations, { ...common, timezone, syntheticInput, transcriptSource }, runner, () => transcriptDbForAgent(api.config, agentId))));
+                return save(lastExpectationsResults, await runExpectationsPass(expectationsPassOptions(expectations, { ...common, timezone, syntheticInput, transcriptSource, onResolved: options.onExpectationsResolved }, runner, () => transcriptDbForAgent(api.config, agentId))));
             case PEOPLE_SHADOW_KIND:
                 if (!runner)
                     break;

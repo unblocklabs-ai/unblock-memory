@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { Type, type Static } from "typebox";
 import { type ChoiceAnswer, type ChoiceQuestion } from "@unblocklabs/decisions";
 import type { ChatType, UnblockMemoryConfig } from "./config.js";
-import { type DeterministicSyncResult, type ExpectationChatType, type ExpectationKind } from "./expectations-store.js";
+import { type DeterministicSyncResult, type Expectation, type ExpectationChatType, type ExpectationKind, type ResolvedExpectationStatus } from "./expectations-store.js";
 import { type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import { type PartialMessage, type StewardExcerptInput, type TranscriptRole } from "./steward-transcript.js";
 import type { WorkStore } from "./work-store.js";
@@ -98,6 +98,14 @@ export type ExpectationsPassOptions = {
     leaseMs?: number;
     heartbeatMs?: number;
     syntheticInput?: SyntheticInputFilterConfig;
+    /** Sweep evidence re-verification rounds before holding changed audiences (default 3; `0` = until stable). */
+    maxVerifyAttempts?: number;
+    /**
+     * Mirror the agent's own work (Captain's Log `[BLOCKED]` rows, its own commitments) into expectations (default `true`).
+     * Off under OODA, where `objectives` own it; world predictions and other people's commitments stay.
+     */
+    mirrorSelfWork?: boolean;
+    onResolved?: OnExpectationsResolved;
     now?: () => number;
 };
 type PassOutcome = {
@@ -207,20 +215,29 @@ export type CaptainsLogDecisionState = {
         blocked: boolean;
         channels: string[];
     }[];
-    openExpectations: Record<string, {
-        kind: ExpectationKind;
-        channel?: string;
-        summary: string;
-        expectedState: string;
-    }>;
+    openExpectations: OpenExpectations;
 };
-/** Seam for the d1.2 call (defaults to `@unblocklabs/decisions` via `decideWithModel`). */
-export type CaptainsLogDecide = (state: CaptainsLogDecisionState, questions: CaptainsLogQuestions, options: {
+type OpenExpectations = Record<string, {
+    kind: ExpectationKind;
+    channel?: string;
+    summary: string;
+    expectedState: string;
+}>;
+/** Seam for a batched d1.2 verdict call (defaults to `@unblocklabs/decisions` via `decideWithModel`). */
+export type ExpectationDecide<S> = (state: S, questions: CaptainsLogQuestions, options: {
     timeoutMs: number;
     signal?: AbortSignal;
 }) => Promise<{
     answers: Record<string, ChoiceAnswer<CaptainsLogVerdict> | undefined>;
 }>;
+export type CaptainsLogDecide = ExpectationDecide<CaptainsLogDecisionState>;
+/** A committed model resolution (reported after its write), e.g. for the OODA Signal Bus. */
+export type ResolvedExpectation = {
+    item: Expectation;
+    status: ResolvedExpectationStatus;
+    surprise: number;
+};
+export type OnExpectationsResolved = (resolved: readonly ResolvedExpectation[]) => void;
 export type ResolveFromCaptainsLogOptions = {
     /** The plugin memory database holding `expectations` and `captains_log_entries`. */
     db: DatabaseSync;
@@ -235,19 +252,47 @@ export type ResolveFromCaptainsLogOptions = {
     chatTypes?: readonly ExpectationChatType[];
     /** Capture chat types allowed to supply evidence for workspace expectations (default channels only). */
     workspaceSweepChatTypes?: readonly ChatType[];
-    /** Maximum open expectations judged per pass (default `0` = unlimited, batched in chunks of 24 per d1.2 call). */
+    /** Maximum open expectations judged per pass (default `0` = unlimited). */
     maxCandidates?: number;
+    /** Open expectations per d1.2 call (default 24; `0` = all in one call). */
+    batchSize?: number;
     signal?: AbortSignal;
     nowMs?: number;
     decide?: CaptainsLogDecide;
     /** Fence paid dispatch and publication when processing a claimed outbox. */
     withFence?: (write: () => void) => void;
+    onResolved?: OnExpectationsResolved;
 };
 export type ResolveFromCaptainsLogResult = {
     checked: number;
     resolved: number;
     skipped?: "disabled" | "no_credential";
 };
+export declare function defaultExpectationDecide<S>(model: ResolveFromCaptainsLogOptions["decisionModel"]): Promise<ExpectationDecide<S> | undefined>;
+export type ExpectationVerdictOptions<S> = {
+    db: DatabaseSync;
+    agentId: string;
+    candidates: readonly Expectation[];
+    /** The fresh evidence, keyed by its state name (the question asks whether `evidenceKey` resolves each item). */
+    evidenceKey: string;
+    state(openExpectations: OpenExpectations): S;
+    decide: ExpectationDecide<S>;
+    minConfidence: number;
+    timeoutMs: number;
+    batchSize: number;
+    nowMs: number;
+    /** Resolution note label and `resolutionEvidence` (merged with `{ verdict, probability }`). */
+    label: string;
+    evidence: Record<string, unknown>;
+    signal?: AbortSignal;
+    withFence?: (write: () => void) => void;
+    onResolved?: OnExpectationsResolved;
+};
+/**
+ * Batched d1.2 `still_open | resolved | broken` over `candidates`, applying only `resolved` / `broken` answers at
+ * `>= minConfidence` with calibrated surprise. Returns the number of rows committed.
+ */
+export declare function resolveExpectationVerdicts<S>(options: ExpectationVerdictOptions<S>): Promise<number>;
 /**
  * Right after a Captain's Log append: one batched d1.2 `choice` per open expectation in the entries' audience,
  * closing only explicit `resolved` / `broken` outcomes at `>= minConfidence`. A mirrored blocker whose topic was re-captured as

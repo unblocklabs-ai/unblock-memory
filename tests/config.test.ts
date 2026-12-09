@@ -603,6 +603,7 @@ test("steward is optional and enabled by default; host manifest and runtime reso
       extract: true, sweep: true, blockerAutoExpireMinutes: 4320,
       captainsLogDecisionResolve: true, captainsLogResolveChatTypes: ["workspace", "channel"],
       captainsLogResolveMinConfidence: 0.85, captainsLogResolveTimeoutMs: 15_000,
+      decisionBatchSize: 24, maxVerifyAttempts: 3, mirrorSelfWork: true, signalBridge: true,
     });
     assert.deepEqual(resolveConfig(fleet).steward, steward);
   }
@@ -637,6 +638,7 @@ test("steward is optional and enabled by default; host manifest and runtime reso
         captainsLogDecisionResolve: false,
         captainsLogResolveChatTypes: ["workspace" as const, "channel" as const, "group" as const, "direct" as const],
         captainsLogResolveMinConfidence: 0.9, captainsLogResolveTimeoutMs: 0,
+        decisionBatchSize: 0, maxVerifyAttempts: 0, mirrorSelfWork: false, signalBridge: false,
       },
     },
   };
@@ -687,6 +689,9 @@ test("steward is optional and enabled by default; host manifest and runtime reso
     { steward: { expectations: { captainsLogResolveChatTypes: ["dm"] } } },
     { steward: { expectations: { captainsLogResolveTimeoutMs: -1 } } },
     { steward: { expectations: { captainsLogResolveTimeoutMs: 1.5 } } },
+    { steward: { expectations: { decisionBatchSize: -1 } } },
+    { steward: { expectations: { maxVerifyAttempts: 1.5 } } },
+    { steward: { expectations: { mirrorSelfWork: "false" } } },
     { steward: { extra: true } },
     { steward: { deepThought: { extra: 1 } } },
     { steward: { deepThought: { maxTurns: -1 } } },

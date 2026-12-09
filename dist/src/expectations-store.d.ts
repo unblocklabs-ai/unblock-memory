@@ -181,6 +181,8 @@ export type DeterministicSyncOptions = {
      * resolving its linked ledger entries (default `4320` = 72h; `0` = never auto-expire).
      */
     blockerAutoExpireMinutes?: number;
+    /** Mirror new open `[BLOCKED]` entries (default `true`). Off, already-mirrored rows still reconcile and expire. */
+    mirrorCaptainsLog?: boolean;
 };
 export declare const DEFAULT_BLOCKER_AUTO_EXPIRE_MINUTES = 4320;
 export type DeterministicSyncResult = {
@@ -202,6 +204,8 @@ export type DeterministicSyncResult = {
 };
 /** `resolutionEvidence.source` of a post-Captain's-Log d1.2 resolution. */
 export declare const CAPTAINS_LOG_DECISION_SOURCE = "captains_log_decision";
+/** `resolutionEvidence.source` of an OODA Signal Bus d1.2 resolution. */
+export declare const SIGNAL_DECISION_SOURCE = "signal_decision";
 export declare function isAdministrativePeopleTodo(kind: string): boolean;
 /** Recurring captures of one blocker collapse onto this key (case, punctuation and `[BLOCKED]` prefixes ignored). */
 export declare function normalizeBlockerTopic(topic: string): string;

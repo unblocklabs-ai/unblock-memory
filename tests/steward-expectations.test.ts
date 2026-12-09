@@ -7,7 +7,7 @@ import test from "node:test";
 import { ExpectationsStore } from "../src/expectations-store.js";
 import {
   resolveExpectationsFromCaptainsLog, type CaptainsLogDecide, type CaptainsLogDecisionState, type CaptainsLogResolveEntry,
-  type ExpectationsPassOptions, type ResolveFromCaptainsLogOptions,
+  type ExpectationsPassOptions, type ResolvedExpectation, type ResolveFromCaptainsLogOptions,
 } from "../src/steward-expectations.js";
 import type { WorkStore } from "../src/work-store.js";
 import { fixture, INTERVAL, MINUTE, noEvidence, START } from "./helpers/steward-expectations.js";
@@ -595,10 +595,12 @@ test("d1.2 Captain's Log check closes the #fipl-customer-alerts blocker on Greg'
 
   const byId = new Map(f.rows().map(row => [row.id, row]));
   const closed = byId.get(blocker.id)!;
-  assert.deepEqual([closed.status, closed.surpriseScore, closed.resolutionNote], ["kept", 0.1, "d1.2 Captain's Log check: resolved (p=0.93)"]);
+  // Calibrated surprise = 1 - p(resolved): 0.07 for a confident kept, 0.95 for a confident break (p(resolved) = 0.05).
+  assert.deepEqual([closed.status, closed.surpriseScore?.toFixed(2), closed.resolutionNote], ["kept", "0.07", "d1.2 Captain's Log check: resolved (p=0.93)"]);
   assert.deepEqual(closed.resolutionEvidence, { source: "captains_log_decision", verdict: "resolved", probability: 0.93,
     captainsLogEntryIds: ["cl-approved"] });
-  assert.deepEqual([byId.get(prediction.id)?.status, byId.get(prediction.id)?.surpriseScore], ["wrong", 0.85], "predictions map to right/wrong");
+  assert.deepEqual([byId.get(prediction.id)?.status, byId.get(prediction.id)?.surpriseScore?.toFixed(2)], ["wrong", "0.95"],
+    "predictions map to right/wrong");
   assert.equal(f.rows().find(row => row.dedupKey === logKey("shopify quota"))?.status, "open", "still_open answers change nothing");
   const ledger = f.workStore.db.prepare("SELECT resolved_at_ms, resolution_note FROM captains_log_entries WHERE id='fred-1'").get();
   assert.deepEqual({ ...ledger }, { resolved_at_ms: START + 3 * INTERVAL, resolution_note: "d1.2 Captain's Log check: resolved (p=0.93)" });
@@ -615,6 +617,36 @@ test("d1.2 Captain's Log check closes the #fipl-customer-alerts blocker on Greg'
   const delayed = await resolveWith(f, onlyFred.decide, { nowMs: START + 7 * INTERVAL });
   assert.equal(delayed.resolved, 0);
   assert.equal(f.rows().find(row => row.id === blocker.id)?.status, "open", "a delayed receipt predating reopening cannot close the new incarnation");
+});
+
+test("sweep resolutions are reported after commit; mirrorSelfWork=false keeps the agent's own work out of extraction", async t => {
+  const judged = (mirrorSelfWork?: boolean) => {
+    const f = fixture(t, { extract: () => ({ expectations: [] }), sweep: prompt => ({ judgments: prompt.expectations.map(item => ({
+      ref: item.ref, verdict: "broken", surpriseScore: 0.7, resolutionNote: "Missed the release.", sessionRefs: ["s1"] })) }) });
+    const item = f.expect({ dueAtMs: START - 10 * MINUTE });
+    f.seed("ops", "The Acme invoice fix missed the release.");
+    const reported: [string, string, number, string | undefined][] = [];
+    const onResolved = (resolved: readonly ResolvedExpectation[]) => {
+      for (const { item: { id }, status, surprise } of resolved) reported.push([id, status, surprise, f.rows()[0]?.status]);
+    };
+    return f.run({ mirrorSelfWork, onResolved }).then(() => ({ item, reported, systems: f.systems.join("\n") }));
+  };
+  const ooda = await judged(false);
+  assert.deepEqual(ooda.reported, [[ooda.item.id, "broken", 0.7, "broken"]], "reported once, after the row committed");
+  assert.match(ooda.systems, /Skip the assistant's own commitments, todos and blockers/u);
+  assert.doesNotMatch((await judged(undefined)).systems, /Skip the assistant's own/u, "OpenClaw's extraction prompt is unchanged");
+});
+
+test("decisionBatchSize splits d1.2 calls and 0 judges every candidate in one call", async t => {
+  const f = fixture(t);
+  for (const n of [1, 2, 3]) f.expect({ dedupKey: `batch-${n}`, summary: `Batch item ${n}` });
+  const sizes = async (batchSize: number) => {
+    const { decide, calls } = decider();
+    assert.equal((await resolveWith(f, decide, { batchSize })).checked, 3);
+    return calls.map(call => call.refs.length);
+  };
+  assert.deepEqual(await sizes(2), [2, 1]);
+  assert.deepEqual(await sizes(0), [3]);
 });
 
 test("a low-confidence d1.2 choice (< minConfidence) leaves the expectation open", async t => {

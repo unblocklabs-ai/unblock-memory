@@ -485,3 +485,17 @@ test("redactStructured masks nested arrays/objects under credential-named keys a
   assert.equal(out, "token=[redacted]");
   assert.ok(performance.now() - start < 200, "redactSecrets stays linear on repeated unterminated brackets");
 });
+
+test("mirrorCaptainsLog=false (OODA mirrorSelfWork) mirrors no new [BLOCKED] rows but still reconciles mirrored ones", t => {
+  const { db } = fixture(t);
+  db.exec(CAPTAINS_LOG_DDL);
+  addBlocker(db, "b1");
+  assert.equal(syncDeterministicExpectations(db, "main", NOW, { mirrorCaptainsLog: false }).captainsLog.upserted, 0);
+  assert.deepEqual(listExpectations(db, { agentId: "main" }), []);
+  assert.equal(syncDeterministicExpectations(db, "main", NOW).captainsLog.upserted, 1, "OpenClaw's default mirrors it");
+  addBlocker(db, "b2", { topic: "Stripe payout hold" });
+  resolveCaptainsLogBlocker(db, { id: "b1", agentId: "main", resolvedAtMs: NOW + MINUTE, note: "Quota raised" });
+  const result = syncDeterministicExpectations(db, "main", NOW + 2 * MINUTE, { mirrorCaptainsLog: false });
+  assert.deepEqual([result.captainsLog.upserted, result.captainsLog.resolved], [0, 1]);
+  assert.deepEqual(listExpectations(db, { agentId: "main" }).map(item => [item.summary, item.status]), [["Shopify API quota", "kept"]]);
+});

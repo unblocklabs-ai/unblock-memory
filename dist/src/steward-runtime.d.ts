@@ -9,7 +9,7 @@ import { type SkillSource } from "./skill-proposals-store.js";
 import { type CaptainsLogPassResult } from "./steward-captains-log.js";
 import type { StewardConfig } from "./steward-config.js";
 import { type CrystalsPassResult } from "./steward-crystals.js";
-import { type CaptainsLogDecide, type ExpectationsPassResult, type ResolveFromCaptainsLogResult } from "./steward-expectations.js";
+import { type CaptainsLogDecide, type OnExpectationsResolved, type ExpectationsPassResult, type ResolveFromCaptainsLogResult } from "./steward-expectations.js";
 import { type PeopleInventoryContext, type PeopleShadowPassResult } from "./steward-people-shadow.js";
 import { type OvernightThinkingPassResult } from "./steward-overnight.js";
 import type { StewardRunner } from "./steward-runner.js";
@@ -84,6 +84,8 @@ export type StewardRuntimeOptions = {
     startupJitterMaxMs?: number;
     /** Test seam for the post-Captain's-Log d1.2 expectation check (defaults to `@unblocklabs/decisions`). */
     captainsLogDecide?: CaptainsLogDecide;
+    /** Committed model resolutions (OODA: emitted onto the Signal Bus). */
+    onExpectationsResolved?: OnExpectationsResolved;
     /** Memory runtime bridge (lazy: the plugin builds its runtime after registering the Steward). Absent = Crystals skip. */
     memory?(): StewardMemoryAccess | undefined;
 };
