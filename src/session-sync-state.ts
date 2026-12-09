@@ -2,7 +2,8 @@ import { lstatSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DEFAULTS } from "./defaults.js";
-import { immediateTransaction } from "./memory-database.js";
+import { isRecord } from "./guards.js";
+import { ensureSchemaUnderWriteLock, tableExists } from "./memory-database.js";
 import type { SessionMetadata, SessionMessageSpan } from "./session-projector.js";
 import type { SessionSyncResult } from "./session-sync.js";
 
@@ -72,33 +73,31 @@ export type SessionSyncReceipt =
   | ({ status: "completed"; startedAt: string; completedAt: string } & SessionSyncResult)
   | { status: "failed"; startedAt: string; completedAt: string; error: string };
 
-function record(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
 function emptySessionManifest(): SessionManifest {
   return { version: MANIFEST_VERSION, sessions: {} };
 }
 
+function sanitizeStringMap(value: unknown): Record<string, string> | undefined {
+  if (!isRecord(value)) return undefined;
+  const valid = Object.fromEntries(
+    Object.entries(value).filter(([id, entry]) => id.length > 0 && typeof entry === "string"),
+  ) as Record<string, string>;
+  return Object.keys(valid).length ? valid : undefined;
+}
+
 function parseSessionManifest(value: unknown, label: string): SessionManifest {
-  if (!record(value) || value.version !== MANIFEST_VERSION || !record(value.sessions)) {
+  if (!isRecord(value) || value.version !== MANIFEST_VERSION || !isRecord(value.sessions)) {
     throw new Error(`unsupported unblock-memory session manifest: ${label}`);
   }
   const parsed = { ...value } as SessionManifest;
   if (value.failedSessions !== undefined) {
-    const valid = record(value.failedSessions)
-      ? Object.fromEntries(Object.entries(value.failedSessions).filter(([id, fingerprint]) =>
-        id.length > 0 && typeof fingerprint === "string"))
-      : {};
-    if (Object.keys(valid).length) parsed.failedSessions = valid as Record<string, string>;
+    const valid = sanitizeStringMap(value.failedSessions);
+    if (valid) parsed.failedSessions = valid;
     else delete parsed.failedSessions;
   }
   if (value.preservedSessionPaths !== undefined) {
-    const valid = record(value.preservedSessionPaths)
-      ? Object.fromEntries(Object.entries(value.preservedSessionPaths).filter(([id, path]) =>
-        id.length > 0 && typeof path === "string"))
-      : {};
-    if (Object.keys(valid).length) parsed.preservedSessionPaths = valid as Record<string, string>;
+    const valid = sanitizeStringMap(value.preservedSessionPaths);
+    if (valid) parsed.preservedSessionPaths = valid;
     else delete parsed.preservedSessionPaths;
   }
   if (parsed.generation !== undefined && !Number.isSafeInteger(parsed.generation)) delete parsed.generation;
@@ -125,7 +124,7 @@ function readLegacyJson(path: string): unknown {
 }
 
 function legacyReceipt(value: unknown): SessionSyncReceipt | undefined {
-  if (!record(value) || typeof value.startedAt !== "string" || !value.startedAt) return undefined;
+  if (!isRecord(value) || typeof value.startedAt !== "string" || !value.startedAt) return undefined;
   if (value.status === "running") {
     return { status: "failed", startedAt: value.startedAt, completedAt: new Date().toISOString(), error: SESSION_SYNC_INTERRUPTED };
   }
@@ -135,16 +134,14 @@ function legacyReceipt(value: unknown): SessionSyncReceipt | undefined {
 }
 
 function ensureSchema(db: DatabaseSync): void {
-  const read = () => db.prepare("SELECT version FROM memory_schema WHERE component='session_sync'").get()?.version;
-  const ready = (version: unknown) => {
+  const ready = () => {
+    const version = db.prepare("SELECT version FROM memory_schema WHERE component='session_sync'").get()?.version;
     if (version !== undefined && version !== SCHEMA_VERSION) throw new Error("Unsupported session sync state schema version");
     return version === SCHEMA_VERSION &&
-      Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_sync_state'").get()) &&
+      tableExists(db, "session_sync_state") &&
       Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?").get(REVISION_INDEX));
   };
-  if (ready(read())) return;
-  immediateTransaction(db, () => {
-    if (ready(read())) return;
+  ensureSchemaUnderWriteLock(db, ready, () => {
     db.exec(SCHEMA);
     db.prepare("INSERT OR IGNORE INTO memory_schema VALUES ('session_sync',?)").run(SCHEMA_VERSION);
   });
@@ -232,8 +229,7 @@ export function readSessionManifestSnapshot(databasePath: string, agentId: strin
     const db = new DatabaseSync(databasePath, { readOnly: true });
     try {
       db.exec(`PRAGMA busy_timeout=${DEFAULTS.sqlite.mainBusyTimeoutMs}`);
-      const table = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_sync_state'").get();
-      const stored = table ? storedManifestJson(db, agentId) : undefined;
+      const stored = tableExists(db, "session_sync_state") ? storedManifestJson(db, agentId) : undefined;
       if (typeof stored === "string") return parseSessionManifest(JSON.parse(stored), databasePath);
     } finally { db.close(); }
   }

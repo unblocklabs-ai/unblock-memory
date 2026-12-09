@@ -7,6 +7,7 @@ import {
   decideWithModel,
   decisionModelScope,
   DEFAULT_DECISION_MODEL,
+  isInvalidDecisionSchemaError,
 } from "./decision-client.js";
 import { MEMORY_PASSAGE_CHARS } from "./memory-passage.js";
 import { decisionStateBytes } from "./decision-packs.js";
@@ -195,7 +196,7 @@ export async function judgeMemoryPassage(request: ReturnType<typeof memoryUseful
   try {
     result = await decideWithModel({ ...params, model }, request.state, request.questions, { validateModel: true });
   } catch (error) {
-    if (error instanceof DecisionError && error.code === "invalid_response" && error.message !== "Decision model returned invalid JSON") {
+    if (isInvalidDecisionSchemaError(error)) {
       throw new DecisionError("Decision model returned invalid memory judgments", "invalid_response");
     }
     throw error;

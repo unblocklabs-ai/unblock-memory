@@ -26,10 +26,6 @@ Each excerpt must cite a message marked "new". Include the preceding question or
 Leave the list empty when no lasting facts qualify. Do not fill a quota.`;
 const EXTRACTION_FIELDS = { memories: listField({ instructions: EXTRACTION_PROMPT, items: "text" }) };
 let overheadTokens;
-// o200k_base is a budgeting proxy, not the provider's tokenizer; long unbroken runs are counted in bounded chunks.
-function extractionTokens(text) {
-    return o200kTokenCount(text);
-}
 function datedMessage(message) {
     return { ...message, sourceDate: new Date(message.timestamp).toISOString() };
 }
@@ -49,16 +45,17 @@ function transcript(messages, fresh) {
     });
     return { state, bodies };
 }
+// o200k_base is a budgeting proxy, not the provider's tokenizer; long unbroken runs are counted in bounded chunks.
 export function extractionInputTokens(messages, newIds) {
-    return extractionTokens(transcript(messages, new Set(newIds)).state) + extractionOverhead();
+    return o200kTokenCount(transcript(messages, new Set(newIds)).state) + extractionOverhead();
 }
-export function extractionOverhead(_existing = []) {
-    return (overheadTokens ??= extractionTokens(JSON.stringify(EXTRACTION_FIELDS))) + limits.promptReserveTokens;
+export function extractionOverhead() {
+    return (overheadTokens ??= o200kTokenCount(JSON.stringify(EXTRACTION_FIELDS))) + limits.promptReserveTokens;
 }
 export function extractionMessageTokens(message) {
     // Validation sends a JSON message and its ID; budget for whichever stage is larger.
-    const proposal = extractionTokens(header(message, false) + message.text + "\n\n");
-    const validation = extractionTokens(JSON.stringify(datedMessage(message))) + extractionTokens(JSON.stringify(message.id));
+    const proposal = o200kTokenCount(header(message, false) + message.text + "\n\n");
+    const validation = o200kTokenCount(JSON.stringify(datedMessage(message))) + o200kTokenCount(JSON.stringify(message.id));
     return Math.max(proposal, validation) + limits.perMessageTokenOverhead;
 }
 function jsonBytes(value) {
@@ -68,7 +65,7 @@ export function extractionMessageBytes(message) {
     // Reserve each ID in newMessageIds and in the at-most-one quote generated for that message.
     return jsonBytes(datedMessage(message)) + 2 * jsonBytes(message.id) + 2; // two array separators
 }
-export function extractionValidationTranscriptBudget(_existing = []) {
+export function extractionValidationTranscriptBudget() {
     const empty = decisionStateBytes({ messages: [], newMessageIds: [], proposals: [{ text: "", evidence: [] }] });
     const { maxQuoteChars, maxFactChars, maxEvidencePerProposal } = limits;
     const legacy = LEGACY_EXTRACTION_PROPOSAL_LIMITS;
@@ -115,7 +112,7 @@ export async function extractWithDecisionModel(params, budgetedTokens) {
     if (!params.messages.length || !fresh.size)
         return [];
     const { state, bodies } = transcript(params.messages, fresh);
-    if ((budgetedTokens ?? extractionTokens(state) + extractionOverhead()) > EXTRACTION_INPUT_LIMIT) {
+    if ((budgetedTokens ?? o200kTokenCount(state) + extractionOverhead()) > EXTRACTION_INPUT_LIMIT) {
         throw new Error("Extraction input exceeds token budget");
     }
     const { answers } = await extractWithModel({ ...params, timeoutMs: params.timeoutMs ?? limits.proposalTimeoutMs }, state, EXTRACTION_FIELDS);

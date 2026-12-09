@@ -1,6 +1,14 @@
 import type { CorpusMemorySearchResult, CorpusSearchOptions } from "./contracts.js";
 import type { PeoplePrimerConfig } from "./people-primer-config.js";
 import type { PeopleStore } from "./people-store.js";
+type PrimerExcerpt = {
+    id: string;
+    path: string;
+    from: number;
+    lines: number;
+    excerpt: string;
+    corpus: string;
+};
 /** Evidence preparation only. Search is local; approved excerpts go to the decision endpoint.
  * No identity inference, generated claims, dossier writes or automatic injection. */
 export declare function primePersonDossier(params: {
@@ -84,13 +92,7 @@ export declare function primePersonDossier(params: {
         id: string;
         question: string;
     }[];
-    evidence: {
-        id: string;
-        path: string;
-        from: number;
-        lines: number;
-        excerpt: string;
-        corpus: string;
-    }[];
+    evidence: PrimerExcerpt[];
     reason?: undefined;
 }>;
+export {};

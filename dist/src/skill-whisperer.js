@@ -5,15 +5,14 @@ import { HOST_PROMPT_HOOK_TIMEOUT_MS } from "./config.js";
 import { DEFAULTS } from "./defaults.js";
 import { readSkillCatalogEntry, skillCatalogRevision } from "./manager.js";
 import { scoreSkillCatalog } from "./decision-ranking.js";
-import { decisionStageDeadline, isDecisionTimeout, resolveDecisionCredential, DecisionRequestError } from "./decision-client.js";
+import { decisionErrorFields, decisionStageDeadline, isDecisionTimeout, resolveDecisionCredential, DecisionRequestError } from "./decision-client.js";
 import { buildSkillWhispererQuery, MAX_SKILL_QUERY_CHARS, recentSkillMessages } from "./whisperer-context.js";
 import { SkillSessionStore } from "./skill-session-store.js";
 import { abortable } from "./abortable.js";
 import { redactSecrets } from "./expectations-store.js";
 import { isRecord, nonBlank, record } from "./guards.js";
-import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { matchesEndedSession } from "./whisperer-admission.js";
-import { trustedWhispererOrigin, whispererSurface } from "./whisperer-prompt.js";
+import { guardReplayFinalize, hasWhispererTrigger, trustedWhispererOrigin, whispererChatType, whispererSurface, withFinalize, } from "./whisperer-prompt.js";
 const settings = DEFAULTS.skillWhisperer;
 // Tracker sizes; `0` = unlimited.
 const MAX_SESSIONS = settings.maxTrackedSessions || Number.POSITIVE_INFINITY;
@@ -39,14 +38,14 @@ function safeIdentifier(value) {
     return typeof value === "string" && /^[\w.-]{1,64}$/u.test(value) ? value : undefined;
 }
 function routingErrorSummary(error) {
+    const { code: directCode, status: directStatus } = decisionErrorFields(error);
     if (error instanceof DecisionRequestError)
-        return error.status === undefined ? error.code : `${error.code} (HTTP ${error.status})`;
+        return directStatus === undefined ? directCode ?? "unknown error" : `${directCode} (HTTP ${directStatus})`;
     // Log structured error class and machine-readable cause code only; raw exception messages can echo model output or prompt text.
-    const fields = error && typeof error === "object" ? error : undefined;
-    const cause = fields?.cause && typeof fields.cause === "object" ? fields.cause : undefined;
+    const fields = record(error);
     const name = error instanceof Error ? safeIdentifier(error.name) : undefined;
-    const code = safeIdentifier(fields?.code) ?? safeIdentifier(cause?.code);
-    const status = typeof fields?.status === "number" ? fields.status : typeof fields?.statusCode === "number" ? fields.statusCode : undefined;
+    const code = directCode ?? decisionErrorFields(fields?.cause).code;
+    const status = directStatus ?? (typeof fields?.status === "number" ? fields.status : typeof fields?.statusCode === "number" ? fields.statusCode : undefined);
     const parts = [name, code && `code=${code}`, status !== undefined && `HTTP ${status}`].filter(Boolean);
     return parts.length ? parts.join(" ") : "unknown error";
 }
@@ -300,7 +299,7 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
         const hostContext = context;
         const hostSignal = hostContext.abortSignal instanceof AbortSignal ? hostContext.abortSignal : undefined;
         const scope = sessionScope(context);
-        if (stopped || (!surface && context.trigger !== "user") || !scope || !runId || !agentId)
+        if (stopped || !hasWhispererTrigger(context.trigger, surface) || !scope || !runId || !agentId)
             return;
         const ephemeral = isEphemeral(surface);
         const key = sessionKey(agentId, scope, ephemeral);
@@ -311,8 +310,7 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
             const result = await state.result;
             if (!result || state.lastRunId !== runId || state.lifetime.signal.aborted || hostSignal?.aborted)
                 return;
-            const finalize = result.finalize;
-            return hostSignal && finalize ? { ...result, finalize: () => hostSignal.aborted ? undefined : finalize() } : result;
+            return guardReplayFinalize(result, hostSignal);
         }
         if (state.seenRuns.has(runId))
             return;
@@ -341,7 +339,7 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
         const diagnose = (outcome) => diagnostics?.record(agentId, "skill", outcome);
         const started = performance.now();
         const emitted = [];
-        const chatType = nonBlank(hostContext.chatType)?.toLowerCase() ?? chatTypeFromSessionKey(context.sessionKey);
+        const chatType = whispererChatType(hostContext);
         // The sender identity lets person erasure reach this row directly (no recall query need exist for the run). A turn
         // without one could never be erased by person, so its request text is recorded only in a KNOWN shared scope
         // (channel/group); a direct or unknown-scope turn (e.g. a custom `session.mainKey` like `agent:main:inbox`) is not.
@@ -372,7 +370,7 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
             if (route && (route.outcome === "no_candidates" || route.outcome === "rejected"))
                 route.outcome = outcome;
             const result = { appendContext: block };
-            return Object.defineProperty(result, "finalize", { value: () => ownsRun() && !state.lifetime.signal.aborted && !signal.aborted ? result : undefined });
+            return withFinalize(result, () => ownsRun() && !state.lifetime.signal.aborted && !signal.aborted ? result : undefined);
         };
         const finish = (entries, additions = []) => {
             const now = Date.now();
@@ -467,9 +465,9 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
                         if (route)
                             route.outcome = "partial";
                         diagnose("judge_candidate_failed");
+                        const { code: errorCode = "unexpected", status: httpStatus } = error instanceof DecisionRequestError ? decisionErrorFields(error) : {};
                         api.logger.warn("unblock-memory skill_whisperer " + JSON.stringify({ event: "batch_failed", agentId, runId, batchIndex,
-                            errorCode: error instanceof DecisionRequestError ? error.code : "unexpected",
-                            httpStatus: error instanceof DecisionRequestError ? error.status : undefined }));
+                            errorCode, httpStatus }));
                     },
                 }) : eligible.slice(0, limits.maxMatchesPerTurn).map(([, candidate], index) => ({ index, score: candidate.score }));
                 if (route && judgment.signal.aborted && route.scores.length < eligible.length) {

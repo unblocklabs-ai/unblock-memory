@@ -11,7 +11,7 @@ import { PeopleStores, peopleStoreOptions, recordDossierVerificationInTransactio
 import { dossierAssertions, lockPeopleArtifacts, withPeopleArtifacts } from "./people-learning-inventory.js";
 import { openWorkerReader, resolveWorkerSpec } from "./worker-threads.js";
 import { PeopleLearningStore, LEARNING_RECEIPT_SCHEMA } from "./people-learning-store.js";
-import { isLearningEnabled, learningForAgent } from "./people-learning-config.js";
+import { isAnalysisApproved, isLearningEnabled, learningForAgent } from "./people-learning-config.js";
 import { resolveTimezone } from "./session-projector.js";
 import { reconcilePeopleLearning, learningSession, LEARNING_TOOLS } from "./people-learning-cron.js";
 import { MEMORY_DATABASE, hasMemoryTable } from "./memory-database.js";
@@ -44,15 +44,21 @@ function withLearningStore(storePath, agentId, fn) {
         ledger.close();
     }
 }
+function withResponseAuditStore(storePath, fn) {
+    const store = new ResponseAuditStore(storePath);
+    try {
+        return fn(store);
+    }
+    finally {
+        store.close();
+    }
+}
 function resolvePluginConfig(cfg, fallback) {
     const entry = cfg.plugins?.entries?.["unblock-memory"];
     return resolveConfig(entry ? entry.config : fallback);
 }
 function isLearningAuthorized(cfg, config, job) {
     return listAgentIds(cfg).includes(job.agentId) && isLearningEnabled(config, job.agentId, job.kind);
-}
-function isAnalysisApproved(config) {
-    return config.responseAudit.enabled && config.decisionModel.enabled && config.responseAudit.intervalMinutes > 0;
 }
 function auditCohort(config) {
     return responseCohort(config.responseAudit, config.decisionModel.model, config.decisionModel.endpoint);
@@ -207,13 +213,7 @@ async function handleSignalsAction(options) {
     if (!isAnalysisApproved(analysisConfig)) {
         let report;
         if (analysisConfig.responseAudit.enabled && hasMemoryTable(paths.storePath, "response_results")) {
-            const store = new ResponseAuditStore(paths.storePath);
-            try {
-                report = store.report(auditCohort(analysisConfig), responseLookbackStart(options.cachedResponseLookbackDays ?? 8, Date.now()));
-            }
-            finally {
-                store.close();
-            }
+            report = withResponseAuditStore(paths.storePath, store => store.report(auditCohort(analysisConfig), responseLookbackStart(options.cachedResponseLookbackDays ?? 8, Date.now())));
         }
         return jsonResult({ status: "not_approved", report, reason: "Automatic external analysis is not enabled; cached leads only" });
     }
@@ -238,15 +238,11 @@ async function handleSignalsAction(options) {
     let unresolved = 0;
     let report;
     if (hasMemoryTable(paths.storePath, "response_results")) {
-        const store = new ResponseAuditStore(paths.storePath);
-        try {
+        withResponseAuditStore(paths.storePath, store => {
             const cohort = auditCohort(analysisConfig);
             unresolved = store.unresolvedWork(cohort, since, until);
             report = store.report(cohort, since, undefined, { until, bucket: "day" });
-        }
-        finally {
-            store.close();
-        }
+        });
     }
     else
         unresolved++;
@@ -397,6 +393,7 @@ export function registerPeopleLearning(api, initial, stores, options = {}) {
     let getCron;
     let generation = 0;
     let inventoryLifetime = new AbortController();
+    const inventorySignalFor = (signal) => signal ? AbortSignal.any([signal, inventoryLifetime.signal]) : inventoryLifetime.signal;
     const activeInventories = new Set();
     const trackInventory = async (task) => {
         activeInventories.add(task);
@@ -589,8 +586,7 @@ export function registerPeopleLearning(api, initial, stores, options = {}) {
                 if (params.action === "inventory") {
                     if (!isLearningEnabled(config, active.agentId, params.kind))
                         return jsonResult({ status: "disabled" });
-                    const inventorySignal = signal ? AbortSignal.any([signal, inventoryLifetime.signal]) : inventoryLifetime.signal;
-                    return jsonResult(await trackInventory(beginReview(cfg, config, stores, active.agentId, params.kind, stateRoot, { limits: options.limits, signal: inventorySignal })));
+                    return jsonResult(await trackInventory(beginReview(cfg, config, stores, active.agentId, params.kind, stateRoot, { limits: options.limits, signal: inventorySignalFor(signal) })));
                 }
                 const paths = reviewPaths(cfg, config, active.agentId, stateRoot);
                 const runKind = withLearningStore(paths.storePath, active.agentId, ledger => ledger.get(params.runId)?.manifest.kind);
@@ -612,9 +608,8 @@ export function registerPeopleLearning(api, initial, stores, options = {}) {
                     });
                 }
                 if (params.action === "inspect") {
-                    const inventorySignal = signal ? AbortSignal.any([signal, inventoryLifetime.signal]) : inventoryLifetime.signal;
                     return trackInventory(handleInspectAction({ params, cfg, config, stores, agentId: active.agentId, stateRoot, paths,
-                        limits: options.limits, signal: inventorySignal }));
+                        limits: options.limits, signal: inventorySignalFor(signal) }));
                 }
                 return handleCheckpointAction({ params, config, stores, agentId: active.agentId, paths });
             },

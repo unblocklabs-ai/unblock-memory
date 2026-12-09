@@ -16,6 +16,7 @@ import {
 import { Type } from "typebox";
 import type { UnblockMemoryConfig } from "./config.js";
 import { DEFAULTS } from "./defaults.js";
+import { record } from "./guards.js";
 
 export {
   matchesDecisionModel,
@@ -52,6 +53,29 @@ export function estimateDecisionTokens(value: unknown): number {
 /** A decision-model deadline: the request's own timeout, or the caller's timed-out signal. */
 export function isDecisionTimeout(error: unknown, signal: AbortSignal): boolean {
   return (error instanceof DecisionError && error.code === "timeout") || abortedByTimeout(signal);
+}
+
+/** Validates a raw `{ type: "noul", noul: 0..1 }` answer from `decideRaw()`. */
+export function readNoulScore(answer: unknown): number | undefined {
+  const value = record(answer);
+  if (value?.type !== "noul" || typeof value.noul !== "number" || !Number.isFinite(value.noul)) return undefined;
+  return value.noul >= 0 && value.noul <= 1 ? value.noul : undefined;
+}
+
+/** Distinguishes SDK answer-schema validation errors from invalid JSON transport replies. */
+export function isInvalidDecisionSchemaError(error: unknown): boolean {
+  return error instanceof DecisionError && error.code === "invalid_response" && error.message !== "Decision model returned invalid JSON";
+}
+
+/** Safe, low-cardinality error fields (never raw bodies or credentials) for whisperer telemetry. */
+export function decisionErrorFields(error: unknown): { code?: string; status?: number } {
+  if (error instanceof DecisionError) {
+    return { ...(error.code ? { code: error.code } : {}), ...(error.status !== undefined ? { status: error.status } : {}) };
+  }
+  const fields = record(error);
+  const code = typeof fields?.code === "string" && /^[a-z0-9_.-]{1,64}$/iu.test(fields.code) ? fields.code : undefined;
+  const status = typeof fields?.status === "number" && Number.isInteger(fields.status) ? fields.status : undefined;
+  return { ...(code ? { code } : {}), ...(status !== undefined ? { status } : {}) };
 }
 
 /** Explicit credentials take precedence; a missing explicit file never selects another key. */

@@ -1,4 +1,4 @@
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 export declare const SKILL_PROPOSAL_KINDS: readonly ["description_update", "pitfall_patch", "new_skill"];
 export declare const SKILL_PROPOSAL_STATUSES: readonly ["pending", "approved", "rejected", "applied", "superseded"];
 export type SkillProposalKind = typeof SKILL_PROPOSAL_KINDS[number];

@@ -20,6 +20,91 @@ const OUTCOME_DECAY_MS = 30 * DAY_MS;
 const OUTCOME_WEIGHTS = { helped: 1, hurt: -1.5, ignored: -0.12 };
 // One bound batch parameter, without a SQLite variable-count limit on the number of subjects.
 const SUBJECTS = "(SELECT value FROM json_each(:subjects))";
+function accumulateActrEvidence(db, hasColumns, window, nowMs, decayRate, add) {
+    const hasReads = hasColumns("recall_reads", "source_path", "read_at_ms", "agent_id", "status");
+    const hasHits = hasColumns("recall_hits", "source_path", "hit_at_ms", "query_id", "disposition") &&
+        hasColumns("recall_queries", "id", "agent_id");
+    if (!hasReads && !hasHits)
+        return false;
+    const activation = (at) => Math.max(1, (nowMs - at) / HOUR_MS) ** -decayRate;
+    if (hasReads) {
+        for (const row of db.prepare(`SELECT source_path, read_at_ms FROM recall_reads
+      WHERE agent_id=:agent AND status='ok' AND read_at_ms BETWEEN :since AND :now
+        AND source_path IN ${SUBJECTS}`).iterate(window)) {
+            add(String(row.source_path), 2 * activation(Number(row.read_at_ms)));
+        }
+    }
+    if (hasHits) {
+        for (const row of db.prepare(`SELECT h.source_path, h.hit_at_ms FROM recall_hits h JOIN recall_queries q ON q.id=h.query_id
+      WHERE q.agent_id=:agent AND h.disposition IN ('emitted','returned')
+        AND h.hit_at_ms BETWEEN :since AND :now AND h.source_path IN ${SUBJECTS}`).iterate(window)) {
+            add(String(row.source_path), 0.5 * activation(Number(row.hit_at_ms)));
+        }
+    }
+    return true;
+}
+function accumulateOutcomeAndEmotionEvidence(db, hasColumns, params, add, emotionContributions) {
+    const { agentId, recipe, keys, scope, window, nowMs, lookbackDays, baselineMinInteractions, emotionDecayStretch, emotionMaxBonus } = params;
+    // The same evidence window as outcomes: a grade or log entry outside the lookback is no Flashbulb signal.
+    const emotionalEvidence = new Map();
+    if (recipe === "emotion_v1") {
+        const paths = readPathSalience(db, agentId, [...keys], {
+            nowMs, lookbackDays, ...(baselineMinInteractions !== undefined ? { baselineMinInteractions } : {}),
+        });
+        for (const [path, { salienceScore }] of paths) {
+            if (salienceScore > 0)
+                emotionalEvidence.set(path, { salience: salienceScore, decayDelta: 0, hurt: false });
+        }
+    }
+    const hasOutcomes = hasColumns("memory_outcomes", "subject_id", "verdict", "confidence", "measured_at", "agent_id", "subject_kind");
+    const hasCore = hasColumns("core_memories", "agent_id", "source_path");
+    const hasExpectations = hasColumns("expectations", "evidence_json", "surprise_score", "agent_id", "status", "resolved_at_ms");
+    if (!hasOutcomes && !hasCore && !hasExpectations && !emotionalEvidence.size)
+        return false;
+    // Operator-tunable without a ceiling; only negative or non-finite values fall back to "no emotional effect".
+    const stretch = Number.isFinite(emotionDecayStretch) ? Math.max(0, emotionDecayStretch) : 0;
+    const maxBonus = Number.isFinite(emotionMaxBonus) ? Math.max(0, emotionMaxBonus) : 0;
+    if (hasOutcomes) {
+        for (const row of db.prepare(`SELECT subject_id, verdict, confidence, measured_at FROM memory_outcomes
+      WHERE agent_id=:agent AND subject_kind='memory_hit' AND measured_at BETWEEN :since AND :now
+        AND subject_id IN ${SUBJECTS}`).iterate(window)) {
+            const weight = OUTCOME_WEIGHTS[row.verdict];
+            const subject = String(row.subject_id);
+            const value = weight * Number(row.confidence);
+            const age = (nowMs - Number(row.measured_at)) / OUTCOME_DECAY_MS;
+            const baseline = value * Math.exp(-age);
+            add(subject, baseline);
+            const emotion = emotionalEvidence.get(subject);
+            if (emotion) {
+                emotion.decayDelta += value * Math.exp(-age / (1 + emotion.salience * stretch)) - baseline;
+                emotion.hurt ||= row.verdict === "hurt" && value < 0;
+            }
+        }
+    }
+    if (hasCore) {
+        for (const row of db.prepare(`SELECT DISTINCT source_path FROM core_memories
+      WHERE agent_id=:agent AND source_path IN ${SUBJECTS}`).iterate(scope)) {
+            add(String(row.source_path), 0.35);
+        }
+    }
+    if (hasExpectations) {
+        // Only explicit source links contribute; session or text overlap does not establish a link.
+        for (const row of db.prepare(`SELECT json_extract(evidence_json,'$.sourcePath') AS source_path, surprise_score
+      FROM expectations WHERE agent_id=:agent AND status!='open' AND resolved_at_ms BETWEEN :since AND :now
+        AND surprise_score>=0.5 AND json_extract(evidence_json,'$.sourcePath') IN ${SUBJECTS}`).iterate(window)) {
+            add(String(row.source_path), 0.35 * Number(row.surprise_score));
+        }
+    }
+    for (const [subject, { salience, decayDelta, hurt }] of emotionalEvidence) {
+        // A confirmed hurt may persist longer, but emotion cannot improve that subject over outcome_v1.
+        const adjustment = hurt ? Math.min(0, decayDelta) : decayDelta + maxBonus * salience;
+        if (adjustment) {
+            add(subject, adjustment);
+            emotionContributions.set(subject, { emotionSalience: salience, emotionBonus: adjustment });
+        }
+    }
+    return true;
+}
 /** Missing or unavailable evidence is neutral. Never initialize or migrate a ledger on the search path. */
 export function computeBrightnessMap(dbOrPath, options) {
     const { agentId, recipe, subjects, nowMs = Date.now(), decayRate = DEFAULT_BRIGHTNESS_CONFIG.decayRate, lookbackDays = DEFAULT_BRIGHTNESS_CONFIG.lookbackDays, emotionDecayStretch = DEFAULT_BRIGHTNESS_CONFIG.emotionDecayStretch, emotionMaxBonus = DEFAULT_BRIGHTNESS_CONFIG.emotionMaxBonus } = options;
@@ -50,89 +135,14 @@ export function computeBrightnessMap(dbOrPath, options) {
                 const columns = readTableColumns(db, table);
                 return required.every(column => columns.has(column));
             };
-            if (recipe === "actr_v1") {
-                const hasReads = hasColumns("recall_reads", "source_path", "read_at_ms", "agent_id", "status");
-                const hasHits = hasColumns("recall_hits", "source_path", "hit_at_ms", "query_id", "disposition") &&
-                    hasColumns("recall_queries", "id", "agent_id");
-                if (!hasReads && !hasHits)
-                    return result;
-                const activation = (at) => Math.max(1, (nowMs - at) / HOUR_MS) ** -decayRate;
-                if (hasReads) {
-                    for (const row of db.prepare(`SELECT source_path, read_at_ms FROM recall_reads
-            WHERE agent_id=:agent AND status='ok' AND read_at_ms BETWEEN :since AND :now
-              AND source_path IN ${SUBJECTS}`).iterate(window)) {
-                        add(String(row.source_path), 2 * activation(Number(row.read_at_ms)));
-                    }
-                }
-                if (hasHits) {
-                    for (const row of db.prepare(`SELECT h.source_path, h.hit_at_ms FROM recall_hits h JOIN recall_queries q ON q.id=h.query_id
-            WHERE q.agent_id=:agent AND h.disposition IN ('emitted','returned')
-              AND h.hit_at_ms BETWEEN :since AND :now AND h.source_path IN ${SUBJECTS}`).iterate(window)) {
-                        add(String(row.source_path), 0.5 * activation(Number(row.hit_at_ms)));
-                    }
-                }
-            }
-            else {
-                // The same evidence window as outcomes: a grade or log entry outside the lookback is no Flashbulb signal.
-                const emotionalEvidence = new Map();
-                if (recipe === "emotion_v1") {
-                    const paths = readPathSalience(db, agentId, [...keys], {
-                        nowMs, lookbackDays, ...(options.baselineMinInteractions !== undefined
-                            ? { baselineMinInteractions: options.baselineMinInteractions } : {}),
-                    });
-                    for (const [path, { salienceScore }] of paths) {
-                        if (salienceScore > 0)
-                            emotionalEvidence.set(path, { salience: salienceScore, decayDelta: 0, hurt: false });
-                    }
-                }
-                const hasOutcomes = hasColumns("memory_outcomes", "subject_id", "verdict", "confidence", "measured_at", "agent_id", "subject_kind");
-                const hasCore = hasColumns("core_memories", "agent_id", "source_path");
-                const hasExpectations = hasColumns("expectations", "evidence_json", "surprise_score", "agent_id", "status", "resolved_at_ms");
-                if (!hasOutcomes && !hasCore && !hasExpectations && !emotionalEvidence.size)
-                    return result;
-                // Operator-tunable without a ceiling; only negative or non-finite values fall back to "no emotional effect".
-                const stretch = Number.isFinite(emotionDecayStretch) ? Math.max(0, emotionDecayStretch) : 0;
-                const maxBonus = Number.isFinite(emotionMaxBonus) ? Math.max(0, emotionMaxBonus) : 0;
-                if (hasOutcomes) {
-                    for (const row of db.prepare(`SELECT subject_id, verdict, confidence, measured_at FROM memory_outcomes
-            WHERE agent_id=:agent AND subject_kind='memory_hit' AND measured_at BETWEEN :since AND :now
-              AND subject_id IN ${SUBJECTS}`).iterate(window)) {
-                        const weight = OUTCOME_WEIGHTS[row.verdict];
-                        const subject = String(row.subject_id);
-                        const value = weight * Number(row.confidence);
-                        const age = (nowMs - Number(row.measured_at)) / OUTCOME_DECAY_MS;
-                        const baseline = value * Math.exp(-age);
-                        add(subject, baseline);
-                        const emotion = emotionalEvidence.get(subject);
-                        if (emotion) {
-                            emotion.decayDelta += value * Math.exp(-age / (1 + emotion.salience * stretch)) - baseline;
-                            emotion.hurt ||= row.verdict === "hurt" && value < 0;
-                        }
-                    }
-                }
-                if (hasCore) {
-                    for (const row of db.prepare(`SELECT DISTINCT source_path FROM core_memories
-            WHERE agent_id=:agent AND source_path IN ${SUBJECTS}`).iterate(scope)) {
-                        add(String(row.source_path), 0.35);
-                    }
-                }
-                if (hasExpectations) {
-                    // Only explicit source links contribute; session or text overlap does not establish a link.
-                    for (const row of db.prepare(`SELECT json_extract(evidence_json,'$.sourcePath') AS source_path, surprise_score
-            FROM expectations WHERE agent_id=:agent AND status!='open' AND resolved_at_ms BETWEEN :since AND :now
-              AND surprise_score>=0.5 AND json_extract(evidence_json,'$.sourcePath') IN ${SUBJECTS}`).iterate(window)) {
-                        add(String(row.source_path), 0.35 * Number(row.surprise_score));
-                    }
-                }
-                for (const [subject, { salience, decayDelta, hurt }] of emotionalEvidence) {
-                    // A confirmed hurt may persist longer, but emotion cannot improve that subject over outcome_v1.
-                    const adjustment = hurt ? Math.min(0, decayDelta) : decayDelta + maxBonus * salience;
-                    if (adjustment) {
-                        add(subject, adjustment);
-                        emotionContributions.set(subject, { emotionSalience: salience, emotionBonus: adjustment });
-                    }
-                }
-            }
+            const hasSource = recipe === "actr_v1"
+                ? accumulateActrEvidence(db, hasColumns, window, nowMs, decayRate, add)
+                : accumulateOutcomeAndEmotionEvidence(db, hasColumns, {
+                    agentId, recipe, keys, scope, window, nowMs, lookbackDays,
+                    baselineMinInteractions: options.baselineMinInteractions, emotionDecayStretch, emotionMaxBonus,
+                }, add, emotionContributions);
+            if (!hasSource)
+                return result;
         }
         finally {
             if (typeof dbOrPath === "string")

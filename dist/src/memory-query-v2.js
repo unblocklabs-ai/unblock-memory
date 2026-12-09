@@ -1,7 +1,7 @@
 import { listField, noul } from "@unblocklabs/decisions";
 import { abortable } from "./abortable.js";
 import { DEFAULTS } from "./defaults.js";
-import { requestDecision, extractWithModel } from "./decision-client.js";
+import { extractWithModel, readNoulScore, requestDecision } from "./decision-client.js";
 import { fallbackQueries } from "./query-generator.js";
 import { codePointSpanToUtf16, sliceHeadSafe } from "./text-span.js";
 export { sliceHeadSafe } from "./text-span.js";
@@ -192,11 +192,9 @@ function boundedTopics(anchors, currentRequest, max) {
     return { topics, anchors: kept };
 }
 function gateScoreOf(answer) {
-    const candidate = answer && typeof answer === "object" ? answer : undefined;
-    const value = candidate?.type === "noul" ? candidate.noul : undefined;
-    if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+    const value = readNoulScore(answer);
+    if (value === undefined)
         throw new Error("Malformed recall gate answer");
-    }
     return value;
 }
 /** Step 1: one batched decision call deciding whether to recall at all and which corpora to search. */

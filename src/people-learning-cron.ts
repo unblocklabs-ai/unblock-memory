@@ -142,8 +142,8 @@ export async function reconcilePeopleLearning(
       // Never create a declaration while Steward publishes. Pause exact legacy originals, keeping their history.
       for (const job of legacy) {
         if (!active()) return result;
-        if (job.enabled === false && stewardManaged(job)) continue;
-        if (job.enabled === false) continue; // An operator pause stays exactly as the operator left it.
+        // Already paused (by Steward, or by an operator — whose pause stays exactly as the operator left it).
+        if (job.enabled === false) continue;
         await cron.update(String(job.id), { enabled: false,
           description: `${withoutStewardMarker(job.description) ?? ""} ${STEWARD_MANAGED_MARKER}`.trim() });
       }

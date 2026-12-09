@@ -1,5 +1,4 @@
-import { DatabaseSync } from "node:sqlite";
-import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, relative, isAbsolute } from "node:path";
 import { Type, type Static } from "typebox";
@@ -10,7 +9,10 @@ import { jsonHash } from "./json-hash.js";
 import { record, nonBlank } from "./guards.js";
 import { blurbSentenceSpans, dossierAssertions, withPeopleArtifacts, type ReviewAssertion, type ReviewManifest } from "./people-learning-inventory.js";
 import { manifestRevision, LEARNING_RECEIPT_SCHEMA, PeopleLearningStore, type LearningReceipt } from "./people-learning-store.js";
-import { PeopleStore, peopleStoreOptions, recordDossierVerificationInTransaction, VERIFIED_DOSSIER_SQL, type PersonDossier } from "./people-database.js";
+import { isDossierVerifiedInTransaction, PeopleStore, peopleStoreOptions, recordDossierVerificationInTransaction, writeDossierInTransaction,
+  type PersonDossier } from "./people-database.js";
+import { isAnalysisApproved } from "./people-learning-config.js";
+import { tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
 import type { PeopleManifestEnsureResult } from "./people-learning-runtime.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import { startWorkHeartbeat, WorkFenceLostError, type WorkClaim, type WorkItem, type WorkStore } from "./work-store.js";
@@ -322,16 +324,21 @@ type UsageTotals = { requests: number; inputTokens: number; outputTokens: number
 
 type StoredRun = { manifest: ReviewManifest; revision: string; receipt: LearningReceipt | undefined };
 
-function openReadOnly(dbPath: string): DatabaseSync | undefined {
-  try {
-    const db = new DatabaseSync(dbPath, { readOnly: true });
-    db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${DEFAULTS.sqlite.readerBusyTimeoutMs}`);
-    return db;
-  } catch { return undefined; }
+/** Runs `fn` on a query-only connection to `dbPath`; a missing or unopenable database yields `fallback`. */
+function withReader<T>(dbPath: string, fallback: T, fn: (db: DatabaseSync) => T): T {
+  return withReadOnlyMemoryDb(dbPath, fallback, fn,
+    { tolerateOpenError: true, queryOnly: true, busyTimeoutMs: DEFAULTS.sqlite.readerBusyTimeoutMs });
 }
 
-function hasTable(db: DatabaseSync, name: string): boolean {
-  return Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name));
+/** A stored manifest column, or `undefined` when it is not JSON. */
+function parseManifest(raw: unknown): ReviewManifest | undefined {
+  try { return JSON.parse(String(raw)) as ReviewManifest; } catch { return undefined; }
+}
+
+/** `manifestRevision` of a stored manifest column, or `undefined` when it is not JSON. */
+function storedRevision(raw: unknown): string | undefined {
+  const manifest = parseManifest(raw);
+  return manifest === undefined ? undefined : manifestRevision(manifest);
 }
 
 function parseReceipt(raw: unknown): LearningReceipt | undefined {
@@ -343,15 +350,15 @@ function parseReceipt(raw: unknown): LearningReceipt | undefined {
 }
 
 function readRuns(db: DatabaseSync, agentId: string, ids?: readonly string[]): StoredRun[] {
-  if (!hasTable(db, "people_learning_runs")) return [];
+  if (!tableExists(db, "people_learning_runs")) return [];
   const rows = ids?.length
     ? ids.flatMap(id => { const row = db.prepare("SELECT id,manifest,receipt FROM people_learning_runs WHERE id=?").get(id); return row ? [row] : []; })
     : db.prepare("SELECT id,manifest,receipt FROM people_learning_runs ORDER BY id DESC").all();
   const runs: StoredRun[] = [];
   const latestByKind = new Set<string>();
   for (const row of rows) {
-    let manifest: ReviewManifest;
-    try { manifest = JSON.parse(String(row.manifest)) as ReviewManifest; } catch { continue; }
+    const manifest = parseManifest(row.manifest);
+    if (manifest === undefined) continue;
     if (manifest.agentId !== agentId || manifest.inventoryPending) continue;
     if (!ids?.length) {
       // Default: the latest inventoried manifest per scheduled kind; never legacy imports.
@@ -365,24 +372,21 @@ function readRuns(db: DatabaseSync, agentId: string, ids?: readonly string[]): S
 
 /** The current revision of one stored manifest, read inside the caller's transaction. */
 function storedManifestRevision(db: DatabaseSync, manifestId: string): string | undefined {
-  if (!hasTable(db, "people_learning_runs")) return undefined;
+  if (!tableExists(db, "people_learning_runs")) return undefined;
   const row = db.prepare("SELECT manifest FROM people_learning_runs WHERE id=?").get(manifestId);
-  if (!row) return undefined;
-  try { return manifestRevision(JSON.parse(String(row.manifest)) as ReviewManifest); } catch { return undefined; }
+  return row ? storedRevision(row.manifest) : undefined;
 }
 
 /** Cron dispositions for exactly one manifest revision (current run receipt or a historical receipt). */
 function cronDispositions(db: DatabaseSync, manifestId: string, revision: string): Map<string, Disposition> | undefined {
-  if (!hasTable(db, "people_learning_runs")) return undefined;
+  if (!tableExists(db, "people_learning_runs")) return undefined;
   const run = db.prepare("SELECT manifest,receipt FROM people_learning_runs WHERE id=?").get(manifestId);
   const toMap = (receipt: LearningReceipt) => new Map(receipt.assertionReviews.map(r => [r.assertionId, r.disposition as Disposition]));
   if (run) {
     const receipt = parseReceipt(run.receipt);
-    let currentRevision: string | undefined;
-    try { currentRevision = manifestRevision(JSON.parse(String(run.manifest)) as ReviewManifest); } catch {}
-    if (receipt && (receipt.manifestRevision ?? currentRevision) === revision) return toMap(receipt);
+    if (receipt && (receipt.manifestRevision ?? storedRevision(run.manifest)) === revision) return toMap(receipt);
   }
-  if (!hasTable(db, "people_learning_receipts")) return undefined;
+  if (!tableExists(db, "people_learning_receipts")) return undefined;
   const historical = db.prepare(`SELECT receipt, coverage FROM people_learning_receipts
     WHERE run_id=? AND json_extract(receipt,'$.manifestRevision')=? ORDER BY created_at DESC, rowid DESC`).all(manifestId, revision);
   for (const row of historical) {
@@ -396,13 +400,12 @@ function cronDispositions(db: DatabaseSync, manifestId: string, revision: string
 
 /** The manifest exactly as it was at `revision` (current run row or immutable inventory snapshot). */
 function manifestAtRevision(db: DatabaseSync, manifestId: string, revision: string): ReviewManifest | undefined {
-  const parse = (raw: unknown) => { try { return JSON.parse(String(raw)) as ReviewManifest; } catch { return undefined; } };
-  if (hasTable(db, "people_learning_runs")) {
-    const current = parse(db.prepare("SELECT manifest FROM people_learning_runs WHERE id=?").get(manifestId)?.manifest);
+  if (tableExists(db, "people_learning_runs")) {
+    const current = parseManifest(db.prepare("SELECT manifest FROM people_learning_runs WHERE id=?").get(manifestId)?.manifest);
     if (current && manifestRevision(current) === revision) return current;
   }
-  if (hasTable(db, "people_learning_inventories")) {
-    const snapshot = parse(db.prepare("SELECT manifest FROM people_learning_inventories WHERE id=? AND run_id=?").get(revision, manifestId)?.manifest);
+  if (tableExists(db, "people_learning_inventories")) {
+    const snapshot = parseManifest(db.prepare("SELECT manifest FROM people_learning_inventories WHERE id=? AND run_id=?").get(revision, manifestId)?.manifest);
     if (snapshot && manifestRevision(snapshot) === revision) return snapshot;
   }
   return undefined;
@@ -509,14 +512,6 @@ function mintPersonPacket(
   return packet;
 }
 
-function mintEvidencePacket(
-  manifest: ReviewManifest,
-  assertion: Pick<ReviewAssertion, "personId">,
-  options: { exportRoot: string; maxHandles?: number; maxExcerptChars?: number; maxExportBytes?: number },
-): ShadowEvidence[] {
-  return mintPersonPacket(manifest, assertion.personId, options).evidence;
-}
-
 /**
  * Optional response-audit outcomes for this person's answers in these sessions, keyed `sessionId#answerSeq`.
  * Only active, assessed results attributed to exactly this person are used; any missing table or malformed row is
@@ -525,15 +520,15 @@ function mintEvidencePacket(
 async function responseSignals(dbPath: string, personId: string, sessionIds: readonly string[]): Promise<Map<string, string>> {
   const signals = new Map<string, string>();
   if (!sessionIds.length) return signals;
-  const db = openReadOnly(dbPath);
-  if (!db) return signals;
   try {
-    if (!hasTable(db, "response_results")) return signals;
-    const { responseOutcome } = await import("./response-outcome.js");
     const placeholders = sessionIds.map(() => "?").join(",");
     // Filter by person in JS: one malformed row must not fail SQL json_extract for every other row.
-    const rows = db.prepare(`SELECT session_id, result FROM response_results
-      WHERE active=1 AND status='ok' AND result IS NOT NULL AND session_id IN (${placeholders}) ORDER BY episode_at`).all(...sessionIds);
+    const rows = withReader<Record<string, unknown>[]>(dbPath, [], db => tableExists(db, "response_results")
+      ? db.prepare(`SELECT session_id, result FROM response_results
+        WHERE active=1 AND status='ok' AND result IS NOT NULL AND session_id IN (${placeholders}) ORDER BY episode_at`).all(...sessionIds)
+      : []);
+    if (!rows.length) return signals;
+    const { responseOutcome } = await import("./response-outcome.js");
     for (const row of rows) {
       try {
         const result = JSON.parse(String(row.result)) as Parameters<typeof responseOutcome>[0] & {
@@ -547,7 +542,6 @@ async function responseSignals(dbPath: string, personId: string, sessionIds: rea
       } catch { /* Malformed audit rows are ignored. */ }
     }
   } catch { /* Optional: never fail interaction learning on the audit. */ }
-  finally { db.close(); }
   return signals;
 }
 
@@ -590,33 +584,29 @@ type DossierSnapshot = { dossier: PersonDossier | undefined; revision: string | 
 
 /** Current dossier + revision (latest change id, same as `PeopleStore.getDossierRevision`), on any connection. */
 function readDossier(db: DatabaseSync, personId: string): DossierSnapshot {
-  const revision = hasTable(db, "person_dossier_changes")
+  const revision = tableExists(db, "person_dossier_changes")
     ? db.prepare("SELECT id FROM person_dossier_changes WHERE person_id=? ORDER BY rowid DESC LIMIT 1").get(personId)?.id
     : undefined;
-  const row = hasTable(db, "person_dossiers") ? db.prepare("SELECT dossier_json FROM person_dossiers WHERE person_id=?").get(personId) : undefined;
+  const row = tableExists(db, "person_dossiers") ? db.prepare("SELECT dossier_json FROM person_dossiers WHERE person_id=?").get(personId) : undefined;
   let dossier: PersonDossier | undefined;
   try { dossier = row ? JSON.parse(String(row.dossier_json)) as PersonDossier : undefined; } catch {}
   return { dossier, revision: typeof revision === "string" ? revision : null, ...(row ? { json: String(row.dossier_json) } : {}) };
 }
 
 function readDossierAt(dbPath: string, personId: string): DossierSnapshot {
-  const db = openReadOnly(dbPath);
-  if (!db) return { dossier: undefined, revision: null };
-  try { return readDossier(db, personId); } finally { db.close(); }
+  return withReader<DossierSnapshot>(dbPath, { dossier: undefined, revision: null }, db => readDossier(db, personId));
 }
 
 /** Live pause/opt-out check: only active people with injection enabled may be learned about. */
 function personIsActive(db: DatabaseSync, personId: string): boolean {
-  if (!hasTable(db, "people")) return false;
+  if (!tableExists(db, "people")) return false;
   const row = db.prepare("SELECT status, injection_enabled FROM people WHERE id=?").get(personId);
   return Boolean(row && row.status === "active" && Number(row.injection_enabled) === 1);
 }
 
 /** `personIsActive` on a fresh read-only connection (a missing database or person is not active). */
 function livePersonActive(dbPath: string, personId: string): boolean {
-  const db = openReadOnly(dbPath);
-  if (!db) return false;
-  try { return personIsActive(db, personId); } finally { db.close(); }
+  return withReader(dbPath, false, db => personIsActive(db, personId));
 }
 
 /** Normalized text for duplicate suppression: case, punctuation and whitespace insensitive. */
@@ -761,11 +751,6 @@ function editDossier(dossier: PersonDossier, index: number, proposal: PeopleShad
   return { skip: "assertion position not found in the current dossier" };
 }
 
-function dossierIsVerified(db: DatabaseSync, personId: string): boolean {
-  if (!hasTable(db, "person_dossier_verification")) return false;
-  return Boolean(db.prepare(`SELECT 1 ${VERIFIED_DOSSIER_SQL}`).get(personId));
-}
-
 /**
  * Runs INSIDE `WorkStore.commitWithDomain` (one `BEGIN IMMEDIATE`, fence already verified): re-reads the person and
  * dossier, refuses anything stale, writes at most one dossier revision for the target assertion, and records the
@@ -797,15 +782,11 @@ function publishInTransaction(db: DatabaseSync, input: {
   if (CONFIDENCE_RANK[proposal.confidence] < CONFIDENCE_RANK[input.minConfidence]) {
     return done("skipped", `Proposal confidence ${proposal.confidence} is below the publish threshold ${input.minConfidence}: ${proposal.reason}`);
   }
-  const person = db.prepare("SELECT status, injection_enabled FROM people WHERE id=?").get(assertion.personId);
-  if (!person || person.status !== "active" || Number(person.injection_enabled) !== 1) {
-    return done("skipped", "Inactive/paused people are review-only");
-  }
-  const row = db.prepare("SELECT dossier_json FROM person_dossiers WHERE person_id=?").get(assertion.personId);
-  if (!row) return done("skipped", "Dossier no longer exists; never recreate a deleted dossier");
-  let current: PersonDossier;
-  try { current = JSON.parse(String(row.dossier_json)) as PersonDossier; }
-  catch { return done("skipped", "Current dossier is unreadable"); }
+  if (!personIsActive(db, assertion.personId)) return done("skipped", "Inactive/paused people are review-only");
+  const snapshot = readDossier(db, assertion.personId);
+  if (snapshot.json === undefined) return done("skipped", "Dossier no longer exists; never recreate a deleted dossier");
+  const current = snapshot.dossier;
+  if (current === undefined) return done("skipped", "Current dossier is unreadable");
   // The assertion id fingerprints statement + claim (minus reviewedAt). A newer human (or earlier Steward) edit to
   // this assertion changes it, so a stale proposal can never overwrite it.
   const index = dossierAssertions(assertion.personId, current).findIndex(a => a.id === assertion.id);
@@ -822,38 +803,33 @@ function publishInTransaction(db: DatabaseSync, input: {
   }
   const reason = clip(`Steward People Learning ${proposal.disposition} (${proposal.confidence}) of ${assertion.category} assertion ` +
     `${assertion.id} from manifest ${artifact.manifestId}: ${proposal.reason} | sources: ${sourceRefs.join(", ")}`, DOSSIER_REASON_CHARS);
-  const written = writeDossierRevision(db, assertion.personId, String(row.dossier_json), validated, reason, at);
+  const written = writeDossierRevision(db, assertion.personId, snapshot.json, validated, reason, at);
   return done("applied", proposal.reason, written);
 }
 
 /** One audited dossier revision, written inside the caller's fenced transaction. */
 function writeDossierRevision(db: DatabaseSync, personId: string, beforeJson: string | null, validated: PersonDossier, reason: string,
   at: string): { changeId: string; verified: boolean } {
-  const wasVerified = dossierIsVerified(db, personId);
-  const dossierJson = JSON.stringify(validated);
-  if (beforeJson === null) db.prepare("INSERT INTO person_dossiers (person_id,dossier_json,blurb,reviewed_at) VALUES (?,?,?,?)")
-    .run(personId, dossierJson, validated.blurb, at);
-  else db.prepare("UPDATE person_dossiers SET dossier_json=?, blurb=?, reviewed_at=? WHERE person_id=?")
-    .run(dossierJson, validated.blurb, at, personId);
-  const changeId = randomUUID();
-  db.prepare(`INSERT INTO person_dossier_changes (id, person_id, action, before_dossier_json, after_dossier_json, reason, changed_at)
-    VALUES (?, ?, 'replace', ?, ?, ?, ?)`).run(changeId, personId, beforeJson, dossierJson, reason, at);
+  const wasVerified = isDossierVerifiedInTransaction(db, personId);
+  const changeId = writeDossierInTransaction(db,
+    { personId, dossierJson: JSON.stringify(validated), blurb: validated.blurb, beforeDossierJson: beforeJson, reason, at });
   // A source-verified edit keeps an already-verified dossier verified; never verify a dossier that was not (full
   // validation of every assertion is the receipt finalizer's job).
   if (wasVerified) recordDossierVerificationInTransaction(db, personId, changeId, reason, at);
   return { changeId, verified: wasVerified };
 }
 
-/** Thrown inside the fenced commit when the dossier moved since the prompt: rolls back, keeps the row re-drivable. */
-/** The proposal's context moved before its fenced commit: nothing is written and the row is re-learned next pass. */
+const STALE_CONTEXT_MESSAGES = {
+  stale_dossier: "Dossier changed since this interaction proposal; newer edits win, re-learn against the current dossier",
+  stale_manifest: "Manifest was refreshed since this proposal; re-learn against the current revision",
+} as const;
+
+/**
+ * Thrown inside the fenced commit when the proposal's dossier or manifest moved before it: nothing is written, the
+ * transaction rolls back and the row is re-learned next pass.
+ */
 class StaleContextError extends Error {
-  constructor(readonly detail: "stale_dossier" | "stale_manifest", message: string) { super(message); this.name = "StaleContextError"; }
-}
-class StaleDossierError extends StaleContextError {
-  constructor() { super("stale_dossier", "Dossier changed since this interaction proposal; newer edits win, re-learn against the current dossier"); }
-}
-class StaleManifestError extends StaleContextError {
-  constructor() { super("stale_manifest", "Manifest was refreshed since this proposal; re-learn against the current revision"); }
+  constructor(readonly detail: keyof typeof STALE_CONTEXT_MESSAGES) { super(STALE_CONTEXT_MESSAGES[detail]); this.name = "StaleContextError"; }
 }
 
 /**
@@ -880,10 +856,10 @@ function publishInteractionsInTransaction(db: DatabaseSync, input: {
   if (result.status === "unresolved") return done("unresolved", result.summary);
   // Work rows are keyed on the person's evidence, not the manifest revision, so a refreshed manifest would otherwise
   // complete this row for good: throw instead, so nothing is written and the row is re-learned next pass.
-  if (storedManifestRevision(db, artifact.manifestId) !== artifact.manifestRevision) throw new StaleManifestError();
+  if (storedManifestRevision(db, artifact.manifestId) !== artifact.manifestRevision) throw new StaleContextError("stale_manifest");
   if (!personIsActive(db, artifact.personId)) return done("skipped", "Inactive/paused people are review-only");
   const current = readDossier(db, artifact.personId);
-  if (current.revision !== artifact.dossierRevision) throw new StaleDossierError();
+  if (current.revision !== artifact.dossierRevision) throw new StaleContextError("stale_dossier");
   const bootstrap = input.bootstrap && current.revision === null && current.json === undefined &&
     artifact.evidence.some(e => e.role === "user");
   if ((!current.dossier || current.json === undefined) && !bootstrap) {
@@ -1007,10 +983,10 @@ function interactionReview(person: ReviewManifest["roster"][number], artifact: P
   if (!gaps.length) {
     return { personId: person.personId, status: "reviewed", sessionIds: [...person.sessionIds], sourceRefs,
       reviewedAt: publication.publishedAt,
-      reason: clip(`Steward interaction learning ${summary ? `added ${summary} claim(s)` : "found no new claims"}: ${publication.reason}`, 0) };
+      reason: `Steward interaction learning ${summary ? `added ${summary} claim(s)` : "found no new claims"}: ${publication.reason}` };
   }
   return { personId: person.personId, status: "unresolved", sessionIds: [], sourceRefs: [], reviewedAt: publication.publishedAt,
-    reason: clip(`Steward interaction learning incomplete: ${gaps.join("; ")}`, 0) };
+    reason: `Steward interaction learning incomplete: ${gaps.join("; ")}` };
 }
 
 /**
@@ -1066,7 +1042,7 @@ function checkpointManifest(input: {
       if (previous && (previous.disposition !== "unresolved" || publication.disposition === "unresolved")) continue;
       assertionReviews.push({
         assertionId: artifact.assertionId, disposition: publication.disposition,
-        reason: clip(`Steward: ${publication.reason}`, 0), sourceRefs: publication.sourceRefs,
+        reason: `Steward: ${publication.reason}`, sourceRefs: publication.sourceRefs,
         reviewedAt: publication.publishedAt,
         ...(publication.disposition !== "unresolved" ? { correctionsCheckedAt: publication.publishedAt } : {}),
       });
@@ -1242,6 +1218,17 @@ type PassContext = {
   options: PeopleShadowPassOptions;
   result: PeopleShadowPassResult;
   leaseMs: number;
+  mode: PeopleLearningMode;
+  now: () => number;
+  recipe: string;
+  interactionRecipe: string;
+  exportRoot: string;
+  /** Model calls allowed this pass (`Infinity` = unlimited). */
+  maxItems: number;
+  minConfidence: Confidence;
+  bootstrap: boolean;
+  /** Publish mode only: validates edits with the People store's exact dossier rules. */
+  people: PeopleStore | undefined;
 };
 
 type ModelOutcome<T> = { ok: true; data: T; usage: StewardUsage | undefined } | { ok: false; stop: boolean };
@@ -1308,6 +1295,345 @@ async function callModel<T>(ctx: PassContext, scope: string, claim: WorkClaim, p
   return { ok: true, data: completion.data as T, usage };
 }
 
+type AssertionTask = { scope: string; manifest: ReviewManifest; revision: string; assertion: ReviewAssertion };
+type InteractionTask = { scope: string; manifest: ReviewManifest; revision: string; inputRevision: string; personId: string };
+type PassTasks = { tasks: AssertionTask[]; learnTasks: InteractionTask[]; manifestsById: Map<string, ReviewManifest> };
+/** `next`: continue with the next task; `break`: end this loop (budget or model stop); `stop`: end the whole pass. */
+type TaskStep = "next" | "break" | "stop";
+
+function skipPaused(result: PeopleShadowPassResult, scope: string): void {
+  result.skipped += 1;
+  result.items.push({ scope, outcome: "skipped", detail: "paused" });
+}
+
+/**
+ * Reads the selected manifests (read-only) into this pass's assertion and interaction tasks. Assertions of paused
+ * owners are reported as skipped and never enqueued; paused or session-less people get no interaction task.
+ */
+function collectPassTasks(db: DatabaseSync, options: PeopleShadowPassOptions, result: PeopleShadowPassResult,
+  manifestIds: readonly string[] | undefined, publishing: boolean, interactionLearning: boolean): PassTasks {
+  const tasks: AssertionTask[] = [];
+  const learnTasks: InteractionTask[] = [];
+  const manifestsById = new Map<string, ReviewManifest>();
+  for (const run of readRuns(db, options.agentId, manifestIds)) {
+    manifestsById.set(run.manifest.id, run.manifest);
+    // Publish mode never re-adjudicates an assertion this revision's receipt already resolved (cron or Steward).
+    const cron = options.skipCronResolved || publishing ? cronDispositions(db, run.manifest.id, run.revision) : undefined;
+    const assertions = run.manifest.assertions.filter(a => {
+      const cronDisposition = cron?.get(a.id);
+      return !cronDisposition || cronDisposition === "unresolved";
+    });
+    result.manifests.push({ manifestId: run.manifest.id, manifestRevision: run.revision, assertions: assertions.length });
+    const assertionOwners = new Set(assertions.map(a => a.personId));
+    const activeOwners = new Set(run.manifest.roster.filter(p => assertionOwners.has(p.personId) &&
+      p.status === "active" && p.injectionEnabled && personIsActive(db, p.personId)).map(p => p.personId));
+    for (const assertion of assertions) {
+      const scope = `${run.manifest.id}:${assertion.personId}:${assertion.id}`;
+      // This list drives both enqueue and scoped claims: old pending rows stay untouched while paused.
+      if (!activeOwners.has(assertion.personId)) { skipPaused(result, scope); continue; }
+      tasks.push({ scope, manifest: run.manifest, revision: run.revision, assertion });
+    }
+    if (!interactionLearning || run.manifest.kind !== "nightly") continue;
+    // A people review this revision's receipt already resolved (cron or Steward) is never re-learned.
+    const receipt = run.receipt && (run.receipt.manifestRevision ?? run.revision) === run.revision ? run.receipt : undefined;
+    const resolved = new Set((receipt?.peopleReviews ?? []).filter(r => r.status !== "unresolved").map(r => r.personId));
+    const exports = sessionExports(run.manifest);
+    for (const person of run.manifest.roster) {
+      // Paused/inactive (roster snapshot OR live record) and session-less people spend no tokens.
+      if (!person.sessionIds.length || resolved.has(person.personId) || person.status !== "active" || !person.injectionEnabled ||
+          !personIsActive(db, person.personId)) continue;
+      learnTasks.push({ scope: interactionScope(run.manifest.id, person.personId), manifest: run.manifest, revision: run.revision,
+        inputRevision: interactionInputRevision(run.manifest, person, exports), personId: person.personId });
+    }
+  }
+  return { tasks, learnTasks, manifestsById };
+}
+
+/* Claim/stage fence mechanics shared by the assertion and interaction tasks. */
+
+/** The item row, unless it is gone, settled, quarantined or was enqueued for another input revision. */
+function admit(ctx: PassContext, kind: string, scope: string, inputRevision: string): WorkItem | undefined {
+  const existing = ctx.options.workStore.get(kind, scope);
+  if (existing && existing.status !== "completed" && existing.status !== "quarantined" && existing.inputRevision === inputRevision) {
+    return existing;
+  }
+  ctx.result.skipped += 1;
+  ctx.result.items.push({ scope, outcome: "skipped", detail: existing?.status });
+  return undefined;
+}
+
+/** Claim bound to the exact input revision and recipe the task was built from: a row that advanced is not ours. */
+function claimItem(ctx: PassContext, kind: string, scope: string, inputRevision: string, recipe: string):
+  { claim: WorkClaim; priorUsage: string | null } | undefined {
+  const { options } = ctx;
+  const claim = options.workStore.claim({ kind, scope, mode: "item", owner: options.owner,
+    leaseMs: ctx.leaseMs, maxStrikes: options.maxStrikes, now: ctx.now(), expectedInputRevision: inputRevision, expectedRecipeHash: recipe });
+  if (!claim) { ctx.result.items.push({ scope, outcome: "busy" }); return undefined; }
+  return { claim, priorUsage: options.workStore.get(kind, scope)?.usageJson ?? null };
+}
+
+/** A host-verification failure is the item's fault: strike it toward quarantine, billing the attempt's usage. */
+function rejectProposal(ctx: PassContext, scope: string, claim: WorkClaim, reason: string, priorUsage: string | null,
+  usage: StewardUsage | undefined): void {
+  tryFail(ctx.options.workStore, claim, reason, true, ctx.options.maxStrikes, cumulativeUsage(priorUsage, usage));
+  ctx.result.rejected += 1;
+  ctx.result.items.push({ scope, outcome: "rejected", detail: reason });
+}
+
+/**
+ * Stage a proposal artifact on the claim. A host verdict (no model call) bills zero requests and, unlike a model
+ * proposal, a failure to stage it is not counted as a failed item.
+ */
+function stageProposal(ctx: PassContext, scope: string, claim: WorkClaim, priorUsage: string | null, artifact: unknown,
+  usage: Partial<StewardUsage> | "host"): WorkClaim | undefined {
+  try {
+    return ctx.options.workStore.stageArtifact(claim, { stage: PROPOSAL_STAGE, artifactJson: JSON.stringify(artifact),
+      usageJson: cumulativeUsage(priorUsage, usage === "host" ? { requests: 0 } : usage) ?? null, now: ctx.now() });
+  } catch (error) {
+    if (usage !== "host") ctx.result.failed += 1;
+    ctx.result.items.push({ scope, outcome: "failed", detail: safeError(error) });
+    return undefined;
+  }
+}
+
+type Publication = { status: keyof PeopleShadowPassResult["published"] };
+type Publisher<P> = ((db: DatabaseSync) => P) | undefined;
+
+function settle<P extends Publication>(ctx: PassContext, scope: string, outcome: CommitOutcome<P>,
+  success: PeopleShadowItemOutcome, failure: PeopleShadowItemOutcome, claimed: WorkClaim,
+  count: (result: PeopleShadowPassResult, publication: P) => void): void {
+  const { result } = ctx;
+  // A non-fence commit error rolled everything back: release without a strike so the staged artifact resumes later.
+  if (!outcome.ok && !outcome.fenced) tryFail(ctx.options.workStore, claimed, outcome.detail, false, ctx.options.maxStrikes);
+  if (outcome.ok) {
+    result.completed += 1;
+    if (outcome.publication) count(result, outcome.publication);
+    result.items.push({ scope, outcome: success, ...(outcome.publication ? { detail: `published:${outcome.publication.status}` } : {}) });
+  } else if (outcome.stale) {
+    // The dossier or manifest moved under the proposal: nothing was written; the staged row is re-learned next pass.
+    result.items.push({ scope, outcome: "staged", detail: outcome.stale });
+  } else {
+    if (!outcome.fenced) result.failed += 1;
+    result.items.push({ scope, outcome: failure, detail: outcome.detail });
+  }
+}
+
+/** Stage `artifact`, then commit it (publishing it in the same fenced transaction when `publisher` yields one). */
+function stageAndCommit<P extends Publication>(ctx: PassContext, scope: string, claim: WorkClaim, priorUsage: string | null,
+  artifact: unknown, usage: Partial<StewardUsage> | "host", publisher: (staged: WorkClaim) => Publisher<P>,
+  success: PeopleShadowItemOutcome, failure: PeopleShadowItemOutcome, count: (result: PeopleShadowPassResult, publication: P) => void): void {
+  const staged = stageProposal(ctx, scope, claim, priorUsage, artifact, usage);
+  if (staged) settle(ctx, scope, commit(ctx.options.workStore, staged, publisher(staged)), success, failure, staged, count);
+}
+
+function countPublished(result: PeopleShadowPassResult, publication: PeoplePublication): void {
+  result.published[publication.status] += 1;
+}
+
+function countLearned(result: PeopleShadowPassResult, publication: InteractionPublication): void {
+  result.learned[publication.status] += 1;
+  result.learned.claimsAdded += publication.status === "applied" ? publication.claims.filter(c => c.outcome === "applied").length : 0;
+}
+
+function assertionPublisher(ctx: PassContext, staged: WorkClaim, artifact: PeopleShadowArtifact,
+  assertion: ReviewAssertion): Publisher<PeoplePublication> {
+  const { people } = ctx;
+  return people
+    ? (domain: DatabaseSync) => publishInTransaction(domain, { claim: staged, artifact, assertion, minConfidence: ctx.minConfidence,
+        validate: dossier => people.validateDossier(dossier), at: new Date(ctx.now()).toISOString() })
+    : undefined;
+}
+
+function interactionPublisher(ctx: PassContext, staged: WorkClaim, artifact: PeopleInteractionArtifact): Publisher<InteractionPublication> {
+  const { people } = ctx;
+  return people
+    ? (domain: DatabaseSync) => publishInteractionsInTransaction(domain, { claim: staged, artifact,
+        validate: dossier => people.validateDossier(dossier), at: new Date(ctx.now()).toISOString(), bootstrap: ctx.bootstrap })
+    : undefined;
+}
+
+/** Adjudicates one manifest assertion: resume a staged proposal, or mint evidence, ask the model, verify and commit. */
+async function runAssertionTask(ctx: PassContext, task: AssertionTask): Promise<TaskStep> {
+  const { options, result, mode, now } = ctx;
+  const { workStore } = options;
+  const existing = admit(ctx, PEOPLE_SHADOW_KIND, task.scope, task.revision);
+  if (!existing) return "next";
+  // Resume a staged proposal at publication without re-running the model, only for this exact manifest revision.
+  const resumable = existing.status === "staged" && existing.stage === PROPOSAL_STAGE &&
+    artifactRevision(existing.artifactJson) === task.revision;
+  if (!resumable && result.attempted >= ctx.maxItems) return "break";
+  if (!personIsActive(workStore.db, task.assertion.personId)) { skipPaused(result, task.scope); return "next"; }
+  const claimed = claimItem(ctx, PEOPLE_SHADOW_KIND, task.scope, task.revision, ctx.recipe);
+  if (!claimed) return "next";
+  const { claim, priorUsage } = claimed;
+  if (!livePersonActive(options.dbPath, task.assertion.personId)) {
+    // Park without a runnable recipe. Active admission restores the recipe and due time via ordinary enqueue,
+    // even on this same manifest. The fence prevents parking a newer owner's work.
+    try {
+      workStore.withFence(claim, () => workStore.enqueue({ kind: claim.kind, scope: claim.scope,
+        mode: claim.mode, inputRevision: claim.inputRevision, recipeHash: null, dueAt: Number.MAX_SAFE_INTEGER, now: now() }));
+    } catch (error) { if (!(error instanceof WorkFenceLostError)) throw error; }
+    skipPaused(result, task.scope);
+    return "next";
+  }
+  if (claim.stage === PROPOSAL_STAGE && artifactRevision(claim.artifactJson) === task.revision) {
+    const stagedArtifact = parseArtifact(claim.artifactJson);
+    const publish = stagedArtifact && stagedArtifact.assertionId === task.assertion.id && stagedArtifact.personId === task.assertion.personId
+      ? assertionPublisher(ctx, claim, stagedArtifact, task.assertion) : undefined;
+    if (ctx.people && !publish) {
+      // A staged artifact that does not describe this exact assertion is never published.
+      tryFail(workStore, claim, "staged artifact does not match its assertion", true, options.maxStrikes);
+      result.rejected += 1;
+      result.items.push({ scope: task.scope, outcome: "rejected", detail: "staged_artifact_mismatch" });
+      return "next";
+    }
+    settle(ctx, task.scope, commit(workStore, claim, publish), "resumed", "failed", claim, countPublished);
+    return "next";
+  }
+
+  const evidence = mintPersonPacket(task.manifest, task.assertion.personId, { exportRoot: ctx.exportRoot,
+    maxHandles: options.maxHandles, maxExcerptChars: options.maxExcerptChars, maxExportBytes: options.maxExportBytes }).evidence;
+  const minted = new Map(evidence.map(e => [e.handle, e]));
+  const coordinates = evidence.map(({ text: _text, signal: _signal, ...rest }) => rest);
+  const artifactBase = {
+    schemaVersion: 1 as const, mode, manifestId: task.manifest.id, manifestRevision: task.revision,
+    personId: task.assertion.personId, assertionId: task.assertion.id,
+  };
+  const publisher = (artifact: PeopleShadowArtifact) => (staged: WorkClaim) => assertionPublisher(ctx, staged, artifact, task.assertion);
+
+  if (!evidence.length) {
+    // No approved in-account evidence: the only honest answer is unresolved; spend no tokens.
+    const artifact: PeopleShadowArtifact = { ...artifactBase, source: "host", evidence: [], proposedAt: new Date(now()).toISOString(),
+      proposal: { disposition: "unresolved", reason: "No approved in-account evidence excerpts for this person", citedHandles: [], confidence: "low" } };
+    stageAndCommit(ctx, task.scope, claim, priorUsage, artifact, "host", publisher(artifact), "host_unresolved", "failed", countPublished);
+    return "next";
+  }
+
+  const called = await callModel<PeopleShadowProposal>(ctx, task.scope, claim, priorUsage, {
+    purpose: "people_shadow", systemPrompt: SYSTEM_PROMPTS[mode],
+    userPrompt: buildPrompt(task.manifest, task.assertion, evidence), schema: PEOPLE_SHADOW_PROPOSAL_SCHEMA,
+  });
+  if (!called.ok) return called.stop ? "stop" : "next";
+  const usage = called.usage;
+  const verified = verifyProposal(called.data, minted);
+  if (!verified.ok) { rejectProposal(ctx, task.scope, claim, verified.reason, priorUsage, usage); return "next"; }
+  const cited = new Set(verified.proposal.citedHandles);
+  const artifact: PeopleShadowArtifact = {
+    ...artifactBase, source: "model", proposal: verified.proposal,
+    evidence: coordinates.filter(e => cited.has(e.handle)),
+    ...(usage ? { usage } : {}),
+    proposedAt: new Date(now()).toISOString(),
+  };
+  stageAndCommit(ctx, task.scope, claim, priorUsage, artifact, usage ?? { requests: 1 }, publisher(artifact), "completed", "staged",
+    countPublished);
+  return "next";
+}
+
+/** Learns net-new claims for one (manifest, person): resume a staged proposal, or mint a packet, ask the model and commit. */
+async function runInteractionTask(ctx: PassContext, task: InteractionTask): Promise<TaskStep> {
+  const { options, result, mode, now } = ctx;
+  const existing = admit(ctx, PEOPLE_INTERACTIONS_KIND, task.scope, task.inputRevision);
+  if (!existing) return "next";
+  // A staged proposal resumes only for this manifest revision AND the dossier revision it was learned against.
+  const dossierNow = readDossierAt(options.dbPath, task.personId);
+  const resumableArtifact = (json: string | null | undefined) => {
+    const artifact = parseInteractionArtifact(json);
+    return artifact && artifact.manifestRevision === task.revision && artifact.personId === task.personId &&
+      artifact.mode === mode && artifact.dossierRevision === dossierNow.revision ? artifact : undefined;
+  };
+  const resumable = existing.status === "staged" && existing.stage === PROPOSAL_STAGE && Boolean(resumableArtifact(existing.artifactJson));
+  if (!resumable && result.attempted >= ctx.maxItems) return "break";
+  const claimed = claimItem(ctx, PEOPLE_INTERACTIONS_KIND, task.scope, task.inputRevision, ctx.interactionRecipe);
+  if (!claimed) return "next";
+  const { claim, priorUsage } = claimed;
+  // Live pause/opt-out (e.g. paused while an earlier person was being learned): release without a strike, spend
+  // nothing, and never send this person's dossier or excerpts to the model.
+  const releaseIfPaused = () => {
+    if (livePersonActive(options.dbPath, task.personId)) return false;
+    tryFail(options.workStore, claim, "Person is paused or inactive: interaction learning is review-only", false, options.maxStrikes);
+    skipPaused(result, task.scope);
+    return true;
+  };
+  if (releaseIfPaused()) return "next";
+  const stagedArtifact = claim.stage === PROPOSAL_STAGE ? resumableArtifact(claim.artifactJson) : undefined;
+  if (stagedArtifact) {
+    settle(ctx, task.scope, commit(options.workStore, claim, interactionPublisher(ctx, claim, stagedArtifact)), "resumed", "failed", claim,
+      countLearned);
+    return "next";
+  }
+
+  const packet = mintPersonPacket(task.manifest, task.personId, {
+    exportRoot: ctx.exportRoot, maxHandles: options.maxInteractionHandles,
+    maxExcerptChars: options.maxExcerptChars, maxExportBytes: options.maxExportBytes });
+  if (options.includeResponseAudit !== false) {
+    const signals = await responseSignals(options.dbPath, task.personId, packet.readSessionIds);
+    for (const e of packet.evidence) {
+      const signal = e.role === "assistant" ? signals.get(`${e.sessionId}#${e.seq}`) : undefined;
+      if (signal) e.signal = signal;
+    }
+  }
+  const minted = new Map(packet.evidence.map(e => [e.handle, e]));
+  const base = {
+    schemaVersion: 1 as const, kind: "interactions" as const, mode, manifestId: task.manifest.id, manifestRevision: task.revision,
+    personId: task.personId, dossierRevision: dossierNow.revision,
+    evidence: packet.evidence.map(({ text: _text, signal: _signal, ...rest }) => rest),
+    coverage: { sessionIds: packet.readSessionIds, unreadableSessionIds: packet.unreadableSessionIds,
+      droppedExcerpts: packet.dropped, clippedExcerpts: packet.clipped },
+  };
+  const publisher = (artifact: PeopleInteractionArtifact) => (staged: WorkClaim) => interactionPublisher(ctx, staged, artifact);
+  const hostUnresolved = !packet.evidence.length ? "No approved in-account evidence excerpts for this person"
+    : !dossierNow.dossier && !(ctx.bootstrap && dossierNow.revision === null && packet.evidence.some(e => e.role === "user"))
+      ? "No dossier to extend; Steward never creates a dossier from interaction learning alone" : undefined;
+  if (hostUnresolved) {
+    // Nothing citable (or nothing to extend): the only honest answer is unresolved; spend no tokens.
+    const artifact: PeopleInteractionArtifact = { ...base, source: "host", decisions: [], proposedAt: new Date(now()).toISOString(),
+      result: { status: "unresolved", proposals: [], summary: hostUnresolved } };
+    stageAndCommit(ctx, task.scope, claim, priorUsage, artifact, "host", publisher(artifact), "host_unresolved", "failed", countLearned);
+    return "next";
+  }
+
+  if (releaseIfPaused()) return "next";
+  const called = await callModel<PeopleInteractionResult>(ctx, task.scope, claim, priorUsage, {
+    purpose: "people_interactions", systemPrompt: INTERACTION_SYSTEM_PROMPTS[mode],
+    userPrompt: buildInteractionPrompt(task.manifest, task.personId, dossierNow.dossier, packet.evidence),
+    schema: PEOPLE_INTERACTION_SCHEMA,
+  });
+  if (!called.ok) return called.stop ? "stop" : "next";
+  const usage = called.usage;
+  const verified = verifyInteractionResult(called.data, minted);
+  // Same rule as assertion adjudication: an invented handle strikes the item toward quarantine.
+  if (!verified.ok) { rejectProposal(ctx, task.scope, claim, verified.reason, priorUsage, usage); return "next"; }
+  const artifact: PeopleInteractionArtifact = {
+    ...base, source: "model", result: verified.result,
+    decisions: screenProposals(verified.result, minted, dossierNow.dossier,
+      { minConfidence: ctx.minConfidence, maxNewClaims: limit(options.maxNewClaimsPerPerson) }),
+    ...(usage ? { usage } : {}),
+    proposedAt: new Date(now()).toISOString(),
+  };
+  stageAndCommit(ctx, task.scope, claim, priorUsage, artifact, usage ?? { requests: 1 }, publisher(artifact), "completed", "staged",
+    countLearned);
+  return "next";
+}
+
+/** Publish mode: projects completed publications into each manifest's LearningReceipt (once per manifest). */
+function checkpointPassManifests(ctx: PassContext, people: PeopleStore, manifestsById: ReadonlyMap<string, ReviewManifest>,
+  interactionLearning: boolean): void {
+  const { options, result } = ctx;
+  const config = options.inventoryContext?.config;
+  const analysisApproved = options.analysisApproved ?? (config ? isAnalysisApproved(config) : undefined);
+  const seen = new Set<string>();
+  for (const run of result.manifests) {
+    if (seen.has(run.manifestId)) continue;
+    seen.add(run.manifestId);
+    const manifest = manifestsById.get(run.manifestId);
+    if (!manifest) continue;
+    const checkpoint = checkpointManifest({ dbPath: options.dbPath, agentId: options.agentId, workStore: options.workStore,
+      manifest, revision: run.manifestRevision, people, now: ctx.now(), interactionLearning,
+      ...(analysisApproved !== undefined ? { analysisApproved } : {}) });
+    if (checkpoint) result.checkpoints.push(checkpoint);
+  }
+}
+
 /**
  * One pass: enqueue one `item` row per manifest assertion (and, with interaction learning, one per active nightly
  * roster person with sessions), then adjudicate up to `maxItems` of them through `runner.complete`, staging ONLY
@@ -1339,50 +1665,10 @@ export async function runPeopleShadowPass(options: PeopleShadowPassOptions): Pro
       (entry.status === "fresh" || entry.status === "created") && entry.runId ? [entry.runId] : []);
     if (!manifestIds.length) return result;
   }
-  const db = openReadOnly(options.dbPath);
-  if (!db) return result;
-  type Task = { scope: string; manifest: ReviewManifest; revision: string; assertion: ReviewAssertion };
-  type LearnTask = { scope: string; manifest: ReviewManifest; revision: string; inputRevision: string; personId: string };
-  const tasks: Task[] = [];
-  const learnTasks: LearnTask[] = [];
-  const manifestsById = new Map<string, ReviewManifest>();
-  const skipPaused = (scope: string) => {
-    result.skipped += 1;
-    result.items.push({ scope, outcome: "skipped", detail: "paused" });
-  };
-  try {
-    for (const run of readRuns(db, options.agentId, manifestIds)) {
-      manifestsById.set(run.manifest.id, run.manifest);
-      // Publish mode never re-adjudicates an assertion this revision's receipt already resolved (cron or Steward).
-      const cron = options.skipCronResolved || publishing ? cronDispositions(db, run.manifest.id, run.revision) : undefined;
-      const assertions = run.manifest.assertions.filter(a => {
-        const cronDisposition = cron?.get(a.id);
-        return !cronDisposition || cronDisposition === "unresolved";
-      });
-      result.manifests.push({ manifestId: run.manifest.id, manifestRevision: run.revision, assertions: assertions.length });
-      const assertionOwners = new Set(assertions.map(a => a.personId));
-      const activeOwners = new Set(run.manifest.roster.filter(p => assertionOwners.has(p.personId) &&
-        p.status === "active" && p.injectionEnabled && personIsActive(db, p.personId)).map(p => p.personId));
-      for (const assertion of assertions) {
-        const scope = `${run.manifest.id}:${assertion.personId}:${assertion.id}`;
-        // This list drives both enqueue and scoped claims: old pending rows stay untouched while paused.
-        if (!activeOwners.has(assertion.personId)) { skipPaused(scope); continue; }
-        tasks.push({ scope, manifest: run.manifest, revision: run.revision, assertion });
-      }
-      if (!interactionLearning || run.manifest.kind !== "nightly") continue;
-      // A people review this revision's receipt already resolved (cron or Steward) is never re-learned.
-      const receipt = run.receipt && (run.receipt.manifestRevision ?? run.revision) === run.revision ? run.receipt : undefined;
-      const resolved = new Set((receipt?.peopleReviews ?? []).filter(r => r.status !== "unresolved").map(r => r.personId));
-      const exports = sessionExports(run.manifest);
-      for (const person of run.manifest.roster) {
-        // Paused/inactive (roster snapshot OR live record) and session-less people spend no tokens.
-        if (!person.sessionIds.length || resolved.has(person.personId) || person.status !== "active" || !person.injectionEnabled ||
-            !personIsActive(db, person.personId)) continue;
-        learnTasks.push({ scope: interactionScope(run.manifest.id, person.personId), manifest: run.manifest, revision: run.revision,
-          inputRevision: interactionInputRevision(run.manifest, person, exports), personId: person.personId });
-      }
-    }
-  } finally { db.close(); }
+  const collected = withReader<PassTasks | undefined>(options.dbPath, undefined,
+    db => collectPassTasks(db, options, result, manifestIds, publishing, interactionLearning));
+  if (!collected) return result;
+  const { tasks, learnTasks, manifestsById } = collected;
 
   for (const task of tasks) {
     options.workStore.enqueue({ kind: PEOPLE_SHADOW_KIND, scope: task.scope, mode: "item",
@@ -1395,268 +1681,30 @@ export async function runPeopleShadowPass(options: PeopleShadowPassOptions): Pro
     result.enqueued += 1;
   }
 
-  const config = options.inventoryContext?.config;
-  const bootstrap = publishing && options.inventoryContext?.bootstrapDossiers === true;
   // Publish mode only: a People store on the same file validates edits with the store's exact dossier rules.
-  const people = publishing ? new PeopleStore(options.dbPath, peopleStoreOptions(config?.people)) : undefined;
-  const minConfidence = options.minConfidence ?? "medium";
-  const publisher = (staged: WorkClaim, artifact: PeopleShadowArtifact, assertion: ReviewAssertion) => people
-    ? (domain: DatabaseSync) => publishInTransaction(domain, { claim: staged, artifact, assertion, minConfidence,
-        validate: dossier => people.validateDossier(dossier), at: new Date(now()).toISOString() })
-    : undefined;
-  const learnPublisher = (staged: WorkClaim, artifact: PeopleInteractionArtifact) => people
-    ? (domain: DatabaseSync) => publishInteractionsInTransaction(domain, { claim: staged, artifact,
-        validate: dossier => people.validateDossier(dossier), at: new Date(now()).toISOString(), bootstrap })
-    : undefined;
-  const settle = <P extends { status: keyof PeopleShadowPassResult["published"] }>(scope: string, outcome: CommitOutcome<P>,
-    success: PeopleShadowItemOutcome, failure: PeopleShadowItemOutcome, claimed: WorkClaim | undefined, count: (publication: P) => void) => {
-    // A non-fence commit error rolled everything back: release without a strike so the staged artifact resumes later.
-    if (!outcome.ok && !outcome.fenced && claimed) tryFail(options.workStore, claimed, outcome.detail, false, options.maxStrikes);
-    if (outcome.ok) {
-      result.completed += 1;
-      if (outcome.publication) count(outcome.publication);
-      result.items.push({ scope, outcome: success, ...(outcome.publication ? { detail: `published:${outcome.publication.status}` } : {}) });
-    } else if (outcome.stale) {
-      // The dossier or manifest moved under the proposal: nothing was written; the staged row is re-learned next pass.
-      result.items.push({ scope, outcome: "staged", detail: outcome.stale });
-    } else {
-      if (!outcome.fenced) result.failed += 1;
-      result.items.push({ scope, outcome: failure, detail: outcome.detail });
-    }
-  };
-  const countPublished = (publication: PeoplePublication) => { result.published[publication.status] += 1; };
-  const countLearned = (publication: InteractionPublication) => {
-    result.learned[publication.status] += 1;
-    result.learned.claimsAdded += publication.status === "applied" ? publication.claims.filter(c => c.outcome === "applied").length : 0;
-  };
-
+  const people = publishing ? new PeopleStore(options.dbPath, peopleStoreOptions(options.inventoryContext?.config?.people)) : undefined;
   try {
-    const exportRoot = options.exportRoot ?? join(dirname(options.dbPath), "people-learning", "exports");
-    const maxItems = options.maxItems && options.maxItems > 0 ? options.maxItems : Number.POSITIVE_INFINITY;
-    const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
-    const maxStrikes = options.maxStrikes;
-    const ctx: PassContext = { options, result, leaseMs };
-    // Claim/stage fence mechanics shared by the assertion and interaction loops.
-    /** The item row, unless it is gone, settled, quarantined or was enqueued for another input revision. */
-    const admit = (kind: string, scope: string, inputRevision: string): WorkItem | undefined => {
-      const existing = options.workStore.get(kind, scope);
-      if (existing && existing.status !== "completed" && existing.status !== "quarantined" && existing.inputRevision === inputRevision) {
-        return existing;
-      }
-      result.skipped += 1;
-      result.items.push({ scope, outcome: "skipped", detail: existing?.status });
-      return undefined;
-    };
-    /** Claim bound to the exact input revision and recipe the task was built from: a row that advanced is not ours. */
-    const claimItem = (kind: string, scope: string, inputRevision: string, recipeHash: string) => {
-      const claim = options.workStore.claim({ kind, scope, mode: "item", owner: options.owner,
-        leaseMs, maxStrikes, now: now(), expectedInputRevision: inputRevision, expectedRecipeHash: recipeHash });
-      if (!claim) { result.items.push({ scope, outcome: "busy" }); return undefined; }
-      return { claim, priorUsage: options.workStore.get(kind, scope)?.usageJson ?? null };
-    };
-    /** A host-verification failure is the item's fault: strike it toward quarantine, billing the attempt's usage. */
-    const rejectProposal = (scope: string, claim: WorkClaim, reason: string, priorUsage: string | null, usage: StewardUsage | undefined) => {
-      tryFail(options.workStore, claim, reason, true, maxStrikes, cumulativeUsage(priorUsage, usage));
-      result.rejected += 1;
-      result.items.push({ scope, outcome: "rejected", detail: reason });
-    };
-    /**
-     * Stage a proposal artifact on the claim. A host verdict (no model call) bills zero requests and, unlike a model
-     * proposal, a failure to stage it is not counted as a failed item.
-     */
-    const stageProposal = (scope: string, claim: WorkClaim, priorUsage: string | null, artifact: unknown,
-      usage: Partial<StewardUsage> | "host"): WorkClaim | undefined => {
-      try {
-        return options.workStore.stageArtifact(claim, { stage: PROPOSAL_STAGE, artifactJson: JSON.stringify(artifact),
-          usageJson: cumulativeUsage(priorUsage, usage === "host" ? { requests: 0 } : usage) ?? null, now: now() });
-      } catch (error) {
-        if (usage !== "host") result.failed += 1;
-        result.items.push({ scope, outcome: "failed", detail: safeError(error) });
-        return undefined;
-      }
+    const ctx: PassContext = {
+      options, result, leaseMs: options.leaseMs ?? DEFAULT_LEASE_MS, mode, now, recipe, interactionRecipe,
+      exportRoot: options.exportRoot ?? join(dirname(options.dbPath), "people-learning", "exports"),
+      maxItems: options.maxItems && options.maxItems > 0 ? options.maxItems : Number.POSITIVE_INFINITY,
+      minConfidence: options.minConfidence ?? "medium",
+      bootstrap: publishing && options.inventoryContext?.bootstrapDossiers === true,
+      people,
     };
     let stopped = false;
     for (const task of tasks) {
       if (options.signal?.aborted) { result.interrupted = true; stopped = true; break; }
-      const existing = admit(PEOPLE_SHADOW_KIND, task.scope, task.revision);
-      if (!existing) continue;
-      // Resume a staged proposal at publication without re-running the model, only for this exact manifest revision.
-      const resumable = existing.status === "staged" && existing.stage === PROPOSAL_STAGE &&
-        artifactRevision(existing.artifactJson) === task.revision;
-      if (!resumable && result.attempted >= maxItems) break;
-      if (!personIsActive(options.workStore.db, task.assertion.personId)) { skipPaused(task.scope); continue; }
-      const claimed = claimItem(PEOPLE_SHADOW_KIND, task.scope, task.revision, recipe);
-      if (!claimed) continue;
-      const { claim, priorUsage } = claimed;
-      if (!livePersonActive(options.dbPath, task.assertion.personId)) {
-        // Park without a runnable recipe. Active admission restores the recipe and due time via ordinary enqueue,
-        // even on this same manifest. The fence prevents parking a newer owner's work.
-        try {
-          options.workStore.withFence(claim, () => options.workStore.enqueue({ kind: claim.kind, scope: claim.scope,
-            mode: claim.mode, inputRevision: claim.inputRevision, recipeHash: null, dueAt: Number.MAX_SAFE_INTEGER, now: now() }));
-        } catch (error) { if (!(error instanceof WorkFenceLostError)) throw error; }
-        skipPaused(task.scope);
-        continue;
-      }
-      if (claim.stage === PROPOSAL_STAGE && artifactRevision(claim.artifactJson) === task.revision) {
-        const stagedArtifact = parseArtifact(claim.artifactJson);
-        const publish = stagedArtifact && stagedArtifact.assertionId === task.assertion.id && stagedArtifact.personId === task.assertion.personId
-          ? publisher(claim, stagedArtifact, task.assertion) : undefined;
-        if (people && !publish) {
-          // A staged artifact that does not describe this exact assertion is never published.
-          tryFail(options.workStore, claim, "staged artifact does not match its assertion", true, maxStrikes);
-          result.rejected += 1;
-          result.items.push({ scope: task.scope, outcome: "rejected", detail: "staged_artifact_mismatch" });
-          continue;
-        }
-        settle(task.scope, commit(options.workStore, claim, publish), "resumed", "failed", claim, countPublished);
-        continue;
-      }
-
-      const evidence = mintEvidencePacket(task.manifest, task.assertion, {
-        exportRoot, maxHandles: options.maxHandles, maxExcerptChars: options.maxExcerptChars, maxExportBytes: options.maxExportBytes });
-      const minted = new Map(evidence.map(e => [e.handle, e]));
-      const coordinates = evidence.map(({ text: _text, signal: _signal, ...rest }) => rest);
-      const artifactBase = {
-        schemaVersion: 1 as const, mode, manifestId: task.manifest.id, manifestRevision: task.revision,
-        personId: task.assertion.personId, assertionId: task.assertion.id,
-      };
-
-      if (!evidence.length) {
-        // No approved in-account evidence: the only honest answer is unresolved; spend no tokens.
-        const artifact: PeopleShadowArtifact = { ...artifactBase, source: "host", evidence: [], proposedAt: new Date(now()).toISOString(),
-          proposal: { disposition: "unresolved", reason: "No approved in-account evidence excerpts for this person", citedHandles: [], confidence: "low" } };
-        const staged = stageProposal(task.scope, claim, priorUsage, artifact, "host");
-        if (staged) {
-          settle(task.scope, commit(options.workStore, staged, publisher(staged, artifact, task.assertion)), "host_unresolved", "failed", staged,
-            countPublished);
-        }
-        continue;
-      }
-
-      const called = await callModel<PeopleShadowProposal>(ctx, task.scope, claim, priorUsage, {
-        purpose: "people_shadow", systemPrompt: SYSTEM_PROMPTS[mode],
-        userPrompt: buildPrompt(task.manifest, task.assertion, evidence), schema: PEOPLE_SHADOW_PROPOSAL_SCHEMA,
-      });
-      if (!called.ok) { if (called.stop) { stopped = true; break; } continue; }
-      const usage = called.usage;
-      const verified = verifyProposal(called.data, minted);
-      if (!verified.ok) { rejectProposal(task.scope, claim, verified.reason, priorUsage, usage); continue; }
-      const cited = new Set(verified.proposal.citedHandles);
-      const artifact: PeopleShadowArtifact = {
-        ...artifactBase, source: "model", proposal: verified.proposal,
-        evidence: coordinates.filter(e => cited.has(e.handle)),
-        ...(usage ? { usage } : {}),
-        proposedAt: new Date(now()).toISOString(),
-      };
-      const staged = stageProposal(task.scope, claim, priorUsage, artifact, usage ?? { requests: 1 });
-      if (!staged) continue;
-      settle(task.scope, commit(options.workStore, staged, publisher(staged, artifact, task.assertion)), "completed", "staged", staged,
-        countPublished);
+      const step = await runAssertionTask(ctx, task);
+      if (step === "stop") { stopped = true; break; }
+      if (step === "break") break;
     }
-
     // Interaction learning: net-new claims per (manifest, person), after assertion adjudication in the same pass.
     for (const task of stopped ? [] : learnTasks) {
       if (options.signal?.aborted) { result.interrupted = true; break; }
-      const existing = admit(PEOPLE_INTERACTIONS_KIND, task.scope, task.inputRevision);
-      if (!existing) continue;
-      // A staged proposal resumes only for this manifest revision AND the dossier revision it was learned against.
-      const dossierNow = readDossierAt(options.dbPath, task.personId);
-      const resumableArtifact = (json: string | null | undefined) => {
-        const artifact = parseInteractionArtifact(json);
-        return artifact && artifact.manifestRevision === task.revision && artifact.personId === task.personId &&
-          artifact.mode === mode && artifact.dossierRevision === dossierNow.revision ? artifact : undefined;
-      };
-      const resumable = existing.status === "staged" && existing.stage === PROPOSAL_STAGE && Boolean(resumableArtifact(existing.artifactJson));
-      if (!resumable && result.attempted >= maxItems) break;
-      const claimed = claimItem(PEOPLE_INTERACTIONS_KIND, task.scope, task.inputRevision, interactionRecipe);
-      if (!claimed) continue;
-      const { claim, priorUsage } = claimed;
-      // Live pause/opt-out (e.g. paused while an earlier person was being learned): release without a strike, spend
-      // nothing, and never send this person's dossier or excerpts to the model.
-      const releaseIfPaused = () => {
-        if (livePersonActive(options.dbPath, task.personId)) return false;
-        tryFail(options.workStore, claim, "Person is paused or inactive: interaction learning is review-only", false, maxStrikes);
-        result.skipped += 1;
-        result.items.push({ scope: task.scope, outcome: "skipped", detail: "paused" });
-        return true;
-      };
-      if (releaseIfPaused()) continue;
-      const stagedArtifact = claim.stage === PROPOSAL_STAGE ? resumableArtifact(claim.artifactJson) : undefined;
-      if (stagedArtifact) {
-        settle(task.scope, commit(options.workStore, claim, learnPublisher(claim, stagedArtifact)), "resumed", "failed", claim, countLearned);
-        continue;
-      }
-
-      const packet = mintPersonPacket(task.manifest, task.personId, {
-        exportRoot, maxHandles: options.maxInteractionHandles,
-        maxExcerptChars: options.maxExcerptChars, maxExportBytes: options.maxExportBytes });
-      if (options.includeResponseAudit !== false) {
-        const signals = await responseSignals(options.dbPath, task.personId, packet.readSessionIds);
-        for (const e of packet.evidence) {
-          const signal = e.role === "assistant" ? signals.get(`${e.sessionId}#${e.seq}`) : undefined;
-          if (signal) e.signal = signal;
-        }
-      }
-      const minted = new Map(packet.evidence.map(e => [e.handle, e]));
-      const base = {
-        schemaVersion: 1 as const, kind: "interactions" as const, mode, manifestId: task.manifest.id, manifestRevision: task.revision,
-        personId: task.personId, dossierRevision: dossierNow.revision,
-        evidence: packet.evidence.map(({ text: _text, signal: _signal, ...rest }) => rest),
-        coverage: { sessionIds: packet.readSessionIds, unreadableSessionIds: packet.unreadableSessionIds,
-          droppedExcerpts: packet.dropped, clippedExcerpts: packet.clipped },
-      };
-      const hostUnresolved = !packet.evidence.length ? "No approved in-account evidence excerpts for this person"
-        : !dossierNow.dossier && !(bootstrap && dossierNow.revision === null && packet.evidence.some(e => e.role === "user"))
-          ? "No dossier to extend; Steward never creates a dossier from interaction learning alone" : undefined;
-      if (hostUnresolved) {
-        // Nothing citable (or nothing to extend): the only honest answer is unresolved; spend no tokens.
-        const artifact: PeopleInteractionArtifact = { ...base, source: "host", decisions: [], proposedAt: new Date(now()).toISOString(),
-          result: { status: "unresolved", proposals: [], summary: hostUnresolved } };
-        const staged = stageProposal(task.scope, claim, priorUsage, artifact, "host");
-        if (staged) settle(task.scope, commit(options.workStore, staged, learnPublisher(staged, artifact)), "host_unresolved", "failed", staged, countLearned);
-        continue;
-      }
-
-      if (releaseIfPaused()) continue;
-      const called = await callModel<PeopleInteractionResult>(ctx, task.scope, claim, priorUsage, {
-        purpose: "people_interactions", systemPrompt: INTERACTION_SYSTEM_PROMPTS[mode],
-        userPrompt: buildInteractionPrompt(task.manifest, task.personId, dossierNow.dossier, packet.evidence),
-        schema: PEOPLE_INTERACTION_SCHEMA,
-      });
-      if (!called.ok) { if (called.stop) break; continue; }
-      const usage = called.usage;
-      const verified = verifyInteractionResult(called.data, minted);
-      // Same rule as assertion adjudication: an invented handle strikes the item toward quarantine.
-      if (!verified.ok) { rejectProposal(task.scope, claim, verified.reason, priorUsage, usage); continue; }
-      const artifact: PeopleInteractionArtifact = {
-        ...base, source: "model", result: verified.result,
-        decisions: screenProposals(verified.result, minted, dossierNow.dossier,
-          { minConfidence, maxNewClaims: limit(options.maxNewClaimsPerPerson) }),
-        ...(usage ? { usage } : {}),
-        proposedAt: new Date(now()).toISOString(),
-      };
-      const staged = stageProposal(task.scope, claim, priorUsage, artifact, usage ?? { requests: 1 });
-      if (!staged) continue;
-      settle(task.scope, commit(options.workStore, staged, learnPublisher(staged, artifact)), "completed", "staged", staged, countLearned);
+      if (await runInteractionTask(ctx, task) !== "next") break;
     }
-
-    // Publish mode: project completed publications into each manifest's LearningReceipt.
-    if (people) {
-    const analysisApproved = options.analysisApproved ?? (config
-      ? config.responseAudit.enabled && config.decisionModel.enabled && config.responseAudit.intervalMinutes > 0 : undefined);
-      const seen = new Set<string>();
-      for (const run of result.manifests) {
-        if (seen.has(run.manifestId)) continue;
-        seen.add(run.manifestId);
-        const manifest = manifestsById.get(run.manifestId);
-        if (!manifest) continue;
-        const checkpoint = checkpointManifest({ dbPath: options.dbPath, agentId: options.agentId, workStore: options.workStore,
-          manifest, revision: run.manifestRevision, people, now: now(), interactionLearning,
-          ...(analysisApproved !== undefined ? { analysisApproved } : {}) });
-        if (checkpoint) result.checkpoints.push(checkpoint);
-      }
-    }
+    if (people) checkpointPassManifests(ctx, people, manifestsById, interactionLearning);
   } finally { people?.close(); }
   return result;
 }
@@ -1713,7 +1761,148 @@ function parseScope(scope: string): { manifestId: string; personId: string; asse
   return { manifestId: scope.slice(0, middle), personId: scope.slice(middle + 1, last), assertionId: scope.slice(last + 1) };
 }
 
+/** Interaction scope is `<manifestId>:<personId>:interactions`; manifest ids contain colons, person ids do not. */
+function parseInteractionScope(scope: string): { manifestId: string; personId: string } | undefined {
+  if (!scope.endsWith(INTERACTIONS_SUFFIX)) return undefined;
+  const rest = scope.slice(0, -INTERACTIONS_SUFFIX.length);
+  const split = rest.lastIndexOf(":");
+  return split > 0 ? { manifestId: rest.slice(0, split), personId: rest.slice(split + 1) } : undefined;
+}
+
 type WorkRow = Pick<WorkItem, "scope" | "status" | "inputRevision" | "artifactJson" | "usageJson" | "strikes" | "lastError">;
+type ShadowGroup = { manifestId: string; revision: string; shadow: Map<string, PeopleShadowComparison> };
+
+function readShadowRows(db: DatabaseSync): WorkRow[] {
+  return db.prepare(`SELECT scope, status, input_revision inputRevision, artifact_json artifactJson,
+    usage_json usageJson, strikes, last_error lastError FROM work_items WHERE kind=? ORDER BY scope`).all(PEOPLE_SHADOW_KIND)
+    .map(row => ({
+      scope: String(row.scope), status: String(row.status) as WorkItem["status"],
+      inputRevision: typeof row.inputRevision === "string" ? row.inputRevision : null,
+      artifactJson: typeof row.artifactJson === "string" ? row.artifactJson : null,
+      usageJson: typeof row.usageJson === "string" ? row.usageJson : null,
+      strikes: Number(row.strikes ?? 0),
+      lastError: typeof row.lastError === "string" ? row.lastError : null,
+    }));
+}
+
+/** Groups shadow rows by (manifest, revision), tallying usage, quarantined and pending work, and publications. */
+function collectShadowGroups(report: PeopleShadowReport, rows: readonly WorkRow[], manifestId: string | undefined): Map<string, ShadowGroup> {
+  const groups = new Map<string, ShadowGroup>();
+  for (const row of rows) {
+    const parsed = parseScope(row.scope);
+    if (!parsed || !row.inputRevision) continue;
+    if (manifestId !== undefined && parsed.manifestId !== manifestId) continue;
+    if (row.usageJson) { try { addUsage(report.usageTotals, JSON.parse(row.usageJson) as StewardUsage); } catch {} }
+    const key = JSON.stringify([parsed.manifestId, row.inputRevision]);
+    let group = groups.get(key);
+    if (!group) { group = { manifestId: parsed.manifestId, revision: row.inputRevision, shadow: new Map() }; groups.set(key, group); }
+    const comparison: PeopleShadowComparison = { scope: row.scope, ...parsed, manifestRevision: row.inputRevision };
+    if (row.status === "quarantined") {
+      report.quarantined += 1;
+      report.quarantinedItems.push({ scope: row.scope, strikes: row.strikes, lastError: row.lastError });
+      group.shadow.set(parsed.assertionId, comparison);
+      continue;
+    }
+    const artifact = row.status === "staged" || row.status === "completed" ? parseArtifact(row.artifactJson) : undefined;
+    // An artifact proposed against another manifest revision is never compared with this revision's receipt.
+    if (!artifact || artifact.manifestRevision !== row.inputRevision) {
+      report.pending += 1;
+      group.shadow.set(parsed.assertionId, comparison);
+      continue;
+    }
+    group.shadow.set(parsed.assertionId, { ...comparison, shadow: artifact.proposal.disposition,
+      shadowConfidence: artifact.proposal.confidence, shadowReason: artifact.proposal.reason });
+    const publication = row.status === "completed" && artifact.mode === "publish" ? artifact.publication : undefined;
+    if (publication) {
+      report.published[publication.status] += 1;
+      report.publishedItems.push({ scope: row.scope, assertionId: parsed.assertionId, personId: parsed.personId,
+        status: publication.status, disposition: publication.disposition,
+        ...(publication.changeId ? { changeId: publication.changeId } : {}), publishedAt: publication.publishedAt });
+    }
+  }
+  return groups;
+}
+
+/** Compares each group's shadow dispositions with the cron receipt for the same manifest revision. */
+function compareWithCron(db: DatabaseSync, report: PeopleShadowReport, groups: ReadonlyMap<string, ShadowGroup>): void {
+  let compared = 0;
+  for (const group of groups.values()) {
+    const cron = cronDispositions(db, group.manifestId, group.revision);
+    report.manifests.push({ manifestId: group.manifestId, manifestRevision: group.revision, cronReceipt: cron !== undefined });
+    for (const item of group.shadow.values()) {
+      if (!item.shadow) continue;
+      const cronDisposition = cron?.get(item.assertionId);
+      if (!cronDisposition) { report.shadowOnly += 1; report.shadowOnlyItems.push(item); continue; }
+      compared += 1;
+      const withCron = { ...item, cron: cronDisposition };
+      if (cronDisposition === item.shadow) report.matched += 1;
+      else { report.diverged += 1; report.divergences.push(withCron); }
+    }
+    const manifest = cron ? manifestAtRevision(db, group.manifestId, group.revision) : undefined;
+    const owners = new Map(manifest?.assertions.map(a => [a.id, a.personId]) ?? []);
+    for (const [assertionId, disposition] of cron ?? []) {
+      // Pending/quarantined shadow work is reported separately; unknown ids are not part of this revision.
+      if (group.shadow.has(assertionId) || (manifest && !owners.has(assertionId))) continue;
+      const personId = owners.get(assertionId) ?? "";
+      report.cronOnly += 1;
+      report.cronOnlyItems.push({ scope: `${group.manifestId}:${personId}:${assertionId}`, manifestId: group.manifestId,
+        manifestRevision: group.revision, personId, assertionId, cron: disposition });
+    }
+  }
+  report.agreementRate = compared ? Number((report.matched / compared).toFixed(4)) : null;
+}
+
+/** Each model proposal with its host screening decision (the first decision recorded for its index). */
+function proposedClaims(artifact: PeopleInteractionArtifact): PeopleShadowReport["interactions"]["items"][number]["claims"] {
+  const decisions = new Map<number, ClaimDecision>();
+  for (const decision of artifact.decisions) if (!decisions.has(decision.index)) decisions.set(decision.index, decision);
+  return artifact.result.proposals.map((p, i) => {
+    const decision = decisions.get(i);
+    return { section: p.section, statement: p.statement, outcome: decision?.outcome ?? "skipped",
+      ...(decision?.reason ? { reason: decision.reason } : {}) };
+  });
+}
+
+/** Tallies interaction-learning rows into `report.interactions`; returns the manifests they belong to. */
+function collectInteractionItems(db: DatabaseSync, report: PeopleShadowReport, manifestId: string | undefined): Set<string> {
+  const manifests = new Set<string>();
+  const section = report.interactions;
+  for (const row of db.prepare("SELECT scope, status, artifact_json artifactJson, usage_json usageJson FROM work_items WHERE kind=? ORDER BY scope")
+    .all(PEOPLE_INTERACTIONS_KIND)) {
+    const scope = String(row.scope);
+    const parsed = parseInteractionScope(scope);
+    if (!parsed) continue;
+    if (manifestId !== undefined && parsed.manifestId !== manifestId) continue;
+    manifests.add(parsed.manifestId);
+    if (typeof row.usageJson === "string") { try { addUsage(section.usageTotals, JSON.parse(row.usageJson) as StewardUsage); } catch {} }
+    const status = String(row.status);
+    const artifact = status === "staged" || status === "completed"
+      ? parseInteractionArtifact(typeof row.artifactJson === "string" ? row.artifactJson : null) : undefined;
+    if (status === "quarantined") section.quarantined += 1;
+    else if (!artifact) section.pending += 1;
+    else if (artifact.result.status === "learned") section.learned += 1;
+    else if (artifact.result.status === "no_new_claims") section.noNewClaims += 1;
+    else section.unresolved += 1;
+    section.claimsProposed += artifact?.result.proposals.length ?? 0;
+    section.claimsAccepted += artifact?.decisions.filter(d => d.outcome === "accepted").length ?? 0;
+    const publication = status === "completed" ? artifact?.publication : undefined;
+    section.claimsApplied += publication?.claims.filter(c => c.outcome === "applied").length ?? 0;
+    section.items.push({ scope, ...parsed, ...(artifact ? { mode: artifact.mode, result: artifact.result.status } : {}), status,
+      ...(publication ? { publication: publication.status, ...(publication.changeId ? { changeId: publication.changeId } : {}) } : {}),
+      claims: publication?.claims ?? (artifact ? proposedClaims(artifact) : []) });
+  }
+  return manifests;
+}
+
+/** Live people_learning_runs status for every reported manifest (`missing` when the run row is gone). */
+function reportRuns(db: DatabaseSync, report: PeopleShadowReport, manifestIds: Iterable<string>): void {
+  const hasRuns = tableExists(db, "people_learning_runs");
+  for (const id of manifestIds) {
+    const run = hasRuns ? db.prepare("SELECT status, manifest FROM people_learning_runs WHERE id=?").get(id) : undefined;
+    const revision = run ? storedRevision(run.manifest) : undefined;
+    report.runs.push({ manifestId: id, status: run ? String(run.status) : "missing", ...(revision ? { manifestRevision: revision } : {}) });
+  }
+}
 
 /** Read-only side-by-side of shadow proposals vs the cron's receipt for the same manifest revision. */
 export function buildPeopleShadowReport(dbPath: string, manifestId?: string): PeopleShadowReport {
@@ -1724,119 +1913,12 @@ export function buildPeopleShadowReport(dbPath: string, manifestId?: string): Pe
     interactions: { learned: 0, noNewClaims: 0, unresolved: 0, quarantined: 0, pending: 0, claimsProposed: 0, claimsAccepted: 0,
       claimsApplied: 0, usageTotals: emptyUsage(), items: [] },
   };
-  const db = openReadOnly(dbPath);
-  if (!db) return report;
-  try {
-    if (!hasTable(db, "work_items")) return report;
-    const rows: WorkRow[] = db.prepare(`SELECT scope, status, input_revision inputRevision, artifact_json artifactJson,
-      usage_json usageJson, strikes, last_error lastError FROM work_items WHERE kind=? ORDER BY scope`).all(PEOPLE_SHADOW_KIND)
-      .map(row => ({
-        scope: String(row.scope), status: String(row.status) as WorkItem["status"],
-        inputRevision: typeof row.inputRevision === "string" ? row.inputRevision : null,
-        artifactJson: typeof row.artifactJson === "string" ? row.artifactJson : null,
-        usageJson: typeof row.usageJson === "string" ? row.usageJson : null,
-        strikes: Number(row.strikes ?? 0),
-        lastError: typeof row.lastError === "string" ? row.lastError : null,
-      }));
-    const groups = new Map<string, { manifestId: string; revision: string; shadow: Map<string, PeopleShadowComparison> }>();
-    for (const row of rows) {
-      const parsed = parseScope(row.scope);
-      if (!parsed || !row.inputRevision) continue;
-      if (manifestId !== undefined && parsed.manifestId !== manifestId) continue;
-      if (row.usageJson) { try { addUsage(report.usageTotals, JSON.parse(row.usageJson) as StewardUsage); } catch {} }
-      const key = JSON.stringify([parsed.manifestId, row.inputRevision]);
-      let group = groups.get(key);
-      if (!group) { group = { manifestId: parsed.manifestId, revision: row.inputRevision, shadow: new Map() }; groups.set(key, group); }
-      const comparison: PeopleShadowComparison = { scope: row.scope, ...parsed, manifestRevision: row.inputRevision };
-      if (row.status === "quarantined") {
-        report.quarantined += 1;
-        report.quarantinedItems.push({ scope: row.scope, strikes: row.strikes, lastError: row.lastError });
-        group.shadow.set(parsed.assertionId, comparison);
-        continue;
-      }
-      let artifact: PeopleShadowArtifact | undefined;
-      if ((row.status === "staged" || row.status === "completed") && row.artifactJson) {
-        try { artifact = JSON.parse(row.artifactJson) as PeopleShadowArtifact; } catch {}
-      }
-      // An artifact proposed against another manifest revision is never compared with this revision's receipt.
-      if (!artifact || artifact.manifestRevision !== row.inputRevision || !Value.Check(PEOPLE_SHADOW_PROPOSAL_SCHEMA, artifact.proposal)) {
-        report.pending += 1;
-        group.shadow.set(parsed.assertionId, comparison);
-        continue;
-      }
-      group.shadow.set(parsed.assertionId, { ...comparison, shadow: artifact.proposal.disposition,
-        shadowConfidence: artifact.proposal.confidence, shadowReason: artifact.proposal.reason });
-      const publication = row.status === "completed" && artifact.mode === "publish" ? artifact.publication : undefined;
-      if (publication) {
-        report.published[publication.status] += 1;
-        report.publishedItems.push({ scope: row.scope, assertionId: parsed.assertionId, personId: parsed.personId,
-          status: publication.status, disposition: publication.disposition,
-          ...(publication.changeId ? { changeId: publication.changeId } : {}), publishedAt: publication.publishedAt });
-      }
-    }
-    let compared = 0;
-    for (const group of groups.values()) {
-      const cron = cronDispositions(db, group.manifestId, group.revision);
-      report.manifests.push({ manifestId: group.manifestId, manifestRevision: group.revision, cronReceipt: cron !== undefined });
-      for (const item of group.shadow.values()) {
-        if (!item.shadow) continue;
-        const cronDisposition = cron?.get(item.assertionId);
-        if (!cronDisposition) { report.shadowOnly += 1; report.shadowOnlyItems.push(item); continue; }
-        compared += 1;
-        const withCron = { ...item, cron: cronDisposition };
-        if (cronDisposition === item.shadow) report.matched += 1;
-        else { report.diverged += 1; report.divergences.push(withCron); }
-      }
-      const manifest = cron ? manifestAtRevision(db, group.manifestId, group.revision) : undefined;
-      const owners = new Map(manifest?.assertions.map(a => [a.id, a.personId]) ?? []);
-      for (const [assertionId, disposition] of cron ?? []) {
-        // Pending/quarantined shadow work is reported separately; unknown ids are not part of this revision.
-        if (group.shadow.has(assertionId) || (manifest && !owners.has(assertionId))) continue;
-        const personId = owners.get(assertionId) ?? "";
-        report.cronOnly += 1;
-        report.cronOnlyItems.push({ scope: `${group.manifestId}:${personId}:${assertionId}`, manifestId: group.manifestId,
-          manifestRevision: group.revision, personId, assertionId, cron: disposition });
-      }
-    }
-    report.agreementRate = compared ? Number((report.matched / compared).toFixed(4)) : null;
-    const interactionManifests = new Set<string>();
-    for (const row of db.prepare("SELECT scope, status, artifact_json artifactJson, usage_json usageJson FROM work_items WHERE kind=? ORDER BY scope")
-      .all(PEOPLE_INTERACTIONS_KIND)) {
-      const scope = String(row.scope);
-      if (!scope.endsWith(INTERACTIONS_SUFFIX)) continue;
-      const rest = scope.slice(0, -INTERACTIONS_SUFFIX.length);
-      const split = rest.lastIndexOf(":");
-      if (split <= 0) continue;
-      const parsed = { manifestId: rest.slice(0, split), personId: rest.slice(split + 1) };
-      if (manifestId !== undefined && parsed.manifestId !== manifestId) continue;
-      interactionManifests.add(parsed.manifestId);
-      const section = report.interactions;
-      if (typeof row.usageJson === "string") { try { addUsage(section.usageTotals, JSON.parse(row.usageJson) as StewardUsage); } catch {} }
-      const status = String(row.status);
-      const artifact = status === "staged" || status === "completed"
-        ? parseInteractionArtifact(typeof row.artifactJson === "string" ? row.artifactJson : null) : undefined;
-      if (status === "quarantined") section.quarantined += 1;
-      else if (!artifact) section.pending += 1;
-      else if (artifact.result.status === "learned") section.learned += 1;
-      else if (artifact.result.status === "no_new_claims") section.noNewClaims += 1;
-      else section.unresolved += 1;
-      section.claimsProposed += artifact?.result.proposals.length ?? 0;
-      section.claimsAccepted += artifact?.decisions.filter(d => d.outcome === "accepted").length ?? 0;
-      const publication = status === "completed" ? artifact?.publication : undefined;
-      section.claimsApplied += publication?.claims.filter(c => c.outcome === "applied").length ?? 0;
-      section.items.push({ scope, ...parsed, ...(artifact ? { mode: artifact.mode, result: artifact.result.status } : {}), status,
-        ...(publication ? { publication: publication.status, ...(publication.changeId ? { changeId: publication.changeId } : {}) } : {}),
-        claims: publication?.claims ?? (artifact?.result.proposals.map((p, i) => ({ section: p.section, statement: p.statement,
-          outcome: artifact.decisions.find(d => d.index === i)?.outcome ?? "skipped",
-          ...(artifact.decisions.find(d => d.index === i)?.reason ? { reason: artifact.decisions.find(d => d.index === i)!.reason! } : {}) })) ?? []) });
-    }
-    const hasRuns = hasTable(db, "people_learning_runs");
-    for (const id of new Set([...[...groups.values()].map(group => group.manifestId), ...interactionManifests])) {
-      const run = hasRuns ? db.prepare("SELECT status, manifest FROM people_learning_runs WHERE id=?").get(id) : undefined;
-      let revision: string | undefined;
-      try { revision = run ? manifestRevision(JSON.parse(String(run.manifest)) as ReviewManifest) : undefined; } catch {}
-      report.runs.push({ manifestId: id, status: run ? String(run.status) : "missing", ...(revision ? { manifestRevision: revision } : {}) });
-    }
+  return withReader(dbPath, report, db => {
+    if (!tableExists(db, "work_items")) return report;
+    const groups = collectShadowGroups(report, readShadowRows(db), manifestId);
+    compareWithCron(db, report, groups);
+    const interactionManifests = collectInteractionItems(db, report, manifestId);
+    reportRuns(db, report, new Set([...[...groups.values()].map(group => group.manifestId), ...interactionManifests]));
     return report;
-  } finally { db.close(); }
+  });
 }

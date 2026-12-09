@@ -1,7 +1,7 @@
 import { listField, noul, type NoulQuestion } from "@unblocklabs/decisions";
 import { abortable } from "./abortable.js";
 import { DEFAULTS } from "./defaults.js";
-import { requestDecision, extractWithModel } from "./decision-client.js";
+import { extractWithModel, readNoulScore, requestDecision } from "./decision-client.js";
 import { fallbackQueries } from "./query-generator.js";
 import type { QueryConversation, QueryPair } from "./query-contract.js";
 import { codePointSpanToUtf16, sliceHeadSafe } from "./text-span.js";
@@ -251,11 +251,8 @@ function boundedTopics(anchors: readonly string[], currentRequest: string, max: 
 }
 
 function gateScoreOf(answer: unknown): number {
-  const candidate = answer && typeof answer === "object" ? answer as { type?: unknown; noul?: unknown } : undefined;
-  const value = candidate?.type === "noul" ? candidate.noul : undefined;
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
-    throw new Error("Malformed recall gate answer");
-  }
+  const value = readNoulScore(answer);
+  if (value === undefined) throw new Error("Malformed recall gate answer");
   return value;
 }
 

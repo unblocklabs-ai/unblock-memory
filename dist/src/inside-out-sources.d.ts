@@ -80,6 +80,13 @@ export type UserTurnDecision = {
 };
 /** Grading's user-turn classifier (`userTurnClassifier` in `inside-out.ts`), passed in so this reader stays SDK-free. */
 export type UserTurnClassifier = (message: Record<string, unknown>, event: Record<string, unknown>, text: string) => UserTurnDecision;
+/** Timestamp for chronological sorting: user `message.timestamp` takes precedence over `event.timestamp`. */
+export declare function eventTimestamp(event: Pick<InsideOutEvent, "timestamp" | "message">): number;
+/**
+ * Resolves a user turn using `classify` (or the preclassified text for streamed live turns) and applies
+ * the post-classification provenance-carrier exclusion (`ungraded(m)`), returning `{ action: "skip" }` if excluded.
+ */
+export declare function resolveUserTurn(m: NonNullable<InsideOutEvent["message"]>, event: InsideOutEvent, text: string, classify: UserTurnClassifier): UserTurnDecision;
 /** `lastSeq`: the highest source sequence read (live sources retain only gradeable events, so it can exceed theirs). */
 export type InsideOutSource = {
     sessionId: string;

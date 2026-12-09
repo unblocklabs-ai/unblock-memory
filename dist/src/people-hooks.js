@@ -258,7 +258,8 @@ options = {}) {
             return;
         const userSurface = (surface ?? context.trigger) === "user";
         const origin = context.inputProvenance?.kind;
-        if ((!userSurface || origin !== undefined) && origin !== "external_user")
+        const allowedOrigin = origin === "external_user" || (userSurface && origin === undefined);
+        if (!allowedOrigin)
             return;
         const sessionKey = nonBlank(context.sessionKey);
         const agentId = sessionAgentId(sessionKey);

@@ -5,7 +5,7 @@ import { responseEpisodeLimits, responseLimitOverrides, responseLookbackStart } 
 import type { ResolvedSource } from "./sources.js";
 import { abortable } from "./abortable.js";
 import { decisionModelScope, resolveDecisionCredential, DEFAULT_DECISION_MODEL } from "./decision-client.js";
-import { RESPONSE_EXTRACTOR_VERSION, ResponseTranscriptSource, type ResponseEpisode } from "./response-episodes.js";
+import { RESPONSE_EXTRACTOR_VERSION, ResponseTranscriptSource, type ResponseEpisode, type ResponseSession } from "./response-episodes.js";
 import {
   responseRubricVersion,
   RESPONSE_STAGE_VERSIONS,
@@ -38,32 +38,11 @@ export function responseCohort(config: UnblockMemoryConfig["responseAudit"], mod
 }
 
 /**
- * Tracks stage attempts this run started that are still genuinely in flight: saved stages and stages that
- * settled with their own provider failure leave the set, so cancellation refunds only interrupted work.
- */
-class CancellableAuditStore extends ResponseAuditStore {
-  readonly inFlight = new Set<string>();
-  override stageBegin(keys: string[], now: number) {
-    super.stageBegin(keys, now);
-    for (const key of keys) this.inFlight.add(key);
-  }
-  override stageSave<K extends keyof ResponseStages>(key: string, result: ResponseStages[K], now: number) {
-    super.stageSave(key, result, now);
-    this.inFlight.delete(key);
-  }
-  override stageSettled(keys: readonly string[]) {
-    for (const key of keys) this.inFlight.delete(key);
-  }
-}
-
-/**
  * Cancellation (gateway stop, deadline) is not a provider failure: like a stale snapshot, it must not burn
  * the episode's or its in-flight stages' bounded retry budget, or a few restarts would exhaust them permanently.
  */
-function refundCancelledAttempt(store: CancellableAuditStore, cohort: string, e: ResponseEpisode) {
-  const keys = [...store.inFlight];
-  store.inFlight.clear();
-  try { store.refundCancelled(cohort, e, keys); } catch { /* Best effort: a busy store keeps the attempt, as before. */ }
+function refundCancelledAttempt(store: ResponseAuditStore, cohort: string, e: ResponseEpisode) {
+  try { store.refundCancelled(cohort, e); } catch { /* Best effort: a busy store keeps the attempt, as before. */ }
 }
 
 export type ResponseAuditOptions = {
@@ -86,12 +65,12 @@ export async function auditResponses(options: ResponseAuditOptions) {
   const signal = AbortSignal.any([fence.signal, ...(deadline ? [deadline.signal] : []), ...(options.signal ? [options.signal] : [])]);
   const cohort = responseCohort(config.responseAudit, config.decisionModel.model, config.decisionModel.endpoint);
   let key: string | undefined;
-  let store: CancellableAuditStore | undefined, lease: string | undefined;
+  let store: ResponseAuditStore | undefined, lease: string | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let people: ResponsePeople | undefined;
   let transcriptReader: ResponseTranscriptSource | undefined;
   const now = Date.now();
-  const coverage = { sessions: 0, sessionLimitReached: false, sessionsOverBudget: 0, completedResponses: 0,
+  const coverage: ResponseAuditCoverage = { sessions: 0, sessionLimitReached: false, sessionsOverBudget: 0, completedResponses: 0,
     reconciledSessions: 0, reconciliationDeferred: 0,
     unavailableSessions: { stale: 0, cold: 0, unreadable: 0 },
     extractedSessions: 0, unchangedSessions: 0,
@@ -104,7 +83,7 @@ export async function auditResponses(options: ResponseAuditOptions) {
       try { key = await abortable(resolveDecisionCredential(config.decisionModel), signal); }
       catch { return { status: "unavailable" as const, reason: "Credentials unavailable or audit cancelled" }; }
       if (!key) return { status: "unavailable" as const, reason: "Decision model API key not configured" };
-      store = new CancellableAuditStore(options.storePath);
+      store = new ResponseAuditStore(options.storePath);
       lease = store.acquire(Date.now());
       if (!lease) return { status: "already_running" as const };
       const token = lease;
@@ -124,9 +103,12 @@ export async function auditResponses(options: ResponseAuditOptions) {
     store?.refreshReviews(cohort, since);
     const cursor = store?.cursor(cohort) ?? "";
     const tracked = (store?.activeSessions(cohort, since) ?? []).filter(id => id > cursor);
+    const sessionCtx: SessionAuditContext = {
+      store, reader, people, cohort, options, apiKey: key, signal, coverage, since, now, maxEpisodes, maxSessions,
+    };
     let trackedIndex = 0;
-    let stoppedForBudget = false;
-    discovery: for (let after = cursor;;) {
+    let stopReason: "budget_reached" | "session_limit_reached" | undefined;
+    for (let after = cursor;;) {
       const { page, next } = await reader.candidates(config.responseAudit, since, after);
       const known = new Set<string>();
       while (trackedIndex < tracked.length && (next === undefined || tracked[trackedIndex]! <= next)) {
@@ -135,72 +117,12 @@ export async function auditResponses(options: ResponseAuditOptions) {
       const candidates = new Map(page.map(session => [session.sessionId, session]));
       const sessions = [...new Set([...candidates.keys(), ...known])].sort();
       for (const session of sessions) {
-        if (coverage.attempted >= maxEpisodes) {
-          stoppedForBudget = true;
-          coverage.deferredByLimit++;
-          break discovery;
-        }
-        await setImmediate();
-        signal.throwIfAborted();
-        const checkpoint = store?.checkpoint(cohort, session);
-        const work = store?.sessionWork(cohort, session, since, now);
-        const previousRevision = work?.due ? undefined : checkpoint?.revision;
-        const isTracked = known.has(session);
-        const admission = await reader.admit(isTracked ? session : candidates.get(session)!, config.responseAudit,
-          isTracked ? undefined : since, previousRevision);
-        signal.throwIfAborted();
-        const snapshot = admission.value;
-        if (!isTracked && snapshot === null) continue;
-        if (coverage.sessions >= maxSessions) {
-          coverage.sessionLimitReached = true;
-          break discovery;
-        }
-        coverage.sessions++;
-        if (snapshot === undefined) {
-          if (admission.unavailable === "oversized") coverage.sessionsOverBudget++;
-          else if (admission.unavailable) coverage.unavailableSessions[admission.unavailable]++;
-          coverage.reconciliationDeferred++;
-          store?.advance(cohort, session);
-          continue;
-        }
-        if (snapshot === null) {
-          store?.observe(cohort, session, []); store?.checkpointForget(cohort, session);
-          coverage.reconciledSessions++; store?.advance(cohort, session); continue;
-        }
-        if ("unchanged" in snapshot) {
-          coverage.unchangedSessions++;
-          coverage.cachedOrBackoff += work?.total ?? 0;
-          if (checkpoint) addCoverage(coverage, checkpoint.coverage);
-          store?.advance(cohort, session);
-          continue;
-        }
-        coverage.extractedSessions++;
-        if (isTracked) coverage.reconciledSessions++;
-        addCoverage(coverage, snapshot.coverage);
-        const episodes = snapshot.episodes.filter(e => e.timestamp >= since);
-        coverage.outsideLookback += snapshot.episodes.length - episodes.length;
-        store?.observe(cohort, session, snapshot.episodes);
-        store?.checkpointSave(cohort, session, snapshot.revision, snapshot.coverage);
-        // Oldest first within a session; new data cannot forever starve its existing backlog.
-        for (const e of episodes) {
-          signal.throwIfAborted();
-          if (options.dryRun) continue;
-          if (!store!.needsJudgment(cohort, e, Date.now())) { coverage.cachedOrBackoff++; continue; }
-          if (coverage.attempted >= maxEpisodes) { coverage.deferredByLimit++; continue; }
-          coverage.attempted++;
-          const outcome = await attemptAdmittedEpisode({
-            store: store!, reader, people, cohort, session, revision: snapshot.revision, options, apiKey: key!, signal, coverage,
-          }, e);
-          // A snapshot race leaves this session's remaining episodes for its next scan.
-          if (outcome === "stale") break;
-        }
-        // Let stop/cancellation handlers run between bounded synchronous session reads.
-        await setImmediate();
-        store?.advance(cohort, session);
+        const status = await auditSession(sessionCtx, session, known.has(session), candidates.get(session));
+        if (status !== "continue") { stopReason = status; break; }
       }
-      if (next === undefined) break;
+      if (stopReason || next === undefined) break;
       if (coverage.attempted >= maxEpisodes) {
-        stoppedForBudget = true;
+        stopReason = "budget_reached";
         coverage.deferredByLimit++;
         break;
       }
@@ -208,7 +130,7 @@ export async function auditResponses(options: ResponseAuditOptions) {
       store?.advance(cohort, next);
       after = next;
     }
-    if (!coverage.sessionLimitReached && !stoppedForBudget) store?.advance(cohort, "");
+    if (!stopReason) store?.advance(cohort, "");
     coverage.deferredByLimit = Math.max(coverage.deferredByLimit, store?.pendingWork(cohort, since, Date.now()) ?? 0);
     store?.scan(cohort, coverage, Date.now());
     return { status: options.dryRun ? "dry_run" as const : "ok" as const, cohort, coverage };
@@ -229,9 +151,91 @@ export async function auditResponses(options: ResponseAuditOptions) {
   }
 }
 
+type ResponseAuditCoverage = {
+  sessions: number; sessionLimitReached: boolean; sessionsOverBudget: number; completedResponses: number;
+  reconciledSessions: number; reconciliationDeferred: number;
+  unavailableSessions: { stale: number; cold: number; unreadable: number };
+  extractedSessions: number; unchangedSessions: number;
+  stageAttempts: number; stageCacheHits: number;
+  eligible: number; noFeedback: number; pendingFeedback: number; oversized: number; filteredEvents: number; outsideLookback: number;
+  attempted: number; evaluated: number; cachedOrBackoff: number; deferredByLimit: number; failed: number; stale: number;
+};
+type SessionAuditContext = {
+  store: ResponseAuditStore | undefined; reader: ResponseTranscriptSource; people: ResponsePeople;
+  cohort: string; options: ResponseAuditOptions; apiKey: string | undefined; signal: AbortSignal;
+  coverage: ResponseAuditCoverage; since: number; now: number; maxEpisodes: number; maxSessions: number;
+};
+
+async function auditSession(
+  ctx: SessionAuditContext,
+  session: string,
+  isTracked: boolean,
+  candidate: ResponseSession | undefined,
+): Promise<"continue" | "budget_reached" | "session_limit_reached"> {
+  const { store, reader, people, cohort, options, apiKey, signal, coverage, since, now, maxEpisodes, maxSessions } = ctx;
+  const { config } = options;
+  if (coverage.attempted >= maxEpisodes) {
+    coverage.deferredByLimit++;
+    return "budget_reached";
+  }
+  await setImmediate();
+  signal.throwIfAborted();
+  const checkpoint = store?.checkpoint(cohort, session);
+  const work = store?.sessionWork(cohort, session, since, now);
+  const previousRevision = work?.due ? undefined : checkpoint?.revision;
+  const admission = await reader.admit(isTracked ? session : candidate!, config.responseAudit,
+    isTracked ? undefined : since, previousRevision);
+  signal.throwIfAborted();
+  const snapshot = admission.value;
+  if (!isTracked && snapshot === null) return "continue";
+  if (coverage.sessions >= maxSessions) {
+    coverage.sessionLimitReached = true;
+    return "session_limit_reached";
+  }
+  coverage.sessions++;
+  if (snapshot === undefined) {
+    if (admission.unavailable === "oversized") coverage.sessionsOverBudget++;
+    else if (admission.unavailable) coverage.unavailableSessions[admission.unavailable]++;
+    coverage.reconciliationDeferred++;
+  } else if (snapshot === null) {
+    store?.observe(cohort, session, []);
+    store?.checkpointForget(cohort, session);
+    coverage.reconciledSessions++;
+  } else if ("unchanged" in snapshot) {
+    coverage.unchangedSessions++;
+    coverage.cachedOrBackoff += work?.total ?? 0;
+    if (checkpoint) addCoverage(coverage, checkpoint.coverage);
+  } else {
+    coverage.extractedSessions++;
+    if (isTracked) coverage.reconciledSessions++;
+    addCoverage(coverage, snapshot.coverage);
+    const episodes = snapshot.episodes.filter(e => e.timestamp >= since);
+    coverage.outsideLookback += snapshot.episodes.length - episodes.length;
+    store?.observe(cohort, session, snapshot.episodes);
+    store?.checkpointSave(cohort, session, snapshot.revision, snapshot.coverage);
+    // Oldest first within a session; new data cannot forever starve its existing backlog.
+    for (const e of episodes) {
+      signal.throwIfAborted();
+      if (options.dryRun) continue;
+      if (!store!.needsJudgment(cohort, e, Date.now())) { coverage.cachedOrBackoff++; continue; }
+      if (coverage.attempted >= maxEpisodes) { coverage.deferredByLimit++; continue; }
+      coverage.attempted++;
+      const outcome = await attemptAdmittedEpisode({
+        store: store!, reader, people, cohort, session, revision: snapshot.revision, options, apiKey: apiKey!, signal, coverage,
+      }, e);
+      // A snapshot race leaves this session's remaining episodes for its next scan.
+      if (outcome === "stale") break;
+    }
+    // Let stop/cancellation handlers run between bounded synchronous session reads.
+    await setImmediate();
+  }
+  store?.advance(cohort, session);
+  return "continue";
+}
+
 type AuditCoverage = Record<"stageAttempts" | "stageCacheHits" | "evaluated" | "failed" | "stale", number>;
 type EpisodeAttempt = {
-  store: CancellableAuditStore; reader: ResponseTranscriptSource; people: ResponsePeople;
+  store: ResponseAuditStore; reader: ResponseTranscriptSource; people: ResponsePeople;
   cohort: string; session: string; revision: string;
   options: ResponseAuditOptions; apiKey: string; signal: AbortSignal; coverage: AuditCoverage;
 };
@@ -244,31 +248,31 @@ async function attemptAdmittedEpisode(run: EpisodeAttempt, e: ResponseEpisode): 
   const { store, reader, cohort, session, options, signal, coverage } = run;
   const { config } = options;
   const existing = store.memoryRetryResult(cohort, e);
-  store.inFlight.clear();
   store.attempted(cohort, e, Date.now());
   try {
     const params: ResponseJudgeParams = {
       apiKey: run.apiKey, endpoint: config.decisionModel.endpoint, model: config.decisionModel.model,
       timeoutMs: config.decisionModel.timeoutMs, signal,
     };
-    const result = existing
-      ? {
-          ...existing,
-          memory: await assessMemoryOpportunity(store, cohort, e, existing.feedback, options, params, coverage),
-        }
-      : await (async () => {
-          const judgment = await abortable(assessResponseStages(store, cohort, e, params, config.responseAudit.sentimentEnabled, coverage), signal);
-          const memory = await assessMemoryOpportunity(store, cohort, e, judgment.feedback, options, params, coverage);
-          return {
-            ...judgment,
-            human: run.people.resolve(e),
-            references: references(e),
-            agentModel: e.model,
-            contextLimited: e.contextLimited,
-            memorySearchCalls: e.memorySearchCalls,
-            memory,
-          };
-        })();
+    let result: ResponseResult;
+    if (existing) {
+      result = {
+        ...existing,
+        memory: await assessMemoryOpportunity(store, cohort, e, existing.feedback, options, params, coverage),
+      };
+    } else {
+      const judgment = await abortable(assessResponseStages(store, cohort, e, params, config.responseAudit.sentimentEnabled, coverage), signal);
+      const memory = await assessMemoryOpportunity(store, cohort, e, judgment.feedback, options, params, coverage);
+      result = {
+        ...judgment,
+        human: run.people.resolve(e),
+        references: references(e),
+        agentModel: e.model,
+        contextLimited: e.contextLimited,
+        memorySearchCalls: e.memorySearchCalls,
+        memory,
+      };
+    }
     signal.throwIfAborted();
     const fresh = await reader.read(session, config.responseAudit, run.revision);
     if (!fresh || (!("unchanged" in fresh) && !fresh.episodes.some(candidate => candidate.id === e.id && candidate.inputHash === e.inputHash))) {

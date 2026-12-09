@@ -2,7 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { immediateTransaction, openMemoryDatabase, tableExists, withBusyTimeout } from "./memory-database.js";
+import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase, tableExists, withBusyTimeout } from "./memory-database.js";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 import {
@@ -295,6 +295,16 @@ type IdentityInput = {
   syncedAt?: string;
 };
 
+/** Normalized `#writeIdentity` input shared by its insert and update paths. */
+type IdentityWrite = {
+  input: IdentityInput;
+  provider: string;
+  accountScope: string;
+  externalId: string;
+  directorySync: boolean;
+  now: string;
+};
+
 /** Default window in which a repeat inbound sighting with unchanged metadata skips the `last_seen_at` write. */
 export const OBSERVATION_COALESCE_MS = 60_000;
 
@@ -507,6 +517,58 @@ export function recordDossierVerificationInTransaction(
   upsertDossierVerificationRow(db, personId, verifiedRevision, normalizedVerification, now);
 }
 
+/**
+ * Whether person `personId`'s dossier is verified, read on the caller's connection/transaction. A missing optional
+ * verification table means unverified and is never created by this read.
+ */
+export function isDossierVerifiedInTransaction(
+  db: DatabaseSync,
+  personId: string,
+  hasVerificationTable = tableExists(db, "person_dossier_verification"),
+): boolean {
+  return hasVerificationTable && db.prepare(`SELECT 1 ${VERIFIED_DOSSIER_SQL}`).get(personId) !== undefined;
+}
+
+/**
+ * Writes one audited `replace` dossier revision inside the caller's existing write transaction: upserts the dossier,
+ * appends its change row, and (when `verification` is given) binds that verification to the new revision.
+ * Returns the new change id. Callers own staleness checks and dossier validation.
+ */
+export function writeDossierInTransaction(
+  db: DatabaseSync,
+  params: {
+    personId: string;
+    dossierJson: string;
+    blurb: string;
+    beforeDossierJson: string | null;
+    reason: string;
+    at: string;
+    verification?: string;
+  },
+): string {
+  db.prepare(`
+      INSERT INTO person_dossiers (person_id, dossier_json, blurb, reviewed_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(person_id) DO UPDATE SET
+        dossier_json = excluded.dossier_json,
+        blurb = excluded.blurb,
+        reviewed_at = excluded.reviewed_at
+    `)
+    .run(params.personId, params.dossierJson, params.blurb, params.at);
+  const changeId = insertDossierChangeRow(db, {
+    personId: params.personId,
+    action: "replace",
+    beforeDossierJson: params.beforeDossierJson,
+    afterDossierJson: params.dossierJson,
+    reason: params.reason,
+    changedAt: params.at,
+  });
+  if (params.verification !== undefined) {
+    upsertDossierVerificationRow(db, params.personId, changeId, params.verification, params.at);
+  }
+  return changeId;
+}
+
 export type PeopleStoreOptions = {
   maxOpenTodos: number;
   /** @deprecated Display limits no longer apply to dossier writes. */
@@ -550,10 +612,9 @@ export class PeopleStore {
     try {
       this.#migrate();
       // Keep v5 readable by older releases: this nullable association is independent of the dossier schema.
-      const hasCorePersonId = () => this.#db.prepare("SELECT 1 FROM pragma_table_info('people') WHERE name = 'core_person_id'").get();
-      if (!hasCorePersonId()) immediateTransaction(this.#db, () => {
-        if (!hasCorePersonId()) this.#db.exec("ALTER TABLE people ADD COLUMN core_person_id TEXT");
-      });
+      ensureSchemaUnderWriteLock(this.#db,
+        () => Boolean(this.#db.prepare("SELECT 1 FROM pragma_table_info('people') WHERE name = 'core_person_id'").get()),
+        () => this.#db.exec("ALTER TABLE people ADD COLUMN core_person_id TEXT"));
       // The second index serves cross-scope matches (inside-out-store PERSON_MATCH).
       // Additive, self-healing indexes: the dossier-change one serves the latest-rowid revision lookup,
       // the people ones serve both listActivePeople shapes in index order.
@@ -647,125 +708,145 @@ export class PeopleStore {
 
   /** Caller holds the write lock. */
   #writeIdentity(input: IdentityInput, corePersonId?: string | null): { personId: string; created: boolean; active: boolean } {
-    const provider = required(input.provider, "provider");
-    const accountScope = required(input.accountScope, "accountScope");
-    const externalId = required(input.externalId, "externalId");
-    const directorySync = input.syncedAt !== undefined;
-    const now = input.seenAt ?? input.syncedAt ?? new Date().toISOString();
-    const existing = this.#identityRow(provider, accountScope, externalId);
-    const personId = existing?.person_id ?? randomUUID();
-    if (existing) {
-      const existingPerson = this.#personRow(personId)!;
-      if (corePersonId !== undefined && corePersonId !== existingPerson.core_person_id) {
-        this.#db.prepare("UPDATE people SET core_person_id = ? WHERE id = ?").run(corePersonId, personId);
-      }
-      if (existingPerson.status !== "active") return { personId, created: false, active: false };
-      // A historical sighting isn't a directory update: it may establish
-      // first contact, but cannot replace current identity metadata.
-      if (!directorySync && (now < (existing.last_seen_at ?? "") || now < (existing.last_synced_at ?? ""))) {
-        if (now < existing.first_seen_at) {
-          this.#db.prepare("UPDATE person_identities SET first_seen_at=? WHERE provider=? AND account_scope=? AND external_id=?")
-            .run(now, provider, accountScope, externalId);
-        }
-        return { personId, created: false, active: true };
-      }
+    const write: IdentityWrite = {
+      input,
+      provider: required(input.provider, "provider"),
+      accountScope: required(input.accountScope, "accountScope"),
+      externalId: required(input.externalId, "externalId"),
+      directorySync: input.syncedAt !== undefined,
+      now: input.seenAt ?? input.syncedAt ?? new Date().toISOString(),
+    };
+    const existing = this.#identityRow(write.provider, write.accountScope, write.externalId);
+    return existing ? this.#updateIdentity(write, existing, corePersonId) : this.#insertIdentity(write, corePersonId);
+  }
+
+  /** First sighting: creates the person and identity (plus a Slack enrichment todo for live sightings). */
+  #insertIdentity(
+    { input, provider, accountScope, externalId, directorySync, now }: IdentityWrite,
+    corePersonId?: string | null,
+  ): { personId: string; created: boolean; active: boolean } {
+    const personId = randomUUID();
+    const displayName = optional(input.displayName) ?? optional(input.realName) ?? externalId;
+    this.#db
+      .prepare(`
+      INSERT INTO people
+        (id, core_person_id, display_name, status, injection_enabled, last_seen_at, created_at, updated_at)
+      VALUES (?, ?, ?, 'active', 1, ?, ?, ?)
+    `)
+      .run(personId, corePersonId ?? null, displayName, directorySync ? null : now, now, now);
+    this.#db
+      .prepare(`
+      INSERT INTO person_identities
+        (person_id, provider, account_scope, external_id, display_name, real_name,
+         handle, avatar_url, title, is_bot, is_deactivated, first_seen_at,
+         last_seen_at, last_synced_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+      .run(
+        personId,
+        provider,
+        accountScope,
+        externalId,
+        optional(input.displayName),
+        optional(input.realName),
+        optional(input.handle),
+        optional(input.avatarUrl),
+        optional(input.title),
+        input.isBot === undefined ? null : Number(input.isBot),
+        Number(input.isDeactivated ?? false),
+        now,
+        now,
+        input.syncedAt ?? null,
+      );
+    if (provider === "slack" && !directorySync) {
+      this.#upsertTodoRow(
+        {
+          deduplicationKey: `needs-enrichment:slack:${accountScope}:${externalId}`,
+          kind: "needs_enrichment",
+          context: { personId, provider, accountScope, externalId },
+        },
+        now,
+      );
     }
-    if (!existing) {
-      const displayName = optional(input.displayName) ?? optional(input.realName) ?? externalId;
-      this.#db
-        .prepare(`
-        INSERT INTO people
-          (id, core_person_id, display_name, status, injection_enabled, last_seen_at, created_at, updated_at)
-        VALUES (?, ?, ?, 'active', 1, ?, ?, ?)
-      `)
-        .run(personId, corePersonId ?? null, displayName, directorySync ? null : now, now, now);
-      this.#db
-        .prepare(`
-        INSERT INTO person_identities
-          (person_id, provider, account_scope, external_id, display_name, real_name,
-           handle, avatar_url, title, is_bot, is_deactivated, first_seen_at,
-           last_seen_at, last_synced_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `)
-        .run(
-          personId,
-          provider,
-          accountScope,
-          externalId,
-          optional(input.displayName),
-          optional(input.realName),
-          optional(input.handle),
-          optional(input.avatarUrl),
-          optional(input.title),
-          input.isBot === undefined ? null : Number(input.isBot),
-          Number(input.isDeactivated ?? false),
-          now,
-          now,
-          input.syncedAt ?? null,
-        );
-      if (provider === "slack" && !directorySync) {
-        this.#upsertTodoRow(
-          {
-            deduplicationKey: `needs-enrichment:slack:${accountScope}:${externalId}`,
-            kind: "needs_enrichment",
-            context: { personId, provider, accountScope, externalId },
-          },
-          now,
-        );
-      }
-    } else {
-      this.#db
-        .prepare(`
-        UPDATE person_identities SET
-          display_name = COALESCE(?, display_name),
-          real_name = COALESCE(?, real_name),
-          handle = COALESCE(?, handle),
-          avatar_url = COALESCE(?, avatar_url),
-          title = COALESCE(?, title),
-          is_bot = COALESCE(?, is_bot),
-          is_deactivated = COALESCE(?, is_deactivated),
-          last_seen_at = ?,
-          last_synced_at = COALESCE(?, last_synced_at)
-        WHERE provider = ? AND account_scope = ? AND external_id = ?
-      `)
-        .run(
-          optional(input.displayName),
-          optional(input.realName),
-          optional(input.handle),
-          optional(input.avatarUrl),
-          optional(input.title),
-          input.isBot === undefined ? null : Number(input.isBot),
-          input.isDeactivated === undefined ? null : Number(input.isDeactivated),
-          existing.last_seen_at && existing.last_seen_at > now ? existing.last_seen_at : now,
-          input.syncedAt ?? null,
-          provider,
-          accountScope,
-          externalId,
-        );
-      const displayName = [optional(input.displayName), optional(input.realName)]
-        .find(name => name !== null && name !== externalId);
-      if (displayName) {
-        // Repair generated ID placeholders without renaming an established person.
-        this.#db.prepare(`
-          UPDATE people SET display_name = ?, updated_at = max(updated_at,?)
-          WHERE id = ? AND display_name = ? AND preferred_name IS NULL
-        `).run(displayName, now, personId, externalId);
-      }
-      if (!directorySync) {
-        this.#db
-          .prepare("UPDATE people SET last_seen_at = max(coalesce(last_seen_at,?),?), updated_at = max(updated_at,?) WHERE id = ?")
-          .run(now, now, now, personId);
-      }
+    this.#markDeactivated(input, personId, now);
+    return { personId, created: true, active: true };
+  }
+
+  /** Repeat sighting or directory sync of a known identity; inactive people only get their core link updated. */
+  #updateIdentity(
+    { input, provider, accountScope, externalId, directorySync, now }: IdentityWrite,
+    existing: IdentityRow,
+    corePersonId?: string | null,
+  ): { personId: string; created: boolean; active: boolean } {
+    const personId = existing.person_id;
+    const existingPerson = this.#personRow(personId)!;
+    if (corePersonId !== undefined && corePersonId !== existingPerson.core_person_id) {
+      this.#db.prepare("UPDATE people SET core_person_id = ? WHERE id = ?").run(corePersonId, personId);
     }
-    if (input.isDeactivated === true) {
-      this.#db
-        .prepare(`
-        UPDATE people SET status = 'unavailable', injection_enabled = 0,
-          updated_at = ? WHERE id = ?
-      `)
-        .run(now, personId);
+    if (existingPerson.status !== "active") return { personId, created: false, active: false };
+    // A historical sighting isn't a directory update: it may establish
+    // first contact, but cannot replace current identity metadata.
+    if (!directorySync && (now < (existing.last_seen_at ?? "") || now < (existing.last_synced_at ?? ""))) {
+      if (now < existing.first_seen_at) {
+        this.#db.prepare("UPDATE person_identities SET first_seen_at=? WHERE provider=? AND account_scope=? AND external_id=?")
+          .run(now, provider, accountScope, externalId);
+      }
+      return { personId, created: false, active: true };
     }
-    return { personId, created: !existing, active: true };
+    this.#db
+      .prepare(`
+      UPDATE person_identities SET
+        display_name = COALESCE(?, display_name),
+        real_name = COALESCE(?, real_name),
+        handle = COALESCE(?, handle),
+        avatar_url = COALESCE(?, avatar_url),
+        title = COALESCE(?, title),
+        is_bot = COALESCE(?, is_bot),
+        is_deactivated = COALESCE(?, is_deactivated),
+        last_seen_at = ?,
+        last_synced_at = COALESCE(?, last_synced_at)
+      WHERE provider = ? AND account_scope = ? AND external_id = ?
+    `)
+      .run(
+        optional(input.displayName),
+        optional(input.realName),
+        optional(input.handle),
+        optional(input.avatarUrl),
+        optional(input.title),
+        input.isBot === undefined ? null : Number(input.isBot),
+        input.isDeactivated === undefined ? null : Number(input.isDeactivated),
+        existing.last_seen_at && existing.last_seen_at > now ? existing.last_seen_at : now,
+        input.syncedAt ?? null,
+        provider,
+        accountScope,
+        externalId,
+      );
+    const displayName = [optional(input.displayName), optional(input.realName)]
+      .find(name => name !== null && name !== externalId);
+    if (displayName) {
+      // Repair generated ID placeholders without renaming an established person.
+      this.#db.prepare(`
+        UPDATE people SET display_name = ?, updated_at = max(updated_at,?)
+        WHERE id = ? AND display_name = ? AND preferred_name IS NULL
+      `).run(displayName, now, personId, externalId);
+    }
+    if (!directorySync) {
+      this.#db
+        .prepare("UPDATE people SET last_seen_at = max(coalesce(last_seen_at,?),?), updated_at = max(updated_at,?) WHERE id = ?")
+        .run(now, now, now, personId);
+    }
+    this.#markDeactivated(input, personId, now);
+    return { personId, created: false, active: true };
+  }
+
+  #markDeactivated(input: IdentityInput, personId: string, now: string): void {
+    if (input.isDeactivated !== true) return;
+    this.#db
+      .prepare(`
+      UPDATE people SET status = 'unavailable', injection_enabled = 0,
+        updated_at = ? WHERE id = ?
+    `)
+      .run(now, personId);
   }
 
   findPersonByIdentity(
@@ -907,11 +988,7 @@ export class PeopleStore {
 
   isDossierVerified(personId: string): boolean {
     // Absence is unverified. An inventory read must never initialize this optional write-side table.
-    if (!this.#hasDossierVerification()) return false;
-    const row = this.#db
-      .prepare(`SELECT 1 ${VERIFIED_DOSSIER_SQL}`)
-      .get(personId);
-    return row !== undefined;
+    return isDossierVerifiedInTransaction(this.#db, personId, this.#hasDossierVerification());
   }
 
   getVerifiedDossier(personId: string): { dossier: PersonDossier; reviewedAt: string; dossierRevision: string } | undefined {
@@ -947,26 +1024,6 @@ export class PeopleStore {
     this.#dossierVerificationReady = true;
   }
 
-  #insertDossierChange(params: {
-    personId: string;
-    action: PersonDossierChange["action"];
-    beforeDossierJson: string | null;
-    afterDossierJson: string | null;
-    reason: string;
-    changedAt: string;
-  }): string {
-    return insertDossierChangeRow(this.#db, params);
-  }
-
-  #upsertDossierVerification(
-    personId: string,
-    revision: string,
-    verification: string,
-    verifiedAt: string,
-  ): void {
-    upsertDossierVerificationRow(this.#db, personId, revision, verification, verifiedAt);
-  }
-
   #writeDossier(
     personId: string,
     reasonInput: string,
@@ -995,27 +1052,15 @@ export class PeopleStore {
         .prepare("SELECT dossier_json FROM person_dossiers WHERE person_id = ?")
         .get(personId) as { dossier_json: string } | undefined;
       if (existing) parseDossierJson(existing.dossier_json);
-      this.#db
-        .prepare(`
-          INSERT INTO person_dossiers (person_id, dossier_json, blurb, reviewed_at)
-          VALUES (?, ?, ?, ?)
-          ON CONFLICT(person_id) DO UPDATE SET
-            dossier_json = excluded.dossier_json,
-            blurb = excluded.blurb,
-            reviewed_at = excluded.reviewed_at
-        `)
-        .run(personId, dossierJson, dossier.blurb, reviewedAt);
-      const changeId = this.#insertDossierChange({
+      const changeId = writeDossierInTransaction(this.#db, {
         personId,
-        action: "replace",
+        dossierJson,
+        blurb: dossier.blurb,
         beforeDossierJson: existing?.dossier_json ?? null,
-        afterDossierJson: dossierJson,
         reason,
-        changedAt: reviewedAt,
+        at: reviewedAt,
+        ...(verification === undefined ? {} : { verification }),
       });
-      if (verification !== undefined) {
-        this.#upsertDossierVerification(personId, changeId, verification, reviewedAt);
-      }
       return { dossier, changeId };
     });
   }
@@ -1056,7 +1101,7 @@ export class PeopleStore {
       }
       parseDossierJson(existing.dossier_json);
       this.#db.prepare("DELETE FROM person_dossiers WHERE person_id = ?").run(personId);
-      this.#insertDossierChange({
+      insertDossierChangeRow(this.#db, {
         personId,
         action: "delete",
         beforeDossierJson: existing.dossier_json,
@@ -1285,22 +1330,13 @@ export class PeopleStore {
         .get() as { count: number };
       if (count.count >= this.#maxOpenTodos) return this.#incrementOverflowTodo(now);
     }
-    if (row?.status === "resolved") {
-      this.#db
-        .prepare(`
-        UPDATE people_todos
-        SET occurrence_count = occurrence_count + 1, context_json = ?, last_seen_at = ?,
-          status = 'open', resolved_at = NULL, resolution_note = NULL
-        WHERE id = ?
-      `)
-        .run(contextJson, now, row.id);
-      return this.#todoRowById(row.id);
-    }
     if (row) {
+      // A recurring resolved todo is reopened; an open one just counts the new occurrence.
+      const reopen = row.status === "resolved" ? ", status = 'open', resolved_at = NULL, resolution_note = NULL" : "";
       this.#db
         .prepare(`
         UPDATE people_todos
-        SET occurrence_count = occurrence_count + 1, context_json = ?, last_seen_at = ?
+        SET occurrence_count = occurrence_count + 1, context_json = ?, last_seen_at = ?${reopen}
         WHERE id = ?
       `)
         .run(contextJson, now, row.id);

@@ -98,6 +98,11 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
   readonly #onError?: (error: unknown) => void;
   readonly #recallLedgerEnabled: boolean;
   readonly #candidatesPerLane?: number;
+  readonly #embeddings?: boolean;
+  readonly #legacyImport?: import("./qmd-legacy-import.js").LegacyImport;
+  readonly #sessionCurrent?: ManagerSessionConfig["isCurrent"];
+  readonly #sessionScope?: ManagerSessionConfig["scope"];
+  readonly #legacyRecall?: (context: import("./contracts.js").MemoryRequestContext | undefined) => boolean;
   readonly #managers = new Map<string, ManagerSlot>();
   readonly #activeSessionSyncs = new Map<string, Promise<SessionSyncOutcome>>();
   readonly #pendingSessionSyncStarts = new Set<Promise<unknown>>();
@@ -162,8 +167,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
   /** One Fleet Commons sync for one agent; `disabled` without touching the index when `fleetCommons.enabled` is false. */
   async syncFleetCommons(params: { cfg: OpenClawConfig; agentId: string }, signal?: AbortSignal): Promise<FleetCommonsSyncResult> {
     if (!this.#fleetCommons?.enabled) return { status: "disabled" };
-    const { manager, error } = await this.getMemorySearchManager(params);
-    if (!manager) throw new Error(error ?? "memory unavailable");
+    const manager = await this.#requireManager(params, true);
     return manager.syncFleetCommons(signal);
   }
 
@@ -312,12 +316,6 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     this.#legacyRecall = options.legacyRecall;
   }
 
-  readonly #embeddings?: boolean;
-  readonly #legacyImport?: import("./qmd-legacy-import.js").LegacyImport;
-  readonly #sessionCurrent?: ManagerSessionConfig["isCurrent"];
-  readonly #sessionScope?: ManagerSessionConfig["scope"];
-  readonly #legacyRecall?: (context: import("./contracts.js").MemoryRequestContext | undefined) => boolean;
-
   memoryDatabasePath(agentId: string): string {
     return this.#env(agentId)?.dbPath ?? curationDatabasePath(this.#stateDir(agentId));
   }
@@ -341,9 +339,18 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
   }
 
   async syncExtracted(params: { cfg: OpenClawConfig; agentId: string }, signal: AbortSignal) {
-    const { manager, error } = await this.#getManager(params, false);
-    if (!manager) throw new Error(error ?? "Extraction index unavailable");
+    const manager = await this.#requireManager(params, false, "Extraction index unavailable");
     await manager.syncExtracted(signal);
+  }
+
+  async #requireManager(
+    params: { cfg: OpenClawConfig; agentId: string },
+    startMemory: boolean,
+    fallbackError = "memory unavailable",
+  ): Promise<QmdMemoryManager> {
+    const { manager, error } = await (startMemory ? this.getMemorySearchManager(params) : this.#getManager(params, false));
+    if (!manager) throw new Error(error ?? fallbackError);
+    return manager;
   }
 
   async #getManager(params: { cfg: OpenClawConfig; agentId: string }, startMemory: boolean) {
@@ -609,6 +616,19 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     return [...this.#managers.values()].flatMap(slot => slot.status === "failed" ? [slot] : []);
   }
 
+  async #drainAllWork(shouldContinue: () => boolean = () => true): Promise<void> {
+    while (shouldContinue() && this.#hasWorkToDrain()) {
+      // Withdraw manager readiness before waiting for any sync that may be awaiting it.
+      const batch = this.#closeManagerBatch();
+      await this.#drainSessionSyncs();
+      await batch;
+    }
+    // A settled sync's snapshot thread (or audit read) may still be terminating: retire/stop only once all have exited.
+    if (shouldContinue()) {
+      await Promise.all([this.#sessionSyncWorkers.drain(), this.responseTranscriptWorkers.drain()]);
+    }
+  }
+
   prepareReload(
     change: Parameters<NonNullable<MemoryPluginRuntimeContract["prepareReload"]>>[0],
   ): ReturnType<NonNullable<MemoryPluginRuntimeContract["prepareReload"]>> {
@@ -630,14 +650,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
         if (!drainPromise) {
           drainPromise = (async () => {
             if (resumed) return { errors: [] };
-            do {
-              // Withdraw manager readiness before waiting for any sync that may be awaiting it.
-              const batch = this.#closeManagerBatch();
-              await this.#drainSessionSyncs();
-              await batch;
-            } while (!resumed && this.#hasWorkToDrain());
-            // A settled sync's snapshot thread may still be terminating: retired means none of them is still live.
-            if (!resumed) await Promise.all([this.#sessionSyncWorkers.drain(), this.responseTranscriptWorkers.drain()]);
+            await this.#drainAllWork(() => !resumed);
             return { errors: this.#managerCloseFailures().map(slot => slot.error) };
           })();
         }
@@ -693,13 +706,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     this.#fenceWorkers();
     this.stopSessionSyncSchedule();
     try {
-      while (this.#hasWorkToDrain()) {
-        const batch = this.#closeManagerBatch();
-        await this.#drainSessionSyncs();
-        await batch;
-      }
-      // An aborted sync (or audit read) settles at once but its thread is still terminating: stop only once it exited.
-      await Promise.all([this.#sessionSyncWorkers.drain(), this.responseTranscriptWorkers.drain()]);
+      await this.#drainAllWork();
     } finally {
       this.#closeAllFences = Math.max(0, this.#closeAllFences - 1);
       this.#fenceWorkers();
@@ -708,14 +715,14 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     if (failure) throw failure.error;
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
     if (this.#closePromise) return this.#closePromise;
     this.#shutdownStarted = true;
     this.#fenceWorkers();
     this.stopFleetCommonsSchedule();
     this.#fleetCommonsLifetime.abort(new Error("memory runtime is closing"));
     this.#interruptSessionSyncs();
-    const closing = (async () => { await this.closeAllMemorySearchManagers(); })();
+    const closing = this.closeAllMemorySearchManagers();
     this.#closePromise = closing;
     return closing;
   }
@@ -728,8 +735,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     signal?: AbortSignal,
   ) {
     signal?.throwIfAborted();
-    const { manager, error } = await this.#getManager(params, false);
-    if (!manager) throw new Error(error ?? "memory unavailable");
+    const manager = await this.#requireManager(params, false);
     return manager.searchSkills(query, minScore, limit, signal);
   }
 
@@ -740,8 +746,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
 
   async listSkills(params: { cfg: OpenClawConfig; agentId: string }): Promise<SkillCatalogEntry[]> {
     // The first-use memory sync can load QMD embeddings; the catalog does not need it.
-    const { manager, error } = await this.#getManager(params, false);
-    if (!manager) throw new Error(error ?? "memory unavailable");
+    const manager = await this.#requireManager(params, false);
     return manager.listSkills();
   }
 

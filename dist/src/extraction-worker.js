@@ -10,6 +10,9 @@ import { checkpointFence, prepareExtractionChunk } from "./extraction-chunk.js";
 import { openWorkerReader, ReaderWorkerFailure, resolveWorkerSpec, serveWorkerReader } from "./worker-threads.js";
 import { resolveDecisionCredential } from "./decision-client.js";
 import { jsonHash } from "./json-hash.js";
+function sessionOutcome(overrides = {}) {
+    return { processed: 0, accepted: 0, rejected: 0, unchanged: 0, failed: 0, ...overrides };
+}
 function handleResetOrMissing(store, sessionId, page, owner, policyFingerprint) {
     if (page.kind !== "reset" && page.kind !== "missing")
         return false;
@@ -84,7 +87,7 @@ async function processSession(params) {
             throw error;
         // Unavailability is not a rewrite; keep the proof for retry.
         store.error(session.sessionId, capacityFailure(error) ?? "source_unavailable", owner);
-        return { processed: 1, accepted: 0, rejected: 0, unchanged: 0, failed: 1 };
+        return sessionOutcome({ processed: 1, failed: 1 });
     }
     if (!matches) {
         // Withdraw even without inference credentials; restart from the rewritten source.
@@ -93,14 +96,14 @@ async function processSession(params) {
     if (!apiKey) {
         if (matches)
             store.markVerified(session.sessionId, owner);
-        return { processed: 0, accepted: 0, rejected: 0, unchanged: 0, failed: 0 };
+        return sessionOutcome();
     }
     const checkpoint = store.checkpoint(session, owner, since, policyFingerprint);
     const expectedCompleteRevision = session.sourceRevision === undefined
         ? undefined
         : buildCompleteRevision(session.sourceRevision, policyFingerprint);
     if (expectedCompleteRevision !== undefined && checkpoint.completeRevision === expectedCompleteRevision) {
-        return { processed: 0, accepted: 0, rejected: 0, unchanged: 1, failed: 0 };
+        return sessionOutcome({ unchanged: 1 });
     }
     let stage = "read";
     try {
@@ -111,10 +114,10 @@ async function processSession(params) {
         signal.throwIfAborted();
         if (page.kind === "unavailable") {
             store.error(session.sessionId, "source_unavailable", owner);
-            return { processed: 1, accepted: 0, rejected: 0, unchanged: 0, failed: 1 };
+            return sessionOutcome({ processed: 1, failed: 1 });
         }
         if (handleResetOrMissing(store, session.sessionId, page, owner, policyFingerprint)) {
-            return { processed: 1, accepted: 0, rejected: 0, unchanged: 0, failed: 0 };
+            return sessionOutcome({ processed: 1 });
         }
         const replayAnchors = matches ? (proof?.retained ?? []).filter(fence => fence !== checkpoint.cursor) : [];
         const replayMatches = async (verifiedFence) => {
@@ -127,7 +130,7 @@ async function processSession(params) {
         // and record the exhausted revision so a synthetic-only window is not rescanned.
         if (!page.newIds.length) {
             if (replayAnchors.length && !await replayMatches()) {
-                return { processed: 1, accepted: 0, rejected: 0, unchanged: 0, failed: 0 };
+                return sessionOutcome({ processed: 1 });
             }
             store.completeEmpty({
                 sessionId: session.sessionId,
@@ -136,7 +139,7 @@ async function processSession(params) {
                 completeRevision: page.exhausted ? expectedCompleteRevision : undefined,
                 policyFingerprint,
             });
-            return { processed: 0, accepted: 0, rejected: 0, unchanged: 1, failed: 0 };
+            return sessionOutcome({ unchanged: 1 });
         }
         const messages = page.messages;
         const newIds = page.eligibleIds;
@@ -158,14 +161,14 @@ async function processSession(params) {
         const check = await source.verify(page.fence);
         signal.throwIfAborted();
         if (handleResetOrMissing(store, session.sessionId, check, owner, policyFingerprint)) {
-            return { processed: 1, accepted: 0, rejected, unchanged: 0, failed: 0 };
+            return sessionOutcome({ processed: 1, rejected });
         }
         if (check.kind === "unavailable")
             throw new Error("Source changed during extraction");
         // The rewind can start on a different branch after the first anchor check. Verify the
         // inherited proof after verifying this chunk, before committing new facts or retiring anchors.
         if (replayAnchors.length && !await replayMatches(page.fence)) {
-            return { processed: 1, accepted: 0, rejected, unchanged: 0, failed: 0 };
+            return sessionOutcome({ processed: 1, rejected });
         }
         stage = "commit";
         const written = store.commit({
@@ -180,7 +183,7 @@ async function processSession(params) {
             completeRevision: page.exhausted ? expectedCompleteRevision : undefined,
             policyFingerprint,
         });
-        return { processed: 1, accepted: written, rejected, unchanged: 0, failed: 0, more: !page.exhausted };
+        return sessionOutcome({ processed: 1, accepted: written, rejected, more: !page.exhausted });
     }
     catch (error) {
         if (error instanceof ExtractionLeaseLostError) {
@@ -191,7 +194,7 @@ async function processSession(params) {
         if (error instanceof ReaderWorkerFailure)
             throw error;
         store.error(session.sessionId, capacityFailure(error) ?? `${stage}_failed`, owner);
-        return { processed: 1, accepted: 0, rejected: 0, unchanged: 0, failed: 1 };
+        return sessionOutcome({ processed: 1, failed: 1 });
     }
 }
 function capacityFailure(error) {
@@ -213,6 +216,40 @@ export function extractionRunFingerprint(legacyFingerprint, config, validatorBat
         ...(validatorBatchMaxStateBytes !== LEGACY_VALIDATOR_BATCH_MAX_STATE_BYTES ? { validatorBatchMaxStateBytes } : {}),
     };
     return Object.keys(overrides).length ? jsonHash({ legacyFingerprint, ...overrides }) : legacyFingerprint;
+}
+function openExtractionTranscriptBridge(params) {
+    const workerSpec = resolveWorkerSpec(new URL("./extraction-transcript-worker.ts", import.meta.url));
+    if (params.ooda) {
+        const reader = openWorkerReader(workerSpec, { signal: params.signal, workerData: { transcriptSource: params.ooda } });
+        return { reader, close: () => reader.close() };
+    }
+    if (!params.needsWorker)
+        return undefined;
+    const channel = new MessageChannel();
+    let reader;
+    try {
+        serveWorkerReader(channel.port1, (request) => {
+            params.signal.throwIfAborted();
+            if (!params.readDelta)
+                throw new Error("Host visible transcript API unavailable");
+            return abortable(params.readDelta(request), params.signal);
+        });
+        reader = openWorkerReader(workerSpec, { signal: params.signal, workerData: { host: channel.port2 }, transferList: [channel.port2] });
+    }
+    catch (error) {
+        channel.port1.close();
+        if (!reader)
+            channel.port2.close();
+        throw error;
+    }
+    const activeReader = reader;
+    return {
+        reader: activeReader,
+        async close() {
+            channel.port1.close();
+            await activeReader.close();
+        },
+    };
 }
 export async function runExtraction(params) {
     const config = params.config.extraction;
@@ -246,8 +283,7 @@ export async function runExtraction(params) {
     const descriptor = params.transcriptSource;
     const ooda = descriptor?.kind === "ooda" ? descriptor : undefined;
     const databasePath = params.databasePath ?? descriptor?.dbPath;
-    const channel = ooda ? undefined : new MessageChannel();
-    let background;
+    let bridge;
     const extract = params.extract ?? extractWithDecisionModel;
     const validate = params.validate ?? validateExtractedMemories;
     const version = params.version ?? EXTRACTION_VERSION;
@@ -262,20 +298,16 @@ export async function runExtraction(params) {
     });
     const policyFingerprint = extractionRunFingerprint(legacyFingerprint, config);
     try {
-        if (ooda) {
-            background = openWorkerReader(resolveWorkerSpec(new URL("./extraction-transcript-worker.ts", import.meta.url)), { signal, workerData: { transcriptSource: ooda } });
-        }
-        else if (!params.readPage || databasePath !== undefined) {
-            serveWorkerReader(channel.port1, (request) => {
-                signal.throwIfAborted();
-                if (!params.readDelta)
-                    throw new Error("Host visible transcript API unavailable");
-                return abortable(params.readDelta(request), signal);
-            });
-            background = openWorkerReader(resolveWorkerSpec(new URL("./extraction-transcript-worker.ts", import.meta.url)), { signal, workerData: { host: channel.port2 }, transferList: [channel.port2] });
-        }
-        const sessions = ooda ? await background.request({ op: "ooda-catalog", chatTypes: config.chatTypes })
-            : databasePath !== undefined ? await background.request({ op: "catalog", args: [databasePath, params.agentId, config.chatTypes] })
+        bridge = openExtractionTranscriptBridge({
+            ooda,
+            needsWorker: !params.readPage || databasePath !== undefined,
+            readDelta: params.readDelta,
+            signal,
+        });
+        const sessions = ooda && bridge
+            ? await bridge.reader.request({ op: "ooda-catalog", chatTypes: config.chatTypes })
+            : databasePath !== undefined && bridge
+                ? await bridge.reader.request({ op: "catalog", args: [databasePath, params.agentId, config.chatTypes] })
                 : params.sessions?.() ?? [];
         const visible = new Set(sessions.map(s => s.sessionId));
         const active = new Set(store.db.prepare("SELECT DISTINCT session_id FROM extracted_memories WHERE status='active'").all()
@@ -318,23 +350,32 @@ export async function runExtraction(params) {
                 const scope = { agentId: params.agentId, agentName: params.agentName, session, syntheticInput: params.config.syntheticInput,
                     maxEntryBytes: config.maxEntryBytes };
                 const fetchPage = params.readPage && bindExtractionPageReader({ ...scope, signal, readPage: params.readPage });
+                let source;
+                if (fetchPage) {
+                    source = { verify: fetchPage, chunk: input => prepareExtractionChunk(input, fetchPage) };
+                }
+                else if (bridge) {
+                    const reader = bridge.reader;
+                    source = {
+                        verify: cursor => reader.request({ ...scope, op: "verify", cursor }),
+                        chunk: input => reader.request({ ...scope, op: "chunk", input }),
+                    };
+                }
+                else {
+                    throw new Error("Extraction transcript bridge unavailable");
+                }
                 const outcome = await processSession({
                     session,
                     store,
                     owner,
                     config: params.config,
-                    agentId: params.agentId,
-                    agentName: params.agentName,
                     since: params.since,
                     version,
                     policyFingerprint,
                     apiKey,
                     signal,
                     leaseAbort,
-                    source: fetchPage ? { verify: fetchPage, chunk: input => prepareExtractionChunk(input, fetchPage) } : {
-                        verify: cursor => background.request({ ...scope, op: "verify", cursor }),
-                        chunk: input => background.request({ ...scope, op: "chunk", input }),
-                    },
+                    source,
                     extract,
                     validate,
                 });
@@ -356,11 +397,7 @@ export async function runExtraction(params) {
         return { status: "completed", processed, accepted: acceptedCount, rejected: rejectedCount, unchanged, failed };
     }
     finally {
-        channel?.port1.close();
-        if (background)
-            await background.close();
-        else
-            channel?.port2.close();
+        await bridge?.close();
         clearInterval(heartbeat);
         try {
             store.release(owner);

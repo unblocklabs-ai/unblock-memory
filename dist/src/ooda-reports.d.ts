@@ -12,20 +12,15 @@ export declare function sinceParam(params: Record<string, unknown>, key: string,
 export declare function enumParam<T extends string>(params: Record<string, unknown>, key: string, values: readonly T[]): T | undefined;
 export declare const oodaResponseCohort: (config: UnblockMemoryConfig) => string;
 export declare function readOodaReport(method: OfflineMethod, env: AgentEnv, config: UnblockMemoryConfig, params: Record<string, unknown>, offline: boolean): {
-    status: string;
-    memories?: undefined;
-    sessions?: undefined;
-    next?: undefined;
-} | {
     memories: import("./extraction-store.js").ExtractedRecord[];
     sessions: Record<string, import("node:sqlite").SQLOutputValue>[];
-    status?: undefined;
     next?: undefined;
 } | {
     memories: import("./extraction-store.js").ExtractedRecord[];
     sessions: Record<string, import("node:sqlite").SQLOutputValue>[];
     next: string;
-    status?: undefined;
+} | {
+    status: string;
 } | Record<string, unknown>[] | {
     limitations: string[];
     episode?: {

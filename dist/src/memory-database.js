@@ -172,6 +172,26 @@ export function immediateTransaction(db, fn) {
         throw error;
     }
 }
+/** Joins an active transaction or starts an `IMMEDIATE` write transaction; never pass an async callback. */
+export function inTransaction(db, fn) {
+    return db.isTransaction ? fn() : immediateTransaction(db, fn);
+}
+/** Joins an active transaction or starts a deferred read-snapshot transaction; never pass an async callback. */
+export function readTransaction(db, fn) {
+    if (db.isTransaction)
+        return fn();
+    db.exec("BEGIN");
+    try {
+        const result = fn();
+        db.exec("COMMIT");
+        return result;
+    }
+    catch (error) {
+        if (db.isTransaction)
+            db.exec("ROLLBACK");
+        throw error;
+    }
+}
 /** Runs `fn` with a temporary per-connection busy timeout, restoring the previous one afterwards. */
 export function withBusyTimeout(db, busyTimeoutMs, fn) {
     const previous = Number(db.prepare("PRAGMA busy_timeout").get()?.timeout ?? 0);
@@ -285,16 +305,46 @@ function consolidate(db, directory) {
 }
 /**
  * Double-checked schema install: `ready()` first runs lock-free (avoiding the write lock on every open),
- * then again under `BEGIN IMMEDIATE` before `install()` runs in that same transaction.
+ * then again inside a write transaction (joining an outer one when already active) before `install()` runs.
  */
 export function ensureSchemaUnderWriteLock(db, ready, install) {
     if (ready())
         return;
-    immediateTransaction(db, () => {
+    inTransaction(db, () => {
         if (ready())
             return;
         install();
     });
+}
+/** Opens an existing memory database read-only, runs `fn`, and always closes it (returns `fallback` if absent). */
+export function withReadOnlyMemoryDb(path, fallback, fn, options) {
+    const file = lstatSync(path, { throwIfNoEntry: false });
+    if (!file)
+        return fallback;
+    if (!file.isFile()) {
+        if (options?.tolerateOpenError)
+            return fallback;
+        throw new Error("Memory database must be a regular file, not a symlink");
+    }
+    let db;
+    try {
+        db = new DatabaseSync(path, { readOnly: true });
+    }
+    catch (error) {
+        if (options?.tolerateOpenError)
+            return fallback;
+        throw error;
+    }
+    try {
+        if (options?.queryOnly)
+            db.exec("PRAGMA query_only=ON");
+        if (options?.busyTimeoutMs !== undefined)
+            db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.trunc(options.busyTimeoutMs))}`);
+        return fn(db);
+    }
+    finally {
+        db.close();
+    }
 }
 export function tableExists(db, name) {
     return Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name));

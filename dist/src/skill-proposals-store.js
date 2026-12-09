@@ -2,12 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeSync, } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delayAsync } from "node:timers/promises";
 import picomatch from "picomatch";
 import { isMap, isNode, isScalar, parseDocument } from "yaml";
 import { DEFAULTS } from "./defaults.js";
-import { ensureSchemaUnderWriteLock, immediateTransaction, tableExists } from "./memory-database.js";
+import { ensureSchemaUnderWriteLock, immediateTransaction, inTransaction, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
 // Loaded by plain-Node workers and offline tools (`memory-steward skills`): keep this module free of `openclaw`.
 /**
  * Durable, review-only skill proposals. The Steward writes `pending` rows; nothing here ever touches a live `SKILL.md`
@@ -108,10 +107,6 @@ function proposal(row) {
         appliedAtMs: nullableNumber(row.applied_at_ms), appliedPath: nullableText(row.applied_path),
     };
 }
-/** Runs `fn` atomically, joining a caller's open transaction (e.g. `WorkStore.commitWithDomain`) instead of nesting. */
-function atomically(db, fn) {
-    return db.isTransaction ? fn() : immediateTransaction(db, fn);
-}
 function hasTable(db) {
     try {
         return tableExists(db, TABLE);
@@ -135,12 +130,7 @@ export function ensureSkillProposalsSchema(db) {
         db.exec(SKILL_PROPOSALS_SCHEMA);
         db.prepare("INSERT OR IGNORE INTO memory_schema VALUES (?,?)").run(SKILL_PROPOSALS_COMPONENT, SKILL_PROPOSALS_SCHEMA_VERSION);
     };
-    // Inside a caller's transaction (a fenced commit) the write lock is already held: never nest `BEGIN`.
-    if (db.isTransaction) {
-        if (!ready())
-            install();
-        return;
-    }
+    // Joins a caller's transaction (a fenced commit) instead of nesting `BEGIN`.
     ensureSchemaUnderWriteLock(db, ready, install);
 }
 /** Default dedup identity: what the apply step would write, not when or why it was proposed. */
@@ -195,7 +185,7 @@ export function upsertSkillProposal(db, input) {
     const metricsJson = input.replayMetrics ? JSON.stringify(input.replayMetrics) : null;
     const proposalHash = optionalText(input.proposalHash) ?? skillProposalHash({ ...input, kind, skillName });
     const nowMs = requireNow(input.nowMs);
-    return atomically(db, () => {
+    return inTransaction(db, () => {
         // An open (pending/approved) twin only counts when it targets the same file revision: a stale-base twin can never
         // apply, so it must not strand this fresh draft. An operator's reject/apply of the same content stays final, but only
         // for that same canonical file: a decision on one SKILL.md never suppresses a proposal for a different file.
@@ -239,7 +229,7 @@ export function reviewSkillProposal(db, input) {
     const nowMs = requireNow(input.nowMs);
     if (!hasTable(db))
         throw new SkillProposalError("not_found", `Skill proposal ${input.id} not found`);
-    return atomically(db, () => {
+    return inTransaction(db, () => {
         const current = requireProposal(db, input.id, input.agentId);
         if (current.status !== "pending")
             throw new SkillProposalError("invalid_state", `Skill proposal ${input.id} is ${current.status}, not pending`);
@@ -259,7 +249,7 @@ export function markSkillProposalApplied(db, input) {
     const nowMs = requireNow(input.nowMs);
     if (!hasTable(db))
         throw new SkillProposalError("not_found", `Skill proposal ${input.id} not found`);
-    return atomically(db, () => {
+    return inTransaction(db, () => {
         const current = requireProposal(db, input.id, input.agentId);
         if (current.status !== "approved")
             throw new SkillProposalError("invalid_state", `Skill proposal ${input.id} is ${current.status}, not approved`);
@@ -426,10 +416,8 @@ export function fsyncDirectory(dir) {
         closeSync(descriptor);
     }
 }
-/** Fully written + fsynced sibling temp file; the caller links or renames it into place. Never leaves a partial temp. */
-function writeTemp(target, content, mode) {
-    const temp = join(dirname(target), `.${SKILL_FILE_NAME}.${randomUUID()}.tmp`);
-    const descriptor = openSync(temp, "wx", mode);
+/** Writes `content` completely through `descriptor` (just created at `path`) and fsyncs it; a failure removes `path`. */
+function writeSyncedFile(descriptor, path, content) {
     try {
         writeAll(descriptor, typeof content === "string" ? Buffer.from(content, "utf8") : content);
         fsyncSync(descriptor);
@@ -440,12 +428,17 @@ function writeTemp(target, content, mode) {
         }
         catch { /* already closed */ }
         try {
-            unlinkSync(temp);
+            unlinkSync(path);
         }
         catch { /* already gone */ }
         throw error;
     }
     closeSync(descriptor);
+}
+/** Fully written + fsynced sibling temp file; the caller links or renames it into place. Never leaves a partial temp. */
+function writeTemp(target, content, mode) {
+    const temp = join(dirname(target), `.${SKILL_FILE_NAME}.${randomUUID()}.tmp`);
+    writeSyncedFile(openSync(temp, "wx", mode), temp, content);
     return temp;
 }
 /**
@@ -554,22 +547,7 @@ function createOwnerFile(path, owner) {
             return false;
         throw error;
     }
-    try {
-        writeAll(descriptor, Buffer.from(JSON.stringify(owner)));
-        fsyncSync(descriptor);
-    }
-    catch (error) {
-        try {
-            closeSync(descriptor);
-        }
-        catch { /* already closed */ }
-        try {
-            unlinkSync(path);
-        }
-        catch { /* already gone */ }
-        throw error;
-    }
-    closeSync(descriptor);
+    writeSyncedFile(descriptor, path, JSON.stringify(owner));
     return true;
 }
 /** Unlink `path` only while it still holds exactly `raw` (the record judged stale / owned); `true` when it is gone. */
@@ -820,48 +798,46 @@ export async function applyApprovedProposalAsync(db, input, signal) {
 }
 function applyUnderLock(db, input, target) {
     // Lock order is always file lock, then SQLite write lock, so two appliers can never deadlock on each other.
-    {
-        const current = approvedProposal(db, input);
-        if (targetOf(current, input) !== target)
-            throw new SkillProposalError("conflict", `Skill proposal ${input.id} target changed during apply`);
-        const plan = planApply(current, target);
-        const expectedSha = sha256(current.proposedContent);
-        const bytesWritten = plan.alreadyApplied ? 0 : Buffer.byteLength(current.proposedContent);
-        let installed;
-        try {
-            if (plan.alreadyApplied)
-                fsyncDirectory(dirname(target)); // the earlier writer may have died before its fsync
+    const current = approvedProposal(db, input);
+    if (targetOf(current, input) !== target)
+        throw new SkillProposalError("conflict", `Skill proposal ${input.id} target changed during apply`);
+    const plan = planApply(current, target);
+    const expectedSha = sha256(current.proposedContent);
+    const bytesWritten = plan.alreadyApplied ? 0 : Buffer.byteLength(current.proposedContent);
+    let installed;
+    try {
+        if (plan.alreadyApplied)
+            fsyncDirectory(dirname(target)); // the earlier writer may have died before its fsync
+        else {
+            const onInstall = (identity) => { installed = identity; };
+            if (current.kind === "new_skill")
+                createFileExclusively(target, current.proposedContent, plan.mode, onInstall);
+            else
+                replaceAtomically(target, current.proposedContent, plan.mode, current.baseSha256, onInstall);
+        }
+        const applied = immediateTransaction(db, () => {
+            const live = db.prepare(`SELECT 1 FROM skill_proposals WHERE id=? AND agent_id=? AND status='approved'
+        AND skill_path=? AND kind=? AND proposed_content=? AND base_sha256 IS ? AND updated_at_ms=?`)
+                .get(current.id, current.agentId, current.skillPath, current.kind, current.proposedContent, current.baseSha256, current.updatedAtMs);
+            if (!live)
+                throw new SkillProposalError("conflict", `Skill proposal ${input.id} changed during apply`);
+            return markSkillProposalApplied(db, { id: current.id, agentId: current.agentId, appliedPath: target,
+                ...(input.nowMs === undefined ? {} : { nowMs: input.nowMs }) });
+        });
+        return { status: "applied", proposal: applied, targetPath: target, diff: plan.diff, bytesWritten };
+    }
+    catch (error) {
+        // Restore only our own still-live install, never an independently edited target or a recovered prior install.
+        if (installed && targetOf(current, input) === target && fileIdentity(target) === installed &&
+            sha256(readFileSync(target)) === expectedSha) {
+            if (plan.prior)
+                replaceAtomically(target, plan.prior, plan.mode, expectedSha);
             else {
-                const onInstall = (identity) => { installed = identity; };
-                if (current.kind === "new_skill")
-                    createFileExclusively(target, current.proposedContent, plan.mode, onInstall);
-                else
-                    replaceAtomically(target, current.proposedContent, plan.mode, current.baseSha256, onInstall);
+                unlinkSync(target);
+                fsyncDirectory(dirname(target));
             }
-            const applied = immediateTransaction(db, () => {
-                const live = db.prepare(`SELECT 1 FROM skill_proposals WHERE id=? AND agent_id=? AND status='approved'
-          AND skill_path=? AND kind=? AND proposed_content=? AND base_sha256 IS ? AND updated_at_ms=?`)
-                    .get(current.id, current.agentId, current.skillPath, current.kind, current.proposedContent, current.baseSha256, current.updatedAtMs);
-                if (!live)
-                    throw new SkillProposalError("conflict", `Skill proposal ${input.id} changed during apply`);
-                return markSkillProposalApplied(db, { id: current.id, agentId: current.agentId, appliedPath: target,
-                    ...(input.nowMs === undefined ? {} : { nowMs: input.nowMs }) });
-            });
-            return { status: "applied", proposal: applied, targetPath: target, diff: plan.diff, bytesWritten };
         }
-        catch (error) {
-            // Restore only our own still-live install, never an independently edited target or a recovered prior install.
-            if (installed && targetOf(current, input) === target && fileIdentity(target) === installed &&
-                sha256(readFileSync(target)) === expectedSha) {
-                if (plan.prior)
-                    replaceAtomically(target, plan.prior, plan.mode, expectedSha);
-                else {
-                    unlinkSync(target);
-                    fsyncDirectory(dirname(target));
-                }
-            }
-            throw error;
-        }
+        throw error;
     }
 }
 /* ───────────────────────────── Reads ───────────────────────────── */
@@ -918,16 +894,7 @@ export function summarizeSkillProposals(db, agentId) {
 }
 /** Open `path` read-only (never creating it), run `fn`, close. A missing file yields `fallback`. */
 export function withReadOnlySkillProposals(path, fallback, fn) {
-    if (!statSync(path, { throwIfNoEntry: false })?.isFile())
-        return fallback;
-    const db = new DatabaseSync(path, { readOnly: true });
-    try {
-        db.exec("PRAGMA query_only=ON");
-        return fn(db);
-    }
-    finally {
-        db.close();
-    }
+    return withReadOnlyMemoryDb(path, fallback, fn, { queryOnly: true });
 }
 /* ───────────────────────────── SKILL.md text helpers ───────────────────────────── */
 /** Same frontmatter framing as the skills catalog (`manager.ts`): `---` line, YAML lines, `---` line. */

@@ -63,20 +63,15 @@ export declare function readExtractedRevision(source: string | DatabaseSync): st
 export declare const extractedRevisionGenerationKey: (revision: string) => string;
 export declare function parseExtractionReportCursor(cursor: string): ExtractionReportCursor;
 export declare function extractionReport(db: DatabaseSync, limit?: number, cursor?: string): {
-    status: string;
-    memories?: undefined;
-    sessions?: undefined;
-    next?: undefined;
-} | {
     memories: ExtractedRecord[];
     sessions: Record<string, import("node:sqlite").SQLOutputValue>[];
-    status?: undefined;
     next?: undefined;
 } | {
     memories: ExtractedRecord[];
     sessions: Record<string, import("node:sqlite").SQLOutputValue>[];
     next: string;
-    status?: undefined;
+} | {
+    status: string;
 };
 export declare class ExtractionStore {
     readonly db: DatabaseSync;

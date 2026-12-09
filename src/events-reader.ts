@@ -1,6 +1,6 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import {
-  AgentTranscriptReader, agentTranscriptSchemaVersion, assertAgentTranscriptIdentity, decodeStoredTranscriptRow,
+  AgentTranscriptReader, assertAgentTranscriptIdentity, decodeStoredTranscriptRow,
   decodeTranscriptEvent, hostSessionCatalog, inspectTranscriptColumns, type TranscriptWindowLimits,
 } from "./agent-transcript.js";
 import { setImmediate as nextTurn } from "node:timers/promises";
@@ -74,7 +74,7 @@ function snapshot<T>(input: Access, read: (db: DatabaseSync, columns: ReturnType
     db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=" + DEFAULTS.sqlite.readerBusyTimeoutMs + "; BEGIN");
     const version = db.prepare("PRAGMA user_version").get()?.user_version;
     if (typeof version !== "number" || version < 17) return { status: "unavailable", reason: "schema_unsupported" };
-    assertAgentTranscriptIdentity(db, input.databaseAgentId ?? input.agentId, agentTranscriptSchemaVersion(db));
+    assertAgentTranscriptIdentity(db, input.databaseAgentId ?? input.agentId, version);
     db.function("event_chat_type", { deterministic: true }, effectiveType);
     db.function("event_interactive", { deterministic: true }, (key, hook, createdVia, heartbeatBase) => {
       const sessionKey = typeof key === "string" ? key : "";
@@ -271,6 +271,87 @@ function transcriptMatcher(scratch: DatabaseSync, query: string): Matcher {
   return { mode: "fts5", query, match };
 }
 
+function matchScore(match: Match, text: string): number {
+  return match.count / Math.log2(2 + text.length);
+}
+
+function scoreAndPageCandidates<T extends { score: number; timestamp: number; seq: number }>(
+  candidates: T[],
+  options: { sort?: "relevance" | "newest" | "oldest"; offset?: number; limit?: number },
+  tieBreak: (a: T, b: T) => number,
+) {
+  candidates.sort((a, b) =>
+    (options.sort === "newest" || options.sort === "oldest" ? 0 : b.score - a.score)
+    || (options.sort === "oldest" ? a.timestamp - b.timestamp : b.timestamp - a.timestamp)
+    || tieBreak(a, b)
+    || b.seq - a.seq);
+  const offset = options.offset ?? 0;
+  const limit = options.limit ?? defaults.defaultSearchLimit;
+  const page = candidates.slice(offset, limit ? offset + limit : undefined);
+  return { page, totalMatched: candidates.length, hasMore: offset + page.length < candidates.length };
+}
+
+type ReadSelectorInput = {
+  fromSeq?: number;
+  toSeq?: number;
+  fromPosition?: number;
+  toPosition?: number;
+  aroundMessageId?: string;
+  radius?: number;
+};
+
+function validateReadSelector(input: ReadSelectorInput, options?: { checkSingleBound?: boolean }) {
+  const bySeq = input.fromSeq !== undefined || input.toSeq !== undefined;
+  const byPosition = input.fromPosition !== undefined || input.toPosition !== undefined;
+  const around = input.aroundMessageId !== undefined;
+  if (Number(bySeq) + Number(byPosition) + Number(around) > 1) {
+    throw new Error("Use one of a sequence range, active-position range, or aroundMessageId");
+  }
+  const invalidRange = (from: number | undefined, to: number | undefined) =>
+    options?.checkSingleBound
+      ? (from ?? 0) > (to ?? MAX)
+      : from !== undefined && to !== undefined && from > to;
+  if (invalidRange(input.fromSeq, input.toSeq)) throw new Error("fromSeq must not come after toSeq");
+  if (options?.checkSingleBound) {
+    if (invalidRange(input.fromPosition, input.toPosition)) throw new Error("fromPosition must not come after toPosition");
+    if (input.radius !== undefined && !around) throw new Error("radius requires aroundMessageId");
+  } else {
+    if (input.radius !== undefined && !around) throw new Error("radius requires aroundMessageId");
+    if (invalidRange(input.fromPosition, input.toPosition)) throw new Error("fromPosition must not come after toPosition");
+  }
+  return { bySeq, byPosition, around, latest: !bySeq && !byPosition && !around };
+}
+
+function createCharBudget(maxChars: number | undefined) {
+  let remaining = (maxChars ?? defaults.defaultReadMaxChars) || Infinity;
+  let truncated = false;
+  let eventClipped = false;
+  const spend = (text: string) => {
+    if (text.length > remaining) truncated = eventClipped = true;
+    const bounded = clip(text, remaining);
+    remaining -= bounded.length;
+    return bounded;
+  };
+  return {
+    get exhausted() { return remaining === 0; },
+    get truncated() { return truncated; },
+    get eventClipped() { return eventClipped; },
+    markTruncated() { truncated = true; },
+    resetEvent() { eventClipped = false; },
+    spend,
+  };
+}
+
+function extendBounds<KFrom extends string, KTo extends string>(
+  bounds: Record<KFrom | KTo, number | null>,
+  fromKey: KFrom,
+  toKey: KTo,
+  value: number,
+): void {
+  bounds[fromKey] = Math.min(bounds[fromKey] ?? value, value);
+  bounds[toKey] = Math.max(bounds[toKey] ?? value, value);
+}
+
 function matchExcerpt(text: string, maxChars: number, { position, length }: Match): string {
   if (!maxChars || text.length <= maxChars) return text;
   const lead = Math.max(0, Math.floor((maxChars - length) / 2));
@@ -330,7 +411,6 @@ export function searchEventTranscripts(input: Access & Filters & Page & {
   const query = input.query.trim();
   if (!query) throw new Error("query must not be blank");
   const { since, until } = dateBounds(input);
-  const offset = input.offset ?? 0;
   const maxChars = input.maxExcerptChars ?? defaults.defaultSnippetMaxChars;
   return snapshot(input, (db, columns) => {
     const index = "session_transcript_fts";
@@ -429,7 +509,7 @@ export function searchEventTranscripts(input: Access & Filters & Page & {
         if (!match) continue;
         candidates.push({
           sessionId: String(row.sessionId), seq: Number(row.seq), messageId, role: visible.role, timestamp: time,
-          score: match.count / Math.log2(2 + visible.text.length), text: visible.text, match,
+          score: matchScore(match, visible.text), text: visible.text, match,
           channel: row.channel, chatType: row.chatType, displayName: row.displayName,
         });
       } finally {
@@ -442,19 +522,14 @@ export function searchEventTranscripts(input: Access & Filters & Page & {
       skipCountMs, matchMs: performance.now() - matchStart - decodeVerifyMs, decodeVerifyMs,
       authorizedRawCount, visibleCount: candidates.length,
     } : undefined;
-    candidates.sort((a, b) =>
-      (input.sort === "newest" || input.sort === "oldest" ? 0 : b.score - a.score)
-      || (input.sort === "oldest" ? a.timestamp - b.timestamp : b.timestamp - a.timestamp)
-      || (a.sessionId < b.sessionId ? 1 : a.sessionId > b.sessionId ? -1 : 0)
-      || (a.messageId < b.messageId ? 1 : a.messageId > b.messageId ? -1 : 0) || b.seq - a.seq);
-    const limit = input.limit ?? defaults.defaultSearchLimit;
-    const hits = candidates.slice(offset, limit ? offset + limit : undefined)
-      .map(({ seq, messageId, text, match, channel, chatType: type, displayName, ...hit }) => ({
-        ...hit, messageId: nullableText(messageId), snippet: matchExcerpt(text, maxChars, match),
-        channel: nullableText(channel), chatType: chatType(type), displayName: nullableText(displayName),
-      }));
-    return { status: "ok" as const, hits, totalMatched: candidates.length,
-      hasMore: offset + hits.length < candidates.length, queryMode: matcher.mode,
+    const { page, totalMatched, hasMore } = scoreAndPageCandidates(candidates, input, (a, b) =>
+      (a.sessionId < b.sessionId ? 1 : a.sessionId > b.sessionId ? -1 : 0)
+      || (a.messageId < b.messageId ? 1 : a.messageId > b.messageId ? -1 : 0));
+    const hits = page.map(({ seq, messageId, text, match, channel, chatType: type, displayName, ...hit }) => ({
+      ...hit, messageId: nullableText(messageId), snippet: matchExcerpt(text, maxChars, match),
+      channel: nullableText(channel), chatType: chatType(type), displayName: nullableText(displayName),
+    }));
+    return { status: "ok" as const, hits, totalMatched, hasMore, queryMode: matcher.mode,
       skipped: { cold: Number(skipped.cold), stale: Number(skipped.total) - Number(skipped.cold) },
       ...(diagnostics ? { diagnostics } : {}) };
   });
@@ -561,18 +636,7 @@ export function readSessionEvents(input: Access & {
   fromPosition?: number; toPosition?: number;
   limit?: number; includeTools?: boolean; maxChars?: number; maxEvents?: number;
 }) {
-  const bySeq = input.fromSeq !== undefined || input.toSeq !== undefined;
-  const byPosition = input.fromPosition !== undefined || input.toPosition !== undefined;
-  if (Number(bySeq) + Number(byPosition) + Number(input.aroundMessageId !== undefined) > 1) {
-    throw new Error("Use one of a sequence range, active-position range, or aroundMessageId");
-  }
-  if (input.fromSeq !== undefined && input.toSeq !== undefined && input.fromSeq > input.toSeq) {
-    throw new Error("fromSeq must not come after toSeq");
-  }
-  if (input.radius !== undefined && input.aroundMessageId === undefined) throw new Error("radius requires aroundMessageId");
-  if (input.fromPosition !== undefined && input.toPosition !== undefined && input.fromPosition > input.toPosition) {
-    throw new Error("fromPosition must not come after toPosition");
-  }
+  const { bySeq, byPosition, latest: latestMode } = validateReadSelector(input);
   return snapshot(input, (db, columns) => {
     const { sql, params } = authorizedWindows(input, columns);
     if (!db.prepare("SELECT 1 FROM (" + sql + ")").get(...params)) return { status: "not_found" as const };
@@ -584,7 +648,6 @@ export function readSessionEvents(input: Access & {
     const state = transcripts.forEachWindowEvent(sessionId, () => {}, { ...limits, maxActivePosition: -1 });
     if (state.kind !== "ready") return { status: state.kind };
     const totalActiveEvents = Number(db.prepare("SELECT COUNT(*) n" + active).get(sessionId)?.n);
-    const latestMode = input.aroundMessageId === undefined && !bySeq && !byPosition;
     if (input.aroundMessageId !== undefined) {
       let anchor;
       try { anchor = anchorSequence(transcripts, columns, sessionId, input.aroundMessageId); }
@@ -631,15 +694,7 @@ export function readSessionEvents(input: Access & {
     limits.takeActiveEvents = visibleBudget ? 0 : maxEvents;
     const events: ReadEvent[] = [];
     const latest = latestMode ? input.limit ?? defaults.defaultReadEvents : 0;
-    let truncated = false, eventClipped = false;
-    let remaining = input.maxChars ?? defaults.defaultReadMaxChars;
-    if (remaining === 0) remaining = Infinity;
-    const spend = (text: string) => {
-      if (text.length > remaining) truncated = eventClipped = true;
-      const bounded = clip(text, remaining);
-      remaining -= bounded.length;
-      return bounded;
-    };
+    const budget = createCharBudget(input.maxChars);
     const range: { fromSeq: number | null; toSeq: number | null } = { fromSeq: null, toSeq: null };
     const activeRange: { fromPosition: number | null; toPosition: number | null } = { fromPosition: null, toPosition: null };
     let visited = 0, invalid = false;
@@ -648,29 +703,27 @@ export function readSessionEvents(input: Access & {
       try { event = decodeTranscriptEvent(row); }
       catch { invalid = true; return false; }
       if (!event) { invalid = true; return false; }
-      range.fromSeq = Math.min(range.fromSeq ?? row.seq, row.seq);
-      range.toSeq = Math.max(range.toSeq ?? row.seq, row.seq);
-      activeRange.fromPosition = Math.min(activeRange.fromPosition ?? row.activePosition, row.activePosition);
-      activeRange.toPosition = Math.max(activeRange.toPosition ?? row.activePosition, row.activePosition);
+      extendBounds(range, "fromSeq", "toSeq", row.seq);
+      extendBounds(activeRange, "fromPosition", "toPosition", row.activePosition);
       visited++;
-      eventClipped = false;
-      const payload = eventPayload(event, input.includeTools === true, spend);
+      budget.resetEvent();
+      const payload = eventPayload(event, input.includeTools === true, budget.spend);
       if (payload) events.push({
         seq: row.seq, activePosition: row.activePosition, messageId: nullableText(nonBlank(event.id)),
-        timestamp: eventTimestamp(event, row.createdAt), ...payload, ...(eventClipped ? { truncated: true } : {}),
+        timestamp: eventTimestamp(event, row.createdAt), ...payload, ...(budget.eventClipped ? { truncated: true } : {}),
       });
       if (latest && events.length >= latest) return false;
-      if (remaining === 0) {
-        truncated ||= visited < selected;
+      if (budget.exhausted) {
+        if (visited < selected) budget.markTruncated();
         return false;
       }
       if (visibleBudget && maxEvents && events.length >= maxEvents) return false;
     }, limits);
     if (invalid) return { status: "unreadable" as const };
     if (read.kind !== "ready") return { status: read.kind };
-    truncated ||= visited < selected && (!latest || events.length < latest);
+    if (visited < selected && (!latest || events.length < latest)) budget.markTruncated();
     events.sort((a, b) => a.activePosition - b.activePosition);
-    return { status: "ok" as const, events, truncated, range, activeRange, totalActiveEvents };
+    return { status: "ok" as const, events, truncated: budget.truncated, range, activeRange, totalActiveEvents };
   });
 }
 
@@ -769,21 +822,16 @@ export function searchOodaEventTranscripts(input: OodaSearch) {
           sessionId: id, messageId: nullableText(event.eventId), seq: event.seq, role: visible.role,
           timestamp: event.occurredAt, observedAt: event.observedAt, channel: view.channel, chatType: view.chatType,
           threadId: view.threadId, rewriteGeneration: view.rewriteGeneration, senderId: nullableText(event.senderId),
-          displayName: view.displayName, score: match.count / Math.log2(2 + visible.text.length),
+          displayName: view.displayName, score: matchScore(match, visible.text),
           snippet: matchExcerpt(visible.text, input.maxExcerptChars ?? defaults.defaultSnippetMaxChars, match),
         });
       }, { signal: input.signal });
       if (result !== "ready") { candidates.length = checkpoint; stale++; }
     }
     // Relevance and occurredAt aren't monotonic in durable sequence order; exact counts and top results need every page.
-    candidates.sort((a, b) =>
-      (input.sort === "newest" || input.sort === "oldest" ? 0 : b.score - a.score) ||
-      (input.sort === "oldest" ? a.timestamp - b.timestamp : b.timestamp - a.timestamp) ||
-      b.sessionId.localeCompare(a.sessionId) || b.seq - a.seq);
-    const offset = input.offset ?? 0, limit = input.limit ?? defaults.defaultSearchLimit;
-    const hits = candidates.slice(offset, limit ? offset + limit : undefined);
-    return { status: "ok" as const, hits, totalMatched: candidates.length, hasMore: offset + hits.length < candidates.length,
-      queryMode: matcher.mode, skipped: { cold, stale } };
+    const { page: hits, totalMatched, hasMore } = scoreAndPageCandidates(candidates, input,
+      (a, b) => b.sessionId.localeCompare(a.sessionId));
+    return { status: "ok" as const, hits, totalMatched, hasMore, queryMode: matcher.mode, skipped: { cold, stale } };
   });
 }
 
@@ -818,21 +866,14 @@ async function* oodaBranchEvents(source: OodaTranscriptSource, branch: OodaBranc
 }
 
 export function readOodaSessionEvents(input: OodaRead) {
-  const bySeq = input.fromSeq !== undefined || input.toSeq !== undefined;
-  const byPosition = input.fromPosition !== undefined || input.toPosition !== undefined;
-  const around = input.aroundMessageId !== undefined;
-  if (Number(bySeq) + Number(byPosition) + Number(around) > 1) throw new Error("Use one of a sequence range, active-position range, or aroundMessageId");
-  if ((input.fromSeq ?? 0) > (input.toSeq ?? MAX)) throw new Error("fromSeq must not come after toSeq");
-  if ((input.fromPosition ?? 0) > (input.toPosition ?? MAX)) throw new Error("fromPosition must not come after toPosition");
-  if (!around && input.radius !== undefined) throw new Error("radius requires aroundMessageId");
+  const { byPosition, around, latest } = validateReadSelector(input, { checkSingleBound: true });
   return withOodaEvents(input, async source => {
     const branch = source.branchMetadata(input.sessionId);
     if (!branch || !oodaWindowAllowed(input, branch)) return { status: "not_found" as const };
     if (branch.session.status === "archived") return { status: "cold" as const };
-    const latest = !bySeq && !byPosition && !around;
     let start = input.fromPosition ?? 0, end = input.toPosition ?? MAX;
-    let remaining = (input.maxChars ?? defaults.defaultReadMaxChars) || Infinity, visited = 0;
-    let truncated = false;
+    const budget = createCharBudget(input.maxChars);
+    let visited = 0;
     const maxEvents = (input.maxEvents ?? defaults.defaultReadMaxEvents) || Infinity;
     const limit = latest ? (input.limit ?? defaults.defaultReadEvents) || Infinity : Infinity;
     const visibleBudget = latest && input.includeTools !== true;
@@ -879,23 +920,14 @@ export function readOodaSessionEvents(input: OodaRead) {
           if ((!reverse && position > end) || (reverse && position < start)) break;
           if (position < start || position > end) continue;
         }
-        if (remaining === 0 || (visibleBudget ? events.length : visited) >= maxEvents) { truncated = true; break; }
+        if (budget.exhausted || (visibleBudget ? events.length : visited) >= maxEvents) { budget.markTruncated(); break; }
         visited++;
-        range.fromSeq = Math.min(range.fromSeq ?? event.seq, event.seq);
-        range.toSeq = Math.max(range.toSeq ?? event.seq, event.seq);
-        if (position !== null) {
-          activeRange.fromPosition = Math.min(activeRange.fromPosition ?? position, position);
-          activeRange.toPosition = Math.max(activeRange.toPosition ?? position, position);
-        }
+        extendBounds(range, "fromSeq", "toSeq", event.seq);
+        if (position !== null) extendBounds(activeRange, "fromPosition", "toPosition", position);
         if (!visibleOodaEvent(event) || !["user", "assistant", "tool_call", "tool_result"].includes(event.kind)) continue;
-        let clipped = false;
-        const value = eventPayload(oodaMessageEvent(event), input.includeTools === true, text => {
-          if (text.length > remaining) clipped = truncated = true;
-          const chunk = clip(text, remaining);
-          remaining -= chunk.length;
-          return chunk;
-        });
-        if (value) events.push({ ...value, ...(clipped ? { truncated: true } : {}),
+        budget.resetEvent();
+        const value = eventPayload(oodaMessageEvent(event), input.includeTools === true, budget.spend);
+        if (value) events.push({ ...value, ...(budget.eventClipped ? { truncated: true } : {}),
           seq: event.seq, activePosition: position, messageId: nullableText(event.eventId), timestamp: event.occurredAt,
           observedAt: event.observedAt, senderId: nullableText(event.senderId), kind: event.kind });
         if (events.length >= limit) break;
@@ -907,7 +939,7 @@ export function readOodaSessionEvents(input: OodaRead) {
       throw error;
     }
     events.sort((a, b) => a.seq - b.seq);
-    return { status: "ok" as const, events, range, activeRange, truncated, totalActiveEvents,
+    return { status: "ok" as const, events, range, activeRange, truncated: budget.truncated, totalActiveEvents,
       chatType: branch.conversation.chatType, channel: branch.conversation.medium, threadId: branch.conversation.threadId,
       rewriteGeneration: branch.rewriteGeneration };
   });

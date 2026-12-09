@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { basename, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isRecord } from "./guards.js";
+import { MAX_TIMEOUT_MS } from "./long-timer.js";
 const here = new URL(import.meta.url);
 // Use the package-root copy even when tsc emits a type-import copy under dist/.
 const bundledPath = new URL(basename(fileURLToPath(new URL("../", here))) === "dist"
@@ -27,7 +29,7 @@ const retiredKeys = {
         "replacementBatchMaxPayloadBytes", "replacementBatchMaxChars"],
 };
 const COUNT = Number.MAX_SAFE_INTEGER;
-const TIMER = 2_147_483_647; // Node timer overflow otherwise schedules at 1 ms.
+const TIMER = MAX_TIMEOUT_MS; // Node timer overflow otherwise schedules at 1 ms.
 const DAYS = Math.floor(Number.MAX_SAFE_INTEGER / 86_400_000); // Day counts stay safe once converted to ms.
 /**
  * Capacity/budget leaves whose consumers treat `0` as unlimited (`[0, COUNT]`). Every other count/size leaf keeps `>= 1`
@@ -35,23 +37,40 @@ const DAYS = Math.floor(Number.MAX_SAFE_INTEGER / 86_400_000); // Day counts sta
  */
 const unlimited = new Set([
     "queryContract.conversationBytes", "queryContract.conversationTokens",
+    "retrieval.maxResults", "retrieval.candidatesPerLane",
     "memoryWhisperer.maxTrackedSessions", "memoryWhisperer.maxRunsPerSession",
+    "memoryWhisperer.maxJudgeCandidates", "memoryWhisperer.maxFinalists",
+    "memoryWhisperer.defaultMaxHints", "memoryWhisperer.defaultCooldownTurns",
+    "memoryWhisperer.maxInjectedChars", "memoryWhisperer.maxTopics",
     "memoryWhisperer.minJudgeBudgetMs", "memoryWhisperer.renderReserveMs",
     "memoryWhisperer.judgeConversationMaxBytes", "memoryWhisperer.judgeConversationMaxTokens",
     "skillWhisperer.maxTrackedSessions", "skillWhisperer.maxRunsPerSession", "skillWhisperer.maxEndedSessions",
+    "skillWhisperer.maxCandidates", "skillWhisperer.maxDirectCatalogSkills",
+    "skillWhisperer.maxMatchesPerTurn", "skillWhisperer.maxInjectedChars",
+    "skillWhisperer.defaultHistoryMessages", "skillWhisperer.defaultCooldownTurns",
     "skillWhisperer.maxRedactionChars", "myTurn.maxTrackedSessions", "myTurn.maxRunsPerSession",
-    "safetyWhisperer.maxTrackedSessions", "safetyWhisperer.maxRunsPerSession",
+    "safetyWhisperer.maxTrackedSessions", "safetyWhisperer.maxRunsPerSession", "safetyWhisperer.defaultHistoryMessages",
     "review.maxCitations", "review.maxCitationPathChars",
-    "steward.skillApply.lockWaitMs", "steward.skillApply.lockStaleMs", "steward.overnightDailyLogMaxSources",
+    "steward.maxActiveBackground", "steward.skillApply.lockWaitMs", "steward.skillApply.lockStaleMs",
+    "steward.overnightDailyLogMaxSources", "steward.work.maxStrikes",
+    "steward.provider.maxTransientRetries", "steward.provider.maxSchemaRetries", "steward.provider.maxResponseBytes",
     "manager.watchRetries", "manager.maxDuplicateGroups",
+    "extraction.intervalMinutes", "extraction.historyMessages", "extraction.maxBatches",
     "extraction.maxProposals", "extraction.maxFactChars", "extraction.maxQuoteChars", "extraction.maxEvidencePerProposal",
+    "responseAudit.defaultHistoryMessages", "responseAudit.defaultLookbackDays", "responseAudit.defaultMaxEpisodes",
+    "responseAudit.defaultIntervalMinutes", "responseAudit.maxSessionsPerPass",
     "responseAudit.maxSessionEvents", "responseAudit.maxSessionBytes", "responseAudit.maxEpisodeChars",
     "responseAudit.maxFollowupChars", "responseAudit.maxFollowupMessages", "responseAudit.maxFeedbackMessages",
     "responseAudit.memoryCandidateMaxDocChars", "responseAudit.memoryCandidateLimit",
-    "people.defaultWhispererMaxChars", "people.defaultTodosMaxOpen", "people.dossierMaxBytes",
-    "recallLedger.maxQueueSize", "recallLedger.maxBusyRetries",
+    "insideOut.defaultMaxInteractions",
+    "people.defaultWhispererMaxChars", "people.defaultTodosMaxOpen", "people.dossierMaxBytes", "people.slackMaxEntriesPerRun",
+    "recallLedger.defaultRetentionDays", "recallLedger.maxQueueSize", "recallLedger.maxBusyRetries",
+    // `0` = unlimited preview / never-expiring turn context / unlimited turn contexts (lazy cleanup, not a timer).
+    "recallLedger.defaultFallbackPreviewMaxChars", "recallLedger.defaultTurnContextTtlMs", "recallLedger.defaultMaxTurnContexts",
     "transcripts.maxEvents", "transcripts.maxBytes", "transcripts.maxCompressedEventBytes",
-    "syntheticInput.headerScanChars", "loggie.maxSpeakerLabelChars", "sessionSync.maxConcurrentWorkers",
+    "syntheticInput.headerScanChars", "loggie.maxSpeakerLabelChars",
+    "sessionSync.maxAgeDays", "sessionSync.maxConcurrentWorkers",
+    "fleetOrganism.maxAliasLength",
 ]);
 const unlimitedSections = ["steward.peopleShadow.", "eventsTools."];
 const ranges = {
@@ -59,69 +78,28 @@ const ranges = {
     "decisionModel.unboundedTimeoutMs": [1, 60_000],
     "extraction.proposalTimeoutMs": [1, 60_000],
     "extraction.validationTimeoutMs": [1, 60_000],
-    "extraction.intervalMinutes": [0, COUNT],
-    "extraction.historyMessages": [0, COUNT],
-    "extraction.maxBatches": [0, COUNT],
-    "retrieval.maxResults": [0, COUNT],
-    "retrieval.candidatesPerLane": [0, COUNT],
-    "memoryWhisperer.maxJudgeCandidates": [0, COUNT],
-    "memoryWhisperer.maxFinalists": [0, COUNT],
-    "memoryWhisperer.defaultMaxHints": [0, COUNT],
-    "memoryWhisperer.defaultCooldownTurns": [0, COUNT],
     "memoryWhisperer.defaultTimeoutMs": [0, TIMER],
-    "memoryWhisperer.maxInjectedChars": [0, COUNT],
     // A cursor must be able to advance over one astral scalar without splitting it.
-    "memoryWhisperer.memoryGetMaxChars": [2, Number.MAX_SAFE_INTEGER],
-    "memoryWhisperer.maxTopics": [0, COUNT],
+    "memoryWhisperer.memoryGetMaxChars": [2, COUNT],
     "memoryWhisperer.gateTimeoutMs": [0, TIMER],
     "memoryWhisperer.extractTimeoutMs": [0, TIMER],
     "memoryWhisperer.planningTimeoutMs": [0, TIMER],
-    "skillWhisperer.maxCandidates": [0, COUNT],
-    "skillWhisperer.maxDirectCatalogSkills": [0, COUNT],
-    "skillWhisperer.maxMatchesPerTurn": [0, COUNT],
-    "skillWhisperer.maxInjectedChars": [0, COUNT],
     "skillWhisperer.timeoutMs": [0, TIMER],
-    "skillWhisperer.defaultHistoryMessages": [0, Number.MAX_SAFE_INTEGER],
-    "skillWhisperer.defaultCooldownTurns": [0, Number.MAX_SAFE_INTEGER],
     "skillWhisperer.sessionRetentionDays": [1, DAYS],
-    "safetyWhisperer.defaultHistoryMessages": [0, COUNT],
     "safetyWhisperer.defaultTimeoutMs": [0, TIMER],
-    "people.slackMaxEntriesPerRun": [0, COUNT],
     "people.primerRequestTimeoutMs": [1, 60_000],
-    "responseAudit.defaultHistoryMessages": [0, COUNT],
-    "responseAudit.defaultLookbackDays": [0, COUNT],
-    "responseAudit.defaultMaxEpisodes": [0, COUNT],
-    "responseAudit.defaultIntervalMinutes": [0, COUNT],
-    "responseAudit.maxSessionsPerPass": [0, COUNT],
     // Mirrors `resolveInsideOut` (`inside-out.ts`): long pass periods are chunked, so only the ms conversion bounds them.
     "insideOut.defaultIntervalMinutes": [0, Math.floor(Number.MAX_SAFE_INTEGER / 60_000)],
-    "insideOut.defaultMaxInteractions": [0, COUNT],
     "insideOut.defaultMaxContextTokens": [256, COUNT],
-    "insideOut.defaultBaselineMinInteractions": [1, COUNT],
-    "recallLedger.defaultRetentionDays": [0, COUNT],
-    "sessionSync.maxAgeDays": [0, COUNT],
-    "steward.maxActiveBackground": [0, COUNT],
     // `0` drains every accepted event before shutdown; 1..99 ms is raised to the writer's 100 ms floor.
     "recallLedger.shutdownTimeoutMs": [0, TIMER],
-    // `0` = unlimited preview / never-expiring turn context / unlimited turn contexts (lazy cleanup, not a timer).
-    "recallLedger.defaultFallbackPreviewMaxChars": [0, COUNT],
-    "recallLedger.defaultTurnContextTtlMs": [0, COUNT],
-    "recallLedger.defaultMaxTurnContexts": [0, COUNT],
     "steward.leaseMs": [30_000, TIMER],
     "steward.shutdownGraceMs": [0, TIMER],
-    "steward.work.maxStrikes": [0, COUNT],
-    "steward.provider.maxTransientRetries": [0, COUNT],
     "steward.provider.retryBaseMs": [0, TIMER],
-    "steward.provider.maxSchemaRetries": [0, COUNT],
-    "steward.provider.maxResponseBytes": [0, COUNT],
-    "fleetOrganism.maxAliasLength": [0, COUNT],
     "sessionSync.leaseMs": [30_000, TIMER],
     "startup.jitterMaxMs": [0, TIMER],
     "sqlite.hotPathBusyTimeoutMs": [0, TIMER],
 };
-function record(value) {
-    return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 function readJson(path) {
     try {
         return JSON.parse(readFileSync(path, "utf8"));
@@ -165,7 +143,7 @@ function validLeaf(base, value, path, key) {
     return value.trim() === value && value.length > 0 && !/\s/u.test(value);
 }
 function merge(base, patch, parent = "") {
-    if (!record(patch))
+    if (!isRecord(patch))
         throw new Error(`Invalid operational default ${parent || "(root)"}: expected an object`);
     const normalized = { ...patch };
     for (const key of retiredKeys[parent] ?? [])
@@ -186,7 +164,7 @@ function merge(base, patch, parent = "") {
     return Object.freeze(Object.fromEntries(Object.entries(base).map(([key, fallback]) => {
         const path = parent ? `${parent}.${key}` : key;
         const value = Object.hasOwn(normalized, key) ? normalized[key] : fallback;
-        if (record(fallback))
+        if (isRecord(fallback))
             return [key, merge(fallback, value, path)];
         if (!validLeaf(fallback, value, path, key))
             throw new Error(`Invalid operational default ${path}: wrong type or out of range`);
@@ -199,7 +177,7 @@ export function loadOperationalDefaults(overridePath = process.env.UNBLOCK_MEMOR
         throw new Error("UNBLOCK_MEMORY_DEFAULTS_FILE / operational defaults path must be absolute");
     }
     const base = readJson(bundledPath);
-    if (!record(base))
+    if (!isRecord(base))
         throw new Error("Bundled defaults.json must be an object");
     const result = merge(base, overridePath === undefined ? {} : readJson(overridePath));
     const { extraction, quality, responseAudit } = result;

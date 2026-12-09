@@ -7,7 +7,7 @@ import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 import { DEFAULTS } from "./defaults.js";
 import { INSIDE_OUT_VALENCE_SQL } from "./emotion-baselines.js";
 import { jsonHash } from "./json-hash.js";
-import { immediateTransaction, openMemoryDatabase, readTableColumns, tableExists } from "./memory-database.js";
+import { ensureSchemaUnderWriteLock, openMemoryDatabase, readTableColumns, tableExists } from "./memory-database.js";
 import { responseOutcome } from "./response-outcome.js";
 import { WorkFenceLostError, type WorkStore } from "./work-store.js";
 
@@ -42,9 +42,7 @@ function ensureOutcomeSchema(db: DatabaseSync): void {
     if (version !== undefined && version !== 1) throw new Error("Unsupported outcome ledger schema version");
     return version === 1 && tableExists(db, "memory_outcomes");
   };
-  if (ready()) return;
-  immediateTransaction(db, () => {
-    if (ready()) return;
+  ensureSchemaUnderWriteLock(db, ready, () => {
     db.exec("CREATE TABLE IF NOT EXISTS memory_schema (component TEXT PRIMARY KEY, version INTEGER NOT NULL) STRICT");
     db.exec(SCHEMA);
     db.prepare("INSERT OR IGNORE INTO memory_schema(component,version) VALUES (?,1)").run(OUTCOME_LEDGER_KIND);

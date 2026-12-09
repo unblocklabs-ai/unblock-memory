@@ -65,13 +65,6 @@ export declare function oodaMessage(event: CanonicalEvent): {
     senderName: string | null;
 };
 export declare function oodaMessageEvent(event: CanonicalEvent): {
-    type: string;
-    id: string;
-    seq: number;
-    timestamp: number;
-    observedAt: number;
-    runId: string | null;
-    kind: import("@unblocklabs/ooda-sdk").CanonicalEventKind;
     message: {
         __openclaw: {
             senderId: string;
@@ -93,6 +86,13 @@ export declare function oodaMessageEvent(event: CanonicalEvent): {
         senderId: string | null;
         senderName: string | null;
     };
+    type: string;
+    id: string;
+    seq: number;
+    timestamp: number;
+    observedAt: number;
+    runId: string | null;
+    kind: import("@unblocklabs/ooda-sdk").CanonicalEventKind;
 };
 /** Supply transport fields from the durable conversation, not from model-authored content. */
 export declare function oodaTranscriptEvent(event: CanonicalEvent, conversation: OodaBranch["conversation"]): {

@@ -1,4 +1,4 @@
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { Type, type Static } from "typebox";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import type { WorkStore } from "./work-store.js";

@@ -565,12 +565,6 @@ const MEMBERSHIP_KEYS = `SELECT m.run_id, m.hash, m.seq, m.cluster_id, m.probabi
   m.representative_rank FROM memory_analysis_available_memberships m WHERE m.run_id = ? AND m.cluster_id = ?`;
 
 /**
- * One member page. Page keys are chosen first, then only those `limit` rows are hydrated (document text, temporal
- * annotations, aliases): a 50-row page of a 16k-member cluster never sorts or reads 16k documents. Membership sorts
- * (`representative`, `score_*`) page straight off the membership columns; date sorts must resolve every member's
- * event time to order them, but still read no document text before paging.
- */
-/**
  * Run one page read (count, key selection, hydration, aliases) on a single SQLite read snapshot, so a concurrent
  * recluster/sync commit can never mix orderings or counts across its queries. Joins an outer transaction as-is.
  */
@@ -589,6 +583,12 @@ function readSnapshot<T>(db: AnalysisDatabase, read: () => T): T {
   }
 }
 
+/**
+ * One member page. Page keys are chosen first, then only those `limit` rows are hydrated (document text, temporal
+ * annotations, aliases): a 50-row page of a 16k-member cluster never sorts or reads 16k documents. Membership sorts
+ * (`representative`, `score_*`) page straight off the membership columns; date sorts must resolve every member's
+ * event time to order them, but still read no document text before paging.
+ */
 function members(
   db: AnalysisDatabase,
   runId: string,
@@ -688,28 +688,55 @@ function readMetadata(run?: RunRow): AnalysisReadMetadata {
   return { stale: false, staleSince: null, analyzedAt: run.completed_at };
 }
 
+function normalizePage(requestedLimit: number, requestedOffset: number): { limit: number; offset: number } {
+  return {
+    limit: requestedLimit === 0 ? -1 : Math.max(1, Math.floor(requestedLimit)),
+    offset: Math.max(0, Math.floor(requestedOffset)),
+  };
+}
+
+function buildPage(offset: number, returned: number, total: number): AnalysisPage {
+  const nextOffset = offset + returned;
+  const hasMore = nextOffset < total;
+  return { offset, returned, total, hasMore, ...(hasMore ? { nextOffset } : {}) };
+}
+
+function prepareClusterPreviewStatement(db: AnalysisDatabase, clusterId: number) {
+  return db.prepare(`
+    SELECT m.hash, m.seq, m.probability, m.pos, m.chunk_len, m.doc
+    FROM memory_analysis_available_memberships m
+    WHERE m.run_id = ? AND m.cluster_id = ?
+    ORDER BY ${representativeOrder(clusterId)}
+    LIMIT 1
+  `);
+}
+
+type ClusterPreviewPrepared = {
+  preview?: ReturnType<typeof prepareClusterPreviewStatement>;
+  noisePreview?: ReturnType<typeof prepareClusterPreviewStatement>;
+  paths?: ReturnType<typeof prepareSourcePaths>;
+};
+
 function clusterPreview(
   db: AnalysisDatabase,
+  prepared: ClusterPreviewPrepared,
   runId: string,
   clusterId: number,
   maxBytes: number,
   aliasLimit: number,
   perMember: number,
 ): MemoryClusterSummary["preview"] {
-  const row = db.prepare(`
-    SELECT m.hash, m.seq, m.probability, m.pos, m.chunk_len, m.doc
-    FROM memory_analysis_available_memberships m
-    WHERE m.run_id = ? AND m.cluster_id = ?
-    ORDER BY ${representativeOrder(clusterId)}
-    LIMIT 1
-  `).get<Pick<MemberRow, "hash" | "seq" | "probability" | "pos" | "chunk_len" | "doc">>(runId, clusterId);
+  const statement = clusterId === -1
+    ? (prepared.noisePreview ??= prepareClusterPreviewStatement(db, -1))
+    : (prepared.preview ??= prepareClusterPreviewStatement(db, 0));
+  const row = statement.get<Pick<MemberRow, "hash" | "seq" | "probability" | "pos" | "chunk_len" | "doc">>(runId, clusterId);
   if (!row) return undefined;
   return {
     hash: row.hash,
     seq: row.seq,
     probability: row.probability,
     text: byteSlice(row.doc.slice(row.pos, row.pos + row.chunk_len), maxBytes),
-    sourcePaths: aliasLimit <= 0 ? [] : sourcePaths(prepareSourcePaths(db), row.hash, Math.min(perMember, aliasLimit)),
+    sourcePaths: aliasLimit <= 0 ? [] : sourcePaths(prepared.paths ??= prepareSourcePaths(db), row.hash, Math.min(perMember, aliasLimit)),
   };
 }
 
@@ -720,9 +747,10 @@ function toSummary(
   previewBytes = 0,
   aliasLimit = MAX_TOTAL_ALIASES,
   perMember = MAX_ALIASES_PER_MEMBER,
+  prepared: ClusterPreviewPrepared = {},
 ): MemoryClusterSummary {
   const preview = previewBytes > 0
-    ? clusterPreview(db, run.id, row.cluster_id, previewBytes, aliasLimit, perMember)
+    ? clusterPreview(db, prepared, run.id, row.cluster_id, previewBytes, aliasLimit, perMember)
     : undefined;
   return {
     clusterId: clusterReference(run.id, row.cluster_id),
@@ -769,8 +797,7 @@ function readClustersSnapshot(
   if (!run) {
     return { status: "not_analyzed", ...readMetadata(), clusters: [], noise: null };
   }
-  const limit = requestedLimit === 0 ? -1 : Math.max(1, Math.floor(requestedLimit));
-  const offset = Math.max(0, Math.floor(requestedOffset));
+  const { limit, offset } = normalizePage(requestedLimit, requestedOffset);
   const rows = db.prepare(`
     SELECT
       c.cluster_id,
@@ -787,14 +814,13 @@ function readClustersSnapshot(
     LIMIT ? OFFSET ?
   `).all<ClusterRow>(run.id, limit, offset);
   const total = db.prepare("SELECT COUNT(*) AS total FROM memory_analysis_clusters WHERE run_id = ?").get<{ total: number }>(run.id)?.total ?? 0;
-  const nextOffset = offset + rows.length;
-  const hasMore = nextOffset < total;
   let remainingBytes = DEFAULTS.analysis.totalExcerptMaxBytes;
   const caps = aliasCaps(display);
   let remainingAliases = caps.total;
+  const previewPrepared: ClusterPreviewPrepared = {};
   const clusters = rows.map((row) => {
     const previewBytes = Math.min(DEFAULTS.analysis.clusterPreviewMaxBytes, remainingBytes);
-    const summary = toSummary(db, run, row, previewBytes, remainingAliases, caps.perMember);
+    const summary = toSummary(db, run, row, previewBytes, remainingAliases, caps.perMember, previewPrepared);
     remainingBytes -= Buffer.byteLength(summary.preview?.text ?? "");
     remainingAliases -= summary.preview?.sourcePaths.length ?? 0;
     return summary;
@@ -806,7 +832,7 @@ function readClustersSnapshot(
     ...readMetadata(run),
     clusters,
     noise: noise ? toSummary(db, run, noise) : null,
-    page: { offset, returned: rows.length, total, hasMore, ...(hasMore ? { nextOffset } : {}) },
+    page: buildPage(offset, rows.length, total),
   };
 }
 
@@ -867,12 +893,9 @@ function readClusterSnapshot(
   if (!row) {
     return { status: "not_found", runId: run.id, ...metadata };
   }
-  const limit = requestedLimit === 0 ? -1 : Math.max(1, Math.floor(requestedLimit));
-  const offset = Math.max(0, Math.floor(requestedOffset));
+  const { limit, offset } = normalizePage(requestedLimit, requestedOffset);
   const total = clusterId === -1 ? row.available_size : availableSize(db, run.id, clusterId);
   const pageMembers = members(db, run.id, clusterId, limit, offset, sort, temporal);
-  const nextOffset = offset + pageMembers.length;
-  const hasMore = nextOffset < total;
   return {
     status: "ok",
     runId: run.id,
@@ -884,13 +907,7 @@ function readClusterSnapshot(
       meanProbability: row.mean_probability,
     },
     members: pageMembers,
-    page: {
-      offset,
-      returned: pageMembers.length,
-      total,
-      hasMore,
-      ...(hasMore ? { nextOffset } : {}),
-    },
+    page: buildPage(offset, pageMembers.length, total),
   };
 }
 

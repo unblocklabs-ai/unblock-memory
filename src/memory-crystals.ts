@@ -6,7 +6,9 @@ import { UnknownWriteOutcome, writeTransaction } from "./sqlite-write-lane.js";
 import { canonicalCorpora, derivedObservationTokens } from "./deep-thought-store.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
-import { createMemoryReaders, immediateTransaction, openMemoryDatabase, tableExists, withBusyTimeout } from "./memory-database.js";
+import {
+  createMemoryReaders, ensureSchemaUnderWriteLock, inTransaction, openMemoryDatabase, tableExists, withBusyTimeout, withReadOnlyMemoryDb,
+} from "./memory-database.js";
 
 // Loaded by plain-Node workers (Steward crystallizer) and the Memory Whisperer hot path: keep this module free of `openclaw`.
 
@@ -414,11 +416,6 @@ const clampUnit = (value: number) => Number.isFinite(value) ? Math.min(1, Math.m
 
 /* ───────────────────────────── Schema & connections ───────────────────────────── */
 
-/** Runs `fn` atomically, joining a caller's open transaction instead of nesting. */
-function atomically<T>(db: DatabaseSync, fn: () => T): T {
-  return db.isTransaction ? fn() : immediateTransaction(db, fn);
-}
-
 function hasTables(db: DatabaseSync, tables: readonly string[] = TABLES): boolean {
   return tables.every(table => tableExists(db, table));
 }
@@ -432,10 +429,8 @@ export function ensureMemoryCrystalsSchema(db: DatabaseSync): void {
     if (version !== undefined && version !== MEMORY_CRYSTALS_SCHEMA_VERSION) throw new Error("Unsupported memory_crystals schema version");
     return version === MEMORY_CRYSTALS_SCHEMA_VERSION && hasTables(db) && tableExists(db, "memory_crystal_skips") && hasCitedColumn();
   };
-  // Fast path avoids taking the write lock on every open.
-  if (ready()) return;
-  atomically(db, () => {
-    if (ready()) return;
+  // The lock-free `ready()` fast path avoids taking the write lock on every open.
+  ensureSchemaUnderWriteLock(db, ready, () => {
     db.exec(MEMORY_CRYSTALS_SCHEMA);
     if (!hasCitedColumn()) db.exec("ALTER TABLE memory_crystal_members ADD COLUMN cited INTEGER NOT NULL DEFAULT 1 CHECK(cited IN (0, 1))");
     db.prepare("INSERT OR IGNORE INTO memory_schema VALUES (?,?)").run(MEMORY_CRYSTALS_COMPONENT, MEMORY_CRYSTALS_SCHEMA_VERSION);
@@ -447,13 +442,8 @@ export function ensureMemoryCrystalsSchema(db: DatabaseSync): void {
  * failure yields `fallback`; a DB without the tables flows through the read helpers' empty results.
  */
 export function withReadOnlyMemoryCrystals<T>(path: string, fallback: T, fn: (db: DatabaseSync) => T): T {
-  if (!path || !statSync(path, { throwIfNoEntry: false })?.isFile()) return fallback;
-  let db: DatabaseSync;
-  try {
-    db = new DatabaseSync(path, { readOnly: true });
-  } catch { return fallback; }
-  try { db.exec("PRAGMA query_only=ON"); return fn(db); }
-  finally { db.close(); }
+  if (!path) return fallback;
+  return withReadOnlyMemoryDb(path, fallback, fn, { tolerateOpenError: true, queryOnly: true });
 }
 
 type DbSource = string | DatabaseSync | MemoryCrystalsStore;
@@ -485,7 +475,7 @@ export function recordCoreMemory(db: DatabaseSync, input: RecordCoreMemoryInput)
   const quoteExcerpt = requireRedacted(input.quoteExcerpt, "quoteExcerpt");
   const reason = requireRedacted(input.reason, "reason");
   const now = optionalTime(input.nowMs, "nowMs") ?? Date.now();
-  return atomically(db, () => {
+  return inTransaction(db, () => {
     const existing = db.prepare(`SELECT * FROM core_memories WHERE agent_id=? AND source_kind=? AND target_id=? AND corpus=?
         AND source_path=? AND doc_hash IS ? ORDER BY created_ms, id LIMIT 1`)
       .get(agentId, sourceKind, targetId, corpus, sourcePath, docHash);
@@ -596,7 +586,7 @@ export function upsertCrystal(db: DatabaseSync, input: UpsertCrystalInput): Upse
   const now = optionalTime(input.nowMs, "nowMs") ?? Date.now();
   const revisionReason = input.revisionReason === undefined ? undefined : requireRedacted(input.revisionReason, "revisionReason");
 
-  return atomically(db, () => {
+  return inTransaction(db, () => {
     const existingRow = db.prepare("SELECT * FROM memory_crystals WHERE id=?").get(id);
     if (!existingRow) {
       db.prepare(`INSERT INTO memory_crystals (id, agent_id, tier, revision, title, summary, audience_key, corpora_json, status,
@@ -680,7 +670,7 @@ export function retireCrystalsAndCleanCoreMemories(db: DatabaseSync, agentId: st
   const filter = ids === undefined ? "" : " AND id IN (SELECT value FROM json_each(?))";
   const params = ids === undefined ? [agentId] : [agentId, JSON.stringify(ids)];
   const where = `agent_id=? AND status='active'${filter}`;
-  return atomically(db, () => {
+  return inTransaction(db, () => {
     if (tableExists(db, "core_memories")) {
       db.prepare(`DELETE FROM core_memories WHERE agent_id=? AND source_kind='crystal_revision'
         AND target_id IN (SELECT id FROM memory_crystals WHERE ${where})`).run(agentId, ...params);
@@ -706,7 +696,7 @@ export function recordCrystalHits(db: DatabaseSync, ids: readonly string[], agen
   if (!ids.length) return 0;
   return withBusyTimeout(db, DEFAULTS.sqlite.hotPathBusyTimeoutMs, () => {
     if (!hasTables(db, ["memory_crystals"])) return 0;
-    return atomically(db, () => applyCrystalHits(db, new Map([[agentId, new Map(ids.map(id => [id, 1]))]])));
+    return inTransaction(db, () => applyCrystalHits(db, new Map([[agentId, new Map(ids.map(id => [id, 1]))]])));
   });
 }
 

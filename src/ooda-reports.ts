@@ -68,37 +68,34 @@ export const oodaResponseCohort = (config: UnblockMemoryConfig) =>
 export function readOodaReport(method: OfflineMethod, env: AgentEnv, config: UnblockMemoryConfig, params: Record<string, unknown>, offline: boolean) {
   const { agentId, dbPath, indexPath, stateDir } = env;
   return withReportDb(dbPath, db => {
-    const run = () => {
-      switch (method) {
-        case "diagnostics": return { agentId, stateDir, dbPath, indexPath, offline,
-          transcript: { path: env.transcriptSource.dbPath, exists: !!lstatSync(env.transcriptSource.dbPath, { throwIfNoEntry: false }) },
-          qmd: { exists: !!lstatSync(indexPath, { throwIfNoEntry: false }) },
-          components: tableExists(db, "memory_schema") ? db.prepare("SELECT component,version FROM memory_schema ORDER BY component").all() : [] };
-        case "steward.status": {
-          const kind = textParam(params, "kind") ?? null;
-          const items = tableExists(db, "work_items") ? db.prepare(
-            "SELECT kind,status,count(*) n FROM work_items WHERE (? IS NULL OR kind=?) GROUP BY kind,status").all(kind, kind) : [];
-          const quarantined = tableExists(db, "work_items") ? db.prepare(
-            "SELECT kind,scope,strikes,last_error AS lastError FROM work_items WHERE status='quarantined' AND (? IS NULL OR kind=?) ORDER BY kind,scope").all(kind, kind) : [];
-          return { agentId, enabled: config.steward.enabled, counts: items, quarantined };
-        }
-        case "extract.report": return extractionReport(db, numberParam(params, "limit", 0), textParam(params, "after"));
-        case "responses.report": {
-          if (!tableExists(db, "response_results")) return { status: "not_run" };
-          return new ResponseAuditStore(db).report(oodaResponseCohort(config),
-            sinceParam(params, "since", responseLookbackStart(config.responseAudit.lookbackDays, Date.now())), textParam(params, "episode"),
-            { until: sinceParam(params, "until", Number.MAX_SAFE_INTEGER), bucket: enumParam(params, "bucket", ["day", "week"]),
-              senderId: textParam(params, "sender"), accountScope: textParam(params, "account"), personId: textParam(params, "person"),
-              taskType: textParam(params, "taskType"), agentModel: textParam(params, "model"), maxRows: numberParam(params, "maxRows", 0) });
-        }
-        case "emotions.report": return reportInsideOut(db, emotionReportOptions(params, true));
-        case "people.status": return { agentId, enabled: config.people.enabled,
-          people: tableExists(db, "people") ? db.prepare("SELECT status,count(*) n FROM people GROUP BY status").all() : [],
-          dossiers: tableExists(db, "person_dossiers") ? db.prepare("SELECT count(*) n FROM person_dossiers").get()?.n : 0,
-          runs: tableExists(db, "people_learning_runs") ? db.prepare("SELECT id,status FROM people_learning_runs ORDER BY id DESC").all() : [] };
+    switch (method) {
+      case "diagnostics": return { agentId, stateDir, dbPath, indexPath, offline,
+        transcript: { path: env.transcriptSource.dbPath, exists: !!lstatSync(env.transcriptSource.dbPath, { throwIfNoEntry: false }) },
+        qmd: { exists: !!lstatSync(indexPath, { throwIfNoEntry: false }) },
+        components: tableExists(db, "memory_schema") ? db.prepare("SELECT component,version FROM memory_schema ORDER BY component").all() : [] };
+      case "steward.status": {
+        const kind = textParam(params, "kind") ?? null;
+        const items = tableExists(db, "work_items") ? db.prepare(
+          "SELECT kind,status,count(*) n FROM work_items WHERE (? IS NULL OR kind=?) GROUP BY kind,status").all(kind, kind) : [];
+        const quarantined = tableExists(db, "work_items") ? db.prepare(
+          "SELECT kind,scope,strikes,last_error AS lastError FROM work_items WHERE status='quarantined' AND (? IS NULL OR kind=?) ORDER BY kind,scope").all(kind, kind) : [];
+        return { agentId, enabled: config.steward.enabled, counts: items, quarantined };
       }
-    };
-    return run();
+      case "extract.report": return extractionReport(db, numberParam(params, "limit", 0), textParam(params, "after"));
+      case "responses.report": {
+        if (!tableExists(db, "response_results")) return { status: "not_run" };
+        return new ResponseAuditStore(db).report(oodaResponseCohort(config),
+          sinceParam(params, "since", responseLookbackStart(config.responseAudit.lookbackDays, Date.now())), textParam(params, "episode"),
+          { until: sinceParam(params, "until", Number.MAX_SAFE_INTEGER), bucket: enumParam(params, "bucket", ["day", "week"]),
+            senderId: textParam(params, "sender"), accountScope: textParam(params, "account"), personId: textParam(params, "person"),
+            taskType: textParam(params, "taskType"), agentModel: textParam(params, "model"), maxRows: numberParam(params, "maxRows", 0) });
+      }
+      case "emotions.report": return reportInsideOut(db, emotionReportOptions(params, true));
+      case "people.status": return { agentId, enabled: config.people.enabled,
+        people: tableExists(db, "people") ? db.prepare("SELECT status,count(*) n FROM people GROUP BY status").all() : [],
+        dossiers: tableExists(db, "person_dossiers") ? db.prepare("SELECT count(*) n FROM person_dossiers").get()?.n : 0,
+        runs: tableExists(db, "people_learning_runs") ? db.prepare("SELECT id,status FROM people_learning_runs ORDER BY id DESC").all() : [] };
+    }
   }, offline);
 }
 

@@ -25,6 +25,15 @@ export declare function decisionModelScope(model?: string, endpoint?: string): s
 export declare function estimateDecisionTokens(value: unknown): number;
 /** A decision-model deadline: the request's own timeout, or the caller's timed-out signal. */
 export declare function isDecisionTimeout(error: unknown, signal: AbortSignal): boolean;
+/** Validates a raw `{ type: "noul", noul: 0..1 }` answer from `decideRaw()`. */
+export declare function readNoulScore(answer: unknown): number | undefined;
+/** Distinguishes SDK answer-schema validation errors from invalid JSON transport replies. */
+export declare function isInvalidDecisionSchemaError(error: unknown): boolean;
+/** Safe, low-cardinality error fields (never raw bodies or credentials) for whisperer telemetry. */
+export declare function decisionErrorFields(error: unknown): {
+    code?: string;
+    status?: number;
+};
 /** Explicit credentials take precedence; a missing explicit file never selects another key. */
 export declare function resolveDecisionCredential(config: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "apiKey" | "apiKeyFile"> & {
     endpoint?: string;

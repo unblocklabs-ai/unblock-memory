@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
-import { immediateTransaction, openMemoryDatabase, tableExists } from "./memory-database.js";
+import { ensureSchemaUnderWriteLock, openMemoryDatabase, readTableColumns, tableExists } from "./memory-database.js";
 import { writeCrystalHitCounts } from "./memory-crystals.js";
 import { isSqliteBusy } from "./sqlite-busy.js";
 import { runSqliteWrite, SqliteWriteFailure, writeFailure, writeTransaction } from "./sqlite-write-lane.js";
@@ -243,7 +243,7 @@ const PRE_RELEASE_VERSION = 2;
 function ensureRecallLedgerSchema(db) {
     const version = db.prepare("SELECT version FROM memory_schema WHERE component = 'recall_ledger'");
     const pendingColumns = () => Object.entries(ADDITIVE_COLUMNS).flatMap(([table, definitions]) => {
-        const columns = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name));
+        const columns = readTableColumns(db, table);
         return Object.entries(definitions).flatMap(([name, type]) => columns.has(name) ? [] : [`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`]);
     });
     const indexExists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?");
@@ -253,22 +253,20 @@ function ensureRecallLedgerSchema(db) {
     const complete = () => ADDITIVE_TABLES.every(table => tableExists(db, table)) &&
         pendingColumns().length === 0 && ADDITIVE_INDEXES.every(name => indexExists.get(name) !== undefined) &&
         unlinkExists.get() !== undefined && supportsJudgmentDeadline();
-    // Fast path avoids the write lock on every open.
-    if (version.get()?.version === RECALL_LEDGER_SCHEMA_VERSION && complete())
-        return;
-    immediateTransaction(db, () => {
+    const ready = () => {
         const current = version.get()?.version;
         if (current !== undefined && current !== RECALL_LEDGER_SCHEMA_VERSION && current !== PRE_RELEASE_VERSION) {
             throw new Error(`Unsupported recall_ledger schema version: ${String(current)}`);
         }
-        if (current === RECALL_LEDGER_SCHEMA_VERSION && complete())
-            return;
+        return current === RECALL_LEDGER_SCHEMA_VERSION && complete();
+    };
+    ensureSchemaUnderWriteLock(db, ready, () => {
         db.exec(SCHEMA_SQL);
         for (const alter of pendingColumns())
             db.exec(alter);
         if (!supportsJudgmentDeadline()) {
             // SQLite cannot alter a CHECK constraint. Copy by name: old additive columns may be in a different order.
-            const columns = db.prepare("PRAGMA table_info(recall_hits)").all().map(row => `"${String(row.name).replaceAll('"', '""')}"`).join(", ");
+            const columns = [...readTableColumns(db, "recall_hits")].map(name => `"${name.replaceAll('"', '""')}"`).join(", ");
             db.exec("ALTER TABLE recall_hits RENAME TO recall_hits_before_deadline");
             db.exec(SCHEMA_SQL);
             db.exec(`INSERT INTO recall_hits (${columns}) SELECT ${columns} FROM recall_hits_before_deadline;
@@ -325,6 +323,14 @@ function clampUnitOrNull(value) {
 }
 function pathsJson(paths) {
     return paths?.length ? JSON.stringify(paths) : null;
+}
+/** Sender keys are normalized like erasure keys: provider and account lowercased, sender verbatim. */
+function normalizeSender(r) {
+    return [
+        r.provider?.trim() ? r.provider.trim().toLowerCase() : null,
+        r.accountId?.trim() ? r.accountId.trim().toLowerCase() : null,
+        r.senderId?.trim() ? r.senderId.trim() : null,
+    ];
 }
 function writeQuery(insertQuery, insertHit, r, fallbackNow) {
     const createdAtMs = requiredInt(r.createdAtMs, fallbackNow);
@@ -457,10 +463,8 @@ function writeRecallBatchIntoDb(db, events, options = {}) {
     event_key, created_at_ms, agent_id, session_key, session_id, run_id, provider, account_id, sender_id, tool, turn_source,
     whisperer_state, recipe_hash, query_preview, result_count, whisperer_paths_json, result_paths_json, turn_event_key
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(event_key) DO NOTHING`);
-    // Sender keys are normalized like the erasure keys (`recallPersonKeys`): provider and account lowercased, sender verbatim.
     const scope = (r) => [r.eventKey, requiredInt(r.createdAtMs, fallbackNow), r.agentId, r.sessionKey ?? null,
-        r.sessionId ?? null, r.runId ?? null, r.provider?.trim() ? r.provider.trim().toLowerCase() : null,
-        r.accountId?.trim() ? r.accountId.trim().toLowerCase() : null, r.senderId?.trim() ? r.senderId.trim() : null];
+        r.sessionId ?? null, r.runId ?? null, ...normalizeSender(r)];
     let written = 0;
     let pruned = 0;
     const fallbackNow = Math.trunc(options.nowMs ?? Date.now());
@@ -479,9 +483,7 @@ function writeRecallBatchIntoDb(db, events, options = {}) {
                 }
                 case "skill_routing": {
                     const r = event.record;
-                    written += Number(insertRouting.run(r.eventKey, r.createdAtMs, r.agentId, r.sessionId ?? null, r.sessionKey ?? null, r.runId ?? null, r.surface ?? null, r.catalogRevision ?? null, r.mode, r.candidateCount, JSON.stringify(r.emitted), JSON.stringify(r.scores), truncIntOrNull(r.inputTokens), truncIntOrNull(r.outputTokens), finiteOrNull(r.elapsedMs), r.outcome, r.recipeHash?.trim() || "default", r.requestText?.trim() ? r.requestText : null, r.chatType?.trim() ? r.chatType.trim().toLowerCase() : null, 
-                    // Normalized like the erasure keys (`recallPersonKeys`): provider and account lowercased, sender verbatim.
-                    r.provider?.trim() ? r.provider.trim().toLowerCase() : null, r.accountId?.trim() ? r.accountId.trim().toLowerCase() : null, r.senderId?.trim() ? r.senderId.trim() : null).changes);
+                    written += Number(insertRouting.run(r.eventKey, r.createdAtMs, r.agentId, r.sessionId ?? null, r.sessionKey ?? null, r.runId ?? null, r.surface ?? null, r.catalogRevision ?? null, r.mode, r.candidateCount, JSON.stringify(r.emitted), JSON.stringify(r.scores), truncIntOrNull(r.inputTokens), truncIntOrNull(r.outputTokens), finiteOrNull(r.elapsedMs), r.outcome, r.recipeHash?.trim() || "default", r.requestText?.trim() ? r.requestText : null, r.chatType?.trim() ? r.chatType.trim().toLowerCase() : null, ...normalizeSender(r)).changes);
                     break;
                 }
                 case "turn": {
@@ -598,14 +600,11 @@ export function summarizeFallbackSearchMetrics(db, options) {
     return { ...total, byRecipe };
 }
 const emptyPurge = () => ({ queries: 0, skillEvents: 0, turns: 0, fallbackSearches: 0 });
-const recallAccountKey = (identity) => identity.accountId?.trim().toLowerCase();
-function recallPersonKeys(identity, includeAccount) {
-    const provider = identity.provider.trim().toLowerCase();
-    const senderId = identity.senderId.trim();
-    const accountId = includeAccount ? recallAccountKey(identity) : undefined;
+function recallPersonKeys(identity) {
+    const [provider, accountId, senderId] = normalizeSender(identity);
     if (!provider || !senderId)
         throw new Error("provider and senderId are required");
-    return { provider, senderId, accountId };
+    return { provider, senderId, accountId: accountId ?? undefined };
 }
 function purgeRecallPersonInDb(db, { provider, senderId, accountId }) {
     const hasQueries = tableExists(db, "recall_queries"), hasRouting = tableExists(db, "skill_routing_events");
@@ -744,13 +743,13 @@ function purgeRecallPersonInDb(db, { provider, senderId, accountId }) {
  * never creates tables.
  */
 export function purgeRecallPerson(path, identity, busyTimeoutMs) {
-    // Validate the required keys even if there is no database; account scope only matters once open.
-    const keys = recallPersonKeys(identity, false);
+    // Validate the required keys even if there is no database.
+    const keys = recallPersonKeys(identity);
     if (!existsSync(path))
         return emptyPurge();
     const db = openMemoryDatabase(path, { busyTimeoutMs });
     try {
-        return purgeRecallPersonInDb(db, { ...keys, accountId: recallAccountKey(identity) });
+        return purgeRecallPersonInDb(db, keys);
     }
     finally {
         db.close();
@@ -798,7 +797,7 @@ export function createRecallWorkerHandler() {
             }
             const existing = openDbs.get(request.path);
             if (existing) {
-                return { id: request.id, ok: true, result: purgeRecallPersonInDb(existing, recallPersonKeys(request.identity, true)) };
+                return { id: request.id, ok: true, result: purgeRecallPersonInDb(existing, recallPersonKeys(request.identity)) };
             }
             return { id: request.id, ok: true, result: purgeRecallPerson(request.path, request.identity, 0) };
         }

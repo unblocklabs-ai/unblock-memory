@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { Type } from "typebox";
 import { AgentTranscriptReader } from "./agent-transcript.js";
 import type { ChatType } from "./config.js";
 import { isSqliteBusy } from "./sqlite-busy.js";
@@ -13,6 +14,25 @@ import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 export type TranscriptRole = "user" | "assistant";
 export declare const UNSEEN_SEQUENCE = -1;
 type ClassifiedInput = ReturnType<typeof classifySyntheticInput>;
+/** Routine status/health acknowledgments skipped by Captain's Log and Expectations. */
+export declare const ROUTINE_PING: RegExp;
+/** Messages larger than a whole character budget, emitted in slices: resume `seq` at redacted-text `offset`. */
+export declare const PARTIAL_MESSAGE_SCHEMA: Type.TRecord<"^.*$", Type.TObject<{
+    seq: Type.TInteger;
+    offset: Type.TInteger;
+    /** 16-hex SHA-256 prefix of the redacted text `offset` applies to (older watermarks omit it). */
+    contentHash: Type.TOptional<Type.TString>;
+}>>;
+/** Parses one JSON transcript event and runs `visibleTranscriptMessage` with a pass-scoped error label. */
+export declare function parseTranscriptMessage(eventJson: string, injectedContext: RegExp, syntheticInput: SyntheticInputFilterConfig | undefined, label: string): {
+    role: TranscriptRole;
+    input: ClassifiedInput;
+} | undefined;
+/** Opens the capture window no later than the watermark's last capture or missed-source resume point, never below epoch. */
+export declare function captureWindowStart(startedAt: number, lookbackMinutes: number, watermark: {
+    lastCapturedAtMs: number;
+    resumeAtMs?: number;
+}): number;
 /**
  * One session of the active-window query. `provider` / `accountId` / `senderId` are selected only with `identity`.
  * `earliestAt` is the earliest timestamp among its active events past the cursor in `[from, to]`: the true minimum

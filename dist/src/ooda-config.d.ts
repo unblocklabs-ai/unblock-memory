@@ -2,6 +2,7 @@ import type { ConversationRecord, OodaHostContext, TurnLane } from "@unblocklabs
 import { type LegacyImport } from "./qmd-legacy-import.js";
 import type { SessionMetadata } from "./session-projector.js";
 export declare function resolveOodaPath(value: string, base: string): string;
+export declare function oodaConversationAudience(conversation: ConversationRecord): string | undefined;
 type ConfigHost = Pick<OodaHostContext, "configPath" | "agentId" | "workspace" | "stateDir" | "timezone" | "pluginConfig"> & {
     transcripts: Pick<OodaHostContext["transcripts"], "agentId" | "dbPath" | "readerModuleUrl" | "getConversation">;
 };

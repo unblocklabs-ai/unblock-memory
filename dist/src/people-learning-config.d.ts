@@ -39,3 +39,5 @@ export declare function learningForAgent(config: PeopleLearningConfig, agentId: 
     agents: {};
 };
 export declare function isLearningEnabled({ people }: Pick<UnblockMemoryConfig, "people">, agentId: string, kind?: "nightly" | "weekly"): boolean;
+/** Automatic external analysis requires a scheduled response audit and an enabled decision model. */
+export declare function isAnalysisApproved(config: Pick<UnblockMemoryConfig, "responseAudit" | "decisionModel">): boolean;

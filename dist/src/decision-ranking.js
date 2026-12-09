@@ -2,7 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import { abortable } from "./abortable.js";
 import { DecisionError, noul } from "@unblocklabs/decisions";
 import { selectJudgeConversation } from "./judge-context.js";
-import { decideWithModel, decisionModelScope, DEFAULT_DECISION_MODEL, } from "./decision-client.js";
+import { decideWithModel, decisionModelScope, DEFAULT_DECISION_MODEL, isInvalidDecisionSchemaError, } from "./decision-client.js";
 import { MEMORY_PASSAGE_CHARS } from "./memory-passage.js";
 import { decisionStateBytes } from "./decision-packs.js";
 function qualityQuestions(index) {
@@ -149,7 +149,7 @@ export async function judgeMemoryPassage(request, params) {
         result = await decideWithModel({ ...params, model }, request.state, request.questions, { validateModel: true });
     }
     catch (error) {
-        if (error instanceof DecisionError && error.code === "invalid_response" && error.message !== "Decision model returned invalid JSON") {
+        if (isInvalidDecisionSchemaError(error)) {
             throw new DecisionError("Decision model returned invalid memory judgments", "invalid_response");
         }
         throw error;

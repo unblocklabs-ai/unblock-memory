@@ -1,7 +1,7 @@
 import { DEFAULTS } from "./defaults.js";
 import { createHash, type Hash } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
-import { ensureSchemaUnderWriteLock, immediateTransaction, readTableColumns, tableExists } from "./memory-database.js";
+import { ensureSchemaUnderWriteLock, immediateTransaction, readTableColumns, readTransaction, tableExists } from "./memory-database.js";
 import { jsonHash } from "./json-hash.js";
 
 export const INSIDE_OUT_EMOTIONS = ["joy", "sadness", "fear", "anger", "disgust", "surprise"] as const;
@@ -188,18 +188,6 @@ type PreparedStatement = ReturnType<DatabaseSync["prepare"]>;
 
 const EMPTY_POPULATION_DIGEST = createHash("sha256").digest("hex");
 
-function readSnapshot<T>(db: DatabaseSync, fn: () => T): T {
-  db.exec("BEGIN");
-  try {
-    const result = fn();
-    db.exec("COMMIT");
-    return result;
-  } catch (error) {
-    db.exec("ROLLBACK");
-    throw error;
-  }
-}
-
 /** Queue writes and commit them in short IMMEDIATE transactions. Only call between completed reads. */
 const populationKey = ({ person, rubric, model }: Population) => JSON.stringify([person, rubric, model]);
 
@@ -250,7 +238,7 @@ function batches(db: DatabaseSync, now: number, sourceRevision: ReturnType<typeo
     if (!pending.length) return;
     for (let attempt = 0; attempt < 3; attempt++) {
       checkAbort?.();
-      const revision = readSnapshot(db, () => {
+      const revision = readTransaction(db, () => {
         const revision = sourceRevision();
         if (revision === undefined || revision !== cachedRevision) { cache.clear(); cachedRevision = revision; }
         if (revision !== undefined) prepare();
@@ -601,7 +589,7 @@ export function emotionBaselineHistory(db: DatabaseSync, options: BaselineHistor
   if (options.before !== undefined && !Number.isFinite(options.before)) throw new Error("Baseline before must be a timestamp");
   if (schemaVersion(db) !== 2) return [];
   // One read snapshot: a concurrent refresh may replace or drop weeks between the two queries.
-  return readSnapshot(db, () => readBaselineHistory(db, options, limit || -1, offset));
+  return readTransaction(db, () => readBaselineHistory(db, options, limit || -1, offset));
 }
 
 function readBaselineHistory(db: DatabaseSync, options: BaselineHistoryOptions, limit: number, offset: number) {
@@ -696,7 +684,7 @@ function computeBaselineFingerprintFromInput(db: DatabaseSync, inputFingerprint:
  * after the pre-pass snapshot are fenced out before refreshEmotionBaselines runs.
  */
 export function baselineInputSnapshot(db: DatabaseSync, options: { minInteractions: number; now: number }) {
-  return readSnapshot(db, () => computeBaselineInputSnapshot(db, options));
+  return readTransaction(db, () => computeBaselineInputSnapshot(db, options));
 }
 
 /**
@@ -704,7 +692,7 @@ export function baselineInputSnapshot(db: DatabaseSync, options: { minInteractio
  * read snapshot so pre-pass fencing and post-pass certification never mix pre- and post-commit state.
  */
 export function baselineFingerprints(db: DatabaseSync, options: { minInteractions: number; now: number }) {
-  return readSnapshot(db, () => {
+  return readTransaction(db, () => {
     const { inputFingerprint, personGenerations } = computeBaselineInputSnapshot(db, options);
     return {
       inputFingerprint,
@@ -1074,7 +1062,7 @@ export function detectSentimentDrift(db: DatabaseSync, options: SentimentDriftOp
   const drift = thresholdMap(DEFAULT_SENTIMENT_DRIFT.driftThresholds, options.driftThresholds, "driftThresholds");
   const level = thresholdMap(DEFAULT_SENTIMENT_DRIFT.levelThresholds, options.levelThresholds, "levelThresholds");
   const recentStart = now - recentWeeks * WEEK;
-  const samples = readSnapshot(db, () => driftSamples(db, { now, personId: options.personId, rubric: options.rubric,
+  const samples = readTransaction(db, () => driftSamples(db, { now, personId: options.personId, rubric: options.rubric,
     responseCohort: options.responseCohort, minResponseConfidence }));
   const reports: SentimentDriftReport[] = [];
   const windows = { recentStart, anchorWeeks, minWeekly, minAnchor, minRecent };

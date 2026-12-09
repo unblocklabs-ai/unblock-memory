@@ -1,10 +1,26 @@
 import { WHISPERER_NAMES as ORDER } from "./config.js";
 import { nonBlank } from "./guards.js";
 import { abortable } from "./abortable.js";
+import { chatTypeFromSessionKey } from "./session-chat-type.js";
 const SKIPPED = { whispererState: "skipped", injectedPaths: [] };
 /** Direct calls lack a dispatcher surface, so only the host's user trigger admits them. */
 export function hasWhispererTrigger(trigger, surface) {
     return Boolean(surface) || trigger === "user";
+}
+/** Attaches a non-enumerable `finalize` hook onto a whisperer contribution. */
+export function withFinalize(result, finalize) {
+    return Object.defineProperty(result, "finalize", { value: finalize });
+}
+/** Wraps a replayed contribution's `finalize` so a late host abort suppresses delivery. */
+export function guardReplayFinalize(result, hostSignal) {
+    return hostSignal && result.finalize
+        ? { ...result, finalize: () => (hostSignal.aborted ? undefined : result.finalize()) }
+        : result;
+}
+/** Resolves normalized chat type from host context, falling back to the session key. */
+export function whispererChatType(context) {
+    return nonBlank(context.chatType)?.toLowerCase() ??
+        (typeof context.sessionKey === "string" ? chatTypeFromSessionKey(context.sessionKey) : undefined);
 }
 /** Normalize only host-supplied identifiers, never claims in the prompt. */
 export function trustedWhispererOrigin(context) {

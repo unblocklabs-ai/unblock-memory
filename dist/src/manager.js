@@ -408,8 +408,11 @@ export class QmdMemoryManager {
     #skillEmbeddings = new Map();
     #skillRetryAfter = new Map();
     #qualityAuditRunning = false;
-    #reviewLifetime = new AbortController();
+    #lifetime = new AbortController();
     #structuralChunksOmitted = 0;
+    #lifetimeSignal(callerSignal) {
+        return callerSignal ? AbortSignal.any([callerSignal, this.#lifetime.signal]) : this.#lifetime.signal;
+    }
     #structuralDiagnosticsAvailable = false;
     #lastSyncPhases;
     #retrievalTelemetry = new RetrievalTelemetry();
@@ -666,7 +669,7 @@ export class QmdMemoryManager {
                 if (this.#oodaAgentId) {
                     const projected = [...(this.#publishedExtraction ? [EXTRACTED_COLLECTION] : []),
                         ...(this.#fleetCommons ? [FLEET_COMMONS_COLLECTION] : [])];
-                    await prepareOodaCollections(opened.store, this.#dbPath, this.#oodaAgentId, this.#indexSources, projected, this.#legacyImport, this.#reviewLifetime.signal);
+                    await prepareOodaCollections(opened.store, this.#dbPath, this.#oodaAgentId, this.#indexSources, projected, this.#legacyImport, this.#lifetime.signal);
                 }
                 else {
                     await this.#pruneUnconfiguredCollections(opened.store);
@@ -807,8 +810,7 @@ export class QmdMemoryManager {
         return generations;
     }
     syncExtracted(callerSignal) {
-        const lifetime = this.#reviewLifetime.signal;
-        const signal = callerSignal ? AbortSignal.any([callerSignal, lifetime]) : lifetime;
+        const signal = this.#lifetimeSignal(callerSignal);
         return this.#serializeIndexWrites(async () => {
             const extraction = this.#publishedExtraction;
             if (!extraction)
@@ -839,8 +841,7 @@ export class QmdMemoryManager {
             if (!config)
                 return { status: "disabled" };
             // close() aborts an in-flight feed request instead of waiting out its timeout.
-            const lifetime = this.#reviewLifetime.signal;
-            const signal = callerSignal ? AbortSignal.any([callerSignal, lifetime]) : lifetime;
+            const signal = this.#lifetimeSignal(callerSignal);
             return syncFleetCommons({
                 config, storePath: this.#curationPath, embed: this.#embeddings, signal,
                 commit: apply => this.#serializeIndexWrites(async () => {
@@ -903,23 +904,13 @@ export class QmdMemoryManager {
         if (!this.#closed && db && this.#sessions && current.some(hit => hit.corpus === "sessions")) {
             try {
                 this.#refreshSessionMetadata();
-                const active = db.prepare("SELECT hash FROM documents WHERE collection = ? AND path = ? AND active = 1");
+                const hasActiveHash = this.#prepareActiveHashCheck(this.#store, { requireDb: true });
                 activeSession = hit => {
                     const uri = parseQmdUri(hit.path);
-                    if (!uri || uri.collection !== this.#sessions.collection || !hit.session)
-                        return false;
-                    const now = this.#sessionMetadata.get(uri.relativePath);
-                    const before = hit.session;
-                    const hash = hit[SESSION_HIT_HASH];
-                    if (!now || !hash || !sameSessionMetadata(now, before) ||
-                        !this.#sessionProjectionMatches(uri.relativePath, now, hash))
-                        return false;
-                    try {
-                        return active.get(uri.collection, uri.relativePath)?.hash === hash;
-                    }
-                    catch {
-                        return false;
-                    }
+                    return !!uri && uri.collection === this.#sessions.collection && !!hit.session &&
+                        this.#isActiveSessionDocument(uri.collection, uri.relativePath, hit[SESSION_HIT_HASH], hasActiveHash, {
+                            expected: hit.session,
+                        });
                 };
             }
             catch { /* Fail closed for session hits only. */ }
@@ -968,10 +959,35 @@ export class QmdMemoryManager {
         return projection?.documentPath === path && projection.projectionHash === hash &&
             this.#sessionChatTypeAllowed(path) && this.#sessionIsCurrent(metadata);
     }
-    #activeSessionHash(store, collection, path, hash) {
-        const db = store.internal?.db;
-        return !db || db.prepare("SELECT hash FROM documents WHERE collection = ? AND path = ? AND active = 1")
-            .get(collection, path)?.hash === hash;
+    #prepareActiveHashCheck(store, options) {
+        const db = store?.internal?.db;
+        if (!db)
+            return () => !options?.requireDb;
+        const active = db.prepare("SELECT hash FROM documents WHERE collection = ? AND path = ? AND active = 1");
+        return (collection, path, hash) => {
+            try {
+                return active.get(collection, path)?.hash === hash;
+            }
+            catch {
+                return false;
+            }
+        };
+    }
+    #isActiveSessionDocument(collection, relativePath, hash, hasActiveHash, options) {
+        if (!hash)
+            return false;
+        const metadata = this.#sessionMetadata.get(relativePath);
+        if (!metadata)
+            return false;
+        if (options?.expected && !sameSessionMetadata(metadata, options.expected))
+            return false;
+        if (!this.#sessionProjectionMatches(relativePath, metadata, hash))
+            return false;
+        if (options?.scope && !options.scope(metadata))
+            return false;
+        if (options?.matchesSession && !options.matchesSession(metadata))
+            return false;
+        return hasActiveHash(collection, relativePath, hash);
     }
     #clusterSessionPolicy() {
         const sessions = this.#sessions;
@@ -997,11 +1013,16 @@ export class QmdMemoryManager {
     /** Search scope: session-filtered transcripts plus currently published extracted memories and Fleet Commons entries. */
     #allowedPaths(collections, filter, context) {
         const sessions = this.#sessions;
-        let allowed = sessions && collections.includes(sessions.collection) ? this.#allowedSessionPaths(sessions, filter) : undefined;
-        const scope = sessions?.scope?.(context);
-        if (sessions && scope && collections.includes(sessions.collection)) {
-            const matches = sessionFilterPredicate(sessionFilterTerms(filter ?? {}));
-            allowed = { [sessions.collection]: [...this.#sessionMetadata].flatMap(([path, metadata]) => sessions.chatTypes.includes(metadata.chatType) && matches(metadata) && scope(metadata) && this.#sessionIsCurrent(metadata) ? [path] : []) };
+        let allowed;
+        if (sessions && collections.includes(sessions.collection)) {
+            const scope = sessions.scope?.(context);
+            if (scope) {
+                const matches = sessionFilterPredicate(sessionFilterTerms(filter ?? {}));
+                allowed = { [sessions.collection]: [...this.#sessionMetadata].flatMap(([path, metadata]) => sessions.chatTypes.includes(metadata.chatType) && matches(metadata) && scope(metadata) && this.#sessionIsCurrent(metadata) ? [path] : []) };
+            }
+            else {
+                allowed = this.#allowedSessionPaths(sessions, filter);
+            }
         }
         // Narrow read-only lookup: `id`/`revision` plus the metadata the scope needs, not full records.
         const extracted = collections.includes(EXTRACTED_COLLECTION)
@@ -1053,8 +1074,7 @@ export class QmdMemoryManager {
     }
     async #embed(store, options) {
         this.#assertOpen();
-        const lifetime = this.#reviewLifetime.signal;
-        const signal = options.signal ? AbortSignal.any([options.signal, lifetime]) : lifetime;
+        const signal = this.#lifetimeSignal(options.signal);
         signal.throwIfAborted();
         const cancellable = { ...options, signal };
         const result = await (this.#storeFactory ? store.embed(cancellable) : embedNative(store, cancellable));
@@ -1273,8 +1293,7 @@ export class QmdMemoryManager {
     recluster(options, callerSignal) {
         if (this.#closed)
             return Promise.reject(new Error(MANAGER_CLOSED_ERROR));
-        const lifetime = this.#reviewLifetime.signal;
-        const signal = callerSignal ? AbortSignal.any([callerSignal, lifetime]) : lifetime;
+        const signal = this.#lifetimeSignal(callerSignal);
         const run = () => this.#runFenced(async () => {
             // Analysis needs the completed vectors, unlike a foreground search.
             if (this.#indexWriteChain)
@@ -1356,7 +1375,7 @@ export class QmdMemoryManager {
         return this.#review(params.signal, context => reviewClusterIngestion({ ...params, ...context, sources: this.#reviewSources(params.corpora) }));
     }
     async #review(callerSignal, run) {
-        const signal = AbortSignal.any([callerSignal, this.#reviewLifetime.signal]);
+        const signal = this.#lifetimeSignal(callerSignal);
         signal.throwIfAborted();
         const store = await abortable(this.#enqueue(async () => {
             signal.throwIfAborted();
@@ -1834,6 +1853,7 @@ export class QmdMemoryManager {
         // Expansion above can yield; do not hand off a transcript revoked during token counting.
         if (checkSessions)
             this.#refreshSessionMetadata();
+        const hasActiveHash = checkSessions ? this.#prepareActiveHashCheck(store) : undefined;
         const finalPaths = new Set(this.#currentExtracted(results.map(hit => hit.path), opts?.sessionFilter).map(extractedUri));
         return results.filter(hit => {
             if (hit.path.startsWith(EXTRACTED_PREFIX))
@@ -1841,12 +1861,11 @@ export class QmdMemoryManager {
             if (!checkSessions || hit.corpus !== "sessions")
                 return true;
             const uri = parseQmdUri(hit.path);
-            const hash = hit[SESSION_HIT_HASH];
-            const session = uri && this.#sessionMetadata.get(uri.relativePath);
-            return !!uri && !!session && !!hit.session && !!hash && sameSessionMetadata(session, hit.session) &&
-                this.#sessionProjectionMatches(uri.relativePath, session, hash) && (!scope || scope(session)) &&
-                (!matchesSession || matchesSession(session)) &&
-                this.#activeSessionHash(store, uri.collection, uri.relativePath, hash);
+            return !!uri && !!hit.session && this.#isActiveSessionDocument(uri.collection, uri.relativePath, hit[SESSION_HIT_HASH], hasActiveHash, {
+                expected: hit.session,
+                scope,
+                matchesSession,
+            });
         });
     }
     async #renderIndexedHit(hit, source, relativePath, document, locator, { tokenizer, maxSnippetChars, whisperer }) {
@@ -1933,28 +1952,70 @@ export class QmdMemoryManager {
         }
         return this.#skillCatalog.entries;
     }
+    #searchSkillsLexical(catalog, query, minScore, limit, signal) {
+        const words = (text) => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+        const queryWords = words(query), terms = new Set(queryWords);
+        if (!terms.size)
+            return [];
+        const phrase = ` ${queryWords.join(" ")} `;
+        return catalog.flatMap(skill => {
+            signal?.throwIfAborted();
+            const name = words(skill.name).join(" ");
+            const description = new Set(words(skill.description));
+            const shared = [...description].filter(word => terms.has(word)).length;
+            const score = name && phrase.includes(` ${name} `) ? 1 : shared
+                ? shared / Math.sqrt(description.size * terms.size) : 0;
+            return score > 0 && score >= minScore ? [{ ...skill, score }] : [];
+        }).sort((left, right) => right.score - left.score).slice(0, limit || Infinity);
+    }
+    #ensureSkillEmbeddings(llm, formatDocForEmbedding) {
+        let skillIndex = this.#skillIndex;
+        const indexed = this.#skillEmbeddings, retryAfter = this.#skillRetryAfter;
+        const missing = skillIndex ? [] : this.#getSkillCatalog().filter(skill => !indexed.has(skill.name) && (retryAfter.get(skill.name) ?? 0) <= Date.now());
+        if (missing.length) {
+            const pending = (async () => {
+                try {
+                    const embeddings = await llm.embedBatch(missing.map(candidate => formatDocForEmbedding(candidate.description, candidate.name, llm.embedModelName)));
+                    missing.forEach((candidate, index) => {
+                        const embedding = embeddings[index]?.embedding;
+                        if (embedding?.length) {
+                            indexed.set(candidate.name, { ...candidate, score: 0, embedding });
+                            retryAfter.delete(candidate.name);
+                        }
+                    });
+                }
+                catch (error) {
+                    if (!indexed.size)
+                        throw error;
+                }
+                finally {
+                    const retryAt = Date.now() + SKILL_EMBED_RETRY_MS;
+                    for (const candidate of missing)
+                        if (!indexed.has(candidate.name))
+                            retryAfter.set(candidate.name, retryAt);
+                }
+                return [...indexed.values()];
+            })();
+            skillIndex = pending.finally(() => {
+                if (this.#skillIndex === skillIndex)
+                    this.#skillIndex = undefined;
+            });
+            this.#skillIndex = skillIndex;
+            // The query/caller may leave before the shared catalog batch settles.
+            const settled = skillIndex.then(() => undefined, () => undefined);
+            this.#skillBatches.add(settled);
+            void settled.then(() => this.#skillBatches.delete(settled));
+        }
+        return skillIndex;
+    }
     async searchSkills(query, minScore, limit, signal) {
         return abortable(this.#runFenced(async () => {
             signal?.throwIfAborted();
             const catalog = this.#getSkillCatalog();
             if (!catalog.length)
                 return [];
-            if (!this.#embeddings) {
-                const words = (text) => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-                const queryWords = words(query), terms = new Set(queryWords);
-                if (!terms.size)
-                    return [];
-                const phrase = ` ${queryWords.join(" ")} `;
-                return catalog.flatMap(skill => {
-                    signal?.throwIfAborted();
-                    const name = words(skill.name).join(" ");
-                    const description = new Set(words(skill.description));
-                    const shared = [...description].filter(word => terms.has(word)).length;
-                    const score = name && phrase.includes(` ${name} `) ? 1 : shared
-                        ? shared / Math.sqrt(description.size * terms.size) : 0;
-                    return score > 0 && score >= minScore ? [{ ...skill, score }] : [];
-                }).sort((left, right) => right.score - left.score).slice(0, limit || Infinity);
-            }
+            if (!this.#embeddings)
+                return this.#searchSkillsLexical(catalog, query, minScore, limit, signal);
             await abortable(this.#operationChain ?? Promise.resolve(), signal);
             signal?.throwIfAborted();
             return this.#withSkillStore(async (store) => {
@@ -1964,49 +2025,13 @@ export class QmdMemoryManager {
                 const { formatDocForEmbedding, formatQueryForEmbedding } = await import("@unblocklabs/qmd");
                 this.#assertOpen();
                 signal?.throwIfAborted();
-                let skillIndex = this.#skillIndex;
-                const indexed = this.#skillEmbeddings, retryAfter = this.#skillRetryAfter;
-                const missing = skillIndex ? [] : this.#getSkillCatalog().filter(skill => !indexed.has(skill.name) && (retryAfter.get(skill.name) ?? 0) <= Date.now());
-                if (missing.length) {
-                    const pending = (async () => {
-                        try {
-                            const embeddings = await llm.embedBatch(missing.map(candidate => formatDocForEmbedding(candidate.description, candidate.name, llm.embedModelName)));
-                            missing.forEach((candidate, index) => {
-                                const embedding = embeddings[index]?.embedding;
-                                if (embedding?.length) {
-                                    indexed.set(candidate.name, { ...candidate, score: 0, embedding });
-                                    retryAfter.delete(candidate.name);
-                                }
-                            });
-                        }
-                        catch (error) {
-                            if (!indexed.size)
-                                throw error;
-                        }
-                        finally {
-                            const retryAt = Date.now() + SKILL_EMBED_RETRY_MS;
-                            for (const candidate of missing)
-                                if (!indexed.has(candidate.name))
-                                    retryAfter.set(candidate.name, retryAt);
-                        }
-                        return [...indexed.values()];
-                    })();
-                    skillIndex = pending.finally(() => {
-                        if (this.#skillIndex === skillIndex)
-                            this.#skillIndex = undefined;
-                    });
-                    this.#skillIndex = skillIndex;
-                    // The query/caller may leave before the shared catalog batch settles.
-                    const settled = skillIndex.then(() => undefined, () => undefined);
-                    this.#skillBatches.add(settled);
-                    void settled.then(() => this.#skillBatches.delete(settled));
-                }
-                if (!skillIndex && !indexed.size)
+                const skillIndex = this.#ensureSkillEmbeddings(llm, formatDocForEmbedding);
+                if (!skillIndex && !this.#skillEmbeddings.size)
                     throw new Error("Skill Whisperer embedding unavailable");
                 // The caller can detach, but the store must stay in use until its query embedding settles.
                 const queryEmbedding = await llm.embed(formatQueryForEmbedding(query, llm.embedModelName), { isQuery: true });
                 signal?.throwIfAborted();
-                const candidates = skillIndex ? await abortable(skillIndex, signal) : [...indexed.values()];
+                const candidates = skillIndex ? await abortable(skillIndex, signal) : [...this.#skillEmbeddings.values()];
                 signal?.throwIfAborted();
                 if (!candidates.length || !queryEmbedding?.embedding.length)
                     throw new Error("Skill Whisperer embedding unavailable");
@@ -2048,6 +2073,46 @@ export class QmdMemoryManager {
         this.#skillStorePromise = undefined;
         await store?.close();
     }
+    async #resolveDocidPath(relPath, signal) {
+        if (!this.#oodaAgentId || !/^#?[a-f\d]{6,64}$/iu.test(relPath))
+            return undefined;
+        if (this.#operationChain)
+            await abortable(this.#operationChain, signal);
+        signal?.throwIfAborted();
+        const prefix = relPath.replace(/^#/u, "").toLowerCase();
+        const { internal: { db } } = await this.#getAnalysisStore();
+        const matches = db.prepare(`SELECT 'qmd://' || collection || '/' || path AS filepath
+      FROM documents WHERE active=1 AND hash GLOB ? LIMIT 2`).all(`${prefix}*`);
+        if (matches.length > 1)
+            throw new Error("Ambiguous QMD docid; use a longer docid or the exact path");
+        return matches[0]?.filepath;
+    }
+    async #readOodaCitation(relPath, params, notFound) {
+        const sessions = this.#sessions;
+        const transcriptSource = sessions?.transcriptSource;
+        if (!sessions || transcriptSource?.kind !== "ooda")
+            return undefined;
+        const citation = /^([^/\s]+):(\d+)$/u.exec(relPath);
+        if (!citation)
+            return undefined;
+        const sessionId = citation[1], seq = Number(citation[2]);
+        if (!Number.isSafeInteger(seq))
+            return notFound();
+        const scope = sessions.scope?.(params.requestContext);
+        const result = await readOodaSessionEvents({
+            agentId: sessions.agentId, transcriptSource, sessionId, fromSeq: seq, toSeq: seq,
+            allowedChatTypes: sessions.chatTypes, includeAutomation: sessions.includeAutomation,
+            callerSessionId: params.requestContext?.sessionId, maxChars: 0, maxEvents: 1,
+            signal: this.#lifetimeSignal(params.signal),
+            ...(scope ? { windowVisible: ({ session, conversation }) => scope({
+                    sessionId, startedAt: session.createdAt, chatType: conversation.chatType, provider: conversation.medium,
+                    conversationId: conversation.conversationId, accountId: conversation.accountId ?? undefined,
+                    threadId: conversation.threadId ?? undefined,
+                }) } : {}),
+        });
+        const content = result.status === "ok" ? result.events[0]?.text : undefined;
+        return content ? buildReadResult({ content, path: relPath, from: params.from, lines: params.lines, cursor: params.cursor }) : notFound();
+    }
     async readFile(params) {
         return this.#runFenced(async () => {
             const { from, lines, cursor } = params;
@@ -2055,21 +2120,11 @@ export class QmdMemoryManager {
             const notFound = () => cursor ? staleReadCursor(relPath) :
                 { status: "not_found", text: "", path: relPath };
             if (params.docid) {
-                if (!this.#oodaAgentId || !/^#?[a-f\d]{6,64}$/iu.test(relPath))
-                    return notFound();
-                if (this.#operationChain)
-                    await abortable(this.#operationChain, params.signal);
-                params.signal?.throwIfAborted();
-                const prefix = relPath.replace(/^#/u, "").toLowerCase();
-                const { internal: { db } } = await this.#getAnalysisStore();
-                const matches = db.prepare(`SELECT 'qmd://' || collection || '/' || path AS filepath
-          FROM documents WHERE active=1 AND hash GLOB ? LIMIT 2`).all(`${prefix}*`);
-                if (matches.length > 1)
-                    throw new Error("Ambiguous QMD docid; use a longer docid or the exact path");
-                if (!matches.length)
+                const resolved = await this.#resolveDocidPath(relPath, params.signal);
+                if (!resolved)
                     return notFound();
                 // Resolve to a path, then apply the exact same freshness/corpus policy as an ordinary read.
-                relPath = matches[0].filepath;
+                relPath = resolved;
             }
             if (relPath.startsWith(EXTRACTED_PREFIX)) {
                 const record = this.#currentExtracted([relPath]).find(r => relPath === extractedUri(r));
@@ -2080,30 +2135,9 @@ export class QmdMemoryManager {
                 const entry = this.#currentFleet().find(candidate => relPath === fleetCommonsUri(candidate));
                 return entry ? buildReadResult({ content: fleetCommonsDocument(entry), path: relPath, from, lines, cursor }) : notFound();
             }
-            const sessions = this.#sessions;
-            const transcriptSource = sessions?.transcriptSource;
-            if (sessions && transcriptSource?.kind === "ooda") {
-                const citation = /^([^/\s]+):(\d+)$/u.exec(relPath);
-                if (citation) {
-                    const sessionId = citation[1], seq = Number(citation[2]);
-                    if (!Number.isSafeInteger(seq))
-                        return notFound();
-                    const scope = sessions.scope?.(params.requestContext);
-                    const result = await readOodaSessionEvents({
-                        agentId: sessions.agentId, transcriptSource, sessionId, fromSeq: seq, toSeq: seq,
-                        allowedChatTypes: sessions.chatTypes, includeAutomation: sessions.includeAutomation,
-                        callerSessionId: params.requestContext?.sessionId, maxChars: 0, maxEvents: 1,
-                        signal: params.signal ? AbortSignal.any([params.signal, this.#reviewLifetime.signal]) : this.#reviewLifetime.signal,
-                        ...(scope ? { windowVisible: ({ session, conversation }) => scope({
-                                sessionId, startedAt: session.createdAt, chatType: conversation.chatType, provider: conversation.medium,
-                                conversationId: conversation.conversationId, accountId: conversation.accountId ?? undefined,
-                                threadId: conversation.threadId ?? undefined,
-                            }) } : {}),
-                    });
-                    const content = result.status === "ok" ? result.events[0]?.text : undefined;
-                    return content ? buildReadResult({ content, path: relPath, from, lines, cursor }) : notFound();
-                }
-            }
+            const oodaResult = await this.#readOodaCitation(relPath, params, notFound);
+            if (oodaResult)
+                return oodaResult;
             const virtual = parseSafeVirtualPath(relPath, this.#sources);
             const candidates = virtual ? [virtual] : this.#oodaAgentId
                 ? workspaceVirtualPaths(relPath, this.#workspaceDir, this.#sources) : [];
@@ -2121,12 +2155,12 @@ export class QmdMemoryManager {
                     continue;
                 if (safe.source.kind === "sessions") {
                     this.#refreshSessionMetadata();
-                    const metadata = this.#sessionMetadata.get(safe.relativePath);
+                    const hasActiveHash = this.#prepareActiveHashCheck(store);
                     const scope = this.#sessions?.scope?.(params.requestContext);
                     const hash = projectionHash(doc.body);
-                    if (!metadata || !this.#sessionProjectionMatches(safe.relativePath, metadata, hash) ||
-                        (scope && !scope(metadata)) || !this.#activeSessionHash(store, safe.source.collection, safe.relativePath, hash))
+                    if (!this.#isActiveSessionDocument(safe.source.collection, safe.relativePath, hash, hasActiveHash, { scope })) {
                         return notFound();
+                    }
                 }
                 return buildReadResult({ content: doc.body, path: safe.normalized, from, lines, cursor });
             }
@@ -2176,7 +2210,7 @@ export class QmdMemoryManager {
     close() {
         this.#closed = true;
         this.#clusterWorkers.fence(MANAGER_CLOSED_ERROR);
-        this.#reviewLifetime.abort();
+        this.#lifetime.abort();
         if (!this.#closePromise) {
             this.#closePromise = this.#close();
         }

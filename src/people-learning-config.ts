@@ -43,3 +43,8 @@ export function isLearningEnabled({ people }: Pick<UnblockMemoryConfig, "people"
   const agent = learningForAgent(people.learning, agentId);
   return agent.enabled && (kind === undefined || agent[kind]);
 }
+
+/** Automatic external analysis requires a scheduled response audit and an enabled decision model. */
+export function isAnalysisApproved(config: Pick<UnblockMemoryConfig, "responseAudit" | "decisionModel">): boolean {
+  return config.responseAudit.enabled && config.decisionModel.enabled && config.responseAudit.intervalMinutes > 0;
+}

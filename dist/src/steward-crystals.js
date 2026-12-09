@@ -7,7 +7,7 @@ import { DEFAULTS } from "./defaults.js";
 import { readPathSalience } from "./emotional-salience.js";
 import { redactSecrets, WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { ensureMemoryCrystalsSchema, getCrystal, listCrystals, reverifyCrystal, upsertCrystal } from "./memory-crystals.js";
-import { claimMissStatus, createStewardFence, releaseFencedClaim } from "./steward-pass.js";
+import { claimMissStatus, createStewardFence, mergeCompletionUsage, releaseFencedClaim } from "./steward-pass.js";
 import { classifySyntheticInput, isSyntheticEvidence } from "./synthetic-input.js";
 export const CRYSTALS_KIND = "memory_crystals";
 export const CRYSTALS_DEFAULTS = {
@@ -333,13 +333,6 @@ function promoteAndRetire(db, agentId, startedAt, minHits) {
     WHERE agent_id=? AND status='active' AND tier='stm' AND stale_after_ms<=?`).run(agentId, startedAt).changes;
     return { promoted: Number(promoted), retired: Number(retired) };
 }
-function addUsage(total, next) {
-    total.requests += next.requests;
-    for (const key of ["inputTokens", "outputTokens", "cachedInputTokens", "reasoningTokens", "costUsd"]) {
-        if (next[key] !== undefined)
-            total[key] = (total[key] ?? 0) + next[key];
-    }
-}
 /** Run one per-agent scheduled pass. Publish each completed crystal before starting the next synthesis. */
 export async function runCrystalsPass(options) {
     const { agentId, analysis, workStore, runner, now = Date.now, intervalMinutes = CRYSTALS_DEFAULTS.intervalMinutes, reclusterMinIntervalMinutes = CRYSTALS_DEFAULTS.reclusterMinIntervalMinutes, autoRecluster = CRYSTALS_DEFAULTS.autoRecluster, minClusterSize = CRYSTALS_DEFAULTS.minClusterSize, minDistinctSources = CRYSTALS_DEFAULTS.minDistinctSources, minClusterWorthiness = CRYSTALS_DEFAULTS.minClusterWorthiness, maxClusters = ANALYSIS_PAGE_LIMIT, maxClustersPerRun = CRYSTALS_DEFAULTS.maxClustersPerRun, maxMembersPerCluster = CRYSTALS_DEFAULTS.maxMembersPerCluster, stmStaleAfterMinutes = CRYSTALS_DEFAULTS.stmStaleAfterMinutes, autoPromoteLtm = CRYSTALS_DEFAULTS.autoPromoteLtm, ltmPromoteMinHits = CRYSTALS_DEFAULTS.ltmPromoteMinHits, allowedCorpora = CRYSTALS_DEFAULTS.allowedCorpora, timeoutMs = CRYSTALS_DEFAULTS.timeoutMs, prioritizeEmotionalSalience = CRYSTALS_DEFAULTS.prioritizeEmotionalSalience, leaseMs = DEFAULTS.steward.leaseMs, heartbeatMs = Math.max(1, Math.floor(leaseMs / 3)), } = options;
@@ -526,7 +519,7 @@ export async function runCrystalsPass(options) {
                 });
                 const completion = await abortable(runner.complete({ purpose: CRYSTALS_KIND, schema: CRYSTAL_SYNTHESIS_SCHEMA,
                     systemPrompt: SYSTEM_PROMPT, userPrompt, timeoutMs, signal }), signal);
-                addUsage(usage ??= { requests: 0 }, completion.usage);
+                usage = mergeCompletionUsage(usage, completion.usage);
                 counts.synthesized++;
                 if (!completion.ok) {
                     // Cancellation and fence loss stop further writes; other model faults are isolated to this cluster.

@@ -40,15 +40,12 @@ export function resolveFleetCommonsConfig(value = undefined) {
     if (typeof syncIntervalMinutes !== "number" || !Number.isFinite(syncIntervalMinutes * 60_000) || syncIntervalMinutes < 0) {
         throw new Error("fleetCommons.syncIntervalMinutes must be non-negative and finite");
     }
-    if (typeof timeoutMs !== "number" || !Number.isSafeInteger(timeoutMs) || timeoutMs < 0) {
+    if (!validLimit(timeoutMs))
         throw new Error("fleetCommons.timeoutMs must be a non-negative integer");
-    }
-    if (typeof maxEntries !== "number" || !Number.isSafeInteger(maxEntries) || maxEntries < 0) {
+    if (!validLimit(maxEntries))
         throw new Error("fleetCommons.maxEntries must be a non-negative integer");
-    }
-    if (typeof maxFeedBytes !== "number" || !Number.isSafeInteger(maxFeedBytes) || maxFeedBytes < 0) {
+    if (!validLimit(maxFeedBytes))
         throw new Error("fleetCommons.maxFeedBytes must be a non-negative integer");
-    }
     if (maxTitleChars !== undefined && !validLimit(maxTitleChars))
         throw new Error("fleetCommons.maxTitleChars must be a non-negative safe integer");
     if (maxBodyChars !== undefined && !validLimit(maxBodyChars))
@@ -209,19 +206,16 @@ function ensureFleetCommonsSchema(db) {
     ) STRICT, WITHOUT ROWID;`);
     });
 }
-class FleetCommonsStore {
-    db;
-    constructor(path) {
-        this.db = openMemoryDatabase(path);
-        try {
-            ensureFleetCommonsSchema(this.db);
-        }
-        catch (error) {
-            this.db.close();
-            throw error;
-        }
+function openFleetCommonsDb(path) {
+    const db = openMemoryDatabase(path);
+    try {
+        ensureFleetCommonsSchema(db);
+        return db;
     }
-    close() { this.db.close(); }
+    catch (error) {
+        db.close();
+        throw error;
+    }
 }
 function decodeEntry(row) {
     return {
@@ -749,26 +743,26 @@ async function projectSync(options, db, prepared, store, origin, generation, inl
     return commit;
 }
 async function syncOnce(options, path) {
-    const cache = new FleetCommonsStore(path);
+    const db = openFleetCommonsDb(path);
     try {
         const origin = feedOrigin(options.config), terms = forbiddenTerms(options);
-        const generation = activatePolicy(cache.db, options.config, origin, terms);
-        const prepared = await prepareSync(options, cache.db, terms);
+        const generation = activatePolicy(db, options.config, origin, terms);
+        const prepared = await prepareSync(options, db, terms);
         const apply = (store, enqueue = run => run(), embed) => withProjectionLock(path, options.signal, async () => {
-            const commit = await enqueue(() => projectSync(options, cache.db, prepared, store, origin, generation, !embed && (options.embed ?? true)));
+            const commit = await enqueue(() => projectSync(options, db, prepared, store, origin, generation, !embed && (options.embed ?? true)));
             if (commit.fenced)
                 return { status: "not_modified", count: commit.count, changed: false, rejected: [] };
             if (commit.project && options.embed !== false)
                 await embed?.();
             return enqueue(async () => {
                 options.signal?.throwIfAborted();
-                immediateTransaction(cache.db, () => {
+                immediateTransaction(db, () => {
                     // Policy activation can invalidate this snapshot while the projection is embedding.
-                    if (readMeta(cache.db, "sync_generation") !== commit.committedGeneration)
+                    if (readMeta(db, "sync_generation") !== commit.committedGeneration)
                         return;
                     if (commit.project)
-                        writeMeta(cache.db, "feed_digest", commit.digest);
-                    writeMeta(cache.db, "last_sync_at_ms", String(prepared.now));
+                        writeMeta(db, "feed_digest", commit.digest);
+                    writeMeta(db, "last_sync_at_ms", String(prepared.now));
                 });
                 return { status: prepared.status, count: commit.entries.length, changed: commit.project, rejected: commit.rejected };
             });
@@ -776,7 +770,7 @@ async function syncOnce(options, path) {
         return await ("commit" in options ? options.commit(apply) : apply(options.store));
     }
     finally {
-        cache.close();
+        db.close();
     }
 }
 const pendingSyncs = new Map();

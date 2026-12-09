@@ -147,6 +147,25 @@ export declare const VERIFIED_DOSSIER_SQL = "\n  FROM person_dossiers d\n  JOIN 
  * atomically with learning-receipt completion without nesting BEGIN IMMEDIATE.
  */
 export declare function recordDossierVerificationInTransaction(db: DatabaseSync, personId: string, revision: string | null, verification: string, now?: string): void;
+/**
+ * Whether person `personId`'s dossier is verified, read on the caller's connection/transaction. A missing optional
+ * verification table means unverified and is never created by this read.
+ */
+export declare function isDossierVerifiedInTransaction(db: DatabaseSync, personId: string, hasVerificationTable?: boolean): boolean;
+/**
+ * Writes one audited `replace` dossier revision inside the caller's existing write transaction: upserts the dossier,
+ * appends its change row, and (when `verification` is given) binds that verification to the new revision.
+ * Returns the new change id. Callers own staleness checks and dossier validation.
+ */
+export declare function writeDossierInTransaction(db: DatabaseSync, params: {
+    personId: string;
+    dossierJson: string;
+    blurb: string;
+    beforeDossierJson: string | null;
+    reason: string;
+    at: string;
+    verification?: string;
+}): string;
 export type PeopleStoreOptions = {
     maxOpenTodos: number;
     /** @deprecated Display limits no longer apply to dossier writes. */

@@ -25,10 +25,10 @@ export type MemoryProposal = {
     }[];
 };
 export declare function extractionInputTokens(messages: ExtractionMessage[], newIds: readonly string[]): number;
-export declare function extractionOverhead(_existing?: PriorMemory[]): number;
+export declare function extractionOverhead(): number;
 export declare function extractionMessageTokens(message: ExtractionMessage): number;
 export declare function extractionMessageBytes(message: ExtractionMessage): number;
-export declare function extractionValidationTranscriptBudget(_existing?: PriorMemory[]): number;
+export declare function extractionValidationTranscriptBudget(): number;
 type ProposeParams = {
     messages: ExtractionMessage[];
     newIds: string[];
@@ -38,7 +38,6 @@ type ProposeParams = {
     model?: string;
     signal: AbortSignal;
     timeoutMs?: number;
-    minReplacement?: number;
 } & ExtractionProposalLimits;
 export declare function extractWithDecisionModel(params: ProposeParams, budgetedTokens?: number): Promise<MemoryProposal[]>;
 type ValidationThresholds = Pick<ExtractionConfig, "minSupport" | "minRetention">;

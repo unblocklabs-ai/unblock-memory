@@ -57,13 +57,13 @@ import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { messageText } from "./whisperer-context.js";
 import { estimateDecisionTokens, matchesDecisionModel, requestDecision, resolveDecisionCredential, } from "./decision-client.js";
-import { INSIDE_OUT_PRECLASSIFIED, matchesInsideOutFileSignature, openInsideOutTranscriptReader, ungraded } from "./inside-out-sources.js";
+import { eventTimestamp, matchesInsideOutFileSignature, openInsideOutTranscriptReader, resolveUserTurn, ungraded } from "./inside-out-sources.js";
 import { INSIDE_OUT_EMOTIONS, PURGED_GRADE, deviationReader, purgedMessageReader, detectSentimentDrift, emotionBaselineHistory, insideOutValenceSql, intensityProfiles, intensityReader, summarizeSentimentDrift, } from "./emotion-baselines.js";
 import { PERSON_MATCH, openInsideOutStore, refreshInsideOutBaselinesAsync } from "./inside-out-store.js";
 import { jsonHash } from "./json-hash.js";
 import { conversationUserText } from "./response-text.js";
 import { humanEvidenceText } from "./synthetic-input.js";
-import { readTableColumns, tableExists } from "./memory-database.js";
+import { readTableColumns, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
 import { WorkFenceLostError, WorkStore, safeDeadline, startWorkHeartbeat } from "./work-store.js";
 import { LEASE_MS, HEARTBEAT_MS } from "./inside-out-config.js";
 import { OodaTranscriptSource } from "./ooda-transcript-reader.js";
@@ -176,12 +176,10 @@ export function userTurnClassifier(syntheticInput, strip = stripOodaReasoning) {
 export function* interactions(source, budget, cached, after, syntheticInput, purged = () => false, strip = stripOodaReasoning) {
     let history = [], thread;
     const classify = userTurnClassifier(syntheticInput, strip);
-    const at = (e) => e.message?.role === "user" && typeof e.message.timestamp === "number"
-        ? e.message.timestamp : Date.parse(e.timestamp ?? "");
     const events = source.events.filter(e => e.type === "message" || e.type === "reset");
     // Queued humans may be persisted after a later assistant answer. Unknown times retain source order.
-    if (events.every(e => Number.isFinite(at(e))))
-        events.sort((a, b) => at(a) - at(b));
+    if (events.every(e => Number.isFinite(eventTimestamp(e))))
+        events.sort((a, b) => eventTimestamp(a) - eventTimestamp(b));
     for (const event of events) {
         // A streamed reset marker carries the transport thread when grading tracked it before resetting.
         if (event.type === "reset") {
@@ -196,15 +194,10 @@ export function* interactions(source, budget, cached, after, syntheticInput, pur
         // User turns meet the provenance-carrier exclusion only after the classifier (see `ungraded`).
         if (!m || !parsed || ungraded(m, parsed.role !== "user"))
             continue;
-        // User turns are decided only by the shared classifier (which applies `gradeableText` itself).
-        let text = parsed.role === "user" ? "" : gradeableText(parsed.text, strip);
-        if (text === undefined)
-            continue;
+        let text;
         if (parsed.role === "user") {
-            // A streamed live turn was already decided by this same classifier; only its visible text was retained.
-            const turn = event[INSIDE_OUT_PRECLASSIFIED] ? { action: "keep", text: String(m.content) }
-                : classify(m, event, parsed.text);
-            if (turn.action === "skip" || (turn.action === "keep" && ungraded(m)))
+            const turn = resolveUserTurn(m, event, parsed.text, classify);
+            if (turn.action === "skip")
                 continue;
             if (turn.action === "reset" && !turn.threaded) {
                 history = [];
@@ -221,6 +214,12 @@ export function* interactions(source, budget, cached, after, syntheticInput, pur
                 continue;
             }
             text = turn.text;
+        }
+        else {
+            const gradeable = gradeableText(parsed.text, strip);
+            if (gradeable === undefined)
+                continue;
+            text = gradeable;
         }
         if (!text)
             continue;
@@ -246,8 +245,9 @@ export function* interactions(source, budget, cached, after, syntheticInput, pur
                 size += cost;
             }
             const state = { history: selected.sort((a, b) => a.position - b.position).map(s => s.message), target: message };
+            const targetAt = eventTimestamp(event);
             yield { id, messageId: message.id, assistantId: history[assistant].id,
-                human, sender, channel, targetAt: Number.isFinite(at(event)) ? at(event) : null,
+                human, sender, channel, targetAt: Number.isFinite(targetAt) ? targetAt : null,
                 trimmed: selected.length < history.length, oversized, state };
         }
         history.push(message);
@@ -467,7 +467,13 @@ async function reviewSource(reader, transcriptReader, context, retryPass) {
         const { probabilities, intensity, error, model } = await gradeInteraction(interaction, { apiKey, config, signal });
         signal?.throwIfAborted();
         // Fenced on the lease attempt: a pass that lost its lease (hot replacement, expiry) can never publish late.
-        const saved = work.withFence(claim, () => !current() ? null : statements.purged(sessionId, interaction.messageId) ? undefined : statements.save.run(interaction.id, rubric, sessionId, interaction.messageId, interaction.assistantId, interaction.human, interaction.sender, interaction.channel, reader.source, interaction.targetAt, Date.now(), model, Number(interaction.trimmed), ...probabilities, error, statements.person?.get(interaction.channel, interaction.human, interaction.sender)?.person_id ?? null, intensity?.score ?? null, intensity ? JSON.stringify(intensity.probabilities) : null, intensity ? INTENSITY_RUBRIC : null, error ? null : insideOutValence(probabilities), inputHash, PURGED_GRADE));
+        const saved = work.withFence(claim, () => {
+            if (!current())
+                return null;
+            if (statements.purged(sessionId, interaction.messageId))
+                return undefined;
+            return statements.save.run(interaction.id, rubric, sessionId, interaction.messageId, interaction.assistantId, interaction.human, interaction.sender, interaction.channel, reader.source, interaction.targetAt, Date.now(), model, Number(interaction.trimmed), ...probabilities, error, statements.person?.get(interaction.channel, interaction.human, interaction.sender)?.person_id ?? null, intensity?.score ?? null, intensity ? JSON.stringify(intensity.probabilities) : null, intensity ? INTENSITY_RUBRIC : null, error ? null : insideOutValence(probabilities), inputHash, PURGED_GRADE);
+        });
         if (saved === null)
             return unavailable("stale");
         if (saved && Number(saved.changes) > 0) {
@@ -487,6 +493,55 @@ async function reviewSource(reader, transcriptReader, context, retryPass) {
             context.rewrote ||= reconcile && !!prior;
         });
     }
+}
+function prepareReviewStatements(store) {
+    return {
+        person: tableExists(store, "person_identities")
+            ? store.prepare(`SELECT (${PERSON_MATCH}) person_id FROM (SELECT ? channel,? human_key,? sender_id) e`)
+            : undefined,
+        purged: purgedMessageReader(store),
+        retryable: store.prepare(`SELECT 1 FROM inside_out WHERE interaction_id=? AND rubric=? AND ${RETRYABLE_GRADE}`),
+        // Never let a late errored write replace a successful grade, and never revive a purge tombstone.
+        save: store.prepare(`INSERT INTO inside_out (
+      interaction_id,rubric,session_id,message_id,assistant_id,human_key,sender_id,channel,source,
+      target_at,reviewed_at,model,context_trimmed,joy,sadness,fear,anger,disgust,surprise,error,person_id,
+      intensity,intensity_probs_json,intensity_rubric,valence,input_hash
+    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(interaction_id,rubric) DO UPDATE SET
+      session_id=excluded.session_id,
+      message_id=excluded.message_id,
+      assistant_id=excluded.assistant_id,
+      human_key=excluded.human_key,
+      sender_id=excluded.sender_id,
+      channel=excluded.channel,
+      source=excluded.source,
+      target_at=excluded.target_at,
+      reviewed_at=excluded.reviewed_at,
+      model=excluded.model,
+      context_trimmed=excluded.context_trimmed,
+      joy=excluded.joy,
+      sadness=excluded.sadness,
+      fear=excluded.fear,
+      anger=excluded.anger,
+      disgust=excluded.disgust,
+      surprise=excluded.surprise,
+      error=excluded.error,
+      person_id=excluded.person_id,
+      intensity=excluded.intensity,
+      intensity_probs_json=excluded.intensity_probs_json,
+      intensity_rubric=excluded.intensity_rubric,
+      valence=excluded.valence,
+      input_hash=excluded.input_hash
+    WHERE inside_out.error IS NOT ? AND (excluded.error IS NULL OR inside_out.error IS NOT NULL)`),
+        retire: store.prepare(`DELETE FROM inside_out WHERE source=? AND (interaction_id,rubric) IN (
+      SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)
+    ) AND error IS NOT ? RETURNING rubric`),
+        markReconcile: store.prepare(`UPDATE inside_out_checkpoints SET needs_reconcile=1
+      WHERE source=? AND rubric IN (SELECT value FROM json_each(?))`),
+        checkpoint: store.prepare("SELECT * FROM inside_out_checkpoints WHERE source=? AND rubric=?"),
+        finish: store.prepare(`INSERT OR REPLACE INTO inside_out_checkpoints
+      (source,rubric,session_id,signature,revision,last_seq) VALUES(?,?,?,?,?,?)`),
+    };
 }
 /**
  * Scheduled passes run only when the agent's `inside_out_grade` row is due, so repeated `gateway_start`
@@ -550,53 +605,7 @@ export async function runInsideOut(options) {
         LEFT JOIN transcript_rewrite_watermarks r USING(session_id) WHERE w.session_id=?`),
                 result,
                 rewrote: false,
-                statements: {
-                    person: tableExists(store, "person_identities")
-                        ? store.prepare(`SELECT (${PERSON_MATCH}) person_id FROM (SELECT ? channel,? human_key,? sender_id) e`)
-                        : undefined,
-                    purged: purgedMessageReader(store),
-                    retryable: store.prepare(`SELECT 1 FROM inside_out WHERE interaction_id=? AND rubric=? AND ${RETRYABLE_GRADE}`),
-                    // Never let a late errored write replace a successful grade, and never revive a purge tombstone.
-                    save: store.prepare(`INSERT INTO inside_out (
-          interaction_id,rubric,session_id,message_id,assistant_id,human_key,sender_id,channel,source,
-          target_at,reviewed_at,model,context_trimmed,joy,sadness,fear,anger,disgust,surprise,error,person_id,
-          intensity,intensity_probs_json,intensity_rubric,valence,input_hash
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(interaction_id,rubric) DO UPDATE SET
-          session_id=excluded.session_id,
-          message_id=excluded.message_id,
-          assistant_id=excluded.assistant_id,
-          human_key=excluded.human_key,
-          sender_id=excluded.sender_id,
-          channel=excluded.channel,
-          source=excluded.source,
-          target_at=excluded.target_at,
-          reviewed_at=excluded.reviewed_at,
-          model=excluded.model,
-          context_trimmed=excluded.context_trimmed,
-          joy=excluded.joy,
-          sadness=excluded.sadness,
-          fear=excluded.fear,
-          anger=excluded.anger,
-          disgust=excluded.disgust,
-          surprise=excluded.surprise,
-          error=excluded.error,
-          person_id=excluded.person_id,
-          intensity=excluded.intensity,
-          intensity_probs_json=excluded.intensity_probs_json,
-          intensity_rubric=excluded.intensity_rubric,
-          valence=excluded.valence,
-          input_hash=excluded.input_hash
-        WHERE inside_out.error IS NOT ? AND (excluded.error IS NULL OR inside_out.error IS NOT NULL)`),
-                    retire: store.prepare(`DELETE FROM inside_out WHERE source=? AND (interaction_id,rubric) IN (
-          SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)
-        ) AND error IS NOT ? RETURNING rubric`),
-                    markReconcile: store.prepare(`UPDATE inside_out_checkpoints SET needs_reconcile=1
-          WHERE source=? AND rubric IN (SELECT value FROM json_each(?))`),
-                    checkpoint: store.prepare("SELECT * FROM inside_out_checkpoints WHERE source=? AND rubric=?"),
-                    finish: store.prepare(`INSERT OR REPLACE INTO inside_out_checkpoints
-          (source,rubric,session_id,signature,revision,last_seq) VALUES(?,?,?,?,?,?)`),
-                },
+                statements: prepareReviewStatements(store),
             };
             const budgetExhausted = () => exhausted(config, result);
             // Discover unseen work across all sources first. Failures never rewind the forward cursor.
@@ -676,28 +685,15 @@ export async function runInsideOut(options) {
     }
     return result;
 }
+function withReadOnlyStore(source, fallback, fn) {
+    return typeof source === "string" ? withReadOnlyMemoryDb(source, fallback, fn) : fn(source);
+}
 export function reportInsideOutBaselines(path, options = {}) {
-    if (!existsSync(path))
-        return [];
-    const db = new DatabaseSync(path, { readOnly: true });
-    try {
-        return emotionBaselineHistory(db, options);
-    }
-    finally {
-        db.close();
-    }
+    return withReadOnlyStore(path, [], db => emotionBaselineHistory(db, options));
 }
 /** Read-only long-horizon drift per person: absolute valence, anger, and agent-directed audit sentiment. */
 export function reportInsideOutDrift(path, options = {}) {
-    if (!existsSync(path))
-        return [];
-    const db = new DatabaseSync(path, { readOnly: true });
-    try {
-        return detectSentimentDrift(db, options);
-    }
-    finally {
-        db.close();
-    }
+    return withReadOnlyStore(path, [], db => detectSentimentDrift(db, options));
 }
 /**
  * Weekly 6-emotion baselines plus the parts that relative scores cannot show: each person's absolute
@@ -705,19 +701,11 @@ export function reportInsideOutDrift(path, options = {}) {
  */
 export function reportInsideOutBaselineOverview(path, options = {}) {
     const { drift, ...history } = options;
-    if (!existsSync(path))
-        return { baselines: [], intensity: [], drift: summarizeSentimentDrift([]) };
-    const db = new DatabaseSync(path, { readOnly: true });
-    try {
-        return {
-            baselines: emotionBaselineHistory(db, history),
-            intensity: intensityProfiles(db, { personId: history.personId, now: drift?.now }),
-            drift: summarizeSentimentDrift(detectSentimentDrift(db, { ...drift, personId: history.personId ?? drift?.personId })),
-        };
-    }
-    finally {
-        db.close();
-    }
+    return withReadOnlyStore(path, { baselines: [], intensity: [], drift: summarizeSentimentDrift([]) }, db => ({
+        baselines: emotionBaselineHistory(db, history),
+        intensity: intensityProfiles(db, { personId: history.personId, now: drift?.now }),
+        drift: summarizeSentimentDrift(detectSentimentDrift(db, { ...drift, personId: history.personId ?? drift?.personId })),
+    }));
 }
 export function reportInsideOut(path, options = {}) {
     if (options.emotion && !INSIDE_OUT_EMOTIONS.some(e => e === options.emotion))
@@ -727,10 +715,7 @@ export function reportInsideOut(path, options = {}) {
     const min = options.min ?? 0;
     if (!Number.isFinite(min) || min < 0 || min > 1)
         throw new Error("Minimum probability must be between 0 and 1");
-    if (typeof path === "string" && !existsSync(path))
-        return [];
-    const db = typeof path === "string" ? new DatabaseSync(path, { readOnly: true }) : path;
-    try {
+    return withReadOnlyStore(path, [], db => {
         if (!tableExists(db, "inside_out"))
             return [];
         const columns = readTableColumns(db, "inside_out");
@@ -754,9 +739,5 @@ export function reportInsideOut(path, options = {}) {
         return db.prepare(`SELECT human_key,channel,rubric,model,${bucket} bucket,count(*) interactions,
       ${INSIDE_OUT_EMOTIONS.map(e => `avg(${e}) ${e}`).join(",")},${absolute} FROM inside_out ${where} AND error IS NULL
       GROUP BY human_key,channel,rubric,model,bucket ORDER BY bucket,human_key`).all(...params);
-    }
-    finally {
-        if (typeof path === "string")
-            db.close();
-    }
+    });
 }

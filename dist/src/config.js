@@ -1,6 +1,7 @@
 import { DEFAULTS } from "./defaults.js";
 import { isAbsolute } from "node:path";
 import { isRecord } from "./guards.js";
+import { MAX_TIMEOUT_MS } from "./long-timer.js";
 import { resolveDecisionConfig, } from "@unblocklabs/decisions";
 import { resolveExtraction } from "./extraction-config.js";
 import { resolveFleetCommonsConfig } from "./fleet-commons.js";
@@ -57,10 +58,8 @@ const DEFAULT_QUALITY_AUDIT = {
 };
 /** The enabled flag plus explicit non-skill corpus approval shared by Quality Audit and Evidence Review. */
 function resolveCorpusApproval(config, label, corpora) {
-    const enabled = config.enabled ?? false;
+    const enabled = boolean(config.enabled, false, `${label}.enabled`);
     const selected = config.corpora ?? [];
-    if (typeof enabled !== "boolean")
-        throw new Error(`${label}.enabled must be a boolean`);
     if (!Array.isArray(selected) || !selected.every((name) => typeof name === "string" && corpora.some(corpus => corpus.name === name && corpus.kind !== "skills"))) {
         throw new Error(`${label}.corpora must list configured non-skill corpora`);
     }
@@ -92,9 +91,7 @@ function resolveDecisionModel(value) {
     if (value === undefined)
         return { ...DEFAULT_DECISION_MODEL_CONFIG };
     const config = checkedConfig(value, ["enabled", "endpoint", "model", "apiKey", "apiKeyFile", "timeoutMs"], label);
-    const enabled = config.enabled ?? true;
-    if (typeof enabled !== "boolean")
-        throw new Error(`unblock-memory ${label}.enabled must be a boolean`);
+    const enabled = boolean(config.enabled, true, `unblock-memory ${label}.enabled`);
     const timeoutMs = integer(config.timeoutMs, DEFAULT_DECISION_MODEL_CONFIG.timeoutMs, `${label}.timeoutMs`, 1, 60_000);
     let resolved;
     try {
@@ -210,12 +207,8 @@ function resolveMemoryWhisperer(value, corpora, extraction, fleetCommons, import
             throw new Error("memoryWhisperer.mlx requires absolute pythonPath and modelPath");
         }
     }
-    const enabled = config.enabled ?? false;
-    if (typeof enabled !== "boolean")
-        throw new Error("unblock-memory memoryWhisperer.enabled must be a boolean");
-    const complementaryHints = config.complementaryHints ?? false;
-    if (typeof complementaryHints !== "boolean")
-        throw new Error("memoryWhisperer.complementaryHints must be a boolean");
+    const enabled = boolean(config.enabled, false, "unblock-memory memoryWhisperer.enabled");
+    const complementaryHints = boolean(config.complementaryHints, false, "memoryWhisperer.complementaryHints");
     const selected = config.corpora ?? [];
     // Published extracted facts are searchable exactly like `runtime.searchableCorpora()` exposes them.
     const extractedPublished = extraction.enabled && extraction.publish;
@@ -237,16 +230,12 @@ function resolveMemoryWhisperer(value, corpora, extraction, fleetCommons, import
         throw new Error("unblock-memory enabled memoryWhisperer requires explicit corpora");
     const cooldownTurns = integer(config.cooldownTurns, DEFAULT_MEMORY_WHISPERER.cooldownTurns, "memoryWhisperer.cooldownTurns");
     const minUsefulness = probability(config.minUsefulness ?? DEFAULT_MEMORY_WHISPERER.minUsefulness, "unblock-memory memoryWhisperer.minUsefulness");
-    const derivedObservations = config.derivedObservations ?? true;
-    if (typeof derivedObservations !== "boolean")
-        throw new Error("unblock-memory memoryWhisperer.derivedObservations must be a boolean");
+    const derivedObservations = boolean(config.derivedObservations, true, "unblock-memory memoryWhisperer.derivedObservations");
     const derivedMaxHints = hintCount(config.derivedMaxHints ?? DEFAULT_MEMORY_WHISPERER.derivedMaxHints, "derivedMaxHints", 0);
     const derivedMinTokenOverlap = probability(config.derivedMinTokenOverlap ?? DEFAULT_MEMORY_WHISPERER.derivedMinTokenOverlap, "unblock-memory memoryWhisperer.derivedMinTokenOverlap");
     const derivedMinSharedTokens = hintCount(config.derivedMinSharedTokens ?? DEFAULT_MEMORY_WHISPERER.derivedMinSharedTokens, "derivedMinSharedTokens", 1);
     const brightness = resolveBrightness(config.brightness);
-    const crystalsEnabled = config.crystalsEnabled ?? DEFAULT_MEMORY_WHISPERER.crystalsEnabled;
-    if (typeof crystalsEnabled !== "boolean")
-        throw new Error("unblock-memory memoryWhisperer.crystalsEnabled must be a boolean");
+    const crystalsEnabled = boolean(config.crystalsEnabled, DEFAULT_MEMORY_WHISPERER.crystalsEnabled ?? true, "unblock-memory memoryWhisperer.crystalsEnabled");
     const crystalMaxHints = hintCount(config.crystalMaxHints ?? DEFAULT_MEMORY_WHISPERER.crystalMaxHints, "crystalMaxHints", 0);
     const crystalMinTokenOverlap = probability(config.crystalMinTokenOverlap ?? DEFAULT_MEMORY_WHISPERER.crystalMinTokenOverlap, "unblock-memory memoryWhisperer.crystalMinTokenOverlap");
     const crystalMinSharedTokens = hintCount(config.crystalMinSharedTokens ?? DEFAULT_MEMORY_WHISPERER.crystalMinSharedTokens, "crystalMinSharedTokens", 1);
@@ -262,7 +251,7 @@ function resolveMemoryWhisperer(value, corpora, extraction, fleetCommons, import
         enabled, complementaryHints, corpora: [...new Set(selected)], cooldownTurns, minUsefulness,
         mode: mode,
         maxHints: integer(config.maxHints, DEFAULT_MEMORY_WHISPERER.maxHints, "memoryWhisperer.maxHints"),
-        timeoutMs: integer(config.timeoutMs, DEFAULT_MEMORY_WHISPERER.timeoutMs, "memoryWhisperer.timeoutMs", 0, MAX_TIMER_MS),
+        timeoutMs: integer(config.timeoutMs, DEFAULT_MEMORY_WHISPERER.timeoutMs, "memoryWhisperer.timeoutMs", 0, MAX_TIMEOUT_MS),
         planningTurnShare: probability(config.planningTurnShare === undefined
             ? DEFAULTS.memoryWhisperer.planningTurnShare : config.planningTurnShare, "memoryWhisperer.planningTurnShare"),
         ...resolveLimits(config, MEMORY_LIMITS, "memoryWhisperer"),
@@ -274,27 +263,35 @@ function resolveMemoryWhisperer(value, corpora, extraction, fleetCommons, import
         brightness, crystalsEnabled, crystalMaxHints, crystalMinTokenOverlap, crystalMinSharedTokens, crystalLtmRankBoost,
     };
 }
+function resolveSkillWhisperer(value, corpora) {
+    let skillWhisperer = DEFAULT_SKILL_WHISPERER;
+    if (value !== undefined) {
+        const config = checkedConfig(value, Object.keys(DEFAULT_SKILL_WHISPERER), "skillWhisperer");
+        skillWhisperer = {
+            enabled: boolean(config.enabled, DEFAULT_SKILL_WHISPERER.enabled, "unblock-memory skillWhisperer.enabled"),
+            historyMessages: integer(config.historyMessages, DEFAULT_SKILL_WHISPERER.historyMessages, "skillWhisperer.historyMessages"),
+            minScore: probability(config.minScore ?? DEFAULT_SKILL_WHISPERER.minScore, "unblock-memory skillWhisperer.minScore"),
+            cooldownTurns: integer(config.cooldownTurns, DEFAULT_SKILL_WHISPERER.cooldownTurns, "skillWhisperer.cooldownTurns"),
+            recipeHash: recipeHash(config.recipeHash, "skillWhisperer"),
+            ...resolveLimits(config, SKILL_LIMITS, "skillWhisperer"),
+        };
+    }
+    // Default-on means "on once skills exist": without a skills corpus it could never
+    // hint, so it registers no prompt hook and reports inactive. An explicit true is
+    // overridden too, never thrown; plugin registration warns about that case.
+    return skillWhisperer.enabled && !corpora.some(corpus => corpus.kind === "skills")
+        ? { ...skillWhisperer, enabled: false } : skillWhisperer;
+}
 function resolveExpectationsWhisperer(value) {
     if (value === undefined)
         return { ...EXPECTATIONS_WHISPERER_DEFAULTS };
+    const { enabled, includeWorkspaceBlockers, ...limits } = EXPECTATIONS_WHISPERER_DEFAULTS;
     const config = checkedConfig(value, Object.keys(EXPECTATIONS_WHISPERER_DEFAULTS), "expectationsWhisperer");
-    const flag = (key) => {
-        const resolved = config[key] ?? EXPECTATIONS_WHISPERER_DEFAULTS[key];
-        if (typeof resolved !== "boolean")
-            throw new Error(`unblock-memory expectationsWhisperer.${key} must be a boolean`);
-        return resolved;
-    };
     // `0` is meaningful and preserved: unlimited hints/payload, no cooldown, overdue-only due window.
-    const count = (key) => {
-        const resolved = config[key] ?? EXPECTATIONS_WHISPERER_DEFAULTS[key];
-        if (typeof resolved !== "number" || !Number.isSafeInteger(resolved) || resolved < 0) {
-            throw new Error(`unblock-memory expectationsWhisperer.${key} must be a non-negative integer`);
-        }
-        return resolved;
-    };
     return {
-        enabled: flag("enabled"), maxHints: count("maxHints"), cooldownTurns: count("cooldownTurns"), dueLeadMs: count("dueLeadMs"),
-        maxPayloadChars: count("maxPayloadChars"), includeWorkspaceBlockers: flag("includeWorkspaceBlockers"),
+        enabled: boolean(config.enabled, enabled, "unblock-memory expectationsWhisperer.enabled"),
+        includeWorkspaceBlockers: boolean(config.includeWorkspaceBlockers, includeWorkspaceBlockers, "unblock-memory expectationsWhisperer.includeWorkspaceBlockers"),
+        ...resolveLimits(config, limits, "expectationsWhisperer"),
     };
 }
 function assertOnlyKeys(value, allowed, label) {
@@ -421,9 +418,7 @@ function resolveCorpora(value, ooda) {
             }
             // The sync timer chunks long periods (`long-timer.ts`), so only the ms conversion bounds the interval.
             const syncIntervalMinutes = integer(corpus.syncIntervalMinutes, 5, "corpus sessions syncIntervalMinutes", 0, Math.floor(Number.MAX_SAFE_INTEGER / 60_000));
-            const includeAutomation = corpus.includeAutomation === undefined ? DEFAULTS.sessionSync.includeAutomation : corpus.includeAutomation;
-            if (typeof includeAutomation !== "boolean")
-                throw new Error("unblock-memory corpus sessions includeAutomation must be a boolean");
+            const includeAutomation = boolean(corpus.includeAutomation, DEFAULTS.sessionSync.includeAutomation, "unblock-memory corpus sessions includeAutomation");
             return {
                 name: "sessions",
                 syncIntervalMinutes,
@@ -451,7 +446,12 @@ function resolveCorpora(value, ooda) {
     }
     return corpora;
 }
-const MAX_TIMER_MS = 2_147_483_647;
+function boolean(value, fallback, label) {
+    const resolved = value === undefined ? fallback : value;
+    if (typeof resolved !== "boolean")
+        throw new Error(`${label} must be a boolean`);
+    return resolved;
+}
 function integer(value, fallback, label, minimum = 0, maximum = Number.MAX_SAFE_INTEGER) {
     const resolved = value === undefined ? fallback : value;
     if (typeof resolved !== "number" ||
@@ -465,18 +465,16 @@ function integer(value, fallback, label, minimum = 0, maximum = Number.MAX_SAFE_
 }
 function resolveLimits(config, defaults, label) {
     return Object.fromEntries(Object.keys(defaults).map(key => [key,
-        integer(config[key], defaults[key], `${label}.${key}`, 0, /timeoutMs$/iu.test(key) ? MAX_TIMER_MS : undefined),
+        integer(config[key], defaults[key], `${label}.${key}`, 0, /timeoutMs$/iu.test(key) ? MAX_TIMEOUT_MS : undefined),
     ]));
 }
 function resolveRecallLedger(value) {
     const config = checkedConfig(value === undefined ? {} : value, ["enabled", "retentionDays", "maxQueueSize", "shutdownTimeoutMs", "fallbackPreviewMaxChars", "turnContextTtlMs", "maxTurnContexts", "maxBusyRetries"], "recallLedger");
-    const enabled = config.enabled === undefined ? false : config.enabled;
-    if (typeof enabled !== "boolean")
-        throw new Error("unblock-memory recallLedger.enabled must be a boolean");
+    const enabled = boolean(config.enabled, false, "unblock-memory recallLedger.enabled");
     return { enabled, retentionDays: integer(config.retentionDays, DEFAULTS.recallLedger.defaultRetentionDays, "recallLedger.retentionDays"),
         // `0` = unbounded queue / drain every accepted event before shutdown; the writer handles both natively.
         maxQueueSize: integer(config.maxQueueSize, DEFAULTS.recallLedger.maxQueueSize, "recallLedger.maxQueueSize"),
-        shutdownTimeoutMs: integer(config.shutdownTimeoutMs, DEFAULTS.recallLedger.shutdownTimeoutMs, "recallLedger.shutdownTimeoutMs", 0, MAX_TIMER_MS),
+        shutdownTimeoutMs: integer(config.shutdownTimeoutMs, DEFAULTS.recallLedger.shutdownTimeoutMs, "recallLedger.shutdownTimeoutMs", 0, MAX_TIMEOUT_MS),
         // `0` = unlimited preview / turn contexts never expire / unlimited turn contexts / unlimited busy retries.
         fallbackPreviewMaxChars: integer(config.fallbackPreviewMaxChars, DEFAULTS.recallLedger.defaultFallbackPreviewMaxChars, "recallLedger.fallbackPreviewMaxChars", 0),
         turnContextTtlMs: integer(config.turnContextTtlMs, DEFAULTS.recallLedger.defaultTurnContextTtlMs, "recallLedger.turnContextTtlMs", 0),
@@ -494,30 +492,11 @@ function resolveChatTypes(value, ooda, field) {
 function resolvePeople(value, ooda) {
     if (value === undefined)
         return DEFAULT_PEOPLE_CONFIG;
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-        throw new Error("unblock-memory people must be an object");
-    }
-    const people = value;
-    assertOnlyKeys(people, ["enabled", "whisperer", "todos", "learning", "slackDirectory"], "people");
-    const enabled = people.enabled ?? false;
-    if (typeof enabled !== "boolean")
-        throw new Error("unblock-memory people.enabled must be a boolean");
-    const whisperer = people.whisperer ?? {};
-    if (!whisperer || typeof whisperer !== "object" || Array.isArray(whisperer)) {
-        throw new Error("unblock-memory people.whisperer must be an object");
-    }
-    const whispererRecord = whisperer;
-    assertOnlyKeys(whispererRecord, ["enabled", "maxChars", "siblingChatTypes"], "people.whisperer");
-    const whispererEnabled = whispererRecord.enabled ?? false;
-    if (typeof whispererEnabled !== "boolean") {
-        throw new Error("unblock-memory people.whisperer.enabled must be a boolean");
-    }
-    const todos = people.todos ?? {};
-    if (!todos || typeof todos !== "object" || Array.isArray(todos)) {
-        throw new Error("unblock-memory people.todos must be an object");
-    }
-    const todosRecord = todos;
-    assertOnlyKeys(todosRecord, ["maxOpen"], "people.todos");
+    const people = checkedConfig(value, ["enabled", "whisperer", "todos", "learning", "slackDirectory"], "people");
+    const enabled = boolean(people.enabled, false, "unblock-memory people.enabled");
+    const whispererRecord = checkedConfig(people.whisperer ?? {}, ["enabled", "maxChars", "siblingChatTypes"], "people.whisperer");
+    const whispererEnabled = boolean(whispererRecord.enabled, false, "unblock-memory people.whisperer.enabled");
+    const todosRecord = checkedConfig(people.todos ?? {}, ["maxOpen"], "people.todos");
     const directory = checkedConfig(people.slackDirectory === undefined ? {} : people.slackDirectory, ["maxEntriesPerRun"], "people.slackDirectory");
     return {
         enabled,
@@ -538,21 +517,13 @@ function resolvePeople(value, ooda) {
 function resolveEventsTools(value, corpora, ooda) {
     const { enabled: fallbackEnabled, ...limits } = DEFAULTS.eventsTools;
     const config = checkedConfig(value === undefined ? {} : value, ["enabled", "chatTypes", ...Object.keys(limits)], "eventsTools");
-    const enabled = config.enabled === undefined ? fallbackEnabled : config.enabled;
-    if (typeof enabled !== "boolean")
-        throw new Error("unblock-memory eventsTools.enabled must be a boolean");
+    const enabled = boolean(config.enabled, fallbackEnabled, "unblock-memory eventsTools.enabled");
     const chatTypes = config.chatTypes === undefined
         ? ooda ? OODA_CHAT_TYPES : corpora.find(corpus => corpus.kind === "sessions")?.chatTypes ?? ["channel", "group"]
         : config.chatTypes;
     return {
         enabled, chatTypes: resolveChatTypes(chatTypes, ooda, "eventsTools.chatTypes"),
-        defaultSearchLimit: integer(config.defaultSearchLimit, limits.defaultSearchLimit, "eventsTools.defaultSearchLimit"),
-        defaultSessionsLimit: integer(config.defaultSessionsLimit, limits.defaultSessionsLimit, "eventsTools.defaultSessionsLimit"),
-        defaultReadEvents: integer(config.defaultReadEvents, limits.defaultReadEvents, "eventsTools.defaultReadEvents"),
-        defaultReadRadius: integer(config.defaultReadRadius, limits.defaultReadRadius, "eventsTools.defaultReadRadius"),
-        defaultReadMaxChars: integer(config.defaultReadMaxChars, limits.defaultReadMaxChars, "eventsTools.defaultReadMaxChars"),
-        defaultReadMaxEvents: integer(config.defaultReadMaxEvents, limits.defaultReadMaxEvents, "eventsTools.defaultReadMaxEvents"),
-        defaultSnippetMaxChars: integer(config.defaultSnippetMaxChars, limits.defaultSnippetMaxChars, "eventsTools.defaultSnippetMaxChars"),
+        ...resolveLimits(config, limits, "eventsTools"),
     };
 }
 export function resolveConfig(value, host = "openclaw", importedCorpora = []) {
@@ -571,16 +542,8 @@ export function resolveConfig(value, host = "openclaw", importedCorpora = []) {
     const reviewCorpora = corpora.filter(corpus => corpus.kind !== "skills").map(corpus => corpus.name);
     const approval = host === "ooda" ? { enabled: reviewCorpora.length > 0, corpora: reviewCorpora } : undefined;
     const evidenceReview = resolveEvidenceReview(config.evidenceReview, corpora, approval);
-    if (config.keepEmbeddingModelWarm !== undefined &&
-        typeof config.keepEmbeddingModelWarm !== "boolean") {
-        throw new Error("unblock-memory keepEmbeddingModelWarm must be a boolean");
-    }
-    const keepEmbeddingModelWarm = config.keepEmbeddingModelWarm ?? true;
-    if (config.disablePlanCompletionCheck !== undefined &&
-        typeof config.disablePlanCompletionCheck !== "boolean") {
-        throw new Error("unblock-memory disablePlanCompletionCheck must be a boolean");
-    }
-    const disablePlanCompletionCheck = config.disablePlanCompletionCheck ?? false;
+    const keepEmbeddingModelWarm = boolean(config.keepEmbeddingModelWarm, true, "unblock-memory keepEmbeddingModelWarm");
+    const disablePlanCompletionCheck = boolean(config.disablePlanCompletionCheck, false, "unblock-memory disablePlanCompletionCheck");
     let analysisConfig = {};
     if (config.analysis !== undefined) {
         const analysis = checkedConfig(config.analysis, ["executable"], "analysis");
@@ -592,35 +555,7 @@ export function resolveConfig(value, host = "openclaw", importedCorpora = []) {
             analysisConfig = { executable: configured.trim() };
         }
     }
-    let skillWhisperer = DEFAULT_SKILL_WHISPERER;
-    if (config.skillWhisperer !== undefined) {
-        const value = checkedConfig(config.skillWhisperer, Object.keys(DEFAULT_SKILL_WHISPERER), "skillWhisperer");
-        const enabled = value.enabled ?? DEFAULT_SKILL_WHISPERER.enabled;
-        const historyMessages = value.historyMessages ?? DEFAULT_SKILL_WHISPERER.historyMessages;
-        const rawMinScore = value.minScore ?? DEFAULT_SKILL_WHISPERER.minScore;
-        const cooldownTurns = value.cooldownTurns ?? DEFAULT_SKILL_WHISPERER.cooldownTurns;
-        if (typeof enabled !== "boolean")
-            throw new Error("unblock-memory skillWhisperer.enabled must be a boolean");
-        if (typeof historyMessages !== "number" ||
-            !Number.isInteger(historyMessages) ||
-            historyMessages < 0) {
-            throw new Error("unblock-memory skillWhisperer.historyMessages must be a non-negative integer");
-        }
-        const minScore = probability(rawMinScore, "unblock-memory skillWhisperer.minScore");
-        if (typeof cooldownTurns !== "number" ||
-            !Number.isInteger(cooldownTurns) ||
-            cooldownTurns < 0) {
-            throw new Error("unblock-memory skillWhisperer.cooldownTurns must be a non-negative integer");
-        }
-        skillWhisperer = { enabled, historyMessages, minScore, cooldownTurns, recipeHash: recipeHash(value.recipeHash, "skillWhisperer"),
-            ...resolveLimits(value, SKILL_LIMITS, "skillWhisperer") };
-    }
-    // Default-on means "on once skills exist": without a skills corpus it could never
-    // hint, so it registers no prompt hook and reports inactive. An explicit true is
-    // overridden too, never thrown; plugin registration warns about that case.
-    if (skillWhisperer.enabled && !corpora.some((corpus) => corpus.kind === "skills")) {
-        skillWhisperer = { ...skillWhisperer, enabled: false };
-    }
+    const skillWhisperer = resolveSkillWhisperer(config.skillWhisperer, corpora);
     // Resolved before the Memory Whisperer, whose corpora may include the published `extracted` corpus.
     const extraction = resolveExtraction(config.extraction, corpora);
     let fleetCommons;

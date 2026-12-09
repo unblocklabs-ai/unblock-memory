@@ -1,6 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
-import { Value } from "typebox/value";
-import { estimateDecisionTokens, isDecisionTimeout, requestDecision, resolveDecisionCredential, NOUL_SCHEMA, DecisionRequestError } from "./decision-client.js";
+import { estimateDecisionTokens, isDecisionTimeout, readNoulScore, requestDecision, resolveDecisionCredential, DecisionRequestError } from "./decision-client.js";
 import { messageText, takeRecentWithinTokens } from "./whisperer-context.js";
 import { CONVERSATION_INFO, conversationEnvelope, conversationUserText } from "./response-text.js";
 import { SKILL_WHISPERER_TIMEOUT_MS } from "./skill-whisperer.js";
@@ -91,10 +90,7 @@ async function judgeSafetyScenarios(apiKey, signal, state, scenarios, options) {
     const questions = Object.fromEntries(scenarios.map((scenario, index) => [key(index), scenarioQuestion(scenario.instructions)]));
     const result = await requestDecision({ apiKey, ...options, signal }, state, questions);
     const answers = record(record(result)?.answers) ?? {};
-    return scenarios.map((_scenario, index) => {
-        const answer = answers[key(index)];
-        return Value.Check(NOUL_SCHEMA, answer) && Number.isFinite(answer.noul) ? answer.noul : undefined;
-    });
+    return scenarios.map((_scenario, index) => readNoulScore(answers[key(index)]));
 }
 function safetyContext(prompts) {
     // Operator prompts are trusted configuration; neutralize only tag delimiters so they stay inside their tags.

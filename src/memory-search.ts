@@ -262,6 +262,24 @@ async function searchTopics(
   }
 }
 
+function reserveByTopic<T>(
+  ordered: readonly T[],
+  topicCount: number,
+  limit: number,
+  pickBestForTopic: (ordered: readonly T[], topic: number) => T | undefined,
+): T[] {
+  const picked = new Set<T>();
+  for (let topic = 0; topic < topicCount && picked.size < limit; topic++) {
+    const best = pickBestForTopic(ordered, topic);
+    if (best) picked.add(best);
+  }
+  for (const entry of ordered) {
+    if (picked.size >= limit) break;
+    picked.add(entry);
+  }
+  return ordered.filter(entry => picked.has(entry));
+}
+
 /** Reserve the best eligible candidate of each topic first, then fill by fused score up to `limit`. */
 function reserveTopicCandidates(
   candidates: readonly SearchEntry[],
@@ -269,23 +287,17 @@ function reserveTopicCandidates(
   limit: number,
 ): SearchEntry[] {
   const ranked = [...candidates].sort((a, b) => b.hit.score - a.hit.score);
-  const picked = new Set<SearchEntry>();
-  for (let topic = 0; topic < topicCount && picked.size < limit; topic++) {
+  // Keep the judge pool in fused-score order regardless of reservation order.
+  return reserveByTopic(ranked, topicCount, limit, (ordered, topic) => {
     let best: SearchEntry | undefined;
     let bestRank = Number.POSITIVE_INFINITY;
-    for (const candidate of ranked) {
+    for (const candidate of ordered) {
       const rank = candidate.topicRanks?.[topic];
       if (rank !== undefined && rank < bestRank) { best = candidate; bestRank = rank; }
     }
     // A passage that is already the best hit of an earlier topic covers this topic too.
-    if (best) picked.add(best);
-  }
-  for (const candidate of ranked) {
-    if (picked.size >= limit) break;
-    picked.add(candidate);
-  }
-  // Keep the judge pool in fused-score order regardless of reservation order.
-  return ranked.filter(candidate => picked.has(candidate));
+    return best;
+  });
 }
 
 /**
@@ -297,16 +309,82 @@ function reserveTopicFinalists<T extends Pick<SearchEntry, "topicRanks">>(
   topicCount: number,
   limit: number,
 ): T[] {
-  const picked = new Set<T>();
-  for (let topic = 0; topic < topicCount && picked.size < limit; topic++) {
-    const best = ranked.find(entry => entry.topicRanks?.[topic] !== undefined);
-    if (best) picked.add(best);
+  return reserveByTopic(ranked, topicCount, limit, (ordered, topic) =>
+    ordered.find(entry => entry.topicRanks?.[topic] !== undefined));
+}
+
+function prepareSearchCandidates(
+  hits: readonly SearchEntry[],
+  options: {
+    corpora?: readonly string[];
+    excludedPassages?: ReadonlyMap<string, number>;
+    trackTrace: boolean;
+  },
+) {
+  const candidates: SearchEntry[] = [];
+  const isDuplicate = passageDeduper();
+  const traces: RecallCandidateTrace[] = [];
+  const traceByCandidate = new Map<CorpusMemorySearchResult, RecallCandidateTrace>();
+  let retrievalRank = 0;
+  for (const { hit, topicRanks } of hits) {
+    // Defense in depth before disclosing passages to the external judge.
+    if (options.corpora && !options.corpora.includes("all") && !options.corpora.includes(hit.corpus)) continue;
+    const excerpt = hit.snippet.trim();
+    if (!excerpt || excerpt.length > MEMORY_PASSAGE_CHARS) continue;
+    const normalized = normalizePassage(excerpt);
+    const passageId = hashPassage(normalized);
+    if (options.excludedPassages?.has(passageId)) {
+      if (options.trackTrace) {
+        retrievalRank++;
+        traces.push({
+          hit: { ...hit, snippet: excerpt },
+          passageId,
+          locator: resolveLocator(hit, passageId),
+          retrievalRank,
+          retrievalScore: hit.score,
+          disposition: "cooldown",
+        });
+      }
+      continue;
+    }
+    if (isDuplicate(hit, normalized)) continue;
+    const candidate: CorpusMemorySearchResult = { ...hit, snippet: excerpt };
+    candidates.push({ hit: candidate, topicRanks });
+    if (options.trackTrace) {
+      retrievalRank++;
+      const trace: RecallCandidateTrace = {
+        hit: candidate,
+        passageId,
+        locator: resolveLocator(candidate, passageId),
+        retrievalRank,
+        retrievalScore: hit.score,
+        disposition: "unjudged_cap",
+      };
+      traces.push(trace);
+      traceByCandidate.set(candidate, trace);
+    }
   }
-  for (const entry of ranked) {
-    if (picked.size >= limit) break;
-    picked.add(entry);
+  return { candidates, traces, traceByCandidate };
+}
+
+function finalizeTraces<T>(
+  onTrace: ((candidates: RecallCandidateTrace[]) => void) | undefined,
+  traces: RecallCandidateTrace[],
+  entries: readonly T[] = [],
+  disposition?: RecallCandidateTrace["disposition"],
+  traceOf?: (entry: T) => RecallCandidateTrace | undefined,
+): void {
+  if (!onTrace) return;
+  if (disposition && traceOf) {
+    for (const [index, entry] of entries.entries()) {
+      const trace = traceOf(entry);
+      if (trace) {
+        trace.disposition = disposition;
+        trace.finalRank = index + 1;
+      }
+    }
   }
-  return ranked.filter(entry => picked.has(entry));
+  onTrace(traces);
 }
 
 /**
@@ -388,51 +466,16 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
     skippedBeforeDispatch: 0, abortedInFlight: 0, providerTimeout: 0, judgmentsDeadline: 0,
     ...(topicsFailed !== undefined ? { topicsFailed } : {}) };
   const trackTrace = Boolean(options.onTrace);
-  const candidates: SearchEntry[] = [];
-  const isDuplicate = passageDeduper();
-  const traces: RecallCandidateTrace[] = [];
-  const traceByCandidate = new Map<CorpusMemorySearchResult, RecallCandidateTrace>();
+  let candidates: SearchEntry[];
+  let traces: RecallCandidateTrace[];
+  let traceByCandidate: Map<CorpusMemorySearchResult, RecallCandidateTrace>;
   const endCandidatePrep = startTiming("candidatePrepMs", timings, signal);
   try {
-    let retrievalRank = 0;
-    for (const { hit, topicRanks } of hits) {
-      // Defense in depth before disclosing passages to the external judge.
-      if (options.corpora && !options.corpora.includes("all") && !options.corpora.includes(hit.corpus)) continue;
-      const excerpt = hit.snippet.trim();
-      if (!excerpt || excerpt.length > MEMORY_PASSAGE_CHARS) continue;
-      const normalized = normalizePassage(excerpt);
-      const passageId = hashPassage(normalized);
-      if (options.excludedPassages?.has(passageId)) {
-        if (trackTrace) {
-          retrievalRank++;
-          traces.push({
-            hit: { ...hit, snippet: excerpt },
-            passageId,
-            locator: resolveLocator(hit, passageId),
-            retrievalRank,
-            retrievalScore: hit.score,
-            disposition: "cooldown",
-          });
-        }
-        continue;
-      }
-      if (isDuplicate(hit, normalized)) continue;
-      const candidate: CorpusMemorySearchResult = { ...hit, snippet: excerpt };
-      candidates.push({ hit: candidate, topicRanks });
-      if (trackTrace) {
-        retrievalRank++;
-        const trace: RecallCandidateTrace = {
-          hit: candidate,
-          passageId,
-          locator: resolveLocator(candidate, passageId),
-          retrievalRank,
-          retrievalScore: hit.score,
-          disposition: "unjudged_cap",
-        };
-        traces.push(trace);
-        traceByCandidate.set(candidate, trace);
-      }
-    }
+    ({ candidates, traces, traceByCandidate } = prepareSearchCandidates(hits, {
+      corpora: options.corpora,
+      excludedPassages: options.excludedPassages,
+      trackTrace,
+    }));
   } finally { endCandidatePrep(); }
   observation.eligible = candidates.length;
   options.onCandidates?.(observation);
@@ -465,16 +508,7 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
       trackTrace ? entry => traceByCandidate.get(entry.hit) : undefined)).map(entry => entry.hit);
     const limit = (options.maxResults ?? 5) || Infinity;
     const results = ranked.slice(0, limit);
-    if (trackTrace) {
-      for (const [index, candidate] of results.entries()) {
-        const trace = traceByCandidate.get(candidate);
-        if (trace) {
-          trace.disposition = "returned";
-          trace.finalRank = index + 1;
-        }
-      }
-      options.onTrace?.(traces);
-    }
+    finalizeTraces(options.onTrace, traces, results, "returned", candidate => traceByCandidate.get(candidate));
     return { ...timings, ...observation, rankingMode: "retrieval" as const, fallbackReason: reason, results };
   };
   signal?.throwIfAborted();
@@ -528,7 +562,7 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
     if (!expired && options.allowRetrievalFallback) {
       return fallback(conversation.status === "input_too_large" ? "input_too_large" : "key_unavailable");
     }
-    if (trackTrace) options.onTrace?.(traces);
+    finalizeTraces(options.onTrace, traces);
     return { ...timings, ...observation, rankingMode: "decision", results: [] };
   }
   const apiKey = options.apiKey;
@@ -596,14 +630,6 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
   const passed = topicCount
     ? reserveTopicFinalists(ranked, topicCount, maxResults)
     : ranked.slice(0, maxResults);
-  if (trackTrace) {
-    for (const [index, entry] of passed.entries()) {
-      if (entry.trace) {
-        entry.trace.disposition = "passed";
-        entry.trace.finalRank = index + 1;
-      }
-    }
-    options.onTrace?.(traces);
-  }
+  finalizeTraces(options.onTrace, traces, passed, "passed", entry => entry.trace);
   return { ...timings, ...observation, rankingMode: "decision", results: passed.map(entry => entry.result) };
 }

@@ -114,10 +114,9 @@ export async function reconcilePeopleLearning(cron, cfg, config, active = () => 
             for (const job of legacy) {
                 if (!active())
                     return result;
-                if (job.enabled === false && stewardManaged(job))
-                    continue;
+                // Already paused (by Steward, or by an operator — whose pause stays exactly as the operator left it).
                 if (job.enabled === false)
-                    continue; // An operator pause stays exactly as the operator left it.
+                    continue;
                 await cron.update(String(job.id), { enabled: false,
                     description: `${withoutStewardMarker(job.description) ?? ""} ${STEWARD_MANAGED_MARKER}`.trim() });
             }

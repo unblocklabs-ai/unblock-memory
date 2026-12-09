@@ -1,10 +1,10 @@
 import { DEFAULTS } from "./defaults.js";
-import { DecisionError, noul } from "@unblocklabs/decisions";
+import { noul } from "@unblocklabs/decisions";
 import { abortable } from "./abortable.js";
 import { isRecord, nonBlank } from "./guards.js";
 import { CONVERSATION_INFO, conversationEnvelope } from "./response-text.js";
 import { messageText, takeRecentWithinTokens } from "./whisperer-context.js";
-import { decideWithModel, estimateDecisionTokens, isDecisionTimeout, resolveDecisionCredential } from "./decision-client.js";
+import { decideWithModel, estimateDecisionTokens, isDecisionTimeout, isInvalidDecisionSchemaError, resolveDecisionCredential } from "./decision-client.js";
 import { hasWhispererTrigger } from "./whisperer-prompt.js";
 import { WhispererAdmissionTracker } from "./whisperer-admission.js";
 const DEFAULT_CHAT_TYPES = ["group", "channel"];
@@ -191,7 +191,7 @@ export function registerMyTurn(api, config, decisionModel, diagnostics, host) {
                 return { appendContext: HINT };
             }
             catch (error) {
-                if (error instanceof DecisionError && error.code === "invalid_response" && error.message !== "Decision model returned invalid JSON") {
+                if (isInvalidDecisionSchemaError(error)) {
                     record("partial_response");
                     return;
                 }

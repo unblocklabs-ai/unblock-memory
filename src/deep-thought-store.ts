@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { extractedRevisionGenerationKey, readExtractedRevision } from "./extraction-store.js";
 import { fleetCitationsActive } from "./fleet-commons.js";
-import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase } from "./memory-database.js";
+import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase, tableExists } from "./memory-database.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 
 // Loaded by plain-Node workers and offline tools (Voltaire Drift, whisper prefetch): keep this module free of `openclaw`.
@@ -444,17 +444,13 @@ function limited<T>(items: T[], maxResults: number | undefined): T[] {
   return limit > 0 ? items.slice(0, limit) : items;
 }
 
-function hasDerivedObservationsTable(db: DatabaseSync): boolean {
-  return Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='derived_observations'").get());
-}
-
 /** Opens an existing database read-only; `undefined` when it does not exist, cannot be opened, or has no table. */
 function openReadOnly(dbPath: string): DatabaseSync | undefined {
   if (!dbPath || !existsSync(dbPath)) return undefined;
   let db: DatabaseSync | undefined;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
-    if (hasDerivedObservationsTable(db)) return db;
+    if (tableExists(db, "derived_observations")) return db;
   } catch {}
   try { db?.close(); } catch {}
   return undefined;
@@ -532,8 +528,7 @@ function ensureSchema(db: DatabaseSync): void {
   const ready = (version: unknown) => {
     if (version !== undefined && version !== SCHEMA_VERSION) throw new Error("Unsupported deep_thought store schema version");
     return version === SCHEMA_VERSION &&
-      Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='deep_thought_jobs'").get()) &&
-      Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='derived_observations'").get()) &&
+      tableExists(db, "deep_thought_jobs") && tableExists(db, "derived_observations") &&
       // Additive index: older stores re-run the idempotent schema once to gain it.
       Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='derived_observations_audience_recent'").get());
   };

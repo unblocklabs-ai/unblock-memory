@@ -566,7 +566,203 @@ function renderSkillMarkdown(draft) {
     ];
     return `${sections.join("\n\n")}\n`;
 }
-/* ───────────────────────────── The pass ───────────────────────────── */
+/** Phase 1: description optimizer (needs a replay scorer). */
+async function runDescriptionOptimizerPhase(ctx, phase) {
+    const { db, agentId, since, signal, skills, turns, routeRun, maxEvidencePerSkill, maxSkillBodyChars, maxDescriptionChars, complete, seen, modelFailed, isModelUnavailable, modelDescription, attempted, drafts, rejected, errors } = ctx;
+    const { scorer, decision, gates, minSamplesPerSkill, maxDescriptionsPerRun, maxReplayExamples, replayTimeoutMs, replayMinUsefulness, replayConcurrency, onReplay } = phase;
+    if (!scorer) {
+        errors.push("description_update:*:replay_unavailable");
+        return;
+    }
+    const { histories, prompts } = readSkillHistories(db, agentId, since, new Set(skills.map(skill => skill.path)), turns, routeRun);
+    const evidenceCount = (history) => history.missedIds.length + history.impreciseIds.length;
+    const ranked = skills.flatMap(skill => {
+        const history = histories.get(skill.path);
+        if (!history || !evidenceCount(history))
+            return [];
+        const samples = history.positives.size + history.negatives.size;
+        return samples >= minSamplesPerSkill ? [{ skill, history }] : [];
+    }).sort((a, b) => evidenceCount(b.history) - evidenceCount(a.history) || a.skill.path.localeCompare(b.skill.path));
+    let calls = 0;
+    for (const { skill, history } of ranked) {
+        signal.throwIfAborted();
+        if (isModelUnavailable() || capReached(calls, maxDescriptionsPerRun))
+            break;
+        const live = readLive(skill.path);
+        if (!live) {
+            errors.push(`description_update:${skill.name}:unreadable`);
+            continue;
+        }
+        // Digest = this skill's own evidence (live revision + its missed/imprecise exposures), never the shared negative
+        // pool: an unrelated new prompt must not re-open every top skill and starve the lower-ranked ones of the cap.
+        const subject = `description_update:${skill.path}`;
+        const digest = sha256(JSON.stringify([RECIPE_HASH, live.sha, skill.description, [...history.missedIds].sort(), [...history.impreciseIds].sort()]));
+        if (seen(subject, digest))
+            continue;
+        const examples = selectExamples(history, skill.path, prompts, maxReplayExamples);
+        // Never spend a draft call on a replay that could not pass the sample gates even if every judgment succeeded.
+        // Not watermarked: the skill re-evaluates by itself once enough examples have arrived.
+        const shortfall = sampleShortfall(examples, gates);
+        if (shortfall) {
+            rejected.push({ kind: "description_update", skillName: skill.name, reason: shortfall });
+            continue;
+        }
+        calls++;
+        const baseline = modelDescription(skill);
+        // Every prompt below was redacted and bounded by `readTurns`, before the drafter or the replay scorer sees it.
+        const userPrompt = JSON.stringify({
+            skill: { name: skill.name, currentDescription: baseline, body: clip(redactSecrets(live.content), maxSkillBodyChars) },
+            missedRequests: [...new Set(history.missedPrompts)].slice(0, maxEvidencePerSkill || undefined),
+            falseActivations: [...new Set(history.falsePrompts)].slice(0, maxEvidencePerSkill || undefined),
+        });
+        const completion = await complete("description", DESCRIPTION_SCHEMA, DESCRIPTION_PROMPT, userPrompt);
+        if (!completion.ok) {
+            modelFailed("description_update", skill.name, completion.code);
+            continue;
+        }
+        const proposed = clean(completion.data.description, maxDescriptionChars);
+        if (!completion.data.shouldPropose || !proposed || proposed === baseline) {
+            attempted[subject] = digest;
+            rejected.push({ kind: "description_update", skillName: skill.name, reason: "model_declined" });
+            continue;
+        }
+        const replay = await replaySkillDescription({ skillName: skill.name, baselineDescription: baseline,
+            candidateDescription: proposed, examples, scoreCatalog: scorer, decision: decision ?? { apiKey: "" },
+            timeoutMs: Math.min(replayTimeoutMs || DEFAULTS.decisionModel.unboundedTimeoutMs, DECISION_SDK_MAX_TIMEOUT_MS),
+            minUsefulness: replayMinUsefulness,
+            concurrency: replayConcurrency, signal });
+        onReplay(replay.judgments);
+        if (replay.failures)
+            errors.push(`description_update:${skill.name}:replay_failures=${replay.failures}`);
+        const failure = replayGateFailure(replay.metrics, gates);
+        // An indeterminate replay (scorer outage, or too few examples survived) says nothing about this input: leave it
+        // unattempted so a later pass replays it again instead of waiting for the skill's own evidence to change.
+        if (!failure?.startsWith(INDETERMINATE))
+            attempted[subject] = digest;
+        if (failure) {
+            rejected.push({ kind: "description_update", skillName: skill.name, reason: failure, replayMetrics: replay.metrics });
+            continue;
+        }
+        let content;
+        try {
+            content = replaceSkillDescription(live.content, proposed, skill.name);
+        }
+        catch {
+            rejected.push({ kind: "description_update", skillName: skill.name, reason: "frontmatter_round_trip", replayMetrics: replay.metrics });
+            continue;
+        }
+        drafts.push({ agentId, kind: "description_update", skillName: skill.name, skillPath: skill.path,
+            title: `Sharpen routing description for ${skill.name}`, rationale: clean(completion.data.rationale, 0) || "Replay-validated routing improvement",
+            baseDescription: skill.description, proposedDescription: proposed, proposedContent: content,
+            diffSummary: `description: recall ${(replay.metrics.baselineRecall * 100).toFixed(1)}% -> ${(replay.metrics.candidateRecall * 100).toFixed(1)}%, ` +
+                `false activation ${(replay.metrics.baselineFalseActivation * 100).toFixed(1)}% -> ${(replay.metrics.candidateFalseActivation * 100).toFixed(1)}%`,
+            baseSha256: live.sha, replayMetrics: replay.metrics, recipeHash: RECIPE_HASH,
+            evidence: { inputDigest: digest, missedActivations: history.missedIds.length, poorPrecision: history.impreciseIds.length,
+                examples: examples.map(example => ({ label: example.label, source: example.source })) } });
+    }
+}
+/** Phase 2: self-healing pitfall patches. */
+async function runPitfallPatchPhase(ctx, phase) {
+    const { db, agentId, since, signal, skills, turns, routeRun, maxEvidencePerSkill, maxEvidenceChars, maxSkillBodyChars, complete, seen, modelFailed, isModelUnavailable, modelDescription, attempted, drafts, rejected, errors } = ctx;
+    const { minPitfallEvidence, maxPitfallsPerRun } = phase;
+    let calls = 0;
+    for (const skill of skills) {
+        signal.throwIfAborted();
+        if (isModelUnavailable() || capReached(calls, maxPitfallsPerRun))
+            break;
+        const evidence = readPitfallEvidence(db, agentId, since, skill, turns, routeRun, maxEvidencePerSkill, maxEvidenceChars);
+        if (evidence.length < minPitfallEvidence)
+            continue;
+        const live = readLive(skill.path);
+        if (!live) {
+            errors.push(`pitfall_patch:${skill.name}:unreadable`);
+            continue;
+        }
+        const digest = sha256(JSON.stringify([RECIPE_HASH, live.sha, evidence.map(item => item.id).sort()]));
+        if (seen(`pitfall_patch:${skill.path}`, digest))
+            continue;
+        calls++;
+        const userPrompt = JSON.stringify({ skill: { name: skill.name, description: modelDescription(skill),
+                body: clip(redactSecrets(live.content), maxSkillBodyChars) }, evidence });
+        const completion = await complete("pitfall", PITFALL_SCHEMA, PITFALL_PROMPT, userPrompt);
+        if (!completion.ok) {
+            modelFailed("pitfall_patch", skill.name, completion.code);
+            continue;
+        }
+        attempted[`pitfall_patch:${skill.path}`] = digest;
+        const ids = new Set(evidence.map(item => item.id));
+        const grounded = completion.data.shouldPatch ? completion.data.pitfalls.flatMap(pitfall => {
+            const cited = [...new Set(pitfall.evidenceIds.map(id => id.trim()))].filter(id => ids.has(id));
+            const text = clean(pitfall.text, 0);
+            return cited.length && text ? [{ text, evidenceIds: cited }] : [];
+        }) : [];
+        if (!grounded.length) {
+            rejected.push({ kind: "pitfall_patch", skillName: skill.name, reason: completion.data.shouldPatch ? "ungrounded" : "model_declined" });
+            continue;
+        }
+        const content = appendSkillPitfalls(live.content, grounded.map(pitfall => pitfall.text));
+        drafts.push({ agentId, kind: "pitfall_patch", skillName: skill.name, skillPath: skill.path,
+            title: `Add ${grounded.length} pitfall${grounded.length === 1 ? "" : "s"} to ${skill.name}`,
+            rationale: clean(completion.data.rationale, 0) || "Grounded in hurt outcomes", proposedContent: content,
+            diffSummary: `+${grounded.length} pitfall bullet(s) under ## Pitfalls`, baseSha256: live.sha, recipeHash: RECIPE_HASH,
+            evidence: { inputDigest: digest, evidenceIds: [...new Set(grounded.flatMap(pitfall => pitfall.evidenceIds))], pitfalls: grounded } });
+    }
+}
+/** Phase 3: episode-mined new skills. */
+async function runNewSkillMiningPhase(ctx, phase) {
+    const { db, agentId, signal, skills, maxEvidencePerSkill, maxEvidenceChars, maxDescriptionChars, complete, seen, modelFailed, isModelUnavailable, attempted, drafts, rejected } = ctx;
+    const { catalog, allowedCorpora, allowedAudiences, newSkillMinHits, newSkillMinBrightness, coverageMinOverlap, maxNewSkillsPerRun, startedAt } = phase;
+    const catalogTokens = skills.map(skill => tokens(`${skill.name.replace(/[-_]/gu, " ")} ${skill.description}`));
+    const names = new Set(catalog.map(skill => skill.name.trim().toLowerCase()));
+    const crystals = readCrystalCandidates(db, agentId, new Set(allowedCorpora), new Set(allowedAudiences), newSkillMinHits, newSkillMinBrightness, startedAt);
+    let calls = 0;
+    for (const crystal of crystals) {
+        signal.throwIfAborted();
+        if (isModelUnavailable() || capReached(calls, maxNewSkillsPerRun))
+            break;
+        const theme = tokens(`${crystal.title} ${crystal.summary}`);
+        if (catalogTokens.some(skillTokens => overlap(theme, skillTokens) >= coverageMinOverlap))
+            continue;
+        const digest = sha256(JSON.stringify([RECIPE_HASH, crystal.id, crystal.revision, crystal.title, crystal.summary, [...names].sort()]));
+        if (seen(`new_skill:${crystal.id}`, digest))
+            continue;
+        calls++;
+        // Members reach the model only as opaque, bounded handles (`m1`, `m2`, ...): raw source paths never leave the node,
+        // and a cited handle resolves back to its path locally.
+        const corpusOf = new Map(crystal.members.map(member => [member.sourcePath, member.corpus]));
+        const offered = [...corpusOf.keys()].slice(0, maxEvidencePerSkill || undefined);
+        const handles = new Map(offered.map((sourcePath, index) => [`m${index + 1}`, sourcePath]));
+        const userPrompt = JSON.stringify({
+            crystal: { title: clean(crystal.title, maxEvidenceChars), summary: clean(crystal.summary, maxEvidenceChars), tier: crystal.tier },
+            members: [...handles].map(([handle, sourcePath]) => ({ handle, corpus: corpusOf.get(sourcePath) })),
+            existingSkills: skills.map(skill => ({ name: skill.name, description: clean(skill.description, maxDescriptionChars) })),
+        });
+        const completion = await complete("new_skill", NEW_SKILL_SCHEMA, NEW_SKILL_PROMPT, userPrompt);
+        if (!completion.ok) {
+            modelFailed("new_skill", crystal.id, completion.code);
+            continue;
+        }
+        attempted[`new_skill:${crystal.id}`] = digest;
+        const draft = completion.data;
+        const name = draft.name.trim().toLowerCase();
+        const cited = [...new Set(draft.citedSources.flatMap(handle => handles.get(handle.trim()) ?? []))];
+        const steps = draft.steps.map(step => clean(step, 0)).filter(Boolean);
+        const description = clean(draft.description, maxDescriptionChars);
+        const reason = !draft.shouldDraft ? "model_declined" : !NAME_PATTERN.test(name) ? "invalid_name" : names.has(name) ? "name_taken"
+            : !steps.length ? "no_steps" : !description ? "no_description" : !cited.length ? "ungrounded" : undefined;
+        if (reason) {
+            rejected.push({ kind: "new_skill", skillName: name || crystal.id, reason });
+            continue;
+        }
+        const content = renderSkillMarkdown({ name, title: clean(draft.title, 0), description, whenToUse: clean(draft.whenToUse, 0), steps,
+            pitfalls: draft.pitfalls.map(pitfall => clean(pitfall, 0)).filter(Boolean), sources: cited });
+        drafts.push({ agentId, kind: "new_skill", skillName: name, skillPath: `${name}/${SKILL_FILE_NAME}`,
+            title: `New skill: ${clean(draft.title, 0) || name}`, rationale: clean(draft.rationale, 0) || "Mined from a recurring procedure",
+            proposedDescription: description, proposedContent: content, diffSummary: `new ${SKILL_FILE_NAME}, ${content.split("\n").length - 1} lines`,
+            recipeHash: RECIPE_HASH, evidence: { inputDigest: digest, crystalId: crystal.id, crystalRevision: crystal.revision,
+                crystalTier: crystal.tier, corpora: crystal.corpora, citedSources: cited } });
+    }
+}
 export async function runStewardSkillsPass(options) {
     const { agentId, workStore, runner, catalog, now = Date.now, intervalMinutes = SKILLS_DEFAULTS.intervalMinutes, lookbackDays = SKILLS_DEFAULTS.lookbackDays, enableDescriptionOptimizer = SKILLS_DEFAULTS.enableDescriptionOptimizer, enablePitfallPatches = SKILLS_DEFAULTS.enablePitfallPatches, enableNewSkills = SKILLS_DEFAULTS.enableNewSkills, minSamplesPerSkill = SKILLS_DEFAULTS.minSamplesPerSkill, minRecallGainPp = SKILLS_DEFAULTS.minRecallGainPp, maxFalseActivationPp = SKILLS_DEFAULTS.maxFalseActivationPp, maxCriticalRegressions = SKILLS_DEFAULTS.maxCriticalRegressions, minPositivesEvaluated = SKILLS_DEFAULTS.minPositivesEvaluated, minNegativesEvaluated = SKILLS_DEFAULTS.minNegativesEvaluated, maxReplayFailureRate = SKILLS_DEFAULTS.maxReplayFailureRate, maxDescriptionsPerRun = SKILLS_DEFAULTS.maxDescriptionsPerRun, maxPitfallsPerRun = SKILLS_DEFAULTS.maxPitfallsPerRun, maxNewSkillsPerRun = SKILLS_DEFAULTS.maxNewSkillsPerRun, maxReplayExamples = SKILLS_DEFAULTS.maxReplayExamples, replayConcurrency = SKILLS_DEFAULTS.replayConcurrency, replayTimeoutMs = SKILLS_DEFAULTS.replayTimeoutMs, replayMinUsefulness = SKILLS_DEFAULTS.replayMinUsefulness, minPitfallEvidence = SKILLS_DEFAULTS.minPitfallEvidence, maxEvidencePerSkill = SKILLS_DEFAULTS.maxEvidencePerSkill, maxEvidenceChars = SKILLS_DEFAULTS.maxEvidenceChars, maxSkillBodyChars = SKILLS_DEFAULTS.maxSkillBodyChars, maxDescriptionChars = SKILLS_DEFAULTS.maxDescriptionChars, allowedCorpora = SKILLS_DEFAULTS.allowedCorpora, allowedAudiences = SKILLS_DEFAULTS.allowedAudiences, allowedChatTypes = SKILLS_DEFAULTS.allowedChatTypes, newSkillMinHits = SKILLS_DEFAULTS.newSkillMinHits, newSkillMinBrightness = SKILLS_DEFAULTS.newSkillMinBrightness, coverageMinOverlap = SKILLS_DEFAULTS.coverageMinOverlap, timeoutMs = SKILLS_DEFAULTS.timeoutMs, leaseMs = DEFAULTS.steward.leaseMs, heartbeatMs = Math.max(1, Math.floor(leaseMs / 3)), } = options;
     for (const [name, value, minimum] of [["intervalMinutes", intervalMinutes, 1], ["lookbackDays", lookbackDays, 0],
@@ -664,206 +860,31 @@ export async function runStewardSkillsPass(options) {
             if (code === "missing_credentials" || code === "auth_denied")
                 modelUnavailable = true;
         };
-        /* Phase 1: description optimizer. */
-        const scorer = options.scoreCatalog ?? (options.decision?.apiKey ? scoreSkillCatalog : undefined);
+        const ctx = { db, agentId, since, signal, skills, turns, routeRun, maxEvidencePerSkill, maxEvidenceChars,
+            maxSkillBodyChars, maxDescriptionChars, complete, seen, modelFailed, isModelUnavailable: () => modelUnavailable, modelDescription,
+            attempted, drafts, rejected, errors };
         if (enableDescriptionOptimizer && runner && skills.length) {
-            if (!scorer)
-                errors.push("description_update:*:replay_unavailable");
-            else {
-                const { histories, prompts } = readSkillHistories(db, agentId, since, new Set(skills.map(skill => skill.path)), turns, routeRun);
-                const evidenceCount = (history) => history.missedIds.length + history.impreciseIds.length;
-                const ranked = skills.flatMap(skill => {
-                    const history = histories.get(skill.path);
-                    if (!history || !evidenceCount(history))
-                        return [];
-                    const samples = history.positives.size + history.negatives.size;
-                    return samples >= minSamplesPerSkill ? [{ skill, history }] : [];
-                }).sort((a, b) => evidenceCount(b.history) - evidenceCount(a.history) || a.skill.path.localeCompare(b.skill.path));
-                let calls = 0;
-                for (const { skill, history } of ranked) {
-                    signal.throwIfAborted();
-                    if (modelUnavailable || capReached(calls, maxDescriptionsPerRun))
-                        break;
-                    const live = readLive(skill.path);
-                    if (!live) {
-                        errors.push(`description_update:${skill.name}:unreadable`);
-                        continue;
-                    }
-                    // Digest = this skill's own evidence (live revision + its missed/imprecise exposures), never the shared negative
-                    // pool: an unrelated new prompt must not re-open every top skill and starve the lower-ranked ones of the cap.
-                    const subject = `description_update:${skill.path}`;
-                    const digest = sha256(JSON.stringify([RECIPE_HASH, live.sha, skill.description, [...history.missedIds].sort(), [...history.impreciseIds].sort()]));
-                    if (seen(subject, digest))
-                        continue;
-                    const examples = selectExamples(history, skill.path, prompts, maxReplayExamples);
-                    // Never spend a draft call on a replay that could not pass the sample gates even if every judgment succeeded.
-                    // Not watermarked: the skill re-evaluates by itself once enough examples have arrived.
-                    const shortfall = sampleShortfall(examples, gates);
-                    if (shortfall) {
-                        rejected.push({ kind: "description_update", skillName: skill.name, reason: shortfall });
-                        continue;
-                    }
-                    calls++;
-                    const baseline = modelDescription(skill);
-                    // Every prompt below was redacted and bounded by `readTurns`, before the drafter or the replay scorer sees it.
-                    const userPrompt = JSON.stringify({
-                        skill: { name: skill.name, currentDescription: baseline, body: clip(redactSecrets(live.content), maxSkillBodyChars) },
-                        missedRequests: [...new Set(history.missedPrompts)].slice(0, maxEvidencePerSkill || undefined),
-                        falseActivations: [...new Set(history.falsePrompts)].slice(0, maxEvidencePerSkill || undefined),
-                    });
-                    const completion = await complete("description", DESCRIPTION_SCHEMA, DESCRIPTION_PROMPT, userPrompt);
-                    if (!completion.ok) {
-                        modelFailed("description_update", skill.name, completion.code);
-                        continue;
-                    }
-                    const proposed = clean(completion.data.description, maxDescriptionChars);
-                    if (!completion.data.shouldPropose || !proposed || proposed === baseline) {
-                        attempted[subject] = digest;
-                        rejected.push({ kind: "description_update", skillName: skill.name, reason: "model_declined" });
-                        continue;
-                    }
-                    const replay = await replaySkillDescription({ skillName: skill.name, baselineDescription: baseline,
-                        candidateDescription: proposed, examples, scoreCatalog: scorer, decision: options.decision ?? { apiKey: "" },
-                        timeoutMs: Math.min(replayTimeoutMs || DEFAULTS.decisionModel.unboundedTimeoutMs, DECISION_SDK_MAX_TIMEOUT_MS),
-                        minUsefulness: replayMinUsefulness,
-                        concurrency: replayConcurrency, signal });
-                    replayJudgments += replay.judgments;
-                    if (replay.failures)
-                        errors.push(`description_update:${skill.name}:replay_failures=${replay.failures}`);
-                    const failure = replayGateFailure(replay.metrics, gates);
-                    // An indeterminate replay (scorer outage, or too few examples survived) says nothing about this input: leave it
-                    // unattempted so a later pass replays it again instead of waiting for the skill's own evidence to change.
-                    if (!failure?.startsWith(INDETERMINATE))
-                        attempted[subject] = digest;
-                    if (failure) {
-                        rejected.push({ kind: "description_update", skillName: skill.name, reason: failure, replayMetrics: replay.metrics });
-                        continue;
-                    }
-                    let content;
-                    try {
-                        content = replaceSkillDescription(live.content, proposed, skill.name);
-                    }
-                    catch {
-                        rejected.push({ kind: "description_update", skillName: skill.name, reason: "frontmatter_round_trip", replayMetrics: replay.metrics });
-                        continue;
-                    }
-                    drafts.push({ agentId, kind: "description_update", skillName: skill.name, skillPath: skill.path,
-                        title: `Sharpen routing description for ${skill.name}`, rationale: clean(completion.data.rationale, 0) || "Replay-validated routing improvement",
-                        baseDescription: skill.description, proposedDescription: proposed, proposedContent: content,
-                        diffSummary: `description: recall ${(replay.metrics.baselineRecall * 100).toFixed(1)}% -> ${(replay.metrics.candidateRecall * 100).toFixed(1)}%, ` +
-                            `false activation ${(replay.metrics.baselineFalseActivation * 100).toFixed(1)}% -> ${(replay.metrics.candidateFalseActivation * 100).toFixed(1)}%`,
-                        baseSha256: live.sha, replayMetrics: replay.metrics, recipeHash: RECIPE_HASH,
-                        evidence: { inputDigest: digest, missedActivations: history.missedIds.length, poorPrecision: history.impreciseIds.length,
-                            examples: examples.map(example => ({ label: example.label, source: example.source })) } });
-                }
-            }
+            await runDescriptionOptimizerPhase(ctx, {
+                scorer: options.scoreCatalog ?? (options.decision?.apiKey ? scoreSkillCatalog : undefined), decision: options.decision,
+                gates, minSamplesPerSkill, maxDescriptionsPerRun, maxReplayExamples, replayTimeoutMs, replayMinUsefulness, replayConcurrency,
+                onReplay: judgments => { replayJudgments += judgments; },
+            });
         }
-        /* Phase 2: self-healing pitfall patches. */
         if (enablePitfallPatches && runner && skills.length && !modelUnavailable) {
-            let calls = 0;
-            for (const skill of skills) {
-                signal.throwIfAborted();
-                if (modelUnavailable || capReached(calls, maxPitfallsPerRun))
-                    break;
-                const evidence = readPitfallEvidence(db, agentId, since, skill, turns, routeRun, maxEvidencePerSkill, maxEvidenceChars);
-                if (evidence.length < minPitfallEvidence)
-                    continue;
-                const live = readLive(skill.path);
-                if (!live) {
-                    errors.push(`pitfall_patch:${skill.name}:unreadable`);
-                    continue;
-                }
-                const digest = sha256(JSON.stringify([RECIPE_HASH, live.sha, evidence.map(item => item.id).sort()]));
-                if (seen(`pitfall_patch:${skill.path}`, digest))
-                    continue;
-                calls++;
-                const userPrompt = JSON.stringify({ skill: { name: skill.name, description: modelDescription(skill),
-                        body: clip(redactSecrets(live.content), maxSkillBodyChars) }, evidence });
-                const completion = await complete("pitfall", PITFALL_SCHEMA, PITFALL_PROMPT, userPrompt);
-                if (!completion.ok) {
-                    modelFailed("pitfall_patch", skill.name, completion.code);
-                    continue;
-                }
-                attempted[`pitfall_patch:${skill.path}`] = digest;
-                const ids = new Set(evidence.map(item => item.id));
-                const grounded = completion.data.shouldPatch ? completion.data.pitfalls.flatMap(pitfall => {
-                    const cited = [...new Set(pitfall.evidenceIds.map(id => id.trim()))].filter(id => ids.has(id));
-                    const text = clean(pitfall.text, 0);
-                    return cited.length && text ? [{ text, evidenceIds: cited }] : [];
-                }) : [];
-                if (!grounded.length) {
-                    rejected.push({ kind: "pitfall_patch", skillName: skill.name, reason: completion.data.shouldPatch ? "ungrounded" : "model_declined" });
-                    continue;
-                }
-                const content = appendSkillPitfalls(live.content, grounded.map(pitfall => pitfall.text));
-                drafts.push({ agentId, kind: "pitfall_patch", skillName: skill.name, skillPath: skill.path,
-                    title: `Add ${grounded.length} pitfall${grounded.length === 1 ? "" : "s"} to ${skill.name}`,
-                    rationale: clean(completion.data.rationale, 0) || "Grounded in hurt outcomes", proposedContent: content,
-                    diffSummary: `+${grounded.length} pitfall bullet(s) under ## Pitfalls`, baseSha256: live.sha, recipeHash: RECIPE_HASH,
-                    evidence: { inputDigest: digest, evidenceIds: [...new Set(grounded.flatMap(pitfall => pitfall.evidenceIds))], pitfalls: grounded } });
-            }
+            await runPitfallPatchPhase(ctx, { minPitfallEvidence, maxPitfallsPerRun });
         }
-        /* Phase 3: episode-mined new skills. */
         if (enableNewSkills && runner && !modelUnavailable) {
-            const catalogTokens = skills.map(skill => tokens(`${skill.name.replace(/[-_]/gu, " ")} ${skill.description}`));
-            const names = new Set(catalog.map(skill => skill.name.trim().toLowerCase()));
-            const crystals = readCrystalCandidates(db, agentId, new Set(allowedCorpora), new Set(allowedAudiences), newSkillMinHits, newSkillMinBrightness, startedAt);
-            let calls = 0;
-            for (const crystal of crystals) {
-                signal.throwIfAborted();
-                if (modelUnavailable || capReached(calls, maxNewSkillsPerRun))
-                    break;
-                const theme = tokens(`${crystal.title} ${crystal.summary}`);
-                if (catalogTokens.some(skillTokens => overlap(theme, skillTokens) >= coverageMinOverlap))
-                    continue;
-                const digest = sha256(JSON.stringify([RECIPE_HASH, crystal.id, crystal.revision, crystal.title, crystal.summary, [...names].sort()]));
-                if (seen(`new_skill:${crystal.id}`, digest))
-                    continue;
-                calls++;
-                // Members reach the model only as opaque, bounded handles (`m1`, `m2`, ...): raw source paths never leave the node,
-                // and a cited handle resolves back to its path locally.
-                const corpusOf = new Map(crystal.members.map(member => [member.sourcePath, member.corpus]));
-                const offered = [...corpusOf.keys()].slice(0, maxEvidencePerSkill || undefined);
-                const handles = new Map(offered.map((sourcePath, index) => [`m${index + 1}`, sourcePath]));
-                const userPrompt = JSON.stringify({
-                    crystal: { title: clean(crystal.title, maxEvidenceChars), summary: clean(crystal.summary, maxEvidenceChars), tier: crystal.tier },
-                    members: [...handles].map(([handle, sourcePath]) => ({ handle, corpus: corpusOf.get(sourcePath) })),
-                    existingSkills: skills.map(skill => ({ name: skill.name, description: clean(skill.description, maxDescriptionChars) })),
-                });
-                const completion = await complete("new_skill", NEW_SKILL_SCHEMA, NEW_SKILL_PROMPT, userPrompt);
-                if (!completion.ok) {
-                    modelFailed("new_skill", crystal.id, completion.code);
-                    continue;
-                }
-                attempted[`new_skill:${crystal.id}`] = digest;
-                const draft = completion.data;
-                const name = draft.name.trim().toLowerCase();
-                const cited = [...new Set(draft.citedSources.flatMap(handle => handles.get(handle.trim()) ?? []))];
-                const steps = draft.steps.map(step => clean(step, 0)).filter(Boolean);
-                const description = clean(draft.description, maxDescriptionChars);
-                const reason = !draft.shouldDraft ? "model_declined" : !NAME_PATTERN.test(name) ? "invalid_name" : names.has(name) ? "name_taken"
-                    : !steps.length ? "no_steps" : !description ? "no_description" : !cited.length ? "ungrounded" : undefined;
-                if (reason) {
-                    rejected.push({ kind: "new_skill", skillName: name || crystal.id, reason });
-                    continue;
-                }
-                const content = renderSkillMarkdown({ name, title: clean(draft.title, 0), description, whenToUse: clean(draft.whenToUse, 0), steps,
-                    pitfalls: draft.pitfalls.map(pitfall => clean(pitfall, 0)).filter(Boolean), sources: cited });
-                drafts.push({ agentId, kind: "new_skill", skillName: name, skillPath: `${name}/${SKILL_FILE_NAME}`,
-                    title: `New skill: ${clean(draft.title, 0) || name}`, rationale: clean(draft.rationale, 0) || "Mined from a recurring procedure",
-                    proposedDescription: description, proposedContent: content, diffSummary: `new ${SKILL_FILE_NAME}, ${content.split("\n").length - 1} lines`,
-                    recipeHash: RECIPE_HASH, evidence: { inputDigest: digest, crystalId: crystal.id, crystalRevision: crystal.revision,
-                        crystalTier: crystal.tier, corpora: crystal.corpora, citedSources: cited } });
-            }
+            await runNewSkillMiningPhase(ctx, { catalog, allowedCorpora, allowedAudiences, newSkillMinHits, newSkillMinBrightness,
+                coverageMinOverlap, maxNewSkillsPerRun, startedAt });
         }
         signal.throwIfAborted();
         ensureSkillProposalsSchema(db);
         const watermark = JSON.stringify({ schemaVersion: 1, attempted: { ...carriedForward(previous, skills), ...attempted } });
+        const committedAt = now();
         const results = workStore.commitWithDomain(held, { nextDueAt: targetDueAt, keepArtifact: true,
-            usageJson: usage && JSON.stringify(usage), now: now() }, tx => {
+            usageJson: usage && JSON.stringify(usage), now: committedAt }, tx => {
             // The attempted-input watermark commits atomically with the proposals it describes, under the same fence.
-            tx.prepare("UPDATE work_items SET stage='watermark', artifact_json=? WHERE kind=? AND scope=? AND attempt=? AND status='running'")
-                .run(watermark, held.kind, held.scope, held.attempt);
+            workStore.stageArtifact(held, { stage: "watermark", artifactJson: watermark, now: committedAt });
             return drafts.map(draft => upsertSkillProposal(tx, { ...draft, nowMs: startedAt }));
         });
         for (const outcome of results) {

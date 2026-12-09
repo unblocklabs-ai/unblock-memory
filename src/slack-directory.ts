@@ -3,7 +3,7 @@ import { inspectReadOnlyChannelAccount } from "openclaw/plugin-sdk/directory-run
 import type { OpenClawConfig } from "openclaw/plugin-sdk/plugin-entry";
 import { displayName, opaqueValue, slackAvatarUrl, type SlackDirectoryReader, type SlackDirectoryEntry } from "./people-directory.js";
 export { syncSlackDirectory, type SlackDirectoryReader } from "./people-directory.js";
-import { nonBlank, record } from "./guards.js";
+import { record } from "./guards.js";
 
 
 // Slack recommends at most 200 users per HTTP request; a sync can follow multiple pages.

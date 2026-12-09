@@ -8,7 +8,7 @@ import { messageText } from "./whisperer-context.js";
 import { responseUserText } from "./response-text.js";
 import { jsonHash } from "./json-hash.js";
 import { detachString, record } from "./guards.js";
-import { readTableColumns } from "./memory-database.js";
+import { readTableColumns, readTransaction } from "./memory-database.js";
 import { createWorkerTracker, openWorkerReader, resolveWorkerSpec, type WorkerTracker } from "./worker-threads.js";
 import { oodaTranscriptEvent, visibleOodaEvent, type OodaBranch, type OodaTranscriptSource } from "./ooda-transcript-reader.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
@@ -271,9 +271,7 @@ export class ResponseTranscriptReader {
     if (owner?.role !== "agent" || owner.agent_id !== this.agentId) throw new Error("Unsupported response-audit transcript schema or agent");
   }
   candidates(config: ResponseAuditConfig, since: number, after: string) {
-    const snapshot = !this.#db.isTransaction;
-    if (snapshot) this.#db.exec("BEGIN");
-    try {
+    return readTransaction(this.#db, () => {
       this.#checkOwner();
       const page = this.#db.prepare(`SELECT w.session_id sessionId, COALESCE(w.account_id,c.account_id,'') accountId,
       w.chat_type chatType, w.primary_conversation_id conversationId
@@ -287,7 +285,7 @@ export class ResponseTranscriptReader {
         OR (${this.#transcripts.coldSql("w.session_id")} AND ${this.#coldActivity}>=?))
       ORDER BY w.session_id LIMIT ${DISCOVERY_PAGE_SIZE}`).all(...config.chatTypes, after, since, since, since, since) as ResponseSession[];
       return { page, next: page.length === DISCOVERY_PAGE_SIZE ? page.at(-1)!.sessionId : undefined };
-    } finally { if (snapshot) this.#db.exec("COMMIT"); }
+    });
   }
   async sessions(config: ResponseAuditConfig, now: number, after = "", signal?: AbortSignal) {
     // Standalone discovery; an audit uses candidates() and reads+admits each session in one decode pass.
@@ -337,8 +335,7 @@ export class ResponseTranscriptReader {
   } {
     const sessionId = typeof input === "string" ? input : input.sessionId;
     const key = JSON.stringify([sessionId, config]);
-    this.#db.exec("BEGIN");
-    try {
+    return readTransaction(this.#db, () => {
       this.#checkOwner();
       const version = this.#db.prepare("PRAGMA data_version").get()?.data_version;
       if (typeof input === "string" && admitSince === undefined && previousRevision !== undefined &&
@@ -376,7 +373,7 @@ export class ResponseTranscriptReader {
       this.#last = { key, version, revision };
       if (revision === previousRevision) return { value: { unchanged: true as const, revision } };
       return { value: { ...extractor.finish(), revision } };
-    } finally { this.#db.exec("COMMIT"); }
+    });
   }
   close() { this.#db.close(); }
 }

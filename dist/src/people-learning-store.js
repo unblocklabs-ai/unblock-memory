@@ -54,6 +54,77 @@ export const LEARNING_RECEIPT_SCHEMA = Type.Object({
     changes: Type.Array(Type.Object({ personId: text, changeId: text }, { additionalProperties: false })),
     executionFollowups: Type.Array(text),
 }, { additionalProperties: false });
+/**
+ * Whether a stored analysis row outranks `incoming` for the same run. Precedence: a different manifest revision never
+ * supersedes; then same-instance generation, then start time, then same-instance sequence, then a complete result
+ * for the same basis over an incomplete one.
+ */
+function isSupersededAnalysis(existing, incoming) {
+    const existingManifestRevision = typeof existing.manifestRevision === "string" ? existing.manifestRevision : undefined;
+    if (existingManifestRevision !== undefined && existingManifestRevision !== incoming.manifestRevision)
+        return false;
+    const sameInstance = typeof incoming.instanceId === "string" && incoming.instanceId === existing.instanceId;
+    const existingGen = typeof existing.generation === "number" ? existing.generation : undefined;
+    if (sameInstance && incoming.generation !== undefined && existingGen !== undefined && incoming.generation !== existingGen) {
+        return incoming.generation < existingGen;
+    }
+    const existingStartedAt = typeof existing.startedAt === "number"
+        ? existing.startedAt
+        : Date.parse(String(existing.checked_at));
+    if (Number.isFinite(existingStartedAt) && incoming.startedAt !== existingStartedAt)
+        return incoming.startedAt < existingStartedAt;
+    const existingSeq = typeof existing.sequence === "number" ? existing.sequence : undefined;
+    if (sameInstance && incoming.sequence !== undefined && existingSeq !== undefined && incoming.sequence < existingSeq)
+        return true;
+    return existing.basis === incoming.basis && existing.status === "complete" && incoming.status !== "complete";
+}
+/**
+ * Re-inventory of a stored run: union of sessions, roster session ids and assertions, keeping the original
+ * `createdAt`; sessions no longer readable become source gaps. Drops `refreshedAt` (stamped only on change).
+ */
+function mergeManifests(prior, manifest) {
+    if (prior.kind !== manifest.kind || JSON.stringify(prior.window) !== JSON.stringify(manifest.window))
+        throw new Error("Review window changed");
+    const incomingSessionIds = new Set(manifest.sessions.map(s => s.sessionId));
+    const missingSessions = prior.sessions.filter(s => !incomingSessionIds.has(s.sessionId));
+    const sessions = [...manifest.sessions, ...missingSessions];
+    const sourceGaps = [...manifest.sourceGaps, ...missingSessions.map(s => ({
+            id: jsonHash(["missing-session", s.sessionId]), sessionId: s.sessionId,
+            reason: "Previously inventoried session is no longer readable; preserve original export and verify source",
+        }))];
+    const priorRosterById = new Map(prior.roster.map(p => [p.personId, p]));
+    const roster = [...new Map([...prior.roster, ...manifest.roster].map(person => {
+            const old = priorRosterById.get(person.personId);
+            return [person.personId, { ...person, sessionIds: [...new Set([...(old?.sessionIds ?? []), ...person.sessionIds])] }];
+        })).values()];
+    const assertions = [...new Map([...prior.assertions, ...manifest.assertions].map(a => [a.id, a])).values()];
+    const { refreshedAt: _incomingRefresh, ...incoming } = manifest;
+    return {
+        ...incoming,
+        createdAt: prior.createdAt,
+        fullValidation: prior.fullValidation || manifest.fullValidation,
+        roster,
+        sessions,
+        sourceGaps,
+        assertions,
+    };
+}
+/** The prior receipt carried onto a refreshed manifest: kept when only assertions changed, reset when sources did. */
+function receiptForRefresh(receipt, sourcesChanged, nextRevision, sourceGaps) {
+    if (!receipt)
+        return undefined;
+    const gapIds = new Set(sourceGaps.map(g => g.id));
+    return {
+        ...receipt,
+        manifestRevision: sourcesChanged
+            ? undefined
+            : receipt.manifestRevision !== undefined ? nextRevision : undefined,
+        peopleReviews: sourcesChanged ? [] : receipt.peopleReviews,
+        assertionReviews: sourcesChanged ? [] : receipt.assertionReviews,
+        sourceGapReviews: sourcesChanged ? [] : receipt.sourceGapReviews.filter(r => gapIds.has(r.sourceGapId)),
+        analysis: sourcesChanged ? { status: "unresolved", reason: "Source inventory changed; recheck analysis" } : receipt.analysis,
+    };
+}
 export function manifestRevision(manifest) {
     return jsonHash(manifest);
 }
@@ -227,31 +298,9 @@ export class PeopleLearningStore {
         json_extract(result,'$.sequence') sequence,
         json_extract(result,'$.instanceId') instanceId
         FROM people_learning_analysis WHERE run_id=?`).get(id);
-            if (existing) {
-                const existingManifestRevision = typeof existing.manifestRevision === "string" ? existing.manifestRevision : undefined;
-                const existingStillCurrent = existingManifestRevision === undefined || existingManifestRevision === run.manifestRevision;
-                if (existingStillCurrent) {
-                    const sameInstance = typeof options.instanceId === "string" && options.instanceId === existing.instanceId;
-                    const existingGen = typeof existing.generation === "number" ? existing.generation : undefined;
-                    const existingSeq = typeof existing.sequence === "number" ? existing.sequence : undefined;
-                    const existingStartedAt = typeof existing.startedAt === "number"
-                        ? existing.startedAt
-                        : Date.parse(String(existing.checked_at));
-                    if (sameInstance && options.generation !== undefined && existingGen !== undefined && options.generation !== existingGen) {
-                        if (options.generation < existingGen)
-                            return { recorded: false, reason: "superseded" };
-                    }
-                    else if (Number.isFinite(existingStartedAt) && startedAt !== existingStartedAt) {
-                        if (startedAt < existingStartedAt)
-                            return { recorded: false, reason: "superseded" };
-                    }
-                    else if (sameInstance && options.sequence !== undefined && existingSeq !== undefined && options.sequence < existingSeq) {
-                        return { recorded: false, reason: "superseded" };
-                    }
-                    else if (existing.basis === basis && existing.status === "complete" && status !== "complete") {
-                        return { recorded: false, reason: "superseded" };
-                    }
-                }
+            if (existing && isSupersededAnalysis(existing, { status, basis, manifestRevision: run.manifestRevision, startedAt,
+                generation: options.generation, sequence: options.sequence, instanceId: options.instanceId })) {
+                return { recorded: false, reason: "superseded" };
             }
             this.#db.prepare(`INSERT INTO people_learning_analysis VALUES (?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET
         status=excluded.status,result=excluded.result,checked_at=excluded.checked_at`)
@@ -295,31 +344,8 @@ export class PeopleLearningStore {
         let write;
         if (previous && !manifest.inventoryPending) {
             const prior = previous.manifest;
-            if (prior.kind !== manifest.kind || JSON.stringify(prior.window) !== JSON.stringify(manifest.window))
-                throw new Error("Review window changed");
-            const incomingSessionIds = new Set(manifest.sessions.map(s => s.sessionId));
-            const missingSessions = prior.sessions.filter(s => !incomingSessionIds.has(s.sessionId));
-            const sessions = [...manifest.sessions, ...missingSessions];
-            const sourceGaps = [...manifest.sourceGaps, ...missingSessions.map(s => ({
-                    id: jsonHash(["missing-session", s.sessionId]), sessionId: s.sessionId,
-                    reason: "Previously inventoried session is no longer readable; preserve original export and verify source",
-                }))];
-            const priorRosterById = new Map(prior.roster.map(p => [p.personId, p]));
-            const roster = [...new Map([...prior.roster, ...manifest.roster].map(person => {
-                    const old = priorRosterById.get(person.personId);
-                    return [person.personId, { ...person, sessionIds: [...new Set([...(old?.sessionIds ?? []), ...person.sessionIds])] }];
-                })).values()];
-            const assertions = [...new Map([...prior.assertions, ...manifest.assertions].map(a => [a.id, a])).values()];
-            const { refreshedAt: _incomingRefresh, ...incoming } = manifest;
-            const next = {
-                ...incoming,
-                createdAt: prior.createdAt,
-                fullValidation: prior.fullValidation || manifest.fullValidation,
-                roster,
-                sessions,
-                sourceGaps,
-                assertions,
-            };
+            const next = mergeManifests(prior, manifest);
+            const { sessions, sourceGaps, roster } = next;
             const { refreshedAt: _oldRefresh, ...oldComparable } = prior;
             if (jsonHash(next) === jsonHash(oldComparable)) {
                 beforeCommit?.(previous.manifest);
@@ -329,17 +355,7 @@ export class PeopleLearningStore {
                 const sourcesChanged = jsonHash([prior.sessions, prior.sourceGaps, prior.roster]) !== jsonHash([sessions, sourceGaps, roster]);
                 const nextManifest = { ...next, refreshedAt: new Date(Date.now()).toISOString() };
                 const nextRevision = manifestRevision(nextManifest);
-                const gapIds = new Set(sourceGaps.map(g => g.id));
-                const receipt = previous.receipt ? {
-                    ...previous.receipt,
-                    manifestRevision: sourcesChanged
-                        ? undefined
-                        : previous.receipt.manifestRevision !== undefined ? nextRevision : undefined,
-                    peopleReviews: sourcesChanged ? [] : previous.receipt.peopleReviews,
-                    assertionReviews: sourcesChanged ? [] : previous.receipt.assertionReviews,
-                    sourceGapReviews: sourcesChanged ? [] : previous.receipt.sourceGapReviews.filter(r => gapIds.has(r.sourceGapId)),
-                    analysis: sourcesChanged ? { status: "unresolved", reason: "Source inventory changed; recheck analysis" } : previous.receipt.analysis,
-                } : undefined;
+                const receipt = receiptForRefresh(previous.receipt, sourcesChanged, nextRevision, sourceGaps);
                 const reopen = this.#prepareReopen(nextManifest.id, previous.manifest, nextManifest, nextRevision, receipt);
                 beforeCommit?.(nextManifest);
                 write = () => {
@@ -494,6 +510,57 @@ export class PeopleLearningStore {
         }
         return published ? { ...coverage, receiptId, manifestRevision: revision, backlog: this.backlog() } : { ...result, backlog: this.backlog() };
     }
+    /** Reasons the caller's manifest revision (explicit argument or receipt field) does not match the stored run. */
+    #validateRevision(run, patch, expectedManifestRevision) {
+        const revisionErrors = [];
+        if (expectedManifestRevision !== undefined && patch.manifestRevision !== undefined &&
+            expectedManifestRevision !== patch.manifestRevision) {
+            revisionErrors.push(`Conflicting manifest revision: ${expectedManifestRevision} vs ${patch.manifestRevision}`);
+        }
+        const suppliedRevision = expectedManifestRevision ?? patch.manifestRevision;
+        if (suppliedRevision !== undefined && suppliedRevision !== run.manifestRevision) {
+            revisionErrors.push(`Stale manifest revision: expected ${run.manifestRevision}, got ${suppliedRevision}`);
+        }
+        else if (suppliedRevision === undefined && run.reopenedRevision !== null) {
+            revisionErrors.push(`Manifest was refreshed; provide current manifestRevision ${run.manifestRevision}`);
+        }
+        return revisionErrors;
+    }
+    /**
+     * Refreshes the run's manifest with newly discovered assertions (undefined without a collector or when none are new): returns the reopened
+     * run view and the deferred reopen write; the prior receipt follows the new revision.
+     */
+    #expandAssertions(id, run, now, options) {
+        if (!options.collectAssertions)
+            return undefined;
+        const discovered = options.collectAssertions(run.manifest);
+        const mergedAssertions = [...new Map([...run.manifest.assertions, ...discovered].map(a => [a.id, a])).values()];
+        if (jsonHash(mergedAssertions) === jsonHash(run.manifest.assertions))
+            return undefined;
+        const nextManifest = {
+            ...run.manifest,
+            assertions: mergedAssertions,
+            refreshedAt: new Date(now).toISOString(),
+        };
+        const nextRevision = manifestRevision(nextManifest);
+        const updatedPriorReceipt = run.receipt ? {
+            ...run.receipt,
+            manifestRevision: run.receipt.manifestRevision !== undefined ? nextRevision : undefined,
+        } : undefined;
+        const reopen = this.#prepareReopen(id, run.manifest, nextManifest, nextRevision, updatedPriorReceipt, now);
+        options.beforeManifestCommit?.(nextManifest);
+        return {
+            run: {
+                ...run,
+                manifest: nextManifest,
+                manifestRevision: nextRevision,
+                receipt: updatedPriorReceipt,
+                status: "partial",
+                reopenedRevision: nextRevision,
+            },
+            reopen,
+        };
+    }
     checkpoint(id, input, now = Date.now(), checkSaves, finalize, expectedManifestRevision, options) {
         const patch = Value.Parse(LEARNING_RECEIPT_SCHEMA, input);
         const prepare = () => {
@@ -513,18 +580,7 @@ export class PeopleLearningStore {
                 throw new Error("Unknown review run");
             if (run.manifest.inventoryPending)
                 throw new Error("Inventory the missed window before checkpointing it");
-            const revisionErrors = [];
-            if (expectedManifestRevision !== undefined && patch.manifestRevision !== undefined &&
-                expectedManifestRevision !== patch.manifestRevision) {
-                revisionErrors.push(`Conflicting manifest revision: ${expectedManifestRevision} vs ${patch.manifestRevision}`);
-            }
-            const suppliedRevision = expectedManifestRevision ?? patch.manifestRevision;
-            if (suppliedRevision !== undefined && suppliedRevision !== run.manifestRevision) {
-                revisionErrors.push(`Stale manifest revision: expected ${run.manifestRevision}, got ${suppliedRevision}`);
-            }
-            else if (suppliedRevision === undefined && run.reopenedRevision !== null) {
-                revisionErrors.push(`Manifest was refreshed; provide current manifestRevision ${run.manifestRevision}`);
-            }
+            const revisionErrors = this.#validateRevision(run, patch, expectedManifestRevision);
             if (revisionErrors.length) {
                 const coverage = {
                     status: "invalid",
@@ -541,35 +597,11 @@ export class PeopleLearningStore {
                     .run(receiptId, id, patchJson, coverageJson, new Date(now).toISOString()));
                 return { kind: "finished", result: { receiptId, manifestRevision: run.manifestRevision, ...coverage, backlog: this.backlog() } };
             }
-            let assertionsExpanded = false;
-            let reopen;
-            if (options?.collectAssertions) {
-                const discovered = options.collectAssertions(run.manifest);
-                const mergedAssertions = [...new Map([...run.manifest.assertions, ...discovered].map(a => [a.id, a])).values()];
-                if (jsonHash(mergedAssertions) !== jsonHash(run.manifest.assertions)) {
-                    assertionsExpanded = true;
-                    const nextManifest = {
-                        ...run.manifest,
-                        assertions: mergedAssertions,
-                        refreshedAt: new Date(now).toISOString(),
-                    };
-                    const nextRevision = manifestRevision(nextManifest);
-                    const updatedPriorReceipt = run.receipt ? {
-                        ...run.receipt,
-                        manifestRevision: run.receipt.manifestRevision !== undefined ? nextRevision : undefined,
-                    } : undefined;
-                    reopen = this.#prepareReopen(id, run.manifest, nextManifest, nextRevision, updatedPriorReceipt, now);
-                    options.beforeManifestCommit?.(nextManifest);
-                    run = {
-                        ...run,
-                        manifest: nextManifest,
-                        manifestRevision: nextRevision,
-                        receipt: updatedPriorReceipt,
-                        status: "partial",
-                        reopenedRevision: nextRevision,
-                    };
-                }
-            }
+            const expansion = options ? this.#expandAssertions(id, run, now, options) : undefined;
+            const assertionsExpanded = expansion !== undefined;
+            const reopen = expansion?.reopen;
+            if (expansion)
+                run = expansion.run;
             const patchForMerge = assertionsExpanded && patch.manifestRevision !== undefined
                 ? { ...patch, manifestRevision: run.manifestRevision }
                 : patch;

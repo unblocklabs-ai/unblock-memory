@@ -2,7 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { UnblockMemoryConfig } from "./config.js";
 import type { CorpusMemorySearchResult } from "./contracts.js";
-import { decisionStageDeadline, resolveDecisionCredential, DecisionRequestError } from "./decision-client.js";
+import { decisionErrorFields, decisionStageDeadline, resolveDecisionCredential, DecisionRequestError } from "./decision-client.js";
 import { complementaryIndices, reviewMemoryRedundancy } from "./decision-review.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
 import { ApiQueryGenerator, fallbackQueries, QueryApiError, visibleQueryConversation } from "./query-generator.js";
@@ -17,7 +17,15 @@ import { setImmediate as yieldTurn } from "node:timers/promises";
 import { getSystemErrorMap } from "node:util";
 import { nonBlank, record } from "./guards.js";
 import type { RecallHitDisposition, RecallHitRecord, RecallLedgerWriter, RecallQueryOutcome } from "./recall-ledger.js";
-import { hasWhispererTrigger, trustedWhispererOrigin, type WhispererContribution, type WhispererPrompt } from "./whisperer-prompt.js";
+import {
+  guardReplayFinalize,
+  hasWhispererTrigger,
+  trustedWhispererOrigin,
+  whispererChatType,
+  withFinalize,
+  type WhispererContribution,
+  type WhispererPrompt,
+} from "./whisperer-prompt.js";
 import { WhispererAdmissionTracker } from "./whisperer-admission.js";
 import { planRecall, type RecallPlan } from "./memory-query-v2.js";
 import {
@@ -34,7 +42,6 @@ import {
 import { WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { createBrightnessWorkerPool, type BrightnessConfig } from "./memory-brightness.js";
 import { crystalDeliveryVersions, createCrystalLookup, recordCrystalHitsAtPath, type CrystalMatch, type CrystalTier } from "./memory-crystals.js";
-import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { filterActiveFleetCitations } from "./fleet-commons.js";
 import type { WhispererTurnOutcome } from "./fallback-search.js";
 
@@ -224,7 +231,8 @@ const DEFAULT_CRYSTAL_MAX_HINTS = 2;
 const systemErrorCodes = new Set([...getSystemErrorMap().values()].map(([code]) => code).concat("ENOTFOUND", "ABORT_ERR"));
 function failureFields(error: unknown) {
   if (error instanceof DecisionRequestError || error instanceof QueryApiError) {
-    return { errorCode: error.code, httpStatus: error.status };
+    const { code, status } = decisionErrorFields(error);
+    return { errorCode: code, httpStatus: status };
   }
   const fields = record(error);
   const name = fields?.name;
@@ -551,7 +559,7 @@ export function registerMemoryWhisperer(
     const identity = { ...derivedAudienceContext(hostContext, agentId, sessionKey), conversationId: context.ooda?.conversationId };
     const origin = trustedWhispererOrigin(hostContext);
     origin.threadId ??= nonBlank(hostContext.threadId);
-    const chatType = nonBlank(hostContext.chatType)?.toLowerCase() ?? chatTypeFromSessionKey(sessionKey);
+    const chatType = whispererChatType(hostContext);
     const derivedAudience = derivedObservations && resolveHintAudience(derivedObservations, identity);
     const crystalAudience = crystals && resolveHintAudience(crystals, identity);
     const audience = JSON.stringify([identity, origin, chatType, derivedAudience, crystalAudience]);
@@ -562,8 +570,7 @@ export function registerMemoryWhisperer(
       const replay = await admission.result;
       const result = replay?.audience === audience ? replay.contribution : undefined;
       if (!result) return skipped();
-      return hostSignal instanceof AbortSignal && result.finalize
-        ? { ...result, finalize: () => hostSignal.aborted ? undefined : result.finalize!() } : result;
+      return guardReplayFinalize(result, hostSignal instanceof AbortSignal ? hostSignal : undefined);
     }
     // A delayed rebuild of an already-superseded run was considered, but delivers no memory.
     if (admission.kind === "superseded") return skipped();
@@ -887,7 +894,7 @@ export function registerMemoryWhisperer(
       turn.measurement.contextChars = preview.result.appendContext.length;
       const countedCrystals = new Set<string>();
       let delivered = false;
-      return Object.defineProperty(preview.result, "finalize", { value: () => {
+      return withFinalize(preview.result, () => {
         if (!sessions.isCurrent(state) || (hostSignal instanceof AbortSignal && hostSignal.aborted)) return;
         const currentCrystals = crystalPath === undefined ? new Map<string, string>() :
           crystalDeliveryVersions(crystalPath, agentId, preview.crystal);
@@ -922,7 +929,7 @@ export function registerMemoryWhisperer(
           recordLedger(live.raw.length ? "emitted" : "rejected", recallRanking, recallSelection);
         }
         return live.result.appendContext === preview.result!.appendContext ? preview.result : live.result;
-      } });
+      });
     };
     // Prompt rebuilds need the same context, not another retrieval or an empty hook result.
     state.result = (async () => {

@@ -10,7 +10,7 @@ import { createDisposableLongSignal, setLongTimeout, type LongTimeout } from "./
 import { resolveDecisionCredential } from "./decision-client.js";
 import { nonBlank } from "./guards.js";
 import { canonicalCorpora, deepThoughtAudienceKey, derivedObservationGenerationsFresh, DEFAULT_DEEP_THOUGHT_JOB_RETENTION_MS,
-  type DeepThoughtStore } from "./deep-thought-store.js";
+  type DeepThoughtStore, type DerivedObservationKey } from "./deep-thought-store.js";
 import { isInteractionCategory, isRenderableInteractionClaim } from "./people-background.js";
 import { searchMemory, type MemoryCandidateManager } from "./memory-search.js";
 import { prepareQueryConversation } from "./query-contract.js";
@@ -799,6 +799,180 @@ async function pollDeepThoughtJob(active: ActiveContext, jobId: string, cancel: 
   return waited.outcome;
 }
 
+/** A synchronous wait on a job: a finished outcome drops its `jobId` (nothing left to poll); a hand-off keeps it. */
+async function awaitAndUnwrapJob(job: DeepThoughtJob, waitMs: number, signal: AbortSignal | undefined, now: () => number):
+  Promise<DeepThoughtOutcome> {
+  const waited = await awaitJob(job, waitMs, signal, now);
+  if (!waited.finished) return waited.outcome;
+  const { jobId: _jobId, ...outcome } = waited.outcome;
+  return outcome;
+}
+
+/** One admitted investigation: what its execution and finalization share. */
+type AdmittedRun = {
+  active: ActiveContext; deps: DeepThoughtDeps; store: DeepThoughtStore | undefined;
+  question: string; focus: string | undefined; maxHops: number | undefined; approvedCorpora: string[]; narrowed: boolean;
+  /** Collection generations captured within the admission wait (`undefined` = still pending in `generationsReady`). */
+  generations: Record<string, number> | undefined; generationsReady: Promise<Record<string, number> | undefined>;
+  keyFor: (generations: Record<string, number> | undefined) => DerivedObservationKey | undefined;
+  jobController: AbortController; runSignal: AbortSignal; timeoutSignal: AbortSignal | undefined; timeoutMs: number; admittedAt: number;
+  now: () => number; started: number;
+  base: () => Pick<DeepThoughtOutcome, "citations" | "openQuestions" | "hopsUsed" | "toolCallsUsed" | "elapsedMs">;
+  counter: ActiveCounter; jobs: Map<string, DeepThoughtJob>; jobRetentionMs: number;
+  /** Set once `lookup_person` runs: People dossiers can be corrected or revoked without a collection generation change. */
+  usedPeopleLookup: boolean;
+  /** The fresh row a verified answer may supersede, read before the run (`undefined` = never looked up). */
+  expectedFreshId?: string | null;
+};
+
+/** Runs one admitted investigation to an outcome, always releasing its concurrency slot. */
+async function executeDeepThoughtJob(admitted: AdmittedRun, job: DeepThoughtJob): Promise<DeepThoughtOutcome> {
+  const { active, deps, store, question, focus, maxHops, approvedCorpora, narrowed, generations, generationsReady, keyFor,
+    jobController, runSignal, timeoutSignal, timeoutMs, admittedAt, now, started, base, counter } = admitted;
+  /** Text each visited path/handle actually returned to the model: citation quotes must be grounded in it. */
+  const visitedEvidence = new Map<string, string[]>();
+  const remember = (source: string, text: string) => {
+    const texts = visitedEvidence.get(source) ?? [];
+    if (text) texts.push(text);
+    visitedEvidence.set(source, texts);
+  };
+  const recordToolCall = (name: string) => {
+    job.toolCallsUsed += 1;
+    job.lastTool = name;
+    persistJob(store, job);
+  };
+  /** Paths surfaced by search; when corpora are narrowed, reads are confined to these. */
+  const surfacedPaths = new Set<string>();
+  const searchRanking = deps.config.searchRanking ?? "retrieval";
+  const searchMinUsefulness = deps.config.searchMinUsefulness ?? 0;
+  const defaultSearchResults = deps.config.defaultSearchResults ?? DEFAULT_SEARCH_RESULTS;
+  const maxSnippetChars = deps.config.maxSnippetChars ?? 0;
+  const maxQuoteChars = deps.config.maxQuoteChars ?? 0;
+  const maxPeopleMatches = deps.config.maxPeopleMatches ?? 0;
+
+  try {
+    job.generations = generations ?? await abortable(generationsReady, runSignal);
+    const saveKey = keyFor(job.generations);
+    if (store && saveKey && !deps.skipSave) admitted.expectedFreshId = safely(() => store.freshDerivedObservationId(saveKey));
+    const { manager, error } = await abortable(Promise.resolve(deps.runtime.getMemorySearchManager(active)), runSignal);
+    if (!manager) return { ...base(), status: "unavailable", error: error ?? "memory unavailable" };
+    let apiKey: string | undefined;
+    if (searchRanking === "decision") {
+      try {
+        apiKey = await abortable(Promise.resolve((deps.resolveCredential ?? (() => resolveDecisionCredential(deps.decisionModel)))()), runSignal);
+      } catch { /* Judging is optional; retrieval fallback still returns local evidence. */ }
+      runSignal.throwIfAborted();
+    }
+
+    const bound: ToolBinding = { active, manager, approvedCorpora, remember, recordToolCall, surfacedPaths };
+    const tools: StewardToolDef[] = [
+      searchMemoryTool(bound, { decisionModel: deps.decisionModel, apiKey: searchRanking === "decision" ? apiKey : undefined,
+        searchMinUsefulness, defaultSearchResults, maxSnippetChars }),
+      readMemoryTool(bound, narrowed),
+    ];
+    const origin = callerOrigin(active);
+    if (deps.people?.enabled && origin.provider && origin.accountId) {
+      tools.push(lookupPersonTool(bound, deps.people.stores, origin, maxPeopleMatches, () => { admitted.usedPeopleLookup = true; }));
+    }
+
+    const input = [
+      `Question: ${question}`,
+      ...(focus ? [`Focus: ${focus}`] : []),
+      `Approved corpora: ${approvedCorpora.join(", ") || "(none)"}`,
+      `Today: ${new Date().toISOString().slice(0, 10)}`,
+    ].join("\n");
+    const configMaxTurns = deps.config.maxTurns;
+    const maxTurns = maxHops !== undefined && configMaxTurns > 0
+      ? Math.min(maxHops, configMaxTurns)
+      : (maxHops ?? configMaxTurns);
+    const run = await deps.runner.run<DeepThoughtResult>({
+      purpose: "deep_thought",
+      systemPrompt: CURATOR_SYSTEM_PROMPT,
+      userPrompt: input,
+      tools,
+      submitSchema: DEEP_THOUGHT_RESULT_SCHEMA,
+      maxTurns,
+      maxToolCalls: deps.config.maxToolCalls,
+      // Only what is left of the admission deadline, so the runner's wrap-up reserve fires before runSignal does.
+      wallTimeoutMs: timeoutMs > 0 ? Math.max(1, timeoutMs - (Date.now() - admittedAt)) : timeoutMs,
+      ...(deps.config.wrapUpReserveMs !== undefined ? { wrapUpReserveMs: deps.config.wrapUpReserveMs } : {}),
+      signal: runSignal,
+      ...(deps.config.maxInputTokens !== undefined ? { maxInputTokens: deps.config.maxInputTokens } : {}),
+      ...(deps.config.maxToolResultChars !== undefined ? { maxToolResultChars: deps.config.maxToolResultChars } : {}),
+      ...(deps.config.model ? { model: deps.config.model } : {}),
+      ...(deps.config.reasoning ? { reasoning: deps.config.reasoning } : {}),
+    });
+    const elapsedMs = Math.max(0, now() - started);
+    const counts = { hopsUsed: run.turns, toolCallsUsed: job.toolCallsUsed, elapsedMs, usage: run.usage, corpora: approvedCorpora };
+    if (!run.ok) {
+      const status: DeepThoughtOutcome["status"] = jobController.signal.aborted ? "cancelled"
+        : run.code === "timeout" ? "timed_out"
+        : run.code === "aborted" ? (timeoutSignal?.aborted ? "timed_out" : "cancelled")
+        : run.code === "budget_exhausted" ? "incomplete"
+        : run.code === "missing_credentials" ? "unavailable"
+        : "failed";
+      return { status, citations: [], openQuestions: [], ...counts, error: clip(run.error, 300) };
+    }
+    const result = Value.Check(DEEP_THOUGHT_RESULT_SCHEMA, run.data) ? run.data : undefined;
+    const { kept, dropped } = verifyCitations(result?.citations ?? [], visitedEvidence, maxQuoteChars);
+    return {
+      status: result ? run.status : "incomplete",
+      ...(result ? { answer: result.answer, confidence: kept.length || !result.citations.length ? result.confidence : "low" } : {}),
+      citations: kept,
+      openQuestions: result?.openQuestions ?? [],
+      ...counts,
+      ...(dropped ? { unverifiedCitationsDropped: dropped } : {}),
+    };
+  } catch (error) {
+    const outcome = { ...base(), toolCallsUsed: job.toolCallsUsed, corpora: approvedCorpora };
+    if (jobController.signal.aborted) return { ...outcome, status: "cancelled", error: "cancelled by caller" };
+    if (timeoutSignal?.aborted) return { ...outcome, status: "timed_out", error: `deep_thought exceeded ${timeoutMs}ms` };
+    const usage = (error as { usage?: StewardUsage } | undefined)?.usage;
+    return { ...outcome, status: "failed", error: clip(error instanceof Error ? error.message : String(error), 300),
+      ...(usage ? { usage } : {}) };
+  } finally {
+    counter.active = Math.max(0, counter.active - 1);
+  }
+}
+
+/**
+ * Settles a job's outcome: reports generations, saves a verified answer as the cached derived observation, persists the
+ * outcome and arms retention for a handed-off job.
+ */
+async function finalizeDeepThoughtJob(admitted: AdmittedRun, job: DeepThoughtJob, outcome: DeepThoughtOutcome): Promise<DeepThoughtOutcome> {
+  const { deps, store, approvedCorpora, keyFor, runSignal, jobs, jobRetentionMs } = admitted;
+  let finalOutcome = outcome;
+  // Compound: a complete answer with at least one grounded citation, none dropped, and no People lookup becomes the
+  // cached answer for this exact key.
+  const citationsVerified = finalOutcome.citations.length > 0 && !finalOutcome.unverifiedCitationsDropped;
+  const snapshot = job.generations;
+  const saveKey = keyFor(snapshot);
+  if (deps.reportGenerations && snapshot && Object.keys(snapshot).length) {
+    finalOutcome = { ...finalOutcome, collectionGenerations: { ...snapshot } };
+  }
+  if (!deps.skipSave && store && saveKey && snapshot && finalOutcome.status === "complete" && nonBlank(finalOutcome.answer) &&
+      finalOutcome.confidence && citationsVerified && !admitted.usedPeopleLookup) {
+    const predecessor = admitted.expectedFreshId;
+    const current = predecessor === undefined ? undefined :
+      await abortable(captureGenerations(deps, approvedCorpora), runSignal).catch(() => undefined);
+    const saved = predecessor !== undefined && derivedObservationGenerationsFresh(snapshot, current) && !runSignal.aborted ?
+      safely(() => store.saveDerivedObservation({
+        ...saveKey, collectionGenerations: snapshot, answer: finalOutcome.answer!, confidence: finalOutcome.confidence!,
+        citations: finalOutcome.citations, openQuestions: finalOutcome.openQuestions, sourceJobId: job.id,
+      }, predecessor)) : undefined;
+    if (saved) finalOutcome = { ...finalOutcome, derivedObservationId: saved.id };
+  }
+  if (job.handedOff) finalOutcome = { ...finalOutcome, jobId: job.id };
+  persistJob(store, job, { outcome: { ...finalOutcome, jobId: job.id }, retentionMs: jobRetentionMs });
+  job.outcome = finalOutcome;
+  if (!job.handedOff) jobs.delete(job.id);
+  else if (jobs.has(job.id) && jobRetentionMs > 0) {
+    job.expiresAt = Date.now() + jobRetentionMs;
+    job.cleanupTimer = setLongTimeout(() => jobs.delete(job.id), jobRetentionMs, { unref: true });
+  }
+  return finalOutcome;
+}
+
 /**
  * Runs one caller-scoped multi-hop investigation (or polls/cancels a handed-off background job).
  * Every tool is bound to the caller's exact context: identical `requestContext`, `agentId`, approved corpora and account.
@@ -887,10 +1061,7 @@ async function runDeepThought(
     if (existing) {
       deadline?.dispose();
       const waitMs = syncWaitMs > 0 ? Math.max(1, syncWaitMs - (performance.now() - waitStarted)) : 0;
-      const waited = await awaitJob(existing, waitMs, signal, now);
-      if (!waited.finished) return waited.outcome;
-      const { jobId: _jobId, ...outcome } = waited.outcome;
-      return outcome;
+      return awaitAndUnwrapJob(existing, waitMs, signal, now);
     }
   }
   if (store && cacheKey && generations && !params.fresh && !deps.bypassCache) {
@@ -927,116 +1098,9 @@ async function runDeepThought(
 
   const jobId = `dt_${randomUUID().slice(0, 12)}`;
 
-  /** Set once `lookup_person` runs: People dossiers can be corrected or revoked without a collection generation change. */
-  let usedPeopleLookup = false;
-  let expectedFreshId: string | null | undefined;
-  const executeJob = async (job: DeepThoughtJob): Promise<DeepThoughtOutcome> => {
-    /** Text each visited path/handle actually returned to the model: citation quotes must be grounded in it. */
-    const visitedEvidence = new Map<string, string[]>();
-    const remember = (source: string, text: string) => {
-      const texts = visitedEvidence.get(source) ?? [];
-      if (text) texts.push(text);
-      visitedEvidence.set(source, texts);
-    };
-    const recordToolCall = (name: string) => {
-      job.toolCallsUsed += 1;
-      job.lastTool = name;
-      persistJob(store, job);
-    };
-    /** Paths surfaced by search; when corpora are narrowed, reads are confined to these. */
-    const surfacedPaths = new Set<string>();
-    const searchRanking = deps.config.searchRanking ?? "retrieval";
-    const searchMinUsefulness = deps.config.searchMinUsefulness ?? 0;
-    const defaultSearchResults = deps.config.defaultSearchResults ?? DEFAULT_SEARCH_RESULTS;
-    const maxSnippetChars = deps.config.maxSnippetChars ?? 0;
-    const maxQuoteChars = deps.config.maxQuoteChars ?? 0;
-    const maxPeopleMatches = deps.config.maxPeopleMatches ?? 0;
-
-    try {
-      job.generations = generations ?? await abortable(generationsReady, runSignal);
-      const saveKey = keyFor(job.generations);
-      if (store && saveKey && !deps.skipSave) expectedFreshId = safely(() => store.freshDerivedObservationId(saveKey));
-      const { manager, error } = await abortable(Promise.resolve(deps.runtime.getMemorySearchManager(active)), runSignal);
-      if (!manager) return { ...base(), status: "unavailable", error: error ?? "memory unavailable" };
-      let apiKey: string | undefined;
-      if (searchRanking === "decision") {
-        try {
-          apiKey = await abortable(Promise.resolve((deps.resolveCredential ?? (() => resolveDecisionCredential(deps.decisionModel)))()), runSignal);
-        } catch { /* Judging is optional; retrieval fallback still returns local evidence. */ }
-        runSignal.throwIfAborted();
-      }
-
-      const bound: ToolBinding = { active, manager, approvedCorpora, remember, recordToolCall, surfacedPaths };
-      const tools: StewardToolDef[] = [
-        searchMemoryTool(bound, { decisionModel: deps.decisionModel, apiKey: searchRanking === "decision" ? apiKey : undefined,
-          searchMinUsefulness, defaultSearchResults, maxSnippetChars }),
-        readMemoryTool(bound, narrowed),
-      ];
-      const origin = callerOrigin(active);
-      if (deps.people?.enabled && origin.provider && origin.accountId) {
-        tools.push(lookupPersonTool(bound, deps.people.stores, origin, maxPeopleMatches, () => { usedPeopleLookup = true; }));
-      }
-
-      const input = [
-        `Question: ${question}`,
-        ...(focus ? [`Focus: ${focus}`] : []),
-        `Approved corpora: ${approvedCorpora.join(", ") || "(none)"}`,
-        `Today: ${new Date().toISOString().slice(0, 10)}`,
-      ].join("\n");
-      const configMaxTurns = deps.config.maxTurns;
-      const maxTurns = params.maxHops !== undefined && configMaxTurns > 0
-        ? Math.min(params.maxHops, configMaxTurns)
-        : (params.maxHops ?? configMaxTurns);
-      const run = await deps.runner.run<DeepThoughtResult>({
-        purpose: "deep_thought",
-        systemPrompt: CURATOR_SYSTEM_PROMPT,
-        userPrompt: input,
-        tools,
-        submitSchema: DEEP_THOUGHT_RESULT_SCHEMA,
-        maxTurns,
-        maxToolCalls: deps.config.maxToolCalls,
-        // Only what is left of the admission deadline, so the runner's wrap-up reserve fires before runSignal does.
-        wallTimeoutMs: timeoutMs > 0 ? Math.max(1, timeoutMs - (Date.now() - admittedAt)) : timeoutMs,
-        ...(deps.config.wrapUpReserveMs !== undefined ? { wrapUpReserveMs: deps.config.wrapUpReserveMs } : {}),
-        signal: runSignal,
-        ...(deps.config.maxInputTokens !== undefined ? { maxInputTokens: deps.config.maxInputTokens } : {}),
-        ...(deps.config.maxToolResultChars !== undefined ? { maxToolResultChars: deps.config.maxToolResultChars } : {}),
-        ...(deps.config.model ? { model: deps.config.model } : {}),
-        ...(deps.config.reasoning ? { reasoning: deps.config.reasoning } : {}),
-      });
-      const elapsedMs = Math.max(0, now() - started);
-      const counts = { hopsUsed: run.turns, toolCallsUsed: job.toolCallsUsed, elapsedMs, usage: run.usage, corpora: approvedCorpora };
-      if (!run.ok) {
-        const status: DeepThoughtOutcome["status"] = jobController.signal.aborted ? "cancelled"
-          : run.code === "timeout" ? "timed_out"
-          : run.code === "aborted" ? (timeoutSignal?.aborted ? "timed_out" : "cancelled")
-          : run.code === "budget_exhausted" ? "incomplete"
-          : run.code === "missing_credentials" ? "unavailable"
-          : "failed";
-        return { status, citations: [], openQuestions: [], ...counts, error: clip(run.error, 300) };
-      }
-      const result = Value.Check(DEEP_THOUGHT_RESULT_SCHEMA, run.data) ? run.data : undefined;
-      const { kept, dropped } = verifyCitations(result?.citations ?? [], visitedEvidence, maxQuoteChars);
-      return {
-        status: result ? run.status : "incomplete",
-        ...(result ? { answer: result.answer, confidence: kept.length || !result.citations.length ? result.confidence : "low" } : {}),
-        citations: kept,
-        openQuestions: result?.openQuestions ?? [],
-        ...counts,
-        ...(dropped ? { unverifiedCitationsDropped: dropped } : {}),
-      };
-    } catch (error) {
-      const outcome = { ...base(), toolCallsUsed: job.toolCallsUsed, corpora: approvedCorpora };
-      if (jobController.signal.aborted) return { ...outcome, status: "cancelled", error: "cancelled by caller" };
-      if (timeoutSignal?.aborted) return { ...outcome, status: "timed_out", error: `deep_thought exceeded ${timeoutMs}ms` };
-      const usage = (error as { usage?: StewardUsage } | undefined)?.usage;
-      return { ...outcome, status: "failed", error: clip(error instanceof Error ? error.message : String(error), 300),
-        ...(usage ? { usage } : {}) };
-    } finally {
-      counter.active = Math.max(0, counter.active - 1);
-    }
-  };
-
+  const admitted: AdmittedRun = { active, deps, store, question, focus, maxHops: params.maxHops, approvedCorpora, narrowed, generations,
+    generationsReady, keyFor, jobController, runSignal, timeoutSignal, timeoutMs, admittedAt, now, started, base, counter, jobs,
+    jobRetentionMs, usedPeopleLookup: false };
   const job: DeepThoughtJob = {
     id: jobId,
     agentId: active.agentId,
@@ -1054,48 +1118,13 @@ async function runDeepThought(
     promise: undefined as unknown as Promise<DeepThoughtOutcome>,
   };
   persistJob(store, job);
-  job.promise = executeJob(job).then(async outcome => {
-    let finalOutcome = outcome;
-    // Compound: a complete answer with at least one grounded citation, none dropped, and no People lookup becomes the
-    // cached answer for this exact key.
-    const citationsVerified = finalOutcome.citations.length > 0 && !finalOutcome.unverifiedCitationsDropped;
-    const snapshot = job.generations;
-    const saveKey = keyFor(snapshot);
-    if (deps.reportGenerations && snapshot && Object.keys(snapshot).length) {
-      finalOutcome = { ...finalOutcome, collectionGenerations: { ...snapshot } };
-    }
-    if (!deps.skipSave && store && saveKey && snapshot && finalOutcome.status === "complete" && nonBlank(finalOutcome.answer) &&
-        finalOutcome.confidence && citationsVerified && !usedPeopleLookup) {
-      const predecessor = expectedFreshId;
-      const current = predecessor === undefined ? undefined :
-        await abortable(captureGenerations(deps, approvedCorpora), runSignal).catch(() => undefined);
-      const saved = predecessor !== undefined && derivedObservationGenerationsFresh(snapshot, current) && !runSignal.aborted ?
-        safely(() => store.saveDerivedObservation({
-          ...saveKey, collectionGenerations: snapshot, answer: finalOutcome.answer!, confidence: finalOutcome.confidence!,
-          citations: finalOutcome.citations, openQuestions: finalOutcome.openQuestions, sourceJobId: jobId,
-        }, predecessor)) : undefined;
-      if (saved) finalOutcome = { ...finalOutcome, derivedObservationId: saved.id };
-    }
-    if (job.handedOff) finalOutcome = { ...finalOutcome, jobId };
-    persistJob(store, job, { outcome: { ...finalOutcome, jobId }, retentionMs: jobRetentionMs });
-    job.outcome = finalOutcome;
-    if (!job.handedOff) jobs.delete(jobId);
-    else if (jobs.has(jobId) && jobRetentionMs > 0) {
-      job.expiresAt = Date.now() + jobRetentionMs;
-      job.cleanupTimer = setLongTimeout(() => jobs.delete(jobId), jobRetentionMs, { unref: true });
-    }
-    return finalOutcome;
-  }).finally(() => deadline?.dispose());
+  job.promise = executeDeepThoughtJob(admitted, job).then(outcome => finalizeDeepThoughtJob(admitted, job, outcome))
+    .finally(() => deadline?.dispose());
   jobs.set(jobId, job);
 
   // The generations wait already spent part of syncWaitMs (0 = wait forever stays forever).
   const remainingWaitMs = syncWaitMs > 0 ? Math.max(1, syncWaitMs - (performance.now() - waitStarted)) : 0;
-  const waited = await awaitJob(job, remainingWaitMs, signal, now);
-  if (waited.finished) {
-    const { jobId: _droppedJobId, ...syncOutcome } = waited.outcome;
-    return syncOutcome;
-  }
-  return waited.outcome;
+  return awaitAndUnwrapJob(job, remainingWaitMs, signal, now);
 }
 
 /**

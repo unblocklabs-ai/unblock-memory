@@ -15,13 +15,23 @@ export declare function openMemoryDatabase(path: string, { busyTimeoutMs }?: {
 }): DatabaseSync;
 /** Runs synchronous writes atomically; never pass an async callback. */
 export declare function immediateTransaction<T>(db: DatabaseSync, fn: () => T): T;
+/** Joins an active transaction or starts an `IMMEDIATE` write transaction; never pass an async callback. */
+export declare function inTransaction<T>(db: DatabaseSync, fn: () => T): T;
+/** Joins an active transaction or starts a deferred read-snapshot transaction; never pass an async callback. */
+export declare function readTransaction<T>(db: DatabaseSync, fn: () => T): T;
 /** Runs `fn` with a temporary per-connection busy timeout, restoring the previous one afterwards. */
 export declare function withBusyTimeout<T>(db: DatabaseSync, busyTimeoutMs: number, fn: () => T): T;
 /**
  * Double-checked schema install: `ready()` first runs lock-free (avoiding the write lock on every open),
- * then again under `BEGIN IMMEDIATE` before `install()` runs in that same transaction.
+ * then again inside a write transaction (joining an outer one when already active) before `install()` runs.
  */
 export declare function ensureSchemaUnderWriteLock(db: DatabaseSync, ready: () => boolean, install: () => void): void;
+/** Opens an existing memory database read-only, runs `fn`, and always closes it (returns `fallback` if absent). */
+export declare function withReadOnlyMemoryDb<T>(path: string, fallback: T, fn: (db: DatabaseSync) => T, options?: {
+    busyTimeoutMs?: number;
+    tolerateOpenError?: boolean;
+    queryOnly?: boolean;
+}): T;
 export declare function tableExists(db: DatabaseSync, name: string): boolean;
 export declare function readTableColumns(db: DatabaseSync, name: string): ReadonlySet<string>;
 /** File existence no longer tells us which feature has initialized its tables. */

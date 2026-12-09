@@ -272,24 +272,28 @@ export function oodaMessage(event) {
             ? { senderId, senderName, senderIdentity: { id: senderId, senderKind: "human" } } : undefined,
     };
 }
-export function oodaMessageEvent(event) {
+function oodaEventEnvelope(event) {
     return {
         type: "message", id: event.eventId, seq: event.seq, timestamp: event.occurredAt, observedAt: event.observedAt,
-        runId: event.runId, kind: event.kind, message: oodaMessage(event),
+        runId: event.runId, kind: event.kind,
     };
+}
+export function oodaMessageEvent(event) {
+    return { ...oodaEventEnvelope(event), message: oodaMessage(event) };
 }
 /** Supply transport fields from the durable conversation, not from model-authored content. */
 export function oodaTranscriptEvent(event, conversation) {
     const message = oodaMessage(event);
+    const pi = record(event.payload.message);
     const { medium, conversationId, threadId } = conversation;
     const human = message.__openclaw;
-    return { ...oodaMessageEvent(event), type: event.kind === "compaction" ? "compaction" : "message",
+    return { ...oodaEventEnvelope(event), type: event.kind === "compaction" ? "compaction" : "message",
         timestamp: new Date(event.occurredAt).toISOString(), message: {
             ...message, senderId: message.senderId ?? undefined,
-            channel: typeof record(event.payload.message)?.channel === "string" ? String(record(event.payload.message)?.channel) : undefined,
-            model: typeof record(event.payload.message)?.model === "string" ? String(record(event.payload.message)?.model)
+            channel: typeof pi?.channel === "string" ? pi.channel : undefined,
+            model: typeof pi?.model === "string" ? pi.model
                 : typeof event.payload.model === "string" ? event.payload.model : undefined,
-            ...(event.kind === "assistant" && !record(event.payload.message) ? {
+            ...(event.kind === "assistant" && !pi ? {
                 stopReason: event.payload.aborted === true ? "aborted" : "stop",
             } : {}),
             __openclaw: {

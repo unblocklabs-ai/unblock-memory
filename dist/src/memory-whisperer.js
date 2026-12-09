@@ -1,5 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
-import { decisionStageDeadline, resolveDecisionCredential, DecisionRequestError } from "./decision-client.js";
+import { decisionErrorFields, decisionStageDeadline, resolveDecisionCredential, DecisionRequestError } from "./decision-client.js";
 import { complementaryIndices, reviewMemoryRedundancy } from "./decision-review.js";
 import { ApiQueryGenerator, fallbackQueries, QueryApiError, visibleQueryConversation } from "./query-generator.js";
 import { queryUserText } from "./response-text.js";
@@ -12,14 +12,13 @@ import { abortable, abortedByTimeout } from "./abortable.js";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { getSystemErrorMap } from "node:util";
 import { nonBlank, record } from "./guards.js";
-import { hasWhispererTrigger, trustedWhispererOrigin } from "./whisperer-prompt.js";
+import { guardReplayFinalize, hasWhispererTrigger, trustedWhispererOrigin, whispererChatType, withFinalize, } from "./whisperer-prompt.js";
 import { WhispererAdmissionTracker } from "./whisperer-admission.js";
 import { planRecall } from "./memory-query-v2.js";
 import { canonicalCorpora, DEFAULT_DERIVED_MATCH_MIN_SHARED_TOKENS, DEFAULT_DERIVED_MATCH_MIN_TOKEN_OVERLAP, deepThoughtAudienceKey, derivedObservationGenerationsFresh, filterCurrentDerivedObservations, readDerivedObservationCandidates, } from "./deep-thought-store.js";
 import { WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { createBrightnessWorkerPool } from "./memory-brightness.js";
 import { crystalDeliveryVersions, createCrystalLookup, recordCrystalHitsAtPath } from "./memory-crystals.js";
-import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { filterActiveFleetCitations } from "./fleet-commons.js";
 const MAX_GENERATION_TIMEOUT_MS = DEFAULTS.memoryWhisperer.maxQueryGenMs;
 // Tracker sizes; `0` = unlimited.
@@ -125,7 +124,8 @@ const DEFAULT_CRYSTAL_MAX_HINTS = 2;
 const systemErrorCodes = new Set([...getSystemErrorMap().values()].map(([code]) => code).concat("ENOTFOUND", "ABORT_ERR"));
 function failureFields(error) {
     if (error instanceof DecisionRequestError || error instanceof QueryApiError) {
-        return { errorCode: error.code, httpStatus: error.status };
+        const { code, status } = decisionErrorFields(error);
+        return { errorCode: code, httpStatus: status };
     }
     const fields = record(error);
     const name = fields?.name;
@@ -373,7 +373,7 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
         const identity = { ...derivedAudienceContext(hostContext, agentId, sessionKey), conversationId: context.ooda?.conversationId };
         const origin = trustedWhispererOrigin(hostContext);
         origin.threadId ??= nonBlank(hostContext.threadId);
-        const chatType = nonBlank(hostContext.chatType)?.toLowerCase() ?? chatTypeFromSessionKey(sessionKey);
+        const chatType = whispererChatType(hostContext);
         const derivedAudience = derivedObservations && resolveHintAudience(derivedObservations, identity);
         const crystalAudience = crystals && resolveHintAudience(crystals, identity);
         const audience = JSON.stringify([identity, origin, chatType, derivedAudience, crystalAudience]);
@@ -385,8 +385,7 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
             const result = replay?.audience === audience ? replay.contribution : undefined;
             if (!result)
                 return skipped();
-            return hostSignal instanceof AbortSignal && result.finalize
-                ? { ...result, finalize: () => hostSignal.aborted ? undefined : result.finalize() } : result;
+            return guardReplayFinalize(result, hostSignal instanceof AbortSignal ? hostSignal : undefined);
         }
         // A delayed rebuild of an already-superseded run was considered, but delivers no memory.
         if (admission.kind === "superseded")
@@ -724,53 +723,53 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
             turn.measurement.contextChars = preview.result.appendContext.length;
             const countedCrystals = new Set();
             let delivered = false;
-            return Object.defineProperty(preview.result, "finalize", { value: () => {
-                    if (!sessions.isCurrent(state) || (hostSignal instanceof AbortSignal && hostSignal.aborted))
-                        return;
-                    const currentCrystals = crystalPath === undefined ? new Map() :
-                        crystalDeliveryVersions(crystalPath, agentId, preview.crystal);
-                    const live = pack(activeRaw(preview.raw), activeDerived(preview.derived), preview.crystal.filter(({ crystal }) => currentCrystals.get(crystal.id) === approvedCrystals.get(crystal.id)));
-                    if (!live.result) {
-                        if (rawEmitted.length)
-                            recordLedger("rejected", recallRanking, recallSelection);
-                        return;
-                    }
-                    for (const { id } of live.raw)
-                        passages.set(id, state.turn);
-                    for (const match of live.derived)
-                        syntheses.set(match.observation.id, state.turn);
-                    const ids = [];
-                    for (const { crystal } of live.crystal) {
-                        recentCrystals.set(crystal.id, state.turn);
-                        if (!countedCrystals.has(crystal.id))
-                            ids.push(crystal.id);
-                        countedCrystals.add(crystal.id);
-                    }
-                    if (ids.length) {
-                        const record = () => {
-                            try {
-                                recordCrystalHits(agentId, ids);
-                            }
-                            catch (error) {
-                                log("warn", "crystal_hits_unrecorded", failureFields(error));
-                            }
-                        };
-                        if (crystals?.recordHits)
-                            record();
-                        else
-                            setImmediate(record);
-                    }
-                    if (!delivered) {
-                        delivered = true;
-                        diagnostics?.record(agentId, "memory", "emitted");
-                    }
-                    if (rawEmitted.length) {
-                        for (const [index, { id }] of live.raw.entries())
-                            recallSelection?.set(id, { disposition: "emitted", finalRank: index + 1 });
-                        recordLedger(live.raw.length ? "emitted" : "rejected", recallRanking, recallSelection);
-                    }
-                    return live.result.appendContext === preview.result.appendContext ? preview.result : live.result;
-                } });
+            return withFinalize(preview.result, () => {
+                if (!sessions.isCurrent(state) || (hostSignal instanceof AbortSignal && hostSignal.aborted))
+                    return;
+                const currentCrystals = crystalPath === undefined ? new Map() :
+                    crystalDeliveryVersions(crystalPath, agentId, preview.crystal);
+                const live = pack(activeRaw(preview.raw), activeDerived(preview.derived), preview.crystal.filter(({ crystal }) => currentCrystals.get(crystal.id) === approvedCrystals.get(crystal.id)));
+                if (!live.result) {
+                    if (rawEmitted.length)
+                        recordLedger("rejected", recallRanking, recallSelection);
+                    return;
+                }
+                for (const { id } of live.raw)
+                    passages.set(id, state.turn);
+                for (const match of live.derived)
+                    syntheses.set(match.observation.id, state.turn);
+                const ids = [];
+                for (const { crystal } of live.crystal) {
+                    recentCrystals.set(crystal.id, state.turn);
+                    if (!countedCrystals.has(crystal.id))
+                        ids.push(crystal.id);
+                    countedCrystals.add(crystal.id);
+                }
+                if (ids.length) {
+                    const record = () => {
+                        try {
+                            recordCrystalHits(agentId, ids);
+                        }
+                        catch (error) {
+                            log("warn", "crystal_hits_unrecorded", failureFields(error));
+                        }
+                    };
+                    if (crystals?.recordHits)
+                        record();
+                    else
+                        setImmediate(record);
+                }
+                if (!delivered) {
+                    delivered = true;
+                    diagnostics?.record(agentId, "memory", "emitted");
+                }
+                if (rawEmitted.length) {
+                    for (const [index, { id }] of live.raw.entries())
+                        recallSelection?.set(id, { disposition: "emitted", finalRank: index + 1 });
+                    recordLedger(live.raw.length ? "emitted" : "rejected", recallRanking, recallSelection);
+                }
+                return live.result.appendContext === preview.result.appendContext ? preview.result : live.result;
+            });
         };
         // Prompt rebuilds need the same context, not another retrieval or an empty hook result.
         state.result = (async () => {

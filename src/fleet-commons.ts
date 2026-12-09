@@ -74,15 +74,9 @@ export function resolveFleetCommonsConfig(value: unknown = undefined): FleetComm
   if (typeof syncIntervalMinutes !== "number" || !Number.isFinite(syncIntervalMinutes * 60_000) || syncIntervalMinutes < 0) {
     throw new Error("fleetCommons.syncIntervalMinutes must be non-negative and finite");
   }
-  if (typeof timeoutMs !== "number" || !Number.isSafeInteger(timeoutMs) || timeoutMs < 0) {
-    throw new Error("fleetCommons.timeoutMs must be a non-negative integer");
-  }
-  if (typeof maxEntries !== "number" || !Number.isSafeInteger(maxEntries) || maxEntries < 0) {
-    throw new Error("fleetCommons.maxEntries must be a non-negative integer");
-  }
-  if (typeof maxFeedBytes !== "number" || !Number.isSafeInteger(maxFeedBytes) || maxFeedBytes < 0) {
-    throw new Error("fleetCommons.maxFeedBytes must be a non-negative integer");
-  }
+  if (!validLimit(timeoutMs)) throw new Error("fleetCommons.timeoutMs must be a non-negative integer");
+  if (!validLimit(maxEntries)) throw new Error("fleetCommons.maxEntries must be a non-negative integer");
+  if (!validLimit(maxFeedBytes)) throw new Error("fleetCommons.maxFeedBytes must be a non-negative integer");
   if (maxTitleChars !== undefined && !validLimit(maxTitleChars)) throw new Error("fleetCommons.maxTitleChars must be a non-negative safe integer");
   if (maxBodyChars !== undefined && !validLimit(maxBodyChars)) throw new Error("fleetCommons.maxBodyChars must be a non-negative safe integer");
   const endpoint = nonBlank(value.endpoint);
@@ -239,14 +233,10 @@ function ensureFleetCommonsSchema(db: DatabaseSync): void {
   });
 }
 
-class FleetCommonsStore {
-  readonly db: DatabaseSync;
-  constructor(path: string) {
-    this.db = openMemoryDatabase(path);
-    try { ensureFleetCommonsSchema(this.db); }
-    catch (error) { this.db.close(); throw error; }
-  }
-  close(): void { this.db.close(); }
+function openFleetCommonsDb(path: string): DatabaseSync {
+  const db = openMemoryDatabase(path);
+  try { ensureFleetCommonsSchema(db); return db; }
+  catch (error) { db.close(); throw error; }
 }
 
 function decodeEntry(row: Record<string, unknown>): FleetCommonsEntry {
@@ -784,29 +774,29 @@ async function projectSync(options: FleetCommonsSyncOptions, db: DatabaseSync, p
 }
 
 async function syncOnce(options: FleetCommonsSyncOptions, path: string): Promise<FleetCommonsSyncResult> {
-  const cache = new FleetCommonsStore(path);
+  const db = openFleetCommonsDb(path);
   try {
     const origin = feedOrigin(options.config), terms = forbiddenTerms(options);
-    const generation = activatePolicy(cache.db, options.config, origin, terms);
-    const prepared = await prepareSync(options, cache.db, terms);
+    const generation = activatePolicy(db, options.config, origin, terms);
+    const prepared = await prepareSync(options, db, terms);
     const apply = (store: FleetCommonsProjectionStore, enqueue: EnqueueProjection = run => run(), embed?: () => Promise<void>) =>
       withProjectionLock(path, options.signal, async (): Promise<FleetCommonsSyncResult> => {
-        const commit = await enqueue(() => projectSync(options, cache.db, prepared, store, origin, generation, !embed && (options.embed ?? true)));
+        const commit = await enqueue(() => projectSync(options, db, prepared, store, origin, generation, !embed && (options.embed ?? true)));
         if (commit.fenced) return { status: "not_modified", count: commit.count, changed: false, rejected: [] };
         if (commit.project && options.embed !== false) await embed?.();
         return enqueue(async () => {
           options.signal?.throwIfAborted();
-          immediateTransaction(cache.db, () => {
+          immediateTransaction(db, () => {
             // Policy activation can invalidate this snapshot while the projection is embedding.
-            if (readMeta(cache.db, "sync_generation") !== commit.committedGeneration) return;
-            if (commit.project) writeMeta(cache.db, "feed_digest", commit.digest);
-            writeMeta(cache.db, "last_sync_at_ms", String(prepared.now));
+            if (readMeta(db, "sync_generation") !== commit.committedGeneration) return;
+            if (commit.project) writeMeta(db, "feed_digest", commit.digest);
+            writeMeta(db, "last_sync_at_ms", String(prepared.now));
           });
           return { status: prepared.status, count: commit.entries.length, changed: commit.project, rejected: commit.rejected };
         });
       });
     return await ("commit" in options ? options.commit(apply) : apply(options.store));
-  } finally { cache.close(); }
+  } finally { db.close(); }
 }
 
 const pendingSyncs = new Map<string, Promise<FleetCommonsSyncResult>>();

@@ -1,5 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
-import { createMemoryReaders, HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
+import { createMemoryReaders, HOT_PATH_BUSY_TIMEOUT_MS, tableExists } from "./memory-database.js";
 import { conversationAudienceKey, directAudienceKey } from "./expectations-store.js";
 import { nonBlank, record } from "./guards.js";
 import { queryUserText } from "./response-text.js";
@@ -12,9 +12,6 @@ export const EXPECTATIONS_WHISPERER_DEFAULTS = Object.freeze({
     maxPayloadChars: 0,
     includeWorkspaceBlockers: true,
 });
-function hasTable(db, name) {
-    return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(name);
-}
 // Audience keys are exact transport identities (shared with the producers). Trigger channel matching is looser.
 function scopedAudience({ chatType, provider, accountId, senderId, channelId }) {
     if (chatType === "direct")
@@ -25,7 +22,7 @@ function scopedAudience({ chatType, provider, accountId, senderId, channelId }) 
 }
 /** People-derived content needs a live, injection-enabled person. A missing `people` table or row fails closed. */
 function personGate(db) {
-    const lookup = hasTable(db, "people") ? db.prepare("SELECT status, injection_enabled FROM people WHERE id = ?") : undefined;
+    const lookup = tableExists(db, "people") ? db.prepare("SELECT status, injection_enabled FROM people WHERE id = ?") : undefined;
     const cache = new Map();
     return personId => {
         let allowed = cache.get(personId);
@@ -40,7 +37,7 @@ function personGate(db) {
 function resolvePerson(db, query, injectable) {
     const { provider, accountId, senderId } = query;
     let personId = query.personId;
-    if (!personId && provider && accountId && senderId && hasTable(db, "person_identities")) {
+    if (!personId && provider && accountId && senderId && tableExists(db, "person_identities")) {
         const row = db.prepare(`
       SELECT person_id FROM person_identities WHERE provider = ? AND account_scope = ? AND external_id = ?
     `).get(provider.toLowerCase(), accountId, senderId);
@@ -78,7 +75,7 @@ export function selectTriggeredExpectations(db, query) {
 }
 const widened = (query) => query.allAudiences === true && query.chatType === "direct";
 function loadTriggers(db, query, selectedIds) {
-    if (!hasTable(db, "expectations"))
+    if (!tableExists(db, "expectations"))
         return [];
     const allAudiences = widened(query);
     // Workspace rows are workspace-approved and visible everywhere. A channel/group/direct row is visible ONLY inside
@@ -107,6 +104,8 @@ function matchTriggers(db, query, rows) {
     const { prompt, nowMs } = query;
     const dueLeadMs = query.dueLeadMs ?? EXPECTATIONS_WHISPERER_DEFAULTS.dueLeadMs;
     const workspaceBlockers = query.includeWorkspaceBlockers ?? EXPECTATIONS_WHISPERER_DEFAULTS.includeWorkspaceBlockers;
+    const isWidened = widened(query);
+    const audience = isWidened ? scopedAudience(query) : null;
     const triggered = [];
     for (const { row, trigger } of rows) {
         // People-derived rows (people todos, any row about a person) only surface for an active, injectable person.
@@ -124,7 +123,7 @@ function matchTriggers(db, query, rows) {
         // `includeWorkspaceBlockers` only ever widens workspace-approved blockers.
         const activeBlocker = row.kind === "blocker" &&
             (channelMatch || (row.chat_type === "workspace" ? workspaceBlockers
-                : !widened(query) || row.audience_key === scopedAudience(query)));
+                : !isWidened || row.audience_key === audience));
         const keywordMatch = !!prompt && strings(trigger?.keywords).some(keyword => hasKeyword(prompt, keyword));
         const reasons = [];
         if (channelMatch)

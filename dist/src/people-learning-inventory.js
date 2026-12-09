@@ -46,8 +46,7 @@ export function dossierAssertions(personId, dossier) {
         return { ...assertion, id: jsonHash([fingerprint, occurrence]) };
     });
 }
-function existingArtifactMatches(file, payload) {
-    const stat = lstatSync(file, { throwIfNoEntry: false });
+function existingArtifactMatches(file, payload, stat = lstatSync(file, { throwIfNoEntry: false })) {
     if (!stat)
         return false;
     if (!stat.isFile())
@@ -63,15 +62,18 @@ export function privateJson(root, name, value, onCreate) {
     const file = join(root, name);
     const payload = Buffer.from(JSON.stringify(value, null, 2) + "\n", "utf8");
     const existing = lstatSync(file, { throwIfNoEntry: false });
-    if (existing) {
-        if (!existing.isFile())
-            throw new Error("Private review artifact must be a regular file, not a symlink");
-        if (existing.size === payload.length && readFileSync(file).equals(payload)) {
-            chmodSync(file, 0o600);
-            return file;
-        }
+    if (existingArtifactMatches(file, payload, existing)) {
+        chmodSync(file, 0o600);
+        return file;
     }
     const temp = join(root, `.${name}.${process.pid}.${randomUUID()}.tmp`);
+    const replaceWithTemp = (created) => {
+        renameSync(temp, file);
+        if (created)
+            onCreate?.(file);
+        fsyncDirectory(root);
+        return file;
+    };
     let fd;
     try {
         fd = openSync(temp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
@@ -93,26 +95,17 @@ export function privateJson(root, name, value, onCreate) {
             }
             catch (error) {
                 const code = error?.code;
-                if (code === "EPERM" || code === "ENOTSUP" || code === "EXDEV") {
-                    renameSync(temp, file);
-                    onCreate?.(file);
-                    fsyncDirectory(root);
-                    return file;
-                }
+                if (code === "EPERM" || code === "ENOTSUP" || code === "EXDEV")
+                    return replaceWithTemp(true);
                 if (code !== "EEXIST")
                     throw error;
                 if (existingArtifactMatches(file, payload)) {
                     unlinkSync(temp);
                     return file;
                 }
-                renameSync(temp, file);
-                fsyncDirectory(root);
-                return file;
             }
         }
-        renameSync(temp, file);
-        fsyncDirectory(root);
-        return file;
+        return replaceWithTemp(false);
     }
     catch (error) {
         if (fd !== undefined) {
@@ -217,16 +210,108 @@ function sessionInventory(session, window, byIdentity, classify) {
     const participants = new Set();
     const messages = [];
     const gaps = [];
-    const gap = (reason, _sessionId) => { gaps.push(reason); };
+    const gap = (reason) => { gaps.push(reason); };
     const keep = (entry) => { messages.push(detached(entry)); };
     // Preserve the existing JSON-array digest of every active row without ever holding the rows.
     const sourceHash = createHash("sha256").update("[");
     let exchange = { kind: "unattributed" }, rows = 0, active = false;
+    /** Whether the row being visited falls in the review window. */
+    let inWindow = false;
+    const markParticipant = (personId) => { if (inWindow)
+        participants.add(personId); };
+    const handleUserMessage = (row, message, meta) => {
+        const transport = record(meta?.transport), sender = nonBlank(meta?.senderId);
+        const identity = record(meta?.senderIdentity);
+        const provider = nonBlank(transport?.channel), account = nonBlank(transport?.accountId) ?? nonBlank(session.accountId);
+        if (identity?.senderKind === "bot") {
+            exchange = { kind: "excluded" };
+            return;
+        }
+        const resolved = sender && provider && account ? byIdentity.get(JSON.stringify([provider, account, sender])) : undefined;
+        const person = resolved?.person;
+        if (!person || (!resolved.confirmedHuman && identity?.senderKind !== "human") || provider !== session.provider || account !== session.accountId ||
+            transport?.conversationRef !== session.conversationId || meta?.turnTainted === true) {
+            exchange = provider && account && (provider !== session.provider || account !== session.accountId)
+                ? { kind: "excluded" } : { kind: "unattributed" };
+            if (inWindow)
+                gap(`Unmapped or ambiguous exact identity at event ${row.seq}`);
+            keep({ seq: row.seq, role: "boundary", timestamp: row.createdAt });
+            return;
+        }
+        const raw = nonBlank(meta?.upstreamUserText) ?? messageText(message)?.text;
+        const nonText = Array.isArray(message.content) ? message.content.map(record)
+            .filter(part => part && part.type !== "text").map(part => ({ type: part.type, mimeType: part.mimeType })) : [];
+        const media = Array.isArray(meta?.media) ? meta.media.map(record).map(part => ({
+            path: part?.path, url: part?.url, kind: part?.kind, contentType: part?.contentType, fileName: part?.fileName,
+        })) : [];
+        if (nonText.length || media.length || (Array.isArray(message.attachments) && message.attachments.length)) {
+            gap(`Non-text human content requires original-source review at event ${row.seq}`);
+        }
+        const extracted = raw ? responseUserText(raw, sender) : undefined;
+        exchange = { kind: "attributed", person };
+        markParticipant(person.personId);
+        if (!extracted)
+            gap(`Unreadable human request at event ${row.seq}`);
+        keep({
+            seq: row.seq, timestamp: row.createdAt, role: "user", personId: person.personId,
+            provider, accountScope: account, senderId: sender, threadId: transport?.threadId ?? null,
+            text: extracted?.text ?? "Unreadable request; inspect the native original", nonText, media,
+        });
+    };
+    const handleAssistantMessage = (row, message, personId) => {
+        if (message.provider === "openclaw" && ["delivery-mirror", "gateway-injected"].includes(String(message.model)))
+            return;
+        const calls = Array.isArray(message.content) ? message.content.map(record).filter(part => part?.type === "toolCall") : [];
+        if (calls.length) {
+            markParticipant(personId);
+            keep({ seq: row.seq, role: "tool_calls", timestamp: row.createdAt, calls });
+        }
+        if (message.channel === "analysis")
+            return; // Never export hidden reasoning.
+        const visibleContent = Array.isArray(message.openclawDisplayContent) ? message.openclawDisplayContent : message.content;
+        const text = messageText({ ...message, content: visibleContent })?.text;
+        if (message.errorMessage || ["error", "aborted", "cancelled"].includes(String(message.stopReason))) {
+            markParticipant(personId);
+            keep({
+                seq: row.seq, role: "assistant_outcome", timestamp: row.createdAt,
+                stopReason: message.stopReason, errorMessage: message.errorMessage,
+            });
+        }
+        const mediaUrls = record(message.openclawDelivery)?.mediaUrls;
+        if ((Array.isArray(visibleContent) && visibleContent.map(record).some(part => !["text", "toolCall", "thinking"].includes(String(part?.type)))) ||
+            (Array.isArray(mediaUrls) && mediaUrls.length > 0)) {
+            gap(`Non-text assistant output requires original-source review at event ${row.seq}`);
+            markParticipant(personId);
+            keep({
+                seq: row.seq, role: "assistant_media", timestamp: row.createdAt,
+                mediaUrls: Array.isArray(mediaUrls) ? mediaUrls.filter(url => typeof url === "string") : [],
+            });
+        }
+        if (!text || ["NO_REPLY", "HEARTBEAT_OK"].includes(text.trim()))
+            return;
+        markParticipant(personId);
+        keep({ seq: row.seq, role: "assistant", timestamp: row.createdAt, text });
+    };
+    const handleToolResult = (row, message, personId) => {
+        markParticipant(personId);
+        const parts = Array.isArray(message.content) ? message.content.map(record) : undefined;
+        const text = nonBlank(message.content) ?? (parts
+            ? parts.flatMap(part => part?.type === "text" && typeof part.text === "string" ? [part.text] : []).join("\n").trim()
+            : undefined);
+        if (!text || (parts && parts.some(part => part?.type !== "text"))) {
+            gap(`Non-text tool result requires original-source review at event ${row.seq}`);
+        }
+        keep({
+            seq: row.seq, role: "tool_result", timestamp: row.createdAt,
+            toolName: message.toolName, toolCallId: message.toolCallId, isError: message.isError,
+            text: text || "Non-text tool result; inspect the native original",
+        });
+    };
     const visit = (row) => {
         if (rows++)
             sourceHash.update(",");
         sourceHash.update(JSON.stringify(row));
-        const inWindow = row.createdAt >= window.since && row.createdAt < window.until;
+        inWindow = row.createdAt >= window.since && row.createdAt < window.until;
         active ||= inWindow;
         if (!classify)
             return;
@@ -235,7 +320,7 @@ function sessionInventory(session, window, byIdentity, classify) {
             event = decodeTranscriptEvent(row);
         }
         catch {
-            gap(`Invalid event JSON at ${row.seq}`, sessionId);
+            gap(`Invalid event JSON at ${row.seq}`);
             exchange = { kind: "unattributed" };
             return;
         }
@@ -247,116 +332,30 @@ function sessionInventory(session, window, byIdentity, classify) {
             return;
         }
         if (message.role === "user") {
-            const transport = record(meta?.transport), sender = nonBlank(meta?.senderId);
-            const identity = record(meta?.senderIdentity);
-            const provider = nonBlank(transport?.channel), account = nonBlank(transport?.accountId) ?? nonBlank(session.accountId);
-            if (identity?.senderKind === "bot") {
-                exchange = { kind: "excluded" };
-                return;
-            }
-            const resolved = sender && provider && account ? byIdentity.get(JSON.stringify([provider, account, sender])) : undefined;
-            const person = resolved?.person;
-            if (!person || (!resolved.confirmedHuman && identity?.senderKind !== "human") || provider !== session.provider || account !== session.accountId ||
-                transport?.conversationRef !== session.conversationId || meta?.turnTainted === true) {
-                exchange = provider && account && (provider !== session.provider || account !== session.accountId)
-                    ? { kind: "excluded" } : { kind: "unattributed" };
-                if (inWindow)
-                    gap(`Unmapped or ambiguous exact identity at event ${row.seq}`, sessionId);
-                keep({ seq: row.seq, role: "boundary", timestamp: row.createdAt });
-                return;
-            }
-            const raw = nonBlank(meta?.upstreamUserText) ?? messageText(message)?.text;
-            const nonText = Array.isArray(message.content) ? message.content.map(record)
-                .filter(part => part && part.type !== "text").map(part => ({ type: part.type, mimeType: part.mimeType })) : [];
-            const media = Array.isArray(meta?.media) ? meta.media.map(record).map(part => ({
-                path: part?.path, url: part?.url, kind: part?.kind, contentType: part?.contentType, fileName: part?.fileName,
-            })) : [];
-            if (nonText.length || media.length || (Array.isArray(message.attachments) && message.attachments.length)) {
-                gap(`Non-text human content requires original-source review at event ${row.seq}`, sessionId);
-            }
-            const extracted = raw ? responseUserText(raw, sender) : undefined;
-            exchange = { kind: "attributed", person };
-            if (inWindow)
-                participants.add(person.personId);
-            if (!extracted)
-                gap(`Unreadable human request at event ${row.seq}`, sessionId);
-            keep({
-                seq: row.seq, timestamp: row.createdAt, role: "user", personId: person.personId,
-                provider, accountScope: account, senderId: sender, threadId: transport?.threadId ?? null,
-                text: extracted?.text ?? "Unreadable request; inspect the native original", nonText, media,
-            });
+            handleUserMessage(row, message, meta);
             return;
         }
         if (exchange.kind !== "attributed") {
             // A rejected user identity fences its entire exchange, not just the
             // request. Never export another account's replies or tool results.
             if (inWindow && exchange.kind === "unattributed" && ["assistant", "toolResult", "tool"].includes(String(message.role))) {
-                gap(`Unattributed output at event ${row.seq}; relevant activity unknown`, sessionId);
+                gap(`Unattributed output at event ${row.seq}; relevant activity unknown`);
             }
             return;
         }
         const personId = exchange.person.personId;
         if (meta?.turnTainted === true || meta?.resultContentSource === "network") {
-            if (inWindow)
-                participants.add(personId);
-            gap(`Untrusted ${String(message.role)} output requires original-source review at event ${row.seq}`, sessionId);
+            markParticipant(personId);
+            gap(`Untrusted ${String(message.role)} output requires original-source review at event ${row.seq}`);
             if (message.role === "assistant" && ["error", "aborted", "cancelled"].includes(String(message.stopReason))) {
                 keep({ seq: row.seq, role: "assistant_outcome", timestamp: row.createdAt, stopReason: message.stopReason, detailsWithheld: true });
             }
         }
         else if (message.role === "assistant") {
-            if (message.provider === "openclaw" && ["delivery-mirror", "gateway-injected"].includes(String(message.model)))
-                return;
-            const calls = Array.isArray(message.content) ? message.content.map(record).filter(part => part?.type === "toolCall") : [];
-            if (calls.length) {
-                if (inWindow)
-                    participants.add(personId);
-                keep({ seq: row.seq, role: "tool_calls", timestamp: row.createdAt, calls });
-            }
-            if (message.channel === "analysis")
-                return; // Never export hidden reasoning.
-            const visibleContent = Array.isArray(message.openclawDisplayContent) ? message.openclawDisplayContent : message.content;
-            const text = messageText({ ...message, content: visibleContent })?.text;
-            if (message.errorMessage || ["error", "aborted", "cancelled"].includes(String(message.stopReason))) {
-                if (inWindow)
-                    participants.add(personId);
-                keep({
-                    seq: row.seq, role: "assistant_outcome", timestamp: row.createdAt,
-                    stopReason: message.stopReason, errorMessage: message.errorMessage,
-                });
-            }
-            const mediaUrls = record(message.openclawDelivery)?.mediaUrls;
-            if ((Array.isArray(visibleContent) && visibleContent.map(record).some(part => !["text", "toolCall", "thinking"].includes(String(part?.type)))) ||
-                (Array.isArray(mediaUrls) && mediaUrls.length > 0)) {
-                gap(`Non-text assistant output requires original-source review at event ${row.seq}`, sessionId);
-                if (inWindow)
-                    participants.add(personId);
-                keep({
-                    seq: row.seq, role: "assistant_media", timestamp: row.createdAt,
-                    mediaUrls: Array.isArray(mediaUrls) ? mediaUrls.filter(url => typeof url === "string") : [],
-                });
-            }
-            if (!text || ["NO_REPLY", "HEARTBEAT_OK"].includes(text.trim()))
-                return;
-            if (inWindow)
-                participants.add(personId);
-            keep({ seq: row.seq, role: "assistant", timestamp: row.createdAt, text });
+            handleAssistantMessage(row, message, personId);
         }
         else if (message.role === "toolResult" || message.role === "tool") {
-            if (inWindow)
-                participants.add(personId);
-            const parts = Array.isArray(message.content) ? message.content.map(record) : undefined;
-            const text = nonBlank(message.content) ?? (parts
-                ? parts.flatMap(part => part?.type === "text" && typeof part.text === "string" ? [part.text] : []).join("\n").trim()
-                : undefined);
-            if (!text || (parts && parts.some(part => part?.type !== "text"))) {
-                gap(`Non-text tool result requires original-source review at event ${row.seq}`, sessionId);
-            }
-            keep({
-                seq: row.seq, role: "tool_result", timestamp: row.createdAt,
-                toolName: message.toolName, toolCallId: message.toolCallId, isError: message.isError,
-                text: text || "Non-text tool result; inspect the native original",
-            });
+            handleToolResult(row, message, personId);
         }
     };
     return {

@@ -1,4 +1,4 @@
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 /**
  * The 6th primitive: memory of the FUTURE. One row per open commitment, prediction, blocker, decision outcome
  * hypothesis or todo, keyed by `(agent_id, dedup_key)` so every producer upserts idempotently.

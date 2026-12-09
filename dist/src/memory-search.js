@@ -194,14 +194,28 @@ async function searchTopics(manager, topics, options) {
         mergeTopicTimings(options.timings, buckets);
     }
 }
+function reserveByTopic(ordered, topicCount, limit, pickBestForTopic) {
+    const picked = new Set();
+    for (let topic = 0; topic < topicCount && picked.size < limit; topic++) {
+        const best = pickBestForTopic(ordered, topic);
+        if (best)
+            picked.add(best);
+    }
+    for (const entry of ordered) {
+        if (picked.size >= limit)
+            break;
+        picked.add(entry);
+    }
+    return ordered.filter(entry => picked.has(entry));
+}
 /** Reserve the best eligible candidate of each topic first, then fill by fused score up to `limit`. */
 function reserveTopicCandidates(candidates, topicCount, limit) {
     const ranked = [...candidates].sort((a, b) => b.hit.score - a.hit.score);
-    const picked = new Set();
-    for (let topic = 0; topic < topicCount && picked.size < limit; topic++) {
+    // Keep the judge pool in fused-score order regardless of reservation order.
+    return reserveByTopic(ranked, topicCount, limit, (ordered, topic) => {
         let best;
         let bestRank = Number.POSITIVE_INFINITY;
-        for (const candidate of ranked) {
+        for (const candidate of ordered) {
             const rank = candidate.topicRanks?.[topic];
             if (rank !== undefined && rank < bestRank) {
                 best = candidate;
@@ -209,34 +223,78 @@ function reserveTopicCandidates(candidates, topicCount, limit) {
             }
         }
         // A passage that is already the best hit of an earlier topic covers this topic too.
-        if (best)
-            picked.add(best);
-    }
-    for (const candidate of ranked) {
-        if (picked.size >= limit)
-            break;
-        picked.add(candidate);
-    }
-    // Keep the judge pool in fused-score order regardless of reservation order.
-    return ranked.filter(candidate => picked.has(candidate));
+        return best;
+    });
 }
 /**
  * Reserve the highest-ranked qualifying passage of each topic first, then fill in ranked order, so one topic's
  * many strong hits cannot push another topic's qualifying hit out of the results.
  */
 function reserveTopicFinalists(ranked, topicCount, limit) {
-    const picked = new Set();
-    for (let topic = 0; topic < topicCount && picked.size < limit; topic++) {
-        const best = ranked.find(entry => entry.topicRanks?.[topic] !== undefined);
-        if (best)
-            picked.add(best);
+    return reserveByTopic(ranked, topicCount, limit, (ordered, topic) => ordered.find(entry => entry.topicRanks?.[topic] !== undefined));
+}
+function prepareSearchCandidates(hits, options) {
+    const candidates = [];
+    const isDuplicate = passageDeduper();
+    const traces = [];
+    const traceByCandidate = new Map();
+    let retrievalRank = 0;
+    for (const { hit, topicRanks } of hits) {
+        // Defense in depth before disclosing passages to the external judge.
+        if (options.corpora && !options.corpora.includes("all") && !options.corpora.includes(hit.corpus))
+            continue;
+        const excerpt = hit.snippet.trim();
+        if (!excerpt || excerpt.length > MEMORY_PASSAGE_CHARS)
+            continue;
+        const normalized = normalizePassage(excerpt);
+        const passageId = hashPassage(normalized);
+        if (options.excludedPassages?.has(passageId)) {
+            if (options.trackTrace) {
+                retrievalRank++;
+                traces.push({
+                    hit: { ...hit, snippet: excerpt },
+                    passageId,
+                    locator: resolveLocator(hit, passageId),
+                    retrievalRank,
+                    retrievalScore: hit.score,
+                    disposition: "cooldown",
+                });
+            }
+            continue;
+        }
+        if (isDuplicate(hit, normalized))
+            continue;
+        const candidate = { ...hit, snippet: excerpt };
+        candidates.push({ hit: candidate, topicRanks });
+        if (options.trackTrace) {
+            retrievalRank++;
+            const trace = {
+                hit: candidate,
+                passageId,
+                locator: resolveLocator(candidate, passageId),
+                retrievalRank,
+                retrievalScore: hit.score,
+                disposition: "unjudged_cap",
+            };
+            traces.push(trace);
+            traceByCandidate.set(candidate, trace);
+        }
     }
-    for (const entry of ranked) {
-        if (picked.size >= limit)
-            break;
-        picked.add(entry);
+    return { candidates, traces, traceByCandidate };
+}
+function finalizeTraces(onTrace, traces, entries = [], disposition, traceOf) {
+    if (!onTrace)
+        return;
+    if (disposition && traceOf) {
+        for (const [index, entry] of entries.entries()) {
+            const trace = traceOf(entry);
+            if (trace) {
+                trace.disposition = disposition;
+                trace.finalRank = index + 1;
+            }
+        }
     }
-    return ranked.filter(entry => picked.has(entry));
+    onTrace(traces);
 }
 /**
  * Both entry points use the same complete passages and independent usefulness judgments.
@@ -304,54 +362,16 @@ export async function searchMemory(manager, queries, options) {
         skippedBeforeDispatch: 0, abortedInFlight: 0, providerTimeout: 0, judgmentsDeadline: 0,
         ...(topicsFailed !== undefined ? { topicsFailed } : {}) };
     const trackTrace = Boolean(options.onTrace);
-    const candidates = [];
-    const isDuplicate = passageDeduper();
-    const traces = [];
-    const traceByCandidate = new Map();
+    let candidates;
+    let traces;
+    let traceByCandidate;
     const endCandidatePrep = startTiming("candidatePrepMs", timings, signal);
     try {
-        let retrievalRank = 0;
-        for (const { hit, topicRanks } of hits) {
-            // Defense in depth before disclosing passages to the external judge.
-            if (options.corpora && !options.corpora.includes("all") && !options.corpora.includes(hit.corpus))
-                continue;
-            const excerpt = hit.snippet.trim();
-            if (!excerpt || excerpt.length > MEMORY_PASSAGE_CHARS)
-                continue;
-            const normalized = normalizePassage(excerpt);
-            const passageId = hashPassage(normalized);
-            if (options.excludedPassages?.has(passageId)) {
-                if (trackTrace) {
-                    retrievalRank++;
-                    traces.push({
-                        hit: { ...hit, snippet: excerpt },
-                        passageId,
-                        locator: resolveLocator(hit, passageId),
-                        retrievalRank,
-                        retrievalScore: hit.score,
-                        disposition: "cooldown",
-                    });
-                }
-                continue;
-            }
-            if (isDuplicate(hit, normalized))
-                continue;
-            const candidate = { ...hit, snippet: excerpt };
-            candidates.push({ hit: candidate, topicRanks });
-            if (trackTrace) {
-                retrievalRank++;
-                const trace = {
-                    hit: candidate,
-                    passageId,
-                    locator: resolveLocator(candidate, passageId),
-                    retrievalRank,
-                    retrievalScore: hit.score,
-                    disposition: "unjudged_cap",
-                };
-                traces.push(trace);
-                traceByCandidate.set(candidate, trace);
-            }
-        }
+        ({ candidates, traces, traceByCandidate } = prepareSearchCandidates(hits, {
+            corpora: options.corpora,
+            excludedPassages: options.excludedPassages,
+            trackTrace,
+        }));
     }
     finally {
         endCandidatePrep();
@@ -389,16 +409,7 @@ export async function searchMemory(manager, queries, options) {
         const ranked = (await rankActive([...candidates], entry => entry.hit, trackTrace ? entry => traceByCandidate.get(entry.hit) : undefined)).map(entry => entry.hit);
         const limit = (options.maxResults ?? 5) || Infinity;
         const results = ranked.slice(0, limit);
-        if (trackTrace) {
-            for (const [index, candidate] of results.entries()) {
-                const trace = traceByCandidate.get(candidate);
-                if (trace) {
-                    trace.disposition = "returned";
-                    trace.finalRank = index + 1;
-                }
-            }
-            options.onTrace?.(traces);
-        }
+        finalizeTraces(options.onTrace, traces, results, "returned", candidate => traceByCandidate.get(candidate));
         return { ...timings, ...observation, rankingMode: "retrieval", fallbackReason: reason, results };
     };
     signal?.throwIfAborted();
@@ -465,8 +476,7 @@ export async function searchMemory(manager, queries, options) {
         if (!expired && options.allowRetrievalFallback) {
             return fallback(conversation.status === "input_too_large" ? "input_too_large" : "key_unavailable");
         }
-        if (trackTrace)
-            options.onTrace?.(traces);
+        finalizeTraces(options.onTrace, traces);
         return { ...timings, ...observation, rankingMode: "decision", results: [] };
     }
     const apiKey = options.apiKey;
@@ -535,14 +545,6 @@ export async function searchMemory(manager, queries, options) {
     const passed = topicCount
         ? reserveTopicFinalists(ranked, topicCount, maxResults)
         : ranked.slice(0, maxResults);
-    if (trackTrace) {
-        for (const [index, entry] of passed.entries()) {
-            if (entry.trace) {
-                entry.trace.disposition = "passed";
-                entry.trace.finalRank = index + 1;
-            }
-        }
-        options.onTrace?.(traces);
-    }
+    finalizeTraces(options.onTrace, traces, passed, "passed", entry => entry.trace);
     return { ...timings, ...observation, rankingMode: "decision", results: passed.map(entry => entry.result) };
 }

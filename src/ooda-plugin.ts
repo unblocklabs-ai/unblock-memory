@@ -3,7 +3,7 @@ import type { JsonSchemaObject, OodaHostContext, OodaPluginApi, OodaPluginDefini
 import type { OpenClawPluginApi, OpenClawPluginToolFactory } from "openclaw/plugin-sdk/plugin-entry";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import manifest from "../ooda.plugin.json" with { type: "json" };
-import { resolveOodaConfig } from "./ooda-config.js";
+import { oodaConversationAudience, resolveOodaConfig } from "./ooda-config.js";
 import { OodaTranscriptSource, oodaMessage, visibleOodaEvent } from "./ooda-transcript-reader.js";
 import { QmdMemoryRuntime } from "./qmd-runtime.js";
 import { createGetTool, createSearchTool, createSyncSessionsTool, createSyncStatusTool, type RecallLedgerSink } from "./memory-tools.js";
@@ -22,7 +22,6 @@ import { registerMyTurn } from "./my-turn.js";
 import { registerSafetyWhisperer } from "./safety-whisperer.js";
 import { createExpectationsWhisperer } from "./expectations-whisperer.js";
 import { createExpectationSignals } from "./ooda-signals-bridge.js";
-import { conversationAudienceKey, directAudienceKey } from "./expectations-store.js";
 import { RecallLedgerWriter } from "./recall-ledger.js";
 import { brightnessRecipeHash } from "./memory-brightness.js";
 import { promptDecisionCredential } from "./decision-client.js";
@@ -72,6 +71,113 @@ function peopleSighting(principal?: Principal) {
     key: JSON.stringify([principal.medium, accountScope, externalId]),
     identity: { provider: principal.medium, accountScope, externalId, displayName: principal.userName, isBot: false },
     corePersonId: oodaCorePersonId(principal),
+  };
+}
+
+type PeopleSighting = NonNullable<ReturnType<typeof peopleSighting>>;
+
+/** Coalesces transcript commits into debounced People identity writes and backed-off session sync passes. */
+function createCommitCoalescer(deps: {
+  agentId: string;
+  stores: PeopleStorePool;
+  runtime: QmdMemoryRuntime;
+  runtimeInit: { cfg: Record<string, unknown>; agentId: string };
+  sessionSyncEnabled: boolean;
+  signal: AbortSignal;
+  logger: OodaHostContext["logger"];
+  warn: (error: unknown) => void;
+}) {
+  const { agentId, stores, runtime, runtimeInit, sessionSyncEnabled, signal, logger, warn } = deps;
+  const pendingPeople = new Map<string, PeopleSighting>();
+  let scheduled: ReturnType<typeof setTimeout> | undefined;
+  let requestedEpoch = 0;
+  let sync: Sync = { status: "idle" };
+
+  function writePeopleSighting({ identity, corePersonId }: PeopleSighting, busyTimeoutMs: number) {
+    const store = stores.get(agentId, { busyTimeoutMs });
+    store.withBusyTimeout(busyTimeoutMs, () => store.observeIdentity(identity, { corePersonId }));
+  }
+
+  function flushPeople(busyTimeoutMs: number) {
+    for (const [key, sighting] of pendingPeople) {
+      try {
+        writePeopleSighting(sighting, busyTimeoutMs);
+      } catch (error) {
+        if (isSqliteBusy(error)) return; // The same write lock would block every remaining observation.
+        logger.warn("Unblock Memory People observation failed", { error: String(error) });
+      }
+      pendingPeople.delete(key);
+    }
+  }
+
+  function queue(requestSync: boolean) {
+    if (signal.aborted) return;
+    if (requestSync && sessionSyncEnabled) {
+      requestedEpoch++;
+      if (sync.status === "idle") sync = { status: "owed", retryAt: 0, retryDelayMs: SYNC_RETRY_MS };
+    }
+    if (scheduled || (!pendingPeople.size && sync.status !== "owed")) return;
+    const afterMs = !pendingPeople.size && sync.status === "owed"
+      ? Math.max(COMMIT_COALESCE_MS, sync.retryAt - performance.now()) : COMMIT_COALESCE_MS;
+    scheduled = setTimeout(() => {
+      scheduled = undefined;
+      if (signal.aborted) return;
+      flushPeople(HOT_PATH_BUSY_TIMEOUT_MS);
+      if (sync.status === "owed" && performance.now() >= sync.retryAt) {
+        const epoch = requestedEpoch;
+        const { retryDelayMs } = sync;
+        let succeeded = false;
+        const done = Promise.resolve().then(async () => {
+          if (signal.aborted) return;
+          const admission = await runtime.beginSessionSync(runtimeInit);
+          if (admission.status === "started") succeeded = await admission.completion === "completed";
+          // Runs already in flight may have missed the latest commit, including successful local runs.
+          else if (admission.status === "already_running") await runtime.waitForSessionSync(agentId);
+        }).catch(warn).finally(() => {
+          sync = succeeded && requestedEpoch === epoch ? { status: "idle" }
+            : { status: "owed", retryAt: succeeded ? 0 : performance.now() + retryDelayMs,
+              retryDelayMs: succeeded ? SYNC_RETRY_MS : Math.min(MAX_SYNC_RETRY_MS, retryDelayMs * 2) };
+          queue(false);
+        });
+        sync = { status: "running", done };
+      }
+      queue(false);
+    }, afterMs);
+    scheduled.unref();
+  }
+
+  return {
+    queue,
+    cancelTimer() { clearTimeout(scheduled); },
+    runningSync() { return sync.status === "running" ? [sync.done] : []; },
+    observePeopleWake(principal: Principal) {
+      const sighting = peopleSighting(principal);
+      if (!sighting || sighting.corePersonId === undefined) return;
+      try {
+        writePeopleSighting(sighting, HOT_PATH_BUSY_TIMEOUT_MS);
+        pendingPeople.delete(sighting.key); // The live wake supersedes any queued link for this sighting.
+      } catch (error) {
+        if (!isSqliteBusy(error)) { warn(error); return; }
+        pendingPeople.set(sighting.key, sighting);
+        queue(false);
+      }
+    },
+    enqueuePeopleSighting(principal?: Principal) {
+      const sighting = peopleSighting(principal);
+      if (!sighting) return;
+      const { key, corePersonId } = sighting;
+      pendingPeople.set(key, { ...sighting, corePersonId: corePersonId === undefined ? pendingPeople.get(key)?.corePersonId : corePersonId });
+    },
+    async drainPeople() {
+      const deadline = performance.now() + DEFAULTS.sqlite.mainBusyTimeoutMs;
+      while (pendingPeople.size) {
+        const remaining = Math.floor(deadline - performance.now());
+        flushPeople(Math.max(0, Math.min(remaining, HOT_PATH_BUSY_TIMEOUT_MS)));
+        if (!pendingPeople.size) break;
+        if (remaining <= 0) throw new Error(`SQLite remained busy while draining ${pendingPeople.size} People observations`);
+        await delay(Math.min(remaining, COMMIT_COALESCE_MS));
+      }
+    },
   };
 }
 
@@ -234,9 +340,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
           audienceKey: identity => {
             const session = identity.sessionKey ? host.transcripts.getSessionByKey(identity.sessionKey) : undefined;
             const conversation = session && host.transcripts.getConversation(session.conversationId);
-            return conversation?.chatType === "direct" ? directAudienceKey(conversation.medium, conversation.accountId, conversation.nativePeerId)
-              : conversation?.chatType === "channel" || conversation?.chatType === "group"
-              ? conversationAudienceKey(conversation.chatType, conversation.medium, conversation.accountId, conversation.nativeChannelId) : undefined;
+            return conversation ? oodaConversationAudience(conversation) : undefined;
           },
         } } : {}),
       }),
@@ -290,84 +394,17 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     return work;
   }
 
-  type PeopleSighting = NonNullable<ReturnType<typeof peopleSighting>>;
-  const pendingPeople = new Map<string, PeopleSighting>();
-  let scheduled: ReturnType<typeof setTimeout> | undefined;
-  const sessionSyncEnabled = config.corpora.some(corpus => corpus.kind === "sessions");
-  let requestedEpoch = 0;
-  let sync: Sync = { status: "idle" };
-  function writePeopleSighting({ identity, corePersonId }: PeopleSighting, busyTimeoutMs: number) {
-    const store = stores.get(env.agentId, { busyTimeoutMs });
-    store.withBusyTimeout(busyTimeoutMs, () => store.observeIdentity(identity, { corePersonId }));
-  }
-  function observePeopleWake(principal: Principal) {
-    const sighting = peopleSighting(principal);
-    if (!sighting || sighting.corePersonId === undefined) return;
-    try {
-      writePeopleSighting(sighting, HOT_PATH_BUSY_TIMEOUT_MS);
-      pendingPeople.delete(sighting.key); // The live wake supersedes any queued link for this sighting.
-    } catch (error) {
-      if (!isSqliteBusy(error)) { warn(error); return; }
-      pendingPeople.set(sighting.key, sighting);
-      queue(false);
-    }
-  }
-  function flushPeople(busyTimeoutMs: number) {
-    for (const [key, sighting] of pendingPeople) {
-      try {
-        writePeopleSighting(sighting, busyTimeoutMs);
-      } catch (error) {
-        if (isSqliteBusy(error)) return; // The same write lock would block every remaining observation.
-        host.logger.warn("Unblock Memory People observation failed", { error: String(error) });
-      }
-      pendingPeople.delete(key);
-    }
-  }
-  function queue(requestSync: boolean) {
-    if (signal.aborted) return;
-    if (requestSync && sessionSyncEnabled) {
-      requestedEpoch++;
-      if (sync.status === "idle") sync = { status: "owed", retryAt: 0, retryDelayMs: SYNC_RETRY_MS };
-    }
-    if (scheduled || (!pendingPeople.size && sync.status !== "owed")) return;
-    const afterMs = !pendingPeople.size && sync.status === "owed"
-      ? Math.max(COMMIT_COALESCE_MS, sync.retryAt - performance.now()) : COMMIT_COALESCE_MS;
-    scheduled = setTimeout(() => {
-      scheduled = undefined;
-      if (signal.aborted) return;
-      flushPeople(HOT_PATH_BUSY_TIMEOUT_MS);
-      if (sync.status === "owed" && performance.now() >= sync.retryAt) {
-        const epoch = requestedEpoch;
-        const { retryDelayMs } = sync;
-        let succeeded = false;
-        const done = Promise.resolve().then(async () => {
-          if (signal.aborted) return;
-          const admission = await runtime.beginSessionSync(i);
-          if (admission.status === "started") succeeded = await admission.completion === "completed";
-          // Runs already in flight may have missed the latest commit, including successful local runs.
-          else if (admission.status === "already_running") await runtime.waitForSessionSync(env.agentId);
-        }).catch(warn).finally(() => {
-          sync = succeeded && requestedEpoch === epoch ? { status: "idle" }
-            : { status: "owed", retryAt: succeeded ? 0 : performance.now() + retryDelayMs,
-              retryDelayMs: succeeded ? SYNC_RETRY_MS : Math.min(MAX_SYNC_RETRY_MS, retryDelayMs * 2) };
-          queue(false);
-        });
-        sync = { status: "running", done };
-      }
-      queue(false);
-    }, afterMs);
-    scheduled.unref();
-  }
+  const coalescer = createCommitCoalescer({
+    agentId: env.agentId, stores, runtime, runtimeInit: i,
+    sessionSyncEnabled: config.corpora.some(corpus => corpus.kind === "sessions"),
+    signal, logger: host.logger, warn,
+  });
 
   function start() {
     disposers.push(host.transcripts.onCommitted(({ kind, principal }) => {
       if (signal.aborted) return;
-      const sighting = config.people.enabled && kind === "user" ? peopleSighting(principal) : undefined;
-      if (sighting) {
-        const { key, corePersonId } = sighting;
-        pendingPeople.set(key, { ...sighting, corePersonId: corePersonId === undefined ? pendingPeople.get(key)?.corePersonId : corePersonId });
-      }
-      queue(kind === "user" || kind === "assistant" || kind === "compaction" || kind === "tool_result");
+      if (config.people.enabled && kind === "user") coalescer.enqueuePeopleSighting(principal);
+      coalescer.queue(kind === "user" || kind === "assistant" || kind === "compaction" || kind === "tool_result");
     }));
     const unsubscribe = host.onEphemeralSessionEnded?.(event => {
       if (!signal.aborted) return emit("session_end", { ...event, messageCount: 0 }, { ...event, agentId: env.agentId });
@@ -375,7 +412,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     if (unsubscribe) disposers.push(unsubscribe);
     signalsBridge?.start();
     if (settings.intervalMs) {
-      const interval = setLongInterval(() => queue(true), settings.intervalMs, { unref: true });
+      const interval = setLongInterval(() => coalescer.queue(true), settings.intervalMs, { unref: true });
       disposers.push(() => interval.clear());
     }
     void track((async () => {
@@ -387,7 +424,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
       try {
         reader = await OodaTranscriptSource.open(env.transcriptSource);
       } catch (error) { warn(error); }
-      if (!signal.aborted) queue(true);
+      if (!signal.aborted) coalescer.queue(true);
     })().catch(warn));
   }
 
@@ -397,25 +434,16 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
       try { await step(); } catch (error) { errors.push(error); }
     };
     lifetime.abort();
-    clearTimeout(scheduled);
+    coalescer.cancelTimer();
     await Promise.all([cleanup(operator.stop), ...disposers.splice(0).map(cleanup)]);
     const [runtimeClose] = await Promise.allSettled([
       Promise.resolve().then(() => runtime.close()), cleanup(() => emit("gateway_stop", {}, {})), ...requests,
-      ...(sync.status === "running" ? [sync.done] : []),
+      ...coalescer.runningSync(),
     ]);
     await cleanup(() => drainDeepThoughtJobs(runtime));
     // Manual excerpts also start workers when the scheduler is disabled.
     if (!steward.enabled) await cleanup(() => steward.stop());
-    await cleanup(async () => {
-      const deadline = performance.now() + DEFAULTS.sqlite.mainBusyTimeoutMs;
-      while (pendingPeople.size) {
-        const remaining = Math.floor(deadline - performance.now());
-        flushPeople(Math.max(0, Math.min(remaining, HOT_PATH_BUSY_TIMEOUT_MS)));
-        if (!pendingPeople.size) break;
-        if (remaining <= 0) throw new Error(`SQLite remained busy while draining ${pendingPeople.size} People observations`);
-        await delay(Math.min(remaining, COMMIT_COALESCE_MS));
-      }
-    });
+    await cleanup(() => coalescer.drainPeople());
     await cleanup(() => stores.closeAll());
     await cleanup(() => reader?.[Symbol.dispose]());
     await cleanup(() => deepThoughtStore?.close());
@@ -451,7 +479,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     const abortSignal = AbortSignal.any([signal, work.signal, ...(ctx.signal ? [ctx.signal] : [])]);
     const surface = wakeSurface(ctx.lane);
     const principal = ctx.principal;
-    if (!internalWake && ctx.lane === "user" && config.people.enabled && !abortSignal.aborted) observePeopleWake(principal);
+    if (!internalWake && ctx.lane === "user" && config.people.enabled && !abortSignal.aborted) coalescer.observePeopleWake(principal);
     const visible = ctx.recentEvents.filter(event => event.eventId !== ctx.ingressEventId &&
       visibleOodaEvent(event) && (event.kind === "user" || event.kind === "assistant"));
     const cleanUserText = internalWake ? undefined : ctx.cleanUserText;

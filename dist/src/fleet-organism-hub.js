@@ -6,6 +6,7 @@ import { SENTIMENT_DRIFT_METRICS } from "./emotion-baselines.js";
 import { validateFleetCommonsEntry } from "./fleet-commons.js";
 import { aggregateAbLeaderboard, formatPrometheusMetrics, isFleetAlias, isFleetProposalKind, isFleetRecipeHash, renderFleetMorningBrief, } from "./fleet-organism.js";
 import { isRecord } from "./guards.js";
+import { immediateTransaction } from "./memory-database.js";
 import { FALLBACK_TOOLS, TURN_SOURCES, WHISPERER_STATES } from "./recall-ledger.js";
 /** Every required field present and valid; an `optional` field may be absent, but is validated when present. Nothing else. */
 const exact = (value, fields, optional = {}) => isRecord(value) &&
@@ -141,6 +142,46 @@ function secret(value, file, name) {
         throw new Error(`Invalid fleet hub ${name}: expected a single bearer token`);
     return resolved;
 }
+const sha256 = (data) => createHash("sha256").update(data).digest();
+const ROUTES = {
+    "GET /api/v1/commons": "read",
+    "POST /api/v1/telemetry": "ingest", "POST /api/v1/brief": "ingest",
+    "POST /api/v1/commons": "operator", "GET /api/v1/brief": "operator", "GET /api/v1/ab-leaderboard": "operator",
+};
+function createHubAuth(options, maxAliasLength) {
+    const credential = (token, nodeId) => token ? [{ digest: sha256(token), ...(nodeId === undefined ? {} : { nodeId }) }] : [];
+    const fallback = secret(options.token, options.tokenFile, "token");
+    const perNode = Object.entries(options.ingestTokens ?? {}).flatMap(([nodeId, token]) => {
+        if (!isFleetAlias(nodeId, maxAliasLength))
+            throw new TypeError("Invalid ingestTokens node alias");
+        return credential(secret(token, undefined, `ingest token for ${nodeId}`), nodeId);
+    });
+    const ingestShared = secret(options.ingestToken, options.ingestTokenFile, "ingest token");
+    const roles = {
+        read: credential(secret(options.readToken, options.readTokenFile, "read token") ?? fallback),
+        ingest: [...credential(ingestShared ?? (perNode.length ? undefined : fallback)), ...perNode],
+        operator: credential(secret(options.operatorToken, options.operatorTokenFile, "operator token") ?? fallback),
+    };
+    if (options.ingestTokens !== undefined && !roles.ingest.length)
+        throw new Error("Empty fleet hub ingestTokens without an ingest token");
+    if (options.publicMetrics === false && !roles.read.length)
+        throw new Error("Private fleet hub metrics require a read token");
+    const loopbackOnly = Object.values(roles).some(role => !role.length);
+    /** A role with no credential is open (loopback development); otherwise the bearer's matching credentials. */
+    const open = [{ digest: Buffer.alloc(0) }];
+    return {
+        loopbackOnly,
+        authorize(role, header) {
+            const accepted = roles[role];
+            if (!accepted.length)
+                return open;
+            const bearer = /^Bearer ([^\s]+)$/iu.exec(header ?? "")?.[1];
+            const presented = sha256(bearer ?? "");
+            const matches = accepted.filter(candidate => timingSafeEqual(candidate.digest, presented));
+            return bearer !== undefined && matches.length ? matches : undefined;
+        },
+    };
+}
 /** 127.0.0.0/8 and ::1, including their IPv4-mapped IPv6 forms. */
 function isLoopbackAddress(address) {
     if (!address)
@@ -161,6 +202,88 @@ function openHubDatabase(path) {
     }
     return new DatabaseSync(path);
 }
+function createHubRouter(deps) {
+    const { auth, publicMetrics, maxBodyBytes, maxClockSkewMs, now, hygiene, telemetryStore, briefStore, snapshotCutoff, liveTelemetry, putCommons, activeCommons, healthCounts, } = deps;
+    function ingest(store, body, credentials, response) {
+        if (!store.valid(body))
+            return json(response, 400, { error: "Invalid snapshot" });
+        // A per-node ingest token only speaks for its own node; a shared ingest token speaks for any node.
+        if (!credentials.some(match => match.nodeId === undefined || match.nodeId === body.nodeId)) {
+            return json(response, 403, { error: "Ingest token is not bound to this nodeId" });
+        }
+        if (maxClockSkewMs && body.collectedAtMs > now() + maxClockSkewMs) {
+            return json(response, 400, { error: "Snapshot collectedAtMs is in the future" });
+        }
+        return store.put(body) ? json(response, 200, { ok: true })
+            : json(response, 409, { error: "A newer snapshot for this node and agent is already stored" });
+    }
+    return async function route(request, response) {
+        const hosts = request.headersDistinct.host;
+        // The Host header is client-controlled; the peer address is not. Both must be loopback while any role is open,
+        // so a hub bound beyond loopback (whatever its CLI wrapper did) never serves an anonymous role remotely.
+        if (auth.loopbackOnly && (!isLoopbackAddress(request.socket.remoteAddress) ||
+            hosts?.length !== 1 || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/iu.test(hosts[0] ?? ""))) {
+            return json(response, 403, { error: "Loopback client and Host required when any role has no token" });
+        }
+        const url = new URL(request.url ?? "/", "http://localhost");
+        const { pathname } = url;
+        if (request.method === "GET" && pathname === "/healthz") {
+            return json(response, 200, { ok: true, ...healthCounts() });
+        }
+        const metricsRequest = request.method === "GET" && pathname === "/metrics";
+        const role = metricsRequest ? publicMetrics ? undefined : "read" : ROUTES[`${request.method} ${pathname}`];
+        if (!metricsRequest && !role)
+            return json(response, 404, { error: "Not found" });
+        const credentials = role ? auth.authorize(role, request.headers.authorization) : [];
+        if (!credentials) {
+            response.setHeader("WWW-Authenticate", "Bearer");
+            return json(response, 401, { error: "Unauthorized" });
+        }
+        if (metricsRequest) {
+            return send(response, 200, formatPrometheusMetrics(liveTelemetry()), "text/plain; version=0.0.4; charset=utf-8");
+        }
+        if (pathname === "/api/v1/brief")
+            response.setHeader("Cache-Control", "no-store");
+        if (request.method === "POST") {
+            if (!isJsonRequest(request))
+                return json(response, 415, { error: "Content-Type must be application/json" });
+            const body = await readJson(request, maxBodyBytes);
+            if (pathname === "/api/v1/commons") {
+                const posted = commonsPost(body, hygiene);
+                if ("reasons" in posted)
+                    return json(response, 400, { error: "Invalid Commons entry", reasons: posted.reasons });
+                const conflict = putCommons(posted.entry, posted.status);
+                return conflict ? json(response, 409, { error: conflict }) : json(response, 200, { ok: true });
+            }
+            return pathname === "/api/v1/telemetry"
+                ? ingest(telemetryStore, body, credentials, response) : ingest(briefStore, body, credentials, response);
+        }
+        switch (pathname) {
+            case "/api/v1/ab-leaderboard": return json(response, 200, aggregateAbLeaderboard(liveTelemetry()));
+            case "/api/v1/brief": {
+                const format = url.searchParams.get("format") ?? "json";
+                if (format !== "json" && format !== "markdown")
+                    return json(response, 400, { error: "Invalid brief format" });
+                const cutoff = snapshotCutoff();
+                const briefs = briefStore.list(cutoff), telemetry = telemetryStore.list(cutoff);
+                if (format === "markdown")
+                    return send(response, 200, renderFleetMorningBrief(briefs, telemetry), "text/markdown; charset=utf-8");
+                return json(response, 200, { operatorOnly: true, briefs, leaderboard: aggregateAbLeaderboard(telemetry) });
+            }
+            default: {
+                const body = JSON.stringify({ entries: activeCommons() });
+                const tag = `"${sha256(body).toString("hex")}"`;
+                response.setHeader("ETag", tag);
+                response.setHeader("Cache-Control", "private, no-cache");
+                if (etagMatches(request.headers["if-none-match"], tag)) {
+                    response.writeHead(304).end();
+                    return;
+                }
+                return send(response, 200, body, "application/json; charset=utf-8");
+            }
+        }
+    };
+}
 /** Returns an unbound Node HTTP server. Call listen() and close() to manage its lifetime. */
 export function createFleetOrganismHub(options) {
     const maxBodyBytes = nonNegativeInteger(options.maxBodyBytes, 1_048_576, "maxBodyBytes");
@@ -173,36 +296,7 @@ export function createFleetOrganismHub(options) {
         maxTitleChars: options.maxTitleChars === undefined ? undefined : nonNegativeInteger(options.maxTitleChars, 0, "maxTitleChars"),
         maxBodyChars: options.maxBodyChars === undefined ? undefined : nonNegativeInteger(options.maxBodyChars, 0, "maxBodyChars"),
     };
-    const digest = (data) => createHash("sha256").update(data).digest();
-    const credential = (token, nodeId) => token ? [{ digest: digest(token), ...(nodeId === undefined ? {} : { nodeId }) }] : [];
-    const fallback = secret(options.token, options.tokenFile, "token");
-    const perNode = Object.entries(options.ingestTokens ?? {}).flatMap(([nodeId, token]) => {
-        if (!isFleetAlias(nodeId, maxAliasLength))
-            throw new TypeError("Invalid ingestTokens node alias");
-        return credential(secret(token, undefined, `ingest token for ${nodeId}`), nodeId);
-    });
-    const ingestShared = secret(options.ingestToken, options.ingestTokenFile, "ingest token");
-    const roles = {
-        read: credential(secret(options.readToken, options.readTokenFile, "read token") ?? fallback),
-        ingest: [...credential(ingestShared ?? (perNode.length ? undefined : fallback)), ...perNode],
-        operator: credential(secret(options.operatorToken, options.operatorTokenFile, "operator token") ?? fallback),
-    };
-    if (options.ingestTokens !== undefined && !roles.ingest.length)
-        throw new Error("Empty fleet hub ingestTokens without an ingest token");
-    if (options.publicMetrics === false && !roles.read.length)
-        throw new Error("Private fleet hub metrics require a read token");
-    const loopbackOnly = Object.values(roles).some(role => !role.length);
-    /** A role with no credential is open (loopback development); otherwise the bearer's matching credentials. */
-    const open = [{ digest: Buffer.alloc(0) }];
-    const authorize = (role, header) => {
-        const accepted = roles[role];
-        if (!accepted.length)
-            return open;
-        const bearer = /^Bearer ([^\s]+)$/iu.exec(header ?? "")?.[1];
-        const presented = digest(bearer ?? "");
-        const matches = accepted.filter(candidate => timingSafeEqual(candidate.digest, presented));
-        return bearer !== undefined && matches.length ? matches : undefined;
-    };
+    const auth = createHubAuth(options, maxAliasLength);
     const { telemetry, brief } = snapshotValidators(maxAliasLength);
     const db = openHubDatabase(options.dbPath);
     try {
@@ -243,7 +337,7 @@ export function createFleetOrganismHub(options) {
         const readCommons = db.prepare("SELECT revision,status,entry FROM hub_commons_entries WHERE id=?");
         const writeCommons = db.prepare(`INSERT INTO hub_commons_entries VALUES (?, ?, ?, ?) ON CONFLICT(id)
       DO UPDATE SET revision=excluded.revision,status=excluded.status,entry=excluded.entry`);
-        const activeCommons = db.prepare("SELECT entry FROM hub_commons_entries WHERE status='active' ORDER BY id");
+        const activeCommonsQuery = db.prepare("SELECT entry FROM hub_commons_entries WHERE status='active' ORDER BY id");
         const nodeCount = db.prepare("SELECT count(*) n FROM (SELECT node_id FROM hub_telemetry UNION SELECT node_id FROM hub_briefs)");
         const commonsCount = db.prepare("SELECT count(*) n FROM hub_commons_entries WHERE status='active'");
         /** Revisions never go backwards, are immutable once stored, and retire one way. Returns a conflict message or undefined. */
@@ -261,108 +355,23 @@ export function createFleetOrganismHub(options) {
             return undefined;
         }
         function putCommons(entry, status) {
-            db.exec("BEGIN IMMEDIATE");
-            try {
+            return immediateTransaction(db, () => {
                 const conflict = commonsConflict(entry, status);
                 if (!conflict)
                     writeCommons.run(entry.id, entry.revision, status, JSON.stringify(entry));
-                db.exec("COMMIT");
                 return conflict;
-            }
-            catch (error) {
-                db.exec("ROLLBACK");
-                throw error;
-            }
+            });
         }
-        function ingest(store, body, credentials, response) {
-            if (!store.valid(body))
-                return json(response, 400, { error: "Invalid snapshot" });
-            // A per-node ingest token only speaks for its own node; a shared ingest token speaks for any node.
-            if (!credentials.some(match => match.nodeId === undefined || match.nodeId === body.nodeId)) {
-                return json(response, 403, { error: "Ingest token is not bound to this nodeId" });
-            }
-            if (maxClockSkewMs && body.collectedAtMs > now() + maxClockSkewMs) {
-                return json(response, 400, { error: "Snapshot collectedAtMs is in the future" });
-            }
-            return store.put(body) ? json(response, 200, { ok: true })
-                : json(response, 409, { error: "A newer snapshot for this node and agent is already stored" });
-        }
-        const ROUTES = {
-            "GET /api/v1/commons": "read",
-            "POST /api/v1/telemetry": "ingest", "POST /api/v1/brief": "ingest",
-            "POST /api/v1/commons": "operator", "GET /api/v1/brief": "operator", "GET /api/v1/ab-leaderboard": "operator",
-        };
-        async function route(request, response) {
-            const hosts = request.headersDistinct.host;
-            // The Host header is client-controlled; the peer address is not. Both must be loopback while any role is open,
-            // so a hub bound beyond loopback (whatever its CLI wrapper did) never serves an anonymous role remotely.
-            if (loopbackOnly && (!isLoopbackAddress(request.socket.remoteAddress) ||
-                hosts?.length !== 1 || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/iu.test(hosts[0] ?? ""))) {
-                return json(response, 403, { error: "Loopback client and Host required when any role has no token" });
-            }
-            const url = new URL(request.url ?? "/", "http://localhost");
-            const { pathname } = url;
-            if (request.method === "GET" && pathname === "/healthz") {
-                return json(response, 200, { ok: true, nodes: nodeCount.get()?.n, commonsEntries: commonsCount.get()?.n });
-            }
-            const metricsRequest = request.method === "GET" && pathname === "/metrics";
-            const role = metricsRequest ? options.publicMetrics === false ? "read" : undefined : ROUTES[`${request.method} ${pathname}`];
-            if (!metricsRequest && !role)
-                return json(response, 404, { error: "Not found" });
-            const credentials = role ? authorize(role, request.headers.authorization) : [];
-            if (!credentials) {
-                response.setHeader("WWW-Authenticate", "Bearer");
-                return json(response, 401, { error: "Unauthorized" });
-            }
-            if (metricsRequest) {
-                return send(response, 200, formatPrometheusMetrics(liveTelemetry()), "text/plain; version=0.0.4; charset=utf-8");
-            }
-            if (pathname === "/api/v1/brief")
-                response.setHeader("Cache-Control", "no-store");
-            if (request.method === "POST") {
-                if (!isJsonRequest(request))
-                    return json(response, 415, { error: "Content-Type must be application/json" });
-                const body = await readJson(request, maxBodyBytes);
-                if (pathname === "/api/v1/commons") {
-                    const posted = commonsPost(body, hygiene);
-                    if ("reasons" in posted)
-                        return json(response, 400, { error: "Invalid Commons entry", reasons: posted.reasons });
-                    const conflict = putCommons(posted.entry, posted.status);
-                    return conflict ? json(response, 409, { error: conflict }) : json(response, 200, { ok: true });
-                }
-                return pathname === "/api/v1/telemetry"
-                    ? ingest(telemetryStore, body, credentials, response) : ingest(briefStore, body, credentials, response);
-            }
-            switch (pathname) {
-                case "/api/v1/ab-leaderboard": return json(response, 200, aggregateAbLeaderboard(liveTelemetry()));
-                case "/api/v1/brief": {
-                    const format = url.searchParams.get("format") ?? "json";
-                    if (format !== "json" && format !== "markdown")
-                        return json(response, 400, { error: "Invalid brief format" });
-                    const cutoff = snapshotCutoff();
-                    const briefs = briefStore.list(cutoff), telemetry = telemetryStore.list(cutoff);
-                    if (format === "markdown")
-                        return send(response, 200, renderFleetMorningBrief(briefs, telemetry), "text/markdown; charset=utf-8");
-                    return json(response, 200, { operatorOnly: true, briefs, leaderboard: aggregateAbLeaderboard(telemetry) });
-                }
-                default: {
-                    const entries = activeCommons.all().flatMap(row => {
-                        const checked = validateFleetCommonsEntry(JSON.parse(String(row.entry)), hygiene);
-                        return checked.ok ? [checked.entry] : [];
-                    });
-                    const body = JSON.stringify({ entries });
-                    const tag = `"${digest(body).toString("hex")}"`;
-                    response.setHeader("ETag", tag);
-                    response.setHeader("Cache-Control", "private, no-cache");
-                    if (etagMatches(request.headers["if-none-match"], tag)) {
-                        response.writeHead(304).end();
-                        return;
-                    }
-                    return send(response, 200, body, "application/json; charset=utf-8");
-                }
-            }
-        }
-        const server = createServer({ requireHostHeader: !loopbackOnly }, (request, response) => {
+        const route = createHubRouter({
+            auth, publicMetrics: options.publicMetrics !== false, maxBodyBytes, maxClockSkewMs, now, hygiene,
+            telemetryStore, briefStore, snapshotCutoff, liveTelemetry, putCommons,
+            activeCommons: () => activeCommonsQuery.all().flatMap(row => {
+                const checked = validateFleetCommonsEntry(JSON.parse(String(row.entry)), hygiene);
+                return checked.ok ? [checked.entry] : [];
+            }),
+            healthCounts: () => ({ nodes: nodeCount.get()?.n, commonsEntries: commonsCount.get()?.n }),
+        });
+        const server = createServer({ requireHostHeader: !auth.loopbackOnly }, (request, response) => {
             void route(request, response).catch(error => {
                 if (response.destroyed)
                     return;

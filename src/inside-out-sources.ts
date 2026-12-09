@@ -9,6 +9,7 @@ import { pipeline } from "node:stream/promises";
 import { AgentTranscriptReader, inspectTranscriptColumns, type TranscriptReadLimits } from "./agent-transcript.js";
 import { detachString, record } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
+import { readTransaction } from "./memory-database.js";
 import { messageText } from "./whisperer-context.js";
 import type { InsideOutTranscriptRequest, InsideOutTranscriptReply } from "./inside-out-transcript-worker.js";
 import type { SyntheticInputFilterConfig } from "./synthetic-input.js";
@@ -87,10 +88,33 @@ export type UserTurnDecision = { action: "skip" } | { action: "reset"; threaded:
 /** Grading's user-turn classifier (`userTurnClassifier` in `inside-out.ts`), passed in so this reader stays SDK-free. */
 export type UserTurnClassifier = (message: Record<string, unknown>, event: Record<string, unknown>, text: string) => UserTurnDecision;
 
+/** Timestamp for chronological sorting: user `message.timestamp` takes precedence over `event.timestamp`. */
+export function eventTimestamp(event: Pick<InsideOutEvent, "timestamp" | "message">): number {
+  return event.message?.role === "user" && typeof event.message.timestamp === "number"
+    ? event.message.timestamp
+    : Date.parse(event.timestamp ?? "");
+}
+
+/**
+ * Resolves a user turn using `classify` (or the preclassified text for streamed live turns) and applies
+ * the post-classification provenance-carrier exclusion (`ungraded(m)`), returning `{ action: "skip" }` if excluded.
+ */
+export function resolveUserTurn(
+  m: NonNullable<InsideOutEvent["message"]>,
+  event: InsideOutEvent,
+  text: string,
+  classify: UserTurnClassifier,
+): UserTurnDecision {
+  const turn: UserTurnDecision = event[INSIDE_OUT_PRECLASSIFIED]
+    ? { action: "keep", text: String(m.content) }
+    : classify(m as Record<string, unknown>, event as Record<string, unknown>, text);
+  if (turn.action === "keep" && ungraded(m)) return { action: "skip" };
+  return turn;
+}
+
 /** Untimed events keep a payload-free stub so they still veto chronological sorting; timed ones are dropped outright. */
-function dropped(m: NonNullable<InsideOutEvent["message"]>, event: InsideOutEvent, base: InsideOutEvent) {
-  const at = m.role === "user" && typeof m.timestamp === "number" ? m.timestamp : Date.parse(event.timestamp ?? "");
-  return Number.isFinite(at) ? undefined : base;
+function dropped(event: InsideOutEvent, base: InsideOutEvent) {
+  return Number.isFinite(eventTimestamp(event)) ? undefined : base;
 }
 
 /**
@@ -109,13 +133,13 @@ function compactLiveEvent(event: InsideOutEvent, classify: UserTurnClassifier): 
   const parsed = messageText(event.message);
   if (!parsed) return undefined;
   const m = event.message as NonNullable<InsideOutEvent["message"]> & Record<string, unknown>;
-  if (ungraded(m, parsed.role !== "user")) return dropped(m, event, base);
+  if (ungraded(m, parsed.role !== "user")) return dropped(event, base);
   const meta = record(m.__openclaw);
   const transport = pick(meta?.transport, ["channel", "threadId"]);
   let content = parsed.text;
   if (parsed.role === "user") {
-    const turn = classify(m, event as InsideOutEvent & Record<string, unknown>, parsed.text);
-    if (turn.action === "skip") return dropped(m, event, base);
+    const turn = resolveUserTurn(m, event, parsed.text, classify);
+    if (turn.action === "skip") return dropped(event, base);
     if (turn.action === "reset") {
       // Sorts exactly where the user turn would (`message.timestamp` wins over the event timestamp) and carries the
       // transport thread when grading tracks it before resetting.
@@ -124,7 +148,6 @@ function compactLiveEvent(event: InsideOutEvent, classify: UserTurnClassifier): 
       return { ...base, type: "reset", ...(Object.keys({ ...timestamp, ...thread }).length
         ? { message: { role: "user", ...timestamp, ...thread } as InsideOutEvent["message"] } : {}) };
     }
-    if (ungraded(m)) return dropped(m, event, base);
     content = turn.text;
   }
   const message: Record<string, unknown> = { ...pick(m, ["role", "timestamp", "channel", "provider", "model", "sourceChannel", "senderId"]),
@@ -290,22 +313,19 @@ export async function* readInsideOutSources(paths: Paths, errors: string[]): Asy
       for (const s of sessions) metadata.set(String(s.sessionId), { channel: String(s.channel), account: String(s.account) });
       for (const s of sessions) {
         const sessionId = String(s.sessionId), source = `live:${sessionId}`;
-        yield { source, sessionId, revision: String(s.revision), signature: JSON.stringify([s.revision, s.tail, s.cold]), read: () => {
-          db.exec("BEGIN");
-          try {
-            // Stream: each row is parsed, reduced to its gradeable text turn (or dropped), and discarded at once,
-            // so a ~100 MB transcript of tool payloads never becomes resident.
-            const events: InsideOutEvent[] = [];
-            let lastSeq = 0;
-            const snapshot = transcripts.forEachActiveEvent(sessionId, row => {
-              lastSeq = Math.max(lastSeq, row.seq);
-              const event = compactLiveEvent(liveTranscriptEvent(row), paths.classifyUserTurn);
-              if (event) events.push(event);
-            }, { ...paths.limits, maxSeq: Number(s.tail) });
-            if (snapshot.kind !== "ready") throw new InsideOutTranscriptUnavailable(snapshot.kind);
-            return { sessionId, source, events, lastSeq, ...metadata.get(sessionId)! };
-          } finally { db.exec("COMMIT"); }
-        } };
+        yield { source, sessionId, revision: String(s.revision), signature: JSON.stringify([s.revision, s.tail, s.cold]), read: () => readTransaction(db, () => {
+          // Stream: each row is parsed, reduced to its gradeable text turn (or dropped), and discarded at once,
+          // so a ~100 MB transcript of tool payloads never becomes resident.
+          const events: InsideOutEvent[] = [];
+          let lastSeq = 0;
+          const snapshot = transcripts.forEachActiveEvent(sessionId, row => {
+            lastSeq = Math.max(lastSeq, row.seq);
+            const event = compactLiveEvent(liveTranscriptEvent(row), paths.classifyUserTurn);
+            if (event) events.push(event);
+          }, { ...paths.limits, maxSeq: Number(s.tail) });
+          if (snapshot.kind !== "ready") throw new InsideOutTranscriptUnavailable(snapshot.kind);
+          return { sessionId, source, events, lastSeq, ...metadata.get(sessionId)! };
+        }) };
       }
       if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='session_transcript_archives'").get()) {
         for (const archive of db.prepare(`SELECT session_id,session_key,generation,archive_name,created_at,length(archive_blob) bytes

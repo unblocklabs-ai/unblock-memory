@@ -283,6 +283,15 @@ function nextPageOffset(offset: number, count: number, limit: number): number | 
   return count === limit ? offset + count : null;
 }
 
+/** One page of `items` under `key`; `nextOffset` is null once a short page ends the listing. */
+function paginatedResult<K extends string>(key: K, items: readonly unknown[], offset: number, limit: number) {
+  return jsonResult({ status: "ok", [key]: items, nextOffset: nextPageOffset(offset, items.length, limit) });
+}
+
+function conflictResult(reason: string) {
+  return jsonResult({ status: "conflict", saved: false, reason });
+}
+
 async function handleReplaceDossier(params: {
   store: PeopleStore;
   config: UnblockMemoryConfig;
@@ -297,7 +306,7 @@ async function handleReplaceDossier(params: {
   if (!person || person.status !== "active") return jsonResult({ status: "not_found" });
   const revision = store.getDossierRevision(input.personId);
   if (input.expectedRevision !== undefined && input.expectedRevision !== revision) {
-    return jsonResult({ status: "conflict", saved: false, reason: new DossierConflictError().message });
+    return conflictResult(new DossierConflictError().message);
   }
   const proposed = store.validateDossier(input.dossier);
   if (signal?.aborted) {
@@ -348,9 +357,7 @@ async function handleReplaceDossier(params: {
       review,
     });
   } catch (error) {
-    if (error instanceof DossierConflictError) {
-      return jsonResult({ status: "conflict", saved: false, reason: error.message });
-    }
+    if (error instanceof DossierConflictError) return conflictResult(error.message);
     throw error;
   }
 }
@@ -389,21 +396,12 @@ function createInspectTool(
               dossierReviewedAt: dossierReviewedAt ?? null,
             };
           });
-          return jsonResult({
-            status: "ok",
-            people,
-            nextOffset: nextPageOffset(offset, people.length, limit),
-          });
+          return paginatedResult("people", people, offset, limit);
         }
         case "dossier_changes": {
           const limit = input.limit ?? 20;
           const offset = input.offset ?? 0;
-          const changes = store.listDossierChanges(input.personId, limit, offset);
-          return jsonResult({
-            status: "ok",
-            changes,
-            nextOffset: nextPageOffset(offset, changes.length, limit),
-          });
+          return paginatedResult("changes", store.listDossierChanges(input.personId, limit, offset), offset, limit);
         }
         case "dossier_change": {
           const change = store.getDossierChange(input.personId, input.changeId);
@@ -411,12 +409,7 @@ function createInspectTool(
         }
         case "todos": {
           const limit = input.limit ?? 20, offset = input.offset ?? 0;
-          const todos = store.listTodos(limit, offset);
-          return jsonResult({
-            status: "ok",
-            todos,
-            nextOffset: nextPageOffset(offset, todos.length, limit),
-          });
+          return paginatedResult("todos", store.listTodos(limit, offset), offset, limit);
         }
       }
     },
@@ -456,9 +449,7 @@ function createUpdateTool(stores: PeopleStores, config: UnblockMemoryConfig, run
                 : { status: "not_found" },
             );
           } catch (error) {
-            if (error instanceof DossierConflictError) {
-              return jsonResult({ status: "conflict", saved: false, reason: error.message });
-            }
+            if (error instanceof DossierConflictError) return conflictResult(error.message);
             throw error;
           }
         case "set_company": {

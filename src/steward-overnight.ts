@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { Type, type Static } from "typebox";
 import { abortable } from "./abortable.js";
 import { createDisposableLongSignal } from "./long-timer.js";
@@ -10,9 +9,11 @@ import {
 } from "./deep-thought-store.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets, redactStructured, WORKSPACE_AUDIENCE } from "./expectations-store.js";
+import { nonBlank } from "./guards.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { MEMORY_CRYSTALS_COMPONENT, MEMORY_CRYSTALS_SCHEMA_VERSION, recordCoreMemory } from "./memory-crystals.js";
-import { immediateTransaction, tableExists } from "./memory-database.js";
+import { ensureSchemaUnderWriteLock, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
+import { resolveTimezone } from "./session-projector.js";
 import { appendDailyLogFile } from "./steward-captains-log.js";
 import { claimMissStatus, createStewardFence, mergeCompletionUsage, releaseFencedClaim } from "./steward-pass.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
@@ -99,15 +100,11 @@ export function ensureOvernightThinkingSchema(db: DatabaseSync): void {
     if (version !== undefined && version !== SCHEMA_VERSION) throw new Error("Unsupported overnight_thinking schema version");
     return version === SCHEMA_VERSION && tableExists(db, "voltaire_shifts") && tableExists(db, "shortfall_postmortems");
   };
-  if (ready()) return;
-  const create = () => {
-    if (ready()) return;
+  ensureSchemaUnderWriteLock(db, ready, () => {
     db.exec("CREATE TABLE IF NOT EXISTS memory_schema (component TEXT PRIMARY KEY, version INTEGER NOT NULL) STRICT");
     db.exec(SCHEMA);
     db.prepare("INSERT OR IGNORE INTO memory_schema(component,version) VALUES (?,?)").run(COMPONENT, SCHEMA_VERSION);
-  };
-  if (db.isTransaction) create();
-  else immediateTransaction(db, create);
+  });
 }
 
 /* ───────────────────────────── Types ───────────────────────────── */
@@ -280,7 +277,6 @@ export const OVERNIGHT_DAILY_LOG_DEFAULTS = {
 };
 const sha = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const oneLine = (text: string) => redactSecrets(text).replace(/\s+/gu, " ").trim();
-const nonEmpty = (value: unknown) => typeof value === "string" && value.trim() ? value.trim() : undefined;
 const confidenceOf = (value: unknown): OvernightConfidence | undefined =>
   value === "high" || value === "medium" || value === "low" ? value : undefined;
 
@@ -289,7 +285,7 @@ function nonNegative(name: string, value: number, min = 0): void {
 }
 
 function citationSource(citation: OvernightCitation): string {
-  return nonEmpty(citation.source) ?? [nonEmpty(citation.corpus), nonEmpty(citation.path)].filter(Boolean).join(":");
+  return nonBlank(citation.source) ?? [nonBlank(citation.corpus), nonBlank(citation.path)].filter(Boolean).join(":");
 }
 
 /** The stored `derived_observations` citation shape. */
@@ -304,7 +300,7 @@ function cleanCitations(citations: readonly OvernightCitation[] | undefined): Ov
     if (!raw || typeof raw !== "object" || typeof raw.quote !== "string") return [];
     const out: OvernightCitation = { quote: redactSecrets(raw.quote) };
     for (const key of ["corpus", "path", "source", "lines", "date"] as const) {
-      const value = nonEmpty(raw[key]);
+      const value = nonBlank(raw[key]);
       if (value) out[key] = value;
     }
     return citationSource(out) ? [out] : [];
@@ -313,13 +309,6 @@ function cleanCitations(citations: readonly OvernightCitation[] | undefined): Ov
 
 const formatters = new Map<string, Intl.DateTimeFormat>();
 const WEEKDAYS: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-
-function resolveTimezone(configured: string | undefined): string {
-  if (configured) {
-    try { new Intl.DateTimeFormat("en-US", { timeZone: configured }).format(); return configured; } catch {}
-  }
-  return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-}
 
 /** Local calendar date, weekday (0 = Sunday) and hour (0..23) of `ms` in `timezone`. */
 export function overnightLocalParts(ms: number, timezone: string): { dateKey: string; weekday: number; hour: number } {
@@ -370,13 +359,10 @@ type ReadSource = string | DatabaseSync;
 /** Uses a borrowed connection, or opens an EXISTING file read-only. Never creates or migrates anything. */
 function withReadOnly<T>(source: ReadSource, table: string, empty: T, fn: (db: DatabaseSync) => T): T {
   if (typeof source !== "string") return tableExists(source, table) ? fn(source) : empty;
-  if (!source || !existsSync(source)) return empty;
-  let db: DatabaseSync | undefined;
+  if (!source) return empty;
   try {
-    db = new DatabaseSync(source, { readOnly: true });
-    return tableExists(db, table) ? fn(db) : empty;
+    return withReadOnlyMemoryDb(source, empty, db => tableExists(db, table) ? fn(db) : empty, { tolerateOpenError: true });
   } catch { return empty; }
-  finally { try { db?.close(); } catch {} }
 }
 
 function shiftRow(row: Record<string, unknown>): VoltaireShift {
@@ -502,7 +488,7 @@ function isCrystalsCoreMemories(db: DatabaseSync): boolean {
 
 /** `qmd://<collection>/...` → collection; `person:<id>` → `people`. The overnight adapter normally supplies `corpus`. */
 function citationCorpus(citation: OvernightCitation): string | undefined {
-  const explicit = nonEmpty(citation.corpus);
+  const explicit = nonBlank(citation.corpus);
   if (explicit) return explicit;
   const source = citationSource(citation);
   return /^qmd:\/\/([^/]+)\//u.exec(source)?.[1] ?? (source.startsWith("person:") ? "people" : undefined)
@@ -520,7 +506,7 @@ function defaultCoreMemoryAnchor(db: DatabaseSync, anchor: VoltaireCoreMemoryAnc
     if (!anchor.shared) return false;
     const { shift, citation } = anchor;
     const corpus = citationCorpus(citation);
-    const sourcePath = nonEmpty(citation.path) ?? citationSource(citation);
+    const sourcePath = nonBlank(citation.path) ?? citationSource(citation);
     if (!corpus || !sourcePath) return false;
     return underSavepoint(db, () => recordCoreMemory(db, {
       agentId: shift.agentId, sourceKind: "voltaire_shift", targetId: shift.id, corpus, sourcePath,
@@ -594,13 +580,13 @@ function readRecallRows(db: DatabaseSync, agentId: string, sinceMs: number, unti
     ORDER BY created_at_ms, id`).all(agentId, sinceMs, untilMs);
   return rows.flatMap(row => {
     // Historical rows (e.g. untyped `agent:<id>:main` DM sessions) stored no chat type: infer it from the session key.
-    const chatType = nonEmpty(row.chat_type)?.toLowerCase() ?? chatTypeFromSessionKey(nonEmpty(row.session_key));
+    const chatType = nonBlank(row.chat_type)?.toLowerCase() ?? chatTypeFromSessionKey(nonBlank(row.session_key));
     if (!chatType) return [];
-    const raw = nonEmpty(row.vec_query) ?? nonEmpty(row.lex_query);
+    const raw = nonBlank(row.vec_query) ?? nonBlank(row.lex_query);
     if (!raw) return [];
     // Normalize, hash, group and investigate only the human text: internal blocks in a mixed turn never reach deep_thought.
     const human = humanEvidenceText(raw, syntheticInput);
-    const question = nonEmpty(human) ?? raw;
+    const question = nonBlank(human) ?? raw;
     if (!normalizeDeepThoughtQuestion(question)) return [];
     let corpora: string[];
     try {
@@ -609,8 +595,8 @@ function readRecallRows(db: DatabaseSync, agentId: string, sinceMs: number, unti
     } catch { return []; }
     if (!corpora.length) return [];
     // The exact key the deep_thought tool and the Memory Whisperer use; incomplete identities are skipped, never pooled.
-    const audienceKey = deepThoughtAudienceKey({ agentId, sessionKey: nonEmpty(row.session_key), provider: nonEmpty(row.provider),
-      accountId: nonEmpty(row.account_id), senderId: nonEmpty(row.sender_id) });
+    const audienceKey = deepThoughtAudienceKey({ agentId, sessionKey: nonBlank(row.session_key), provider: nonBlank(row.provider),
+      accountId: nonBlank(row.account_id), senderId: nonBlank(row.sender_id) });
     if (!audienceKey) return [];
     return [{ at: Number(row.created_at_ms), question, questionHash: deepThoughtQuestionHash(question), audienceKey, corpora, chatType,
       inputFamily: row.input_family === "cron_wrapper" || row.input_family === "heartbeat_control" ? row.input_family : undefined,
@@ -731,7 +717,7 @@ async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
     if (!fresh) continue;
     result.voltaire.investigated++;
     const prior = candidate.prior;
-    if (!prior || !nonEmpty(prior.answer)) continue; // First verified answer: it seeds the next comparison.
+    if (!prior || !nonBlank(prior.answer)) continue; // First verified answer: it seeds the next comparison.
     if (normalizeDeepThoughtQuestion(prior.answer) === normalizeDeepThoughtQuestion(fresh.answer!)) continue;
     const detectedAt = now();
     const priorDateIso = new Date(prior.createdAt).toISOString();
@@ -790,7 +776,7 @@ async function postmortemPhase(ctx: OvernightPhaseContext, maxPostmortems: numbe
       subjectKind: String(outcome.subject_kind), subjectId: redactSecrets(String(outcome.subject_id)),
       outcomeConfidence: Number(outcome.confidence), recipeHash: String(outcome.recipe_hash ?? "default"),
       measuredAt: new Date(Number(outcome.measured_at)).toISOString(), signals,
-      ...(nonEmpty(recalled?.q) ? { recallQuery: redactSecrets(String(recalled!.q)) } : {}),
+      ...(nonBlank(recalled?.q) ? { recallQuery: redactSecrets(String(recalled!.q)) } : {}),
     });
     if (!data) continue;
     const confidence = confidenceOf(data.confidence) ?? "low";
@@ -840,9 +826,9 @@ async function preAnswerPhase(ctx: OvernightPhaseContext, limits: {
       topics = await abortable(options.upcomingTopics({ agentId, nowMs: startedAt, lookaheadMinutes: lookahead, signal }), signal);
     } catch (error) { if (signal.aborted) throw error; result.errors.push("upcoming_topics:failed"); }
     for (const item of Array.isArray(topics) ? topics : []) {
-      const topic = nonEmpty(item?.topic);
-      const question = topic === undefined ? undefined : nonEmpty(humanEvidenceText(topic, options.syntheticInput));
-      const audienceKey = nonEmpty(item?.audienceKey) ?? nonEmpty(options.defaultAudienceKey);
+      const topic = nonBlank(item?.topic);
+      const question = topic === undefined ? undefined : nonBlank(humanEvidenceText(topic, options.syntheticInput));
+      const audienceKey = nonBlank(item?.audienceKey) ?? nonBlank(options.defaultAudienceKey);
       const corpora = canonicalCorpora(item?.corpora?.length ? item.corpora : options.defaultCorpora ?? []);
       if (!question || !normalizeDeepThoughtQuestion(question) || !audienceKey || !corpora.length) continue;
       const questionHash = deepThoughtQuestionHash(question);
@@ -1006,7 +992,7 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
         result.errors.push(`${label}:${local.aborted ? "timeout" : "investigate_failed"}`);
         return undefined;
       } finally { call.dispose(); }
-      const answer = nonEmpty(outcome?.answer);
+      const answer = nonBlank(outcome?.answer);
       if (!outcome || outcome.status !== "complete" || !answer) {
         result.errors.push(`${label}:${oneLine(String(outcome?.status ?? "no_outcome")).slice(0, 40)}`);
         return undefined;

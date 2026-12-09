@@ -9,7 +9,7 @@ import { DEFAULTS } from "./defaults.js";
 import { readPathSalience } from "./emotional-salience.js";
 import { redactSecrets, WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { ensureMemoryCrystalsSchema, getCrystal, listCrystals, reverifyCrystal, upsertCrystal, type MemoryCrystal } from "./memory-crystals.js";
-import { claimMissStatus, createStewardFence, releaseFencedClaim } from "./steward-pass.js";
+import { claimMissStatus, createStewardFence, mergeCompletionUsage, releaseFencedClaim } from "./steward-pass.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import { classifySyntheticInput, isSyntheticEvidence, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import type { WorkClaim, WorkStore } from "./work-store.js";
@@ -417,13 +417,6 @@ function promoteAndRetire(db: DatabaseSync, agentId: string, startedAt: number, 
   return { promoted: Number(promoted), retired: Number(retired) };
 }
 
-function addUsage(total: StewardUsage, next: StewardUsage): void {
-  total.requests += next.requests;
-  for (const key of ["inputTokens", "outputTokens", "cachedInputTokens", "reasoningTokens", "costUsd"] as const) {
-    if (next[key] !== undefined) total[key] = (total[key] ?? 0) + next[key];
-  }
-}
-
 /** Run one per-agent scheduled pass. Publish each completed crystal before starting the next synthesis. */
 export async function runCrystalsPass(options: CrystalsPassOptions): Promise<CrystalsPassResult> {
   const { agentId, analysis, workStore, runner, now = Date.now,
@@ -600,7 +593,7 @@ export async function runCrystalsPass(options: CrystalsPassOptions): Promise<Cry
         });
         const completion = await abortable(runner.complete<CrystalSynthesis>({ purpose: CRYSTALS_KIND, schema: CRYSTAL_SYNTHESIS_SCHEMA,
           systemPrompt: SYSTEM_PROMPT, userPrompt, timeoutMs, signal }), signal);
-        addUsage(usage ??= { requests: 0 }, completion.usage);
+        usage = mergeCompletionUsage(usage, completion.usage);
         counts.synthesized++;
         if (!completion.ok) {
           // Cancellation and fence loss stop further writes; other model faults are isolated to this cluster.

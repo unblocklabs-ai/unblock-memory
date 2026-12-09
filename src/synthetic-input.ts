@@ -153,10 +153,8 @@ function provenanceFamily(inputProvenance: unknown): SyntheticInputFamily | unde
  * flag's family) never masks an enabled provenance family such as `inter_session`. A hidden cron carrier is still a cron
  * turn whose task text we keep: it never skips here.
  */
-function skippedCarrier(inputProvenance: unknown, display: unknown, config?: SyntheticInputFilterConfig):
+function skippedCarrier(family: SyntheticInputFamily | undefined, display: unknown, config?: SyntheticInputFilterConfig):
   { family: SyntheticInputFamily; reason: "host_provenance" | "hidden_carrier" } | undefined {
-  if (config?.enabled === false) return undefined;
-  const family = provenanceFamily(inputProvenance);
   if (family === "cron_wrapper") return undefined;
   if (family && syntheticFamilyEnabled(family, config)) return { family, reason: "host_provenance" };
   if (display === false && syntheticFamilyEnabled("internal_context", config)) return { family: "internal_context", reason: "hidden_carrier" };
@@ -170,9 +168,9 @@ export function classifySyntheticInput(input: string | Input, config?: Synthetic
   if (config?.enabled === false) return allowed;
   const enabled = (family: SyntheticInputFamily) => syntheticFamilyEnabled(family, config);
   const skip = (family: SyntheticInputFamily, reason: string): Classification => ({ synthetic: true, family, reason, action: "skip", text: "" });
-  const skipped = skippedCarrier(inputProvenance, display, config);
-  if (skipped) return skip(skipped.family, skipped.reason);
   const hostFamily = provenanceFamily(inputProvenance);
+  const skipped = skippedCarrier(hostFamily, display, config);
+  if (skipped) return skip(skipped.family, skipped.reason);
   // Prompt wrappers are host-authored user turns; an assistant quoting one is just text.
   const userTurn = role === undefined || role === "user";
 

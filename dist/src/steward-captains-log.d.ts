@@ -5,7 +5,7 @@ import { type EmotionalSalienceOptions, type EmotionalSalienceSignal } from "./e
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import { type PartialMessage, type StewardExcerptInput, type TranscriptRole } from "./steward-transcript.js";
 import type { WorkStore } from "./work-store.js";
-import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
+import type { SyntheticInputFilterConfig } from "./synthetic-input.js";
 export declare const CAPTAINS_LOG_KIND = "captains_log";
 export declare const CAPTAINS_LOG_SCHEMA: Type.TObject<{
     shouldAppend: Type.TBoolean;
@@ -62,7 +62,6 @@ declare const ARTIFACT: Type.TObject<{
         sessionPartial: Type.TOptional<Type.TRecord<"^.*$", Type.TObject<{
             seq: Type.TInteger;
             offset: Type.TInteger;
-            /** 16-hex SHA-256 prefix of the redacted text `offset` applies to (older watermarks omit it). */
             contentHash: Type.TOptional<Type.TString>;
         }>>>;
         /** Capture time held back for messages a budget still owes (older receipts advance to `capturedAtMs`). */
@@ -105,7 +104,6 @@ declare const ARTIFACT: Type.TObject<{
     sessionPartial: Type.TOptional<Type.TRecord<"^.*$", Type.TObject<{
         seq: Type.TInteger;
         offset: Type.TInteger;
-        /** 16-hex SHA-256 prefix of the redacted text `offset` applies to (older watermarks omit it). */
         contentHash: Type.TOptional<Type.TString>;
     }>>>;
     lastEntryHash: Type.TOptional<Type.TString>;

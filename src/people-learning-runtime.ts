@@ -13,7 +13,7 @@ import { dossierAssertions, lockPeopleArtifacts, withPeopleArtifacts, type inven
 import type { PeopleInventoryRequest, PeopleInventoryResult } from "./people-inventory-worker.js";
 import { openWorkerReader, resolveWorkerSpec } from "./worker-threads.js";
 import { PeopleLearningStore, LEARNING_RECEIPT_SCHEMA, type LearningReceipt } from "./people-learning-store.js";
-import { isLearningEnabled, learningForAgent } from "./people-learning-config.js";
+import { isAnalysisApproved, isLearningEnabled, learningForAgent } from "./people-learning-config.js";
 import { resolveTimezone } from "./session-projector.js";
 import { reconcilePeopleLearning, learningSession, LEARNING_TOOLS, type LearningJob } from "./people-learning-cron.js";
 import { MEMORY_DATABASE, hasMemoryTable } from "./memory-database.js";
@@ -24,7 +24,7 @@ import { ResponseAuditStore } from "./response-store.js";
 import { getContext } from "./tool-context.js";
 import { record } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
-import { reviewWindow, freshPeopleReview } from "./people-learning-time.js";
+import { freshPeopleReview } from "./people-learning-time.js";
 import { DEFAULTS } from "./defaults.js";
 
 const LEARNING_PARAMETERS = Type.Union([
@@ -55,6 +55,12 @@ function withLearningStore<T>(storePath: string, agentId: string, fn: (ledger: P
   finally { ledger.close(); }
 }
 
+function withResponseAuditStore<T>(storePath: string, fn: (store: ResponseAuditStore) => T): T {
+  const store = new ResponseAuditStore(storePath);
+  try { return fn(store); }
+  finally { store.close(); }
+}
+
 function resolvePluginConfig(cfg: OpenClawConfig, fallback: unknown): UnblockMemoryConfig {
   const entry = cfg.plugins?.entries?.["unblock-memory"];
   return resolveConfig(entry ? entry.config : fallback);
@@ -62,10 +68,6 @@ function resolvePluginConfig(cfg: OpenClawConfig, fallback: unknown): UnblockMem
 
 function isLearningAuthorized(cfg: OpenClawConfig, config: UnblockMemoryConfig, job: LearningJob): boolean {
   return listAgentIds(cfg).includes(job.agentId) && isLearningEnabled(config, job.agentId, job.kind);
-}
-
-function isAnalysisApproved(config: UnblockMemoryConfig): boolean {
-  return config.responseAudit.enabled && config.decisionModel.enabled && config.responseAudit.intervalMinutes > 0;
 }
 
 function auditCohort(config: UnblockMemoryConfig) {
@@ -227,9 +229,8 @@ async function handleSignalsAction(options: {
   if (!isAnalysisApproved(analysisConfig)) {
     let report: unknown;
     if (analysisConfig.responseAudit.enabled && hasMemoryTable(paths.storePath, "response_results")) {
-      const store = new ResponseAuditStore(paths.storePath);
-      try { report = store.report(auditCohort(analysisConfig), responseLookbackStart(options.cachedResponseLookbackDays ?? 8, Date.now())); }
-      finally { store.close(); }
+      report = withResponseAuditStore(paths.storePath, store =>
+        store.report(auditCohort(analysisConfig), responseLookbackStart(options.cachedResponseLookbackDays ?? 8, Date.now())));
     }
     return jsonResult({ status: "not_approved", report, reason: "Automatic external analysis is not enabled; cached leads only" });
   }
@@ -253,12 +254,11 @@ async function handleSignalsAction(options: {
   let unresolved = 0;
   let report: unknown;
   if (hasMemoryTable(paths.storePath, "response_results")) {
-    const store = new ResponseAuditStore(paths.storePath);
-    try {
+    withResponseAuditStore(paths.storePath, store => {
       const cohort = auditCohort(analysisConfig);
       unresolved = store.unresolvedWork(cohort, since, until);
       report = store.report(cohort, since, undefined, { until, bucket: "day" });
-    } finally { store.close(); }
+    });
   } else unresolved++;
   const analysisStatus = !unresolved && since >= responseLookbackStart(analysisConfig.responseAudit.lookbackDays, Date.now()) &&
     audit.status === "ok" && pending && !pending.failed && !pending.deferredByLimit &&
@@ -458,6 +458,8 @@ export function registerPeopleLearning(api: OpenClawPluginApi, initial: UnblockM
   let getCron: OpenClawPluginServiceContext["getCron"];
   let generation = 0;
   let inventoryLifetime = new AbortController();
+  const inventorySignalFor = (signal?: AbortSignal) =>
+    signal ? AbortSignal.any([signal, inventoryLifetime.signal]) : inventoryLifetime.signal;
   const activeInventories = new Set<Promise<unknown>>();
   const trackInventory = async <T>(task: Promise<T>) => {
     activeInventories.add(task);
@@ -637,9 +639,8 @@ export function registerPeopleLearning(api: OpenClawPluginApi, initial: UnblockM
         // a disabled weekly review by requesting it, or by naming a stored weekly run id).
         if (params.action === "inventory") {
           if (!isLearningEnabled(config, active.agentId, params.kind)) return jsonResult({ status: "disabled" });
-          const inventorySignal = signal ? AbortSignal.any([signal, inventoryLifetime.signal]) : inventoryLifetime.signal;
           return jsonResult(await trackInventory(beginReview(cfg, config, stores, active.agentId, params.kind, stateRoot,
-            { limits: options.limits, signal: inventorySignal })));
+            { limits: options.limits, signal: inventorySignalFor(signal) })));
         }
         const paths = reviewPaths(cfg, config, active.agentId, stateRoot);
         const runKind = withLearningStore(paths.storePath, active.agentId, ledger => ledger.get(params.runId)?.manifest.kind);
@@ -660,9 +661,8 @@ export function registerPeopleLearning(api: OpenClawPluginApi, initial: UnblockM
           });
         }
         if (params.action === "inspect") {
-          const inventorySignal = signal ? AbortSignal.any([signal, inventoryLifetime.signal]) : inventoryLifetime.signal;
           return trackInventory(handleInspectAction({ params, cfg, config, stores, agentId: active.agentId, stateRoot, paths,
-            limits: options.limits, signal: inventorySignal }));
+            limits: options.limits, signal: inventorySignalFor(signal) }));
         }
         return handleCheckpointAction({ params, config, stores, agentId: active.agentId, paths });
       },

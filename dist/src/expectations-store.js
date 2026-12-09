@@ -1,8 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
 import { isRecord, nonBlank } from "./guards.js";
-import { immediateTransaction, openMemoryDatabase, tableExists } from "./memory-database.js";
+import { ensureSchemaUnderWriteLock, inTransaction, openMemoryDatabase, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
 // Loaded by plain-Node workers, offline tools and the Expectations Whisperer: keep this module free of `openclaw`.
 /**
  * The 6th primitive: memory of the FUTURE. One row per open commitment, prediction, blocker, decision outcome
@@ -300,10 +298,6 @@ function expectation(row) {
         revision: Number(row.revision ?? 0),
     };
 }
-/** Runs `fn` atomically, joining a caller's open transaction (e.g. `WorkStore.commitWithDomain`) instead of nesting. */
-function atomically(db, fn) {
-    return db.isTransaction ? fn() : immediateTransaction(db, fn);
-}
 /** Create or migrate Expectations in place; read-only consumers can still decode v1 rows. */
 export function ensureExpectationsSchema(db) {
     db.exec("CREATE TABLE IF NOT EXISTS memory_schema (component TEXT PRIMARY KEY, version INTEGER NOT NULL) STRICT");
@@ -313,11 +307,7 @@ export function ensureExpectationsSchema(db) {
             throw new Error("Unsupported expectations schema version");
         return version === EXPECTATIONS_SCHEMA_VERSION && columnExists(db, TABLE, "revision");
     };
-    if (ready())
-        return;
-    atomically(db, () => {
-        if (ready())
-            return;
+    ensureSchemaUnderWriteLock(db, ready, () => {
         db.exec(EXPECTATIONS_SCHEMA);
         if (!columnExists(db, TABLE, "revision"))
             db.exec("ALTER TABLE expectations ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
@@ -358,7 +348,7 @@ export function upsertExpectation(db, input) {
     const triggerJson = jsonText(normalizeTriggerSpec(input.triggerSpec ?? {}), "triggerSpec");
     const evidenceJson = jsonText(input.evidence ?? {}, "evidence");
     const personId = optionalText(input.subjectPersonId), label = optionalText(input.subjectLabel), channel = optionalText(input.channel);
-    return atomically(db, () => {
+    return inTransaction(db, () => {
         const existing = db.prepare("SELECT * FROM expectations WHERE agent_id=? AND dedup_key=?").get(agentId, dedupKey);
         if (!existing) {
             const id = randomUUID();
@@ -495,16 +485,7 @@ export function summarizeExpectations(source, agentId, nowMs = Date.now()) {
  * the table flows through the helpers' empty results.
  */
 export function withReadOnlyExpectations(path, fallback, fn) {
-    if (!statSync(path, { throwIfNoEntry: false })?.isFile())
-        return fallback;
-    const db = new DatabaseSync(path, { readOnly: true });
-    try {
-        db.exec("PRAGMA query_only=ON");
-        return fn(db);
-    }
-    finally {
-        db.close();
-    }
+    return withReadOnlyMemoryDb(path, fallback, fn, { queryOnly: true });
 }
 export class ExpectationsStore {
     db;
@@ -607,13 +588,16 @@ function todoFields(kind, contextJson) {
     const senderIds = [...new Set(["senderId", "externalId"].flatMap(key => { const value = text(key); return value ? [value] : []; }))];
     return { personId, label, summary, expectedState, senderIds };
 }
-function syncCaptainsLog(db, agentId, nowMs, expireMinutes, result, changedIds, mirror = true) {
-    // Legacy ledger rows have no trustworthy conversation identity. Do not turn them into workspace expectations.
-    const scoped = columnExists(db, "captains_log_entries", "audience_key");
-    result.captainsLog.skipped = !scoped;
+/** Legacy ledger rows have no trustworthy conversation identity (`audience_key`): never turn them into expectations. */
+const captainsLogScoped = (db) => columnExists(db, "captains_log_entries", "audience_key");
+/**
+ * Mirror open, audience-scoped `[BLOCKED]` Captain's Log entries (all of them, or just `changedIds` after an append) into
+ * one blocker expectation per normalized topic. Returns how many expectation rows changed.
+ */
+function mirrorOpenCaptainsLogBlockers(db, agentId, nowMs, changedIds) {
     const native = columnExists(db, "captains_log_entries", "native_channels_json") ? "native_channels_json" : "'[]'";
     const groups = new Map();
-    for (const row of !scoped || !mirror ? [] : db.prepare(`SELECT id, topic, summary, channels_json, ${native} AS native_channels_json, session_refs_json,
+    for (const row of db.prepare(`SELECT id, topic, summary, channels_json, ${native} AS native_channels_json, session_refs_json,
       audience_key,
       captured_at_ms, day FROM captains_log_entries WHERE agent_id=? AND blocked=1 AND resolved_at_ms IS NULL
       AND TRIM(audience_key) NOT IN ('', 'workspace')
@@ -635,6 +619,7 @@ function syncCaptainsLog(db, agentId, nowMs, expireMinutes, result, changedIds, 
         groups.get(dedupKey).entries.push(entry);
     }
     const byKey = db.prepare("SELECT * FROM expectations WHERE agent_id=? AND dedup_key=?");
+    let upserted = 0;
     for (const [dedupKey, { audienceKey, chatType, topicKey, entries }] of groups) {
         // Pre-0.20 rows were keyed per entry: adopt the first as the topic row, retire the rest as merged duplicates.
         const legacy = entries.flatMap(entry => {
@@ -682,11 +667,15 @@ function syncCaptainsLog(db, agentId, nowMs, expireMinutes, result, changedIds, 
             reopen, nowMs,
         });
         if (upsert.action !== "unchanged")
-            result.captainsLog.upserted++;
+            upserted++;
     }
-    // This is an append notification, not a scheduled reconciliation of resolved/expired blockers and People todos.
-    if (changedIds)
-        return;
+    return upserted;
+}
+/**
+ * Scheduled reconciliation of mirrored blockers: close expectations whose entries all resolved, auto-expire stale ones
+ * (and their entries), retire rows whose audience cannot be proven, and expire stale unscoped ledger blockers.
+ */
+function reconcileAndExpireCaptainsLogBlockers(db, agentId, nowMs, expireMinutes, scoped, result) {
     const linked = db.prepare(`SELECT id, captured_at_ms, resolved_at_ms, resolution_note,
       ${scoped ? "audience_key" : "''"} AS audience_key FROM captains_log_entries
     WHERE agent_id=? AND id IN (SELECT value FROM json_each(?)) ORDER BY captured_at_ms, id`);
@@ -756,7 +745,9 @@ export function mirrorCaptainsLogAppend(db, agentId, ids, nowMs = Date.now()) {
     if (!ids.length)
         return;
     ensureExpectationsSchema(db);
-    atomically(db, () => syncCaptainsLog(db, agentId, nowMs, 0, emptyDeterministicResult(), ids));
+    // An append notification, not a scheduled reconciliation of resolved/expired blockers and People todos.
+    inTransaction(db, () => { if (captainsLogScoped(db))
+        mirrorOpenCaptainsLogBlockers(db, agentId, nowMs, ids); });
 }
 function syncPeopleTodos(db, agentId, nowMs, result) {
     result.peopleTodos.skipped = false;
@@ -829,7 +820,7 @@ export function syncDeterministicExpectations(db, agentId, nowMs = Date.now(), o
         throw new RangeError("blockerAutoExpireMinutes must be a non-negative integer");
     const result = emptyDeterministicResult();
     ensureExpectationsSchema(db);
-    return atomically(db, () => {
+    return inTransaction(db, () => {
         // 0.19 pooled channel/group sessions into `workspace` and keyed DMs without a provider: fail closed.
         result.retired = Number(db.prepare(`UPDATE expectations SET status='dismissed', resolution_note=?, resolution_evidence_json=?,
         resolved_at_ms=?, updated_at_ms=?, revision=revision+1
@@ -838,7 +829,11 @@ export function syncDeterministicExpectations(db, agentId, nowMs = Date.now(), o
         OR (chat_type IN ('channel', 'group', 'direct') AND audience_key NOT GLOB chat_type || ':?*:?*:?*'))`)
             .run("Retired: audience could not be proven for this conversation", JSON.stringify({ source: "audience_retired" }), nowMs, nowMs, agentId).changes);
         if (tableExists(db, "captains_log_entries")) {
-            syncCaptainsLog(db, agentId, nowMs, expireMinutes, result, undefined, options.mirrorCaptainsLog !== false);
+            const scoped = captainsLogScoped(db);
+            result.captainsLog.skipped = !scoped;
+            if (scoped && options.mirrorCaptainsLog !== false)
+                result.captainsLog.upserted += mirrorOpenCaptainsLogBlockers(db, agentId, nowMs);
+            reconcileAndExpireCaptainsLogBlockers(db, agentId, nowMs, expireMinutes, scoped, result);
         }
         if (tableExists(db, "people_todos"))
             syncPeopleTodos(db, agentId, nowMs, result);

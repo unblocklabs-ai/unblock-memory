@@ -31,6 +31,17 @@ export type WhispererContribution = {
 };
 /** Direct calls lack a dispatcher surface, so only the host's user trigger admits them. */
 export declare function hasWhispererTrigger(trigger: Parameters<PromptHook>[1]["trigger"], surface?: WhispererSurface): boolean;
+/** Attaches a non-enumerable `finalize` hook onto a whisperer contribution. */
+export declare function withFinalize<T extends Partial<WhispererContribution>>(result: T, finalize: NonNullable<WhispererContribution["finalize"]>): T;
+/** Wraps a replayed contribution's `finalize` so a late host abort suppresses delivery. */
+export declare function guardReplayFinalize<T extends {
+    finalize?: WhispererContribution["finalize"];
+}>(result: T, hostSignal?: AbortSignal): T;
+/** Resolves normalized chat type from host context, falling back to the session key. */
+export declare function whispererChatType(context: {
+    chatType?: unknown;
+    sessionKey?: unknown;
+}): string | undefined;
 /** Normalize only host-supplied identifiers, never claims in the prompt. */
 export declare function trustedWhispererOrigin(context: Record<string, unknown>): {
     provider: string | undefined;

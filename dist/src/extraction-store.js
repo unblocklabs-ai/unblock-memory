@@ -2,7 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { HOT_PATH_BUSY_TIMEOUT_MS, immediateTransaction, openMemoryDatabase, readTableColumns, requireRegularFile, tableExists } from "./memory-database.js";
+import { HOT_PATH_BUSY_TIMEOUT_MS, immediateTransaction, openMemoryDatabase, readTableColumns, readTransaction, requireRegularFile, tableExists } from "./memory-database.js";
 import { jsonHash } from "./json-hash.js";
 export class ExtractionLeaseLostError extends Error {
     constructor() {
@@ -155,8 +155,7 @@ export function extractionReport(db, limit = 0, cursor) {
         return { status: "not_run" };
     const encode = (next) => Buffer.from(JSON.stringify(next)).toString("base64url");
     const probe = (size) => Math.min(Number.MAX_SAFE_INTEGER, size + 1);
-    db.exec("BEGIN");
-    try {
+    return readTransaction(db, () => {
         const sessionAfter = after && "sessionId" in after ? after.sessionId : undefined;
         const memories = sessionAfter !== undefined ? [] : selectRecords(db, undefined, undefined, { limit: limit ? probe(limit) : -1, after: after && "observedAt" in after ? after : undefined });
         if (limit && memories.length > limit) {
@@ -174,10 +173,7 @@ export function extractionReport(db, limit = 0, cursor) {
         const session = sessions.at(-1);
         // If memories used the entire page, resume immediately before the first session.
         return { memories, sessions, next: encode({ sessionId: session ? String(session.session_id) : "" }) };
-    }
-    finally {
-        db.exec("ROLLBACK");
-    }
+    });
 }
 function withReadOnly(path, busyTimeoutMs, empty, read) {
     if (!existsSync(path))

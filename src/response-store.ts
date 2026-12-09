@@ -45,6 +45,7 @@ const INCOMPLETE_NON_MEMORY_STAGE = incompleteStageExists(true);
 export class ResponseAuditStore {
   readonly #db: DatabaseSync;
   readonly #owned: boolean;
+  readonly #inFlight = new Set<string>();
   #lease?: string;
   #leaseClockOffset = 0;
   readonly reviews: ResponseReviews;
@@ -158,6 +159,7 @@ export class ResponseAuditStore {
     return row && typeof row.result === "string" ? JSON.parse(row.result) as ResponseResult : undefined;
   }
   attempted(cohort: string, e: ResponseEpisode, now: number) {
+    this.#inFlight.clear();
     this.#write(() => this.#db.prepare(`UPDATE response_results SET attempts=attempts+1,attempted_at=?,
       status=CASE WHEN status='ok' THEN 'ok' ELSE 'failed' END
       WHERE cohort=? AND id=? AND input_hash=?`)
@@ -175,12 +177,14 @@ export class ResponseAuditStore {
    * Cancellation is not a provider failure: refund the episode attempt and the stage attempts still in flight
    * when it fired, in one transaction on this connection. Stages that already settled keep their attempt.
    */
-  refundCancelled(cohort: string, e: ResponseEpisode, inFlightStageKeys: readonly string[]) {
+  refundCancelled(cohort: string, e: ResponseEpisode, inFlightStageKeys?: readonly string[]) {
+    const keys = inFlightStageKeys ?? [...this.#inFlight];
+    this.#inFlight.clear();
     this.#write(() => {
       this.stale(cohort, e);
       const refund = this.#db.prepare(`UPDATE response_stages SET attempts=MAX(0,attempts-1),attempted_at=NULL,status='pending'
         WHERE key=? AND status='failed'`);
-      for (const key of inFlightStageKeys) refund.run(key);
+      for (const key of keys) refund.run(key);
     });
   }
   save(cohort: string, e: ResponseEpisode, result: ResponseResult, now: number) {
@@ -267,11 +271,15 @@ export class ResponseAuditStore {
         if (!changed) throw new Error("Response stage in backoff or retry exhausted");
       }
     });
+    for (const key of keys) this.#inFlight.add(key);
   }
-  /** Hook: these begun stage attempts finished with their own failure (subclasses track in-flight work). */
-  stageSettled(_keys: readonly string[]): void {}
+  /** Mark begun stage attempts as settled with their own failure so cancellation will not refund them. */
+  stageSettled(keys: readonly string[]): void {
+    for (const key of keys) this.#inFlight.delete(key);
+  }
   stageSave<K extends keyof ResponseStages>(key: string, result: ResponseStages[K], now: number) {
     this.#write(() => this.#db.prepare("UPDATE response_stages SET status='ok',result=?,assessed_at=? WHERE key=?").run(JSON.stringify(result), now, key));
+    this.#inFlight.delete(key);
   }
   retryFailed(cohort: string) {
     return immediateTransaction(this.#db, () => {

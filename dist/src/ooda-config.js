@@ -36,12 +36,53 @@ function parseLegacy(value, base) {
     return { indexPath: resolveStorePath(indexPath, base, path => !!statSync(path, { throwIfNoEntry: false })?.isFile()),
         collections: [...new Set(collections)] };
 }
-function audience(conversation) {
+export function oodaConversationAudience(conversation) {
     const { chatType, medium, accountId, nativeChannelId, nativePeerId } = conversation;
     if (chatType === "direct")
         return directAudienceKey(medium, accountId, nativePeerId);
     if (chatType === "channel" || chatType === "group")
         return conversationAudienceKey(chatType, medium, accountId, nativeChannelId);
+}
+function withDefaults(value, defaults) {
+    if (value === undefined)
+        return { ...defaults };
+    const object = record(value);
+    return object ? { ...defaults, ...object } : value;
+}
+function buildSessionScope(sessionRecall, getConversation) {
+    const recall = record(sessionRecall), defaultScope = parseScope(recall?.scope) ?? "all";
+    const overrides = new Map(chatTypes.map(type => [type, parseScope(record(recall?.scopeByChatType)?.[type])]));
+    const allowed = recall?.chatTypes;
+    if (allowed !== undefined && (!Array.isArray(allowed) || !allowed.every(type => chatTypes.some(valid => valid === type)))) {
+        throw new Error("Invalid Unblock Memory OODA sessionRecall chatTypes");
+    }
+    const allowedSet = Array.isArray(allowed) ? new Set(allowed) : undefined;
+    const allowedChatTypes = allowedSet?.size === chatTypes.length ? undefined : allowedSet;
+    const chatAllowed = (chatType) => !allowedChatTypes || allowedChatTypes.has(chatType);
+    const hasOverrides = [...overrides.values()].some(scope => scope !== undefined && scope !== defaultScope);
+    return (callerId) => {
+        const caller = callerId && hasOverrides ? getConversation(callerId) : undefined;
+        const scope = (caller && overrides.get(caller.chatType)) || defaultScope;
+        if (scope === "all" && !allowedChatTypes)
+            return;
+        const origin = scope === "audience" && callerId ? caller ?? getConversation(callerId) : undefined;
+        const key = origin ? oodaConversationAudience(origin) : undefined;
+        const sameThread = (id) => callerId !== undefined && id === callerId;
+        return {
+            conversation: (target) => chatAllowed(target.chatType) &&
+                (scope === "all" || sameThread(target.conversationId) || (key !== undefined && key === oodaConversationAudience(target))),
+            session: (target) => {
+                if (!chatAllowed(target.chatType))
+                    return false;
+                if (scope === "all" || sameThread(target.conversationId))
+                    return true;
+                if (key === undefined || !target.conversationId)
+                    return false;
+                const conversation = getConversation(target.conversationId);
+                return !!conversation && key === oodaConversationAudience(conversation);
+            },
+        };
+    };
 }
 function sameFile(left, right) {
     if (resolve(left) === resolve(right))
@@ -60,39 +101,7 @@ export function resolveOodaConfig(host, raw = host.pluginConfig) {
     }
     const base = dirname(host.configPath || ".");
     const legacyImport = parseLegacy(legacy, base);
-    const recall = record(sessionRecall), defaultScope = parseScope(recall?.scope) ?? "all";
-    const overrides = new Map(chatTypes.map(type => [type, parseScope(record(recall?.scopeByChatType)?.[type])]));
-    const allowed = recall?.chatTypes;
-    if (allowed !== undefined && (!Array.isArray(allowed) || !allowed.every(type => chatTypes.some(valid => valid === type)))) {
-        throw new Error("Invalid Unblock Memory OODA sessionRecall chatTypes");
-    }
-    const allowedSet = Array.isArray(allowed) ? new Set(allowed) : undefined;
-    const allowedChatTypes = allowedSet?.size === chatTypes.length ? undefined : allowedSet;
-    const chatAllowed = (chatType) => !allowedChatTypes || allowedChatTypes.has(chatType);
-    const hasOverrides = [...overrides.values()].some(scope => scope !== undefined && scope !== defaultScope);
-    const scopeFor = (callerId) => {
-        const caller = callerId && hasOverrides ? host.transcripts.getConversation(callerId) : undefined;
-        const scope = (caller && overrides.get(caller.chatType)) || defaultScope;
-        if (scope === "all" && !allowedChatTypes)
-            return;
-        const origin = scope === "audience" && callerId ? caller ?? host.transcripts.getConversation(callerId) : undefined;
-        const key = origin ? audience(origin) : undefined;
-        const sameThread = (id) => callerId !== undefined && id === callerId;
-        return {
-            conversation: (target) => chatAllowed(target.chatType) &&
-                (scope === "all" || sameThread(target.conversationId) || (key !== undefined && key === audience(target))),
-            session: (target) => {
-                if (!chatAllowed(target.chatType))
-                    return false;
-                if (scope === "all" || sameThread(target.conversationId))
-                    return true;
-                if (key === undefined || !target.conversationId)
-                    return false;
-                const conversation = host.transcripts.getConversation(target.conversationId);
-                return !!conversation && key === audience(conversation);
-            },
-        };
-    };
+    const scopeFor = buildSessionScope(sessionRecall, id => host.transcripts.getConversation(id));
     const configuredIndex = nonBlank(indexFile) ?? "qmd.sqlite";
     const stateDir = resolveStorePath(nonBlank(configuredState) ?? join(host.stateDir, "unblock-memory"), base, path => [join(path, MEMORY_DATABASE), ...(!isAbsolute(configuredIndex) && !configuredIndex.startsWith("~/") ? [resolve(path, configuredIndex)] : [])]
         .some(file => !!statSync(file, { throwIfNoEntry: false })?.isFile()));
@@ -116,10 +125,8 @@ export function resolveOodaConfig(host, raw = host.pluginConfig) {
     const importedCorpora = legacySources(legacyImport).map(source => source.corpus);
     const memory = record(full.memoryWhisperer);
     const people = record(full.people);
-    const peopleWhisperer = record(people?.whisperer);
     const triggers = full.whispererTriggers;
     const steward = record(full.steward);
-    const extraction = record(full.extraction);
     const session = Array.isArray(corpora) ? corpora.map(record).find(c => c?.kind === "sessions") : undefined;
     const extractionTypes = session ? (Array.isArray(session.chatTypes) ? session.chatTypes : chatTypes).filter(type => type !== "internal") : [];
     const withPaths = (value, keys) => {
@@ -133,27 +140,23 @@ export function resolveOodaConfig(host, raw = host.pluginConfig) {
         analysis: withPaths(full.analysis, ["executable"]),
         decisionModel: withPaths(full.decisionModel, ["apiKeyFile"]),
         fleetCommons: withPaths(full.fleetCommons, ["apiKeyFile", "feedPath"]),
-        steward: steward || full.steward === undefined ? {
+        steward: full.steward === undefined || steward ? {
             enabled: false, ...record(withPaths(steward, ["apiKeyFile"])),
-            captainsLog: steward?.captainsLog === undefined || record(steward.captainsLog)
-                ? { excludeChatTypes: [], ...record(steward?.captainsLog) } : steward.captainsLog,
-            expectations: steward?.expectations === undefined || record(steward.expectations)
-                ? { excludeChatTypes: [], mirrorSelfWork: false, ...record(steward?.expectations) } : steward.expectations,
+            captainsLog: withDefaults(steward?.captainsLog, { excludeChatTypes: [] }),
+            expectations: withDefaults(steward?.expectations, { excludeChatTypes: [], mirrorSelfWork: false }),
         } : full.steward,
-        extraction: extraction || full.extraction === undefined ? { chatTypes: extractionTypes, ...extraction } : full.extraction,
-        responseAudit: full.responseAudit === undefined || record(full.responseAudit)
-            ? { senderIds: ["*"], chatTypes: ["direct", "group", "channel"], ...record(full.responseAudit) } : full.responseAudit,
-        memoryWhisperer: full.memoryWhisperer === undefined || memory ? {
+        extraction: withDefaults(full.extraction, { chatTypes: extractionTypes }),
+        responseAudit: withDefaults(full.responseAudit, { senderIds: ["*"], chatTypes: ["direct", "group", "channel"] }),
+        memoryWhisperer: withDefaults(full.memoryWhisperer, {
             enabled: true,
             ...(memory?.enabled !== false && Array.isArray(corpora) ? { corpora: [...corpora.flatMap(value => {
                         const item = record(value);
                         return item && item.kind !== "skills" && typeof item.name === "string" ? [item.name.trim()] : [];
                     }), ...importedCorpora] } : {}),
-            ...memory,
-        } : full.memoryWhisperer,
-        people: full.people === undefined || people ? { enabled: true, ...people,
-            whisperer: people?.whisperer === undefined || peopleWhisperer
-                ? { enabled: people?.enabled !== false, ...peopleWhisperer } : people.whisperer,
+        }),
+        people: full.people === undefined || people ? {
+            enabled: true, ...people,
+            whisperer: withDefaults(people?.whisperer, { enabled: people?.enabled !== false }),
         } : full.people,
         whispererTriggers: triggers ?? { cron: WHISPERER_NAMES, heartbeat: WHISPERER_NAMES, subagent: [] },
     }, "ooda", importedCorpora);

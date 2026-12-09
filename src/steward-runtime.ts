@@ -243,13 +243,6 @@ async function drainCaptainsLogFollowUp(options: StewardRuntimeOptions, params: 
   }
 }
 
-/** A non-negative integer millisecond CLI flag. */
-function msOption(value: string, flag: string): number {
-  const ms = Number(value);
-  if (!Number.isSafeInteger(ms) || ms < 0) throw new Error(`${flag} must be a non-negative integer`);
-  return ms;
-}
-
 /** One Expectations pass, shared by the background tick and `memory-steward expectations --run`. */
 function expectationsPassOptions(
   config: StewardConfig["expectations"],
@@ -258,25 +251,13 @@ function expectationsPassOptions(
   runner: Pick<StewardRunner, "complete"> | undefined,
   databasePath: () => string,
 ): ExpectationsPassOptions {
+  // The post-Captain's-Log resolver and Signal Bus settings belong to other consumers, not this pass.
+  const { enabled: _enabled, captainsLogDecisionResolve: _resolve, captainsLogResolveChatTypes: _resolveChatTypes,
+    captainsLogResolveMinConfidence: _resolveMinConfidence, captainsLogResolveTimeoutMs: _resolveTimeoutMs,
+    decisionBatchSize: _decisionBatchSize, signalBridge: _signalBridge, ...tuning } = config;
   return {
     ...base,
-    intervalMinutes: config.intervalMinutes,
-    lookbackMinutes: config.lookbackMinutes,
-    dueLeadMinutes: config.dueLeadMinutes,
-    sweepAfterMinutes: config.sweepAfterMinutes,
-    maxSessionsPerRun: config.maxSessionsPerRun,
-    maxCharsPerSession: config.maxCharsPerSession,
-    maxSweepItems: config.maxSweepItems,
-    sweepBatchSize: config.sweepBatchSize,
-    maxSweepEvidenceChars: config.maxSweepEvidenceChars,
-    timeoutMs: config.timeoutMs,
-    excludeChatTypes: config.excludeChatTypes,
-    workspaceSweepChatTypes: config.workspaceSweepChatTypes,
-    extract: config.extract,
-    sweep: config.sweep,
-    blockerAutoExpireMinutes: config.blockerAutoExpireMinutes,
-    maxVerifyAttempts: config.maxVerifyAttempts,
-    mirrorSelfWork: config.mirrorSelfWork,
+    ...tuning,
     // Without a runner the pass is deterministic-only and never reads transcripts.
     ...(runner ? { runner, databasePath: databasePath() } : {}),
   };
@@ -289,20 +270,10 @@ function captainsLogPassOptions<T extends Pick<CaptainsLogPassOptions, "agentId"
   base: T,
   pluginConfig: UnblockMemoryConfig | undefined,
 ) {
+  const { enabled: _enabled, ...tuning } = config;
   return {
     ...base,
-    intervalMinutes: config.intervalMinutes,
-    lookbackMinutes: config.lookbackMinutes,
-    maxSessionsPerRun: config.maxSessionsPerRun,
-    maxCharsPerSession: config.maxCharsPerSession,
-    maxExistingLogChars: config.maxExistingLogChars,
-    timeoutMs: config.timeoutMs,
-    excludeChatTypes: config.excludeChatTypes,
-    // Emotional-salience tuning.
-    includeEmotionalSalience: config.includeEmotionalSalience,
-    minSalienceScore: config.minSalienceScore,
-    minAbsoluteIntensity: config.minAbsoluteIntensity,
-    minRelativeIntensity: config.minRelativeIntensity,
+    ...tuning,
     ...(pluginConfig ? { baselineMinInteractions: pluginConfig.insideOut.baselineMinInteractions } : {}),
   };
 }
@@ -417,33 +388,17 @@ function overnightPassOptions(
   workspaceDir: () => string,
 ): OvernightThinkingPassOptions {
   const { manager, deepThought, cfg } = memory ?? {};
+  // Quiet hours are present only when both are configured (the resolver omits them otherwise).
+  const { enabled: _enabled, writeDailyLogNotes, ...tuning } = config;
   return {
     ...base,
     runner,
-    intervalMinutes: config.intervalMinutes,
-    ...(config.quietHoursStartHour !== undefined ? { quietHoursStartHour: config.quietHoursStartHour } : {}),
-    ...(config.quietHoursEndHour !== undefined ? { quietHoursEndHour: config.quietHoursEndHour } : {}),
-    voltaireEnabled: config.voltaireEnabled,
-    postmortemsEnabled: config.postmortemsEnabled,
-    preAnswerEnabled: config.preAnswerEnabled,
-    lookbackDays: config.lookbackDays,
-    minRecurrence: config.minRecurrence,
-    lookaheadMinutes: config.lookaheadMinutes,
-    maxVoltairePerRun: config.maxVoltairePerRun,
-    maxPostmortemsPerRun: config.maxPostmortemsPerRun,
-    maxPreAnswersPerRun: config.maxPreAnswersPerRun,
-    minConfidence: config.minConfidence,
-    recallChatTypes: config.recallChatTypes,
-    saveDerivedObservations: config.saveDerivedObservations,
-    dailyLogChatTypes: config.dailyLogChatTypes,
-    dailyLogCorpora: config.dailyLogCorpora,
-    dailyLogMaxSources: config.dailyLogMaxSources,
-    timeoutMs: config.timeoutMs,
+    ...tuning,
     // Shifts anchor through the default writer: Memory Crystals' shared `recordCoreMemory` on its `core_memories` table.
     ...(manager ? { getCollectionGenerations: (corpora: readonly string[]) => manager.getCollectionGenerations(corpora) } : {}),
     ...(manager?.currentCollectionGenerations ? { getPublicationGenerations: manager.currentCollectionGenerations.bind(manager) } : {}),
     ...(manager && deepThought && cfg ? { investigate: overnightInvestigate(deepThought, cfg, base.agentId, manager) } : {}),
-    ...(config.writeDailyLogNotes ? { dailyLogDir: join(workspaceDir(), "memory") } : {}),
+    ...(writeDailyLogNotes ? { dailyLogDir: join(workspaceDir(), "memory") } : {}),
   };
 }
 
@@ -789,22 +744,14 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
     await drainTranscriptWorkers();
   };
 
-  const enabled = api.registrationMode !== "cli-metadata" && options.config.enabled &&
-    (options.config.peopleShadow.enabled || options.config.captainsLog.enabled || outcomeLedger.enabled || expectations.enabled ||
-      crystals.enabled || overnight.enabled || skills.enabled);
+  const scheduled = [options.config.peopleShadow, options.config.captainsLog, outcomeLedger, expectations, crystals, overnight, skills];
+  const enabled = api.registrationMode !== "cli-metadata" && options.config.enabled && scheduled.some(pass => pass.enabled);
   if (enabled) {
     api.on("gateway_start", () => {
       cancelStart();
       if (timer) clearInterval(timer);
       if (lifetime.signal.aborted) lifetime = new AbortController();
-      const intervals: number[] = [];
-      if (options.config.peopleShadow.enabled) intervals.push(options.config.peopleShadow.intervalMinutes);
-      if (options.config.captainsLog.enabled) intervals.push(options.config.captainsLog.intervalMinutes);
-      if (outcomeLedger.enabled) intervals.push(outcomeLedger.intervalMinutes);
-      if (expectations.enabled) intervals.push(expectations.intervalMinutes);
-      if (crystals.enabled) intervals.push(crystals.intervalMinutes);
-      if (overnight.enabled) intervals.push(overnight.intervalMinutes);
-      if (skills.enabled) intervals.push(skills.intervalMinutes);
+      const intervals = scheduled.filter(pass => pass.enabled).map(pass => pass.intervalMinutes);
       const intervalMs = Math.min(MAX_WAKE_INTERVAL_MS, Math.max(1, Math.min(...intervals)) * 60_000);
       // Staggered against the other schedulers so a gateway boot doesn't stampede SQLite.
       cancelStart = afterStartupJitter("steward", () => {
@@ -879,6 +826,23 @@ export function registerStewardCli(
     const store = openWorkStore(dbPath);
     try { return fn(store); } finally { store.close(); }
   };
+  const withStoreAsync = async <T>(dbPath: string, fn: (store: WorkStore) => Promise<T>): Promise<T> => {
+    const store = openWorkStore(dbPath);
+    try { return await fn(store); } finally { store.close(); }
+  };
+  /** A non-negative integer CLI flag (`--limit`, millisecond timeouts). */
+  const nonNegativeIntOption = (value: string, flag: string) => {
+    const parsed = Number(value);
+    if (!Number.isSafeInteger(parsed) || parsed < 0) throw new Error(`${flag} must be a non-negative integer`);
+    return parsed;
+  };
+  /** Parse one `--x <one of>` filter; undefined when omitted. */
+  const oneOf = <T extends string>(value: string | undefined, allowed: readonly T[], flag: string): T | undefined => {
+    if (value === undefined) return undefined;
+    const matched = allowed.find(entry => entry === value.trim());
+    if (!matched) throw new Error(`${flag} must be one of: ${allowed.join(", ")}`);
+    return matched;
+  };
   /**
    * Reporting never creates or migrates the database. An absent file reads as an empty in-memory
    * database; readers already treat missing tables as empty.
@@ -944,13 +908,12 @@ export function registerStewardCli(
           console.log(JSON.stringify(result, null, 2));
           return;
         }
-        const store = openWorkStore(dbPath);
-        try {
+        await withStoreAsync(dbPath, async store => {
           const result = await runCaptainsLogPass(captainsLogPassOptions(options.config.captainsLog, { ...base, workStore: store }, options.pluginConfig));
           const resolution = await drainCaptainsLogFollowUp(options, { store, agentId: opts.agent, owner,
             warn: message => console.warn(message) });
           console.log(JSON.stringify(resolution ? { ...result, expectationsResolution: resolution } : result, null, 2));
-        } finally { store.close(); }
+        });
       });
     root.command("outcomes").description("Outcome Ledger KPIs: whisper use, skill opens, shortfalls, by recipe (read-only)")
       .option("--agent <id>", "Agent id", "main").option("--since-hours <n>", "Only exposures from the last n hours")
@@ -979,8 +942,7 @@ export function registerStewardCli(
     root.command("blockers").description("Open [BLOCKED] Captain's Log entries, newest first (read-only)")
       .option("--agent <id>", "Agent id", "main").option("--limit <n>", "Maximum entries (0 = unlimited)", "0")
       .action((opts: { agent: string; limit: string }) => {
-        const limit = Number(opts.limit);
-        if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("--limit must be a non-negative integer");
+        const limit = nonNegativeIntOption(opts.limit, "--limit");
         const dbPath = knownAgent(cfg, opts.agent);
         withReadOnlyDb(dbPath, db => {
           const blockers = listOpenBlockers(db, opts.agent, limit);
@@ -993,17 +955,14 @@ export function registerStewardCli(
       .option("--limit <n>", "Maximum expectations (0 = unlimited)", "0")
       .option("--run", "Run one Expectations pass for this agent and print its result", false)
       .action(async (opts: { agent: string; status?: string; limit: string; run?: boolean }) => {
-        const limit = Number(opts.limit);
-        if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("--limit must be a non-negative integer");
-        const status = opts.status === undefined ? undefined : EXPECTATION_STATUSES.find(value => value === opts.status?.trim());
-        if (opts.status !== undefined && !status) throw new Error(`--status must be one of: ${EXPECTATION_STATUSES.join(", ")}`);
+        const limit = nonNegativeIntOption(opts.limit, "--limit");
+        const status = oneOf(opts.status, EXPECTATION_STATUSES, "--status");
         const dbPath = knownAgent(cfg, opts.agent);
         if (opts.run) {
           let runner: Pick<StewardRunner, "complete"> | undefined;
           try { runner = options.createRunner(); }
           catch (error) { console.warn(`unblock-memory steward runner unavailable; running deterministic ingestion only: ${String(error)}`); }
-          const store = openWorkStore(dbPath);
-          try {
+          await withStoreAsync(dbPath, async store => {
             const result = await runExpectationsPass(expectationsPassOptions(options.config.expectations, {
               agentId: opts.agent, workStore: store, owner: `steward-cli:${process.pid}:${randomUUID()}`,
               syntheticInput: options.pluginConfig?.syntheticInput,
@@ -1011,7 +970,7 @@ export function registerStewardCli(
             }, runner, () => transcriptDbForAgent(cfg, opts.agent)));
             console.log(JSON.stringify(result, null, 2));
             if (result.status === "failed") process.exitCode = 1;
-          } finally { store.close(); }
+          });
           return;
         }
         const read = (db: DatabaseSync) => ({
@@ -1022,11 +981,6 @@ export function registerStewardCli(
         const report = ExpectationsStore.readOnly(dbPath, undefined, read) ?? withReadOnlyDb(dbPath, read);
         console.log(JSON.stringify({ agentId: opts.agent, ...(status ? { status } : {}), ...report }, null, 2));
       });
-    const nonNegativeLimit = (value: string) => {
-      const limit = Number(value);
-      if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("--limit must be a non-negative integer");
-      return limit;
-    };
     /** CLI `--run` only: borrow one agent's manager, always releasing it afterwards. */
     const withCliManager = async <T>(agentId: string, needed: (memory: StewardMemoryAccess) => boolean,
       fn: (manager: StewardMemoryManager | null, memory?: StewardMemoryAccess) => Promise<T>) => {
@@ -1047,9 +1001,8 @@ export function registerStewardCli(
       .option("--limit <n>", "Maximum crystals (0 = unlimited)", "0")
       .option("--run", "Run one Crystals pass for this agent now and print its result", false)
       .action(async (opts: { agent: string; tier?: string; limit: string; run?: boolean }) => {
-        const limit = nonNegativeLimit(opts.limit);
-        const tier = opts.tier === undefined ? undefined : CRYSTAL_TIERS.find(value => value === opts.tier?.trim());
-        if (opts.tier !== undefined && !tier) throw new Error(`--tier must be one of: ${CRYSTAL_TIERS.join(", ")}`);
+        const limit = nonNegativeIntOption(opts.limit, "--limit");
+        const tier = oneOf(opts.tier, CRYSTAL_TIERS, "--tier");
         const dbPath = knownAgent(cfg, opts.agent);
         if (opts.run) {
           await withCliManager(opts.agent, () => true, async (manager, memory) => {
@@ -1061,14 +1014,13 @@ export function registerStewardCli(
             let runner: Pick<StewardRunner, "complete"> | undefined;
             try { runner = options.createRunner(); }
             catch (error) { console.warn(`unblock-memory steward runner unavailable; running decay/promotion only: ${String(error)}`); }
-            const store = openWorkStore(dbPath);
-            try {
+            await withStoreAsync(dbPath, async store => {
               const result = await runCrystalsPass(crystalsPassOptions(options.config.crystals, {
                 agentId: opts.agent, workStore: store, owner: `steward-cli:${process.pid}:${randomUUID()}`, ignoreDueAt: true,
               }, runner, manager, memory?.analysisExecutable === true, options.pluginConfig));
               console.log(JSON.stringify(result, null, 2));
               if (result.status === "failed") process.exitCode = 1;
-            } finally { store.close(); }
+            });
           });
           return;
         }
@@ -1084,7 +1036,7 @@ export function registerStewardCli(
       .option("--limit <n>", "Maximum shifts and post-mortems each (0 = unlimited)", "0")
       .option("--run", "Run one Overnight Thinking pass now (ignores the schedule and quiet hours)", false)
       .action(async (opts: { agent: string; limit: string; run?: boolean }) => {
-        const limit = nonNegativeLimit(opts.limit);
+        const limit = nonNegativeIntOption(opts.limit, "--limit");
         const dbPath = knownAgent(cfg, opts.agent);
         if (opts.run) {
           const runner = options.createRunner();
@@ -1095,8 +1047,7 @@ export function registerStewardCli(
             Boolean(memory.deepThought) && (overnight.voltaireEnabled || overnight.preAnswerEnabled);
           await withCliManager(opts.agent, needsIndex, async (manager, memory) => {
             const deepThought = manager ? memory?.deepThought?.(opts.agent, cfg) : undefined;
-            const store = openWorkStore(dbPath);
-            try {
+            await withStoreAsync(dbPath, async store => {
               const result = await runOvernightThinkingPass(overnightPassOptions(overnight, {
                 agentId: opts.agent, workStore: store, owner: `steward-cli:${process.pid}:${randomUUID()}`,
                 syntheticInput: options.pluginConfig?.syntheticInput,
@@ -1105,7 +1056,7 @@ export function registerStewardCli(
               () => workspaceDirForAgent(cfg, opts.agent)));
               console.log(JSON.stringify(result, null, 2));
               if (result.status === "failed") process.exitCode = 1;
-            } finally { store.close(); }
+            });
           });
           return;
         }
@@ -1117,13 +1068,6 @@ export function registerStewardCli(
           postmortems: listShortfallPostmortems(dbPath, { agentId: opts.agent, limit }),
         }, null, 2));
       });
-    /** Parse one `--x <one of>` filter; undefined when omitted. */
-    const oneOf = <T extends string>(value: string | undefined, allowed: readonly T[], flag: string): T | undefined => {
-      if (value === undefined) return undefined;
-      const matched = allowed.find(entry => entry === value.trim());
-      if (!matched) throw new Error(`${flag} must be one of: ${allowed.join(", ")}`);
-      return matched;
-    };
     /** Skill-proposal store errors are operator outcomes (not found, wrong state, conflict), printed as JSON with exit 1. */
     const proposalFailure = (error: unknown) => {
       if (!(error instanceof SkillProposalError)) throw error;
@@ -1137,7 +1081,7 @@ export function registerStewardCli(
       .option("--limit <n>", "Maximum proposals (0 = unlimited)", "0")
       .option("--run", "Run one Skills pass now (ignores the schedule; writes only pending proposals)", false)
       .action(async (opts: { agent: string; status?: string; kind?: string; limit: string; run?: boolean }) => {
-        const limit = nonNegativeLimit(opts.limit);
+        const limit = nonNegativeIntOption(opts.limit, "--limit");
         const status = oneOf(opts.status, SKILL_PROPOSAL_STATUSES, "--status");
         const kind = oneOf(opts.kind, SKILL_PROPOSAL_KINDS, "--kind");
         const dbPath = knownAgent(cfg, opts.agent);
@@ -1159,14 +1103,13 @@ export function registerStewardCli(
           let catalog: SkillCatalogEntry[];
           try { catalog = await memory.skillCatalog({ cfg, agentId: opts.agent }); }
           finally { try { await memory.release?.(opts.agent); } catch {} }
-          const store = openWorkStore(dbPath);
-          try {
+          await withStoreAsync(dbPath, async store => {
             const result = await runStewardSkillsPass(skillsPassOptions(options.config.skills, {
               agentId: opts.agent, workStore: store, owner: `steward-cli:${process.pid}:${randomUUID()}`, ignoreDueAt: true,
             }, runner, catalog, await skillReplayDecision(options.pluginConfig), sources));
             console.log(JSON.stringify(result, null, 2));
             if (result.status === "failed") process.exitCode = 1;
-          } finally { store.close(); }
+          });
           return;
         }
         // Never creates or migrates an absent database (or one without the skill_proposals table).
@@ -1205,7 +1148,8 @@ export function registerStewardCli(
       .option("--lock-stale-ms <n>", "Break an uncheckable (other-host) apply lock older than this (0 = never)",
         String(DEFAULTS.steward.skillApply.lockStaleMs))
       .action((id: string, opts: { agent: string; dryRun?: boolean; targetDir?: string; lockWaitMs: string; lockStaleMs: string }) => {
-        const lockWaitMs = msOption(opts.lockWaitMs, "--lock-wait-ms"), lockStaleMs = msOption(opts.lockStaleMs, "--lock-stale-ms");
+        const lockWaitMs = nonNegativeIntOption(opts.lockWaitMs, "--lock-wait-ms");
+        const lockStaleMs = nonNegativeIntOption(opts.lockStaleMs, "--lock-stale-ms");
         const dbPath = knownAgent(cfg, opts.agent);
         const allowedSources = skillSources(options.pluginConfig, workspaceDirForAgent(cfg, opts.agent)) ?? [];
         const targetDirForNewSkills = opts.targetDir === undefined ? allowedSources[0]?.root : resolve(opts.targetDir);
@@ -1239,8 +1183,7 @@ export function registerStewardCli(
         if (opts.tokenFile !== undefined) throw new Error("--token-file requires --push");
         return;
       }
-      const timeoutMs = Number(opts.pushTimeoutMs);
-      if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0) throw new Error("--push-timeout-ms must be a non-negative integer");
+      const timeoutMs = nonNegativeIntOption(opts.pushTimeoutMs, "--push-timeout-ms");
       await pushNodeSnapshot(snapshot, { endpoint: opts.push, timeoutMs, ...(opts.tokenFile === undefined ? {} : { apiKeyFile: resolve(opts.tokenFile) }) });
     };
     const fleetOptions = (command: ReturnType<typeof root.command>, nodeHelp: string, pushPath: string) => command
@@ -1269,7 +1212,7 @@ export function registerStewardCli(
       .action(async (opts: FleetOpts & { dueSoonHours: string; limit: string; format: string }) => {
         const format = oneOf(opts.format, ["json", "markdown"] as const, "--format");
         const dueSoonHours = hoursOption(opts.dueSoonHours, "--due-soon-hours");
-        const limit = nonNegativeLimit(opts.limit);
+        const limit = nonNegativeIntOption(opts.limit, "--limit");
         const dbPath = knownAgent(cfg, opts.agent);
         const ids = fleetIds(opts);
         const brief = buildNodeBriefSnapshot(dbPath, { ...ids, dueSoonHours, limit });

@@ -120,33 +120,34 @@ export class CurationStore {
   constructor(path: string) {
     this.#db = openMemoryDatabase(path);
     try {
-      this.#db.exec("BEGIN IMMEDIATE");
-      const version = this.#db.prepare("SELECT version FROM memory_schema WHERE component='curation'").get()?.version;
-      if (version !== undefined && version !== 1) throw new Error("Unsupported curation schema version");
-      this.#db.exec(`
-        CREATE TABLE IF NOT EXISTS temporal_annotations (
-          corpus TEXT NOT NULL,
-          collection TEXT NOT NULL,
-          path TEXT NOT NULL,
-          content_fingerprint TEXT NOT NULL DEFAULT '',
-          event_time TEXT NOT NULL,
-          basis TEXT NOT NULL CHECK (basis IN ('path', 'frontmatter', 'session', 'agent_verified')),
-          evidence TEXT NOT NULL,
-          qmd_hash TEXT,
-          qmd_seq INTEGER,
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL,
-          PRIMARY KEY (corpus, collection, path, content_fingerprint)
-        );
+      immediateTransaction(this.#db, () => {
+        const version = this.#db.prepare("SELECT version FROM memory_schema WHERE component='curation'").get()?.version;
+        if (version !== undefined && version !== 1) throw new Error("Unsupported curation schema version");
+        this.#db.exec(`
+          CREATE TABLE IF NOT EXISTS temporal_annotations (
+            corpus TEXT NOT NULL,
+            collection TEXT NOT NULL,
+            path TEXT NOT NULL,
+            content_fingerprint TEXT NOT NULL DEFAULT '',
+            event_time TEXT NOT NULL,
+            basis TEXT NOT NULL CHECK (basis IN ('path', 'frontmatter', 'session', 'agent_verified')),
+            evidence TEXT NOT NULL,
+            qmd_hash TEXT,
+            qmd_seq INTEGER,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (corpus, collection, path, content_fingerprint)
+          );
 
-      `);
-      this.#ensureMaintenanceSchema();
-      this.#db.exec(`CREATE TABLE IF NOT EXISTS quality_judgments (
-        cache_key TEXT PRIMARY KEY,
-        noise REAL NOT NULL CHECK (noise BETWEEN 0 AND 1),
-        evidence REAL NOT NULL CHECK (evidence BETWEEN 0 AND 1)
-      )`);
-      this.#db.exec("INSERT OR IGNORE INTO memory_schema VALUES ('curation',1); COMMIT");
+        `);
+        this.#ensureMaintenanceSchema();
+        this.#db.exec(`CREATE TABLE IF NOT EXISTS quality_judgments (
+          cache_key TEXT PRIMARY KEY,
+          noise REAL NOT NULL CHECK (noise BETWEEN 0 AND 1),
+          evidence REAL NOT NULL CHECK (evidence BETWEEN 0 AND 1)
+        )`);
+        this.#db.exec("INSERT OR IGNORE INTO memory_schema VALUES ('curation',1)");
+      });
     } catch (error) { this.#db.close(); throw error; }
   }
 
@@ -214,7 +215,7 @@ export class CurationStore {
     detail?: string;
   }): MaintenanceTask {
     const now = new Date().toISOString();
-    this.#db.prepare(`
+    const row = this.#db.prepare(`
       INSERT INTO maintenance_tasks
         (id, type, corpus, collection, path, reason, content_fingerprint, detail, status, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
@@ -227,7 +228,8 @@ export class CurationStore {
           WHEN maintenance_tasks.status = 'pending' THEN excluded.updated_at
           ELSE maintenance_tasks.updated_at
         END
-    `).run(
+      RETURNING *
+    `).get(
       randomUUID(),
       candidate.type,
       candidate.corpus,
@@ -238,11 +240,8 @@ export class CurationStore {
       candidate.detail ?? null,
       now,
       now,
-    );
-    return task(this.#db.prepare(`SELECT * FROM maintenance_tasks
-      WHERE type = ? AND corpus = ? AND collection = ? AND path = ? AND reason = ? AND content_fingerprint = ?`)
-      .get(candidate.type, candidate.corpus, candidate.collection, candidate.path,
-        candidate.reason, candidate.contentFingerprint ?? "") as TaskRow);
+    ) as TaskRow;
+    return task(row);
   }
 
   /** Priority-ordered page: `limit` defaults to 5 (`0` = all), `offset` skips that many tasks. */
@@ -283,14 +282,13 @@ export class CurationStore {
         throw new Error("resolving an ambiguous event-time task requires a date annotation");
       }
       if (params.annotation) this.#writeTaskAnnotation(row, params.status, params.annotation, now);
-      this.#db.prepare(`
+      const updated = this.#db.prepare(`
         UPDATE maintenance_tasks
         SET status = ?, resolution_note = ?, updated_at = ?
         WHERE id = ?
-      `).run(params.status, params.note ?? null, now, params.id);
-      return task(
-        this.#db.prepare("SELECT * FROM maintenance_tasks WHERE id = ?").get(params.id) as TaskRow,
-      );
+        RETURNING *
+      `).get(params.status, params.note ?? null, now, params.id) as TaskRow;
+      return task(updated);
     });
   }
 

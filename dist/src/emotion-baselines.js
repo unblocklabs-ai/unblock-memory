@@ -1,6 +1,6 @@
 import { DEFAULTS } from "./defaults.js";
 import { createHash } from "node:crypto";
-import { ensureSchemaUnderWriteLock, immediateTransaction, readTableColumns, tableExists } from "./memory-database.js";
+import { ensureSchemaUnderWriteLock, immediateTransaction, readTableColumns, readTransaction, tableExists } from "./memory-database.js";
 import { jsonHash } from "./json-hash.js";
 export const INSIDE_OUT_EMOTIONS = ["joy", "sadness", "fear", "anger", "disgust", "surprise"];
 /** Derived signed valence: joy against the strongest negative emotion, in -1..1. */
@@ -160,18 +160,6 @@ function compare(row, population, minimum) {
     return { status: "ok", count, emotions: perEmotion(deviation) };
 }
 const EMPTY_POPULATION_DIGEST = createHash("sha256").digest("hex");
-function readSnapshot(db, fn) {
-    db.exec("BEGIN");
-    try {
-        const result = fn();
-        db.exec("COMMIT");
-        return result;
-    }
-    catch (error) {
-        db.exec("ROLLBACK");
-        throw error;
-    }
-}
 /** Queue writes and commit them in short IMMEDIATE transactions. Only call between completed reads. */
 const populationKey = ({ person, rubric, model }) => JSON.stringify([person, rubric, model]);
 function baselineSourceRevision(db) {
@@ -223,7 +211,7 @@ function batches(db, now, sourceRevision, checkAbort) {
             return;
         for (let attempt = 0; attempt < 3; attempt++) {
             checkAbort?.();
-            const revision = readSnapshot(db, () => {
+            const revision = readTransaction(db, () => {
                 const revision = sourceRevision();
                 if (revision === undefined || revision !== cachedRevision) {
                     cache.clear();
@@ -543,7 +531,7 @@ export function emotionBaselineHistory(db, options = {}) {
     if (schemaVersion(db) !== 2)
         return [];
     // One read snapshot: a concurrent refresh may replace or drop weeks between the two queries.
-    return readSnapshot(db, () => readBaselineHistory(db, options, limit || -1, offset));
+    return readTransaction(db, () => readBaselineHistory(db, options, limit || -1, offset));
 }
 function readBaselineHistory(db, options, limit, offset) {
     const selected = db.prepare(`SELECT person_id,rubric,model,week_start FROM person_emotion_baselines
@@ -638,14 +626,14 @@ function computeBaselineFingerprintFromInput(db, inputFingerprint) {
  * after the pre-pass snapshot are fenced out before refreshEmotionBaselines runs.
  */
 export function baselineInputSnapshot(db, options) {
-    return readSnapshot(db, () => computeBaselineInputSnapshot(db, options));
+    return readTransaction(db, () => computeBaselineInputSnapshot(db, options));
 }
 /**
  * Computes input fingerprint, full fingerprint, and purge generations inside one consistent SQLite
  * read snapshot so pre-pass fencing and post-pass certification never mix pre- and post-commit state.
  */
 export function baselineFingerprints(db, options) {
-    return readSnapshot(db, () => {
+    return readTransaction(db, () => {
         const { inputFingerprint, personGenerations } = computeBaselineInputSnapshot(db, options);
         return {
             inputFingerprint,
@@ -945,7 +933,7 @@ export function detectSentimentDrift(db, options = {}) {
     const drift = thresholdMap(DEFAULT_SENTIMENT_DRIFT.driftThresholds, options.driftThresholds, "driftThresholds");
     const level = thresholdMap(DEFAULT_SENTIMENT_DRIFT.levelThresholds, options.levelThresholds, "levelThresholds");
     const recentStart = now - recentWeeks * WEEK;
-    const samples = readSnapshot(db, () => driftSamples(db, { now, personId: options.personId, rubric: options.rubric,
+    const samples = readTransaction(db, () => driftSamples(db, { now, personId: options.personId, rubric: options.rubric,
         responseCohort: options.responseCohort, minResponseConfidence }));
     const reports = [];
     const windows = { recentStart, anchorWeeks, minWeekly, minAnchor, minRecent };

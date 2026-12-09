@@ -162,10 +162,6 @@ function schemaFields(schema, value) {
     const source = value;
     return Object.fromEntries(Object.keys(schema.properties).map(key => [key, source[key]]));
 }
-const qualityFields = (value) => schemaFields(qualitySchema, value);
-const feedbackBaseFields = (value) => schemaFields(feedbackSchema, value);
-const sentimentFields = (value) => schemaFields(sentimentSchema, value);
-const retrospectiveFields = (value) => schemaFields(retrospectiveSchema, value);
 /**
  * Begin one stage attempt and run it. A failure that is not cancellation settles the attempt (spent, never refunded);
  * a cancelled attempt stays in flight so the caller can refund it.
@@ -195,24 +191,10 @@ function validateDistributions(answers) {
         }
     }
 }
-function validateCachedQuality(value) {
-    if (!Value.Check(qualitySchema, value))
-        throw new Error("Invalid cached response quality judgment");
-    const picked = qualityFields(value);
-    validateDistributions(picked);
-    return picked;
-}
-function validateCachedFeedback(value) {
-    if (!Value.Check(feedbackSchema, value))
-        throw new Error("Invalid cached response feedback judgment");
-    const base = feedbackBaseFields(value);
-    validateDistributions(base);
-    return base;
-}
-function validateCachedSentiment(value) {
-    if (!Value.Check(sentimentSchema, value))
-        throw new Error("Invalid cached response sentiment judgment");
-    const picked = sentimentFields(value);
+function validateCachedDecisionStage(schema, value, stageName) {
+    if (!Value.Check(schema, value))
+        throw new Error(`Invalid cached response ${stageName} judgment`);
+    const picked = schemaFields(schema, value);
     validateDistributions(picked);
     return picked;
 }
@@ -222,7 +204,7 @@ function validateCachedRetrospective(value, contract) {
     if (contract && value.status !== contract.status) {
         throw new Error("Cached response retrospective status mismatches expected followup status");
     }
-    const judgment = value.judgment ? retrospectiveFields(value.judgment) : null;
+    const judgment = value.judgment ? schemaFields(retrospectiveSchema, value.judgment) : null;
     if (value.status === "complete" && !judgment) {
         throw new Error("Invalid cached response retrospective judgment: complete status requires judgment");
     }
@@ -242,12 +224,18 @@ function validateCachedMemory(value, contract) {
 }
 export function validateCachedStage(stage, value, contract) {
     switch (stage) {
-        case "quality": return validateCachedQuality(value);
-        case "feedback": return validateCachedFeedback(value);
-        case "sentiment": return validateCachedSentiment(value);
+        case "quality": return validateCachedDecisionStage(qualitySchema, value, "quality");
+        case "feedback": return validateCachedDecisionStage(feedbackSchema, value, "feedback");
+        case "sentiment": return validateCachedDecisionStage(sentimentSchema, value, "sentiment");
         case "retrospective": return validateCachedRetrospective(value, contract);
         case "memory": return validateCachedMemory(value, contract);
     }
+}
+function projectSentiment(answers) {
+    return schemaFields(sentimentSchema, {
+        ...answers,
+        dissatisfactionIntensity: toFourLevelScore(answers.dissatisfactionIntensity),
+    });
 }
 function toFourLevelScore(answer) {
     return {
@@ -463,10 +451,10 @@ export async function judgeResponse(episode, params, sentimentEnabled = true, ca
     }, run);
     const assessQuality = async () => {
         if (cache?.quality)
-            return validateCachedQuality(cache.quality);
+            return validateCachedDecisionStage(qualitySchema, cache.quality, "quality");
         return attempt(["quality"], async () => {
             const { answers } = await decideWithModel(params, state, QUALITY_QUESTIONS, PROJECTED_DECISION_OPTIONS);
-            const quality = qualityFields({
+            const quality = schemaFields(qualitySchema, {
                 ...answers,
                 fulfillment: toFourLevelScore(answers.fulfillment),
                 deliverableFit: toFourLevelScore(answers.deliverableFit),
@@ -476,14 +464,14 @@ export async function judgeResponse(episode, params, sentimentEnabled = true, ca
         });
     };
     const assessFeedback = async () => {
-        const cachedFeedback = cache?.feedback ? validateCachedFeedback(cache.feedback) : undefined;
-        const cachedSentiment = sentimentEnabled && cache?.sentiment ? validateCachedSentiment(cache.sentiment) : undefined;
+        const cachedFeedback = cache?.feedback ? validateCachedDecisionStage(feedbackSchema, cache.feedback, "feedback") : undefined;
+        const cachedSentiment = sentimentEnabled && cache?.sentiment ? validateCachedDecisionStage(sentimentSchema, cache.sentiment, "sentiment") : undefined;
         const feedbackState = { ...state, feedback: episode.feedback };
         if (!cachedFeedback && sentimentEnabled && !cachedSentiment) {
             return attempt(["feedback", "sentiment"], async () => {
                 const { answers } = await decideWithModel(params, feedbackState, FEEDBACK_WITH_SENTIMENT_QUESTIONS, PROJECTED_DECISION_OPTIONS);
-                const feedback = feedbackBaseFields(answers);
-                const sentiment = sentimentFields({ ...answers, dissatisfactionIntensity: toFourLevelScore(answers.dissatisfactionIntensity) });
+                const feedback = schemaFields(feedbackSchema, answers);
+                const sentiment = projectSentiment(answers);
                 cache?.save("feedback", feedback);
                 cache?.save("sentiment", sentiment);
                 return { ...feedback, ...sentiment };
@@ -491,13 +479,13 @@ export async function judgeResponse(episode, params, sentimentEnabled = true, ca
         }
         const feedback = cachedFeedback ?? await attempt(["feedback"], async () => {
             const { answers } = await decideWithModel(params, feedbackState, FEEDBACK_BASE_QUESTIONS, PROJECTED_DECISION_OPTIONS);
-            const judged = feedbackBaseFields(answers);
+            const judged = schemaFields(feedbackSchema, answers);
             cache?.save("feedback", judged);
             return judged;
         });
         const sentiment = cachedSentiment ?? (!sentimentEnabled ? undefined : await attempt(["sentiment"], async () => {
             const { answers } = await decideWithModel(params, feedbackState, SENTIMENT_QUESTIONS, PROJECTED_DECISION_OPTIONS);
-            const judged = sentimentFields({ ...answers, dissatisfactionIntensity: toFourLevelScore(answers.dissatisfactionIntensity) });
+            const judged = projectSentiment(answers);
             cache?.save("sentiment", judged);
             return judged;
         }));

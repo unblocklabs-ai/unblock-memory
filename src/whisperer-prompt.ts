@@ -4,6 +4,7 @@ import { WHISPERER_NAMES as ORDER, type WhispererName, type WhispererTriggersCon
 import type { WhispererTurnOutcome } from "./fallback-search.js";
 import { nonBlank } from "./guards.js";
 import { abortable } from "./abortable.js";
+import { chatTypeFromSessionKey } from "./session-chat-type.js";
 
 declare const apiTypes: OpenClawPluginApi;
 type PromptHook = Parameters<typeof apiTypes.on<"before_prompt_build">>[1];
@@ -34,6 +35,30 @@ const SKIPPED: WhispererTurnOutcome = { whispererState: "skipped", injectedPaths
 /** Direct calls lack a dispatcher surface, so only the host's user trigger admits them. */
 export function hasWhispererTrigger(trigger: Parameters<PromptHook>[1]["trigger"], surface?: WhispererSurface): boolean {
   return Boolean(surface) || trigger === "user";
+}
+
+/** Attaches a non-enumerable `finalize` hook onto a whisperer contribution. */
+export function withFinalize<T extends Partial<WhispererContribution>>(
+  result: T,
+  finalize: NonNullable<WhispererContribution["finalize"]>,
+): T {
+  return Object.defineProperty(result, "finalize", { value: finalize });
+}
+
+/** Wraps a replayed contribution's `finalize` so a late host abort suppresses delivery. */
+export function guardReplayFinalize<T extends { finalize?: WhispererContribution["finalize"] }>(
+  result: T,
+  hostSignal?: AbortSignal,
+): T {
+  return hostSignal && result.finalize
+    ? { ...result, finalize: () => (hostSignal.aborted ? undefined : result.finalize!()) }
+    : result;
+}
+
+/** Resolves normalized chat type from host context, falling back to the session key. */
+export function whispererChatType(context: { chatType?: unknown; sessionKey?: unknown }): string | undefined {
+  return nonBlank(context.chatType)?.toLowerCase() ??
+    (typeof context.sessionKey === "string" ? chatTypeFromSessionKey(context.sessionKey) : undefined);
 }
 
 /** Normalize only host-supplied identifiers, never claims in the prompt. */

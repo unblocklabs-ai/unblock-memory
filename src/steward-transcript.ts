@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { Type } from "typebox";
 import { AgentTranscriptReader } from "./agent-transcript.js";
 import type { ChatType } from "./config.js";
 import { DEFAULTS } from "./defaults.js";
@@ -23,6 +24,43 @@ import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 export type TranscriptRole = "user" | "assistant";
 export const UNSEEN_SEQUENCE = -1;
 type ClassifiedInput = ReturnType<typeof classifySyntheticInput>;
+
+/** Routine status/health acknowledgments skipped by Captain's Log and Expectations. */
+export const ROUTINE_PING = /^(?:\/?(?:status|health)(?:\s+(?:check|ping|update))?|ping|pong|ok|no reply|nothing new|no action needed|(?:nothing|no changes|no issues|no updates)(?: to report| found)?|all (?:good|systems (?:operational|healthy))|(?:everything|systems?) (?:is |are )?(?:ok|healthy|operational))[.!?\s]*$/iu;
+
+/** Messages larger than a whole character budget, emitted in slices: resume `seq` at redacted-text `offset`. */
+export const PARTIAL_MESSAGE_SCHEMA = Type.Record(Type.String(), Type.Object({
+  seq: Type.Integer({ minimum: 0 }), offset: Type.Integer({ minimum: 1 }),
+  /** 16-hex SHA-256 prefix of the redacted text `offset` applies to (older watermarks omit it). */
+  contentHash: Type.Optional(Type.String({ pattern: "^[a-f0-9]{16}$" })),
+}, { additionalProperties: false }));
+
+/** Parses one JSON transcript event and runs `visibleTranscriptMessage` with a pass-scoped error label. */
+export function parseTranscriptMessage(
+  eventJson: string,
+  injectedContext: RegExp,
+  syntheticInput: SyntheticInputFilterConfig | undefined,
+  label: string,
+) {
+  let parsed: unknown;
+  try { parsed = JSON.parse(eventJson); }
+  catch { throw new Error(`Invalid ${label} transcript event JSON`); }
+  return visibleTranscriptMessage(parsed, injectedContext, syntheticInput);
+}
+
+/** Opens the capture window no later than the watermark's last capture or missed-source resume point, never below epoch. */
+export function captureWindowStart(
+  startedAt: number,
+  lookbackMinutes: number,
+  watermark: { lastCapturedAtMs: number; resumeAtMs?: number },
+): number {
+  const lookbackStart = lookbackMinutes > 0 ? startedAt - lookbackMinutes * 60_000 : 0;
+  return Math.max(0, Math.min(
+    lookbackStart,
+    watermark.lastCapturedAtMs > 0 ? watermark.lastCapturedAtMs : Infinity,
+    watermark.resumeAtMs ?? Infinity,
+  ));
+}
 
 /**
  * One session of the active-window query. `provider` / `accountId` / `senderId` are selected only with `identity`.

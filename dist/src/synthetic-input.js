@@ -154,10 +154,7 @@ function provenanceFamily(inputProvenance) {
  * flag's family) never masks an enabled provenance family such as `inter_session`. A hidden cron carrier is still a cron
  * turn whose task text we keep: it never skips here.
  */
-function skippedCarrier(inputProvenance, display, config) {
-    if (config?.enabled === false)
-        return undefined;
-    const family = provenanceFamily(inputProvenance);
+function skippedCarrier(family, display, config) {
     if (family === "cron_wrapper")
         return undefined;
     if (family && syntheticFamilyEnabled(family, config))
@@ -174,10 +171,10 @@ export function classifySyntheticInput(input, config) {
         return allowed;
     const enabled = (family) => syntheticFamilyEnabled(family, config);
     const skip = (family, reason) => ({ synthetic: true, family, reason, action: "skip", text: "" });
-    const skipped = skippedCarrier(inputProvenance, display, config);
+    const hostFamily = provenanceFamily(inputProvenance);
+    const skipped = skippedCarrier(hostFamily, display, config);
     if (skipped)
         return skip(skipped.family, skipped.reason);
-    const hostFamily = provenanceFamily(inputProvenance);
     // Prompt wrappers are host-authored user turns; an assistant quoting one is just text.
     const userTurn = role === undefined || role === "user";
     let text = original.trim();

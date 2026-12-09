@@ -1,9 +1,8 @@
 import { DEFAULTS } from "./defaults.js";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
-import { Value } from "typebox/value";
 import type { UnblockMemoryConfig } from "./config.js";
 import type { SafetyChannel, SafetyRequestor, SafetyScenario } from "./safety-config.js";
-import { estimateDecisionTokens, isDecisionTimeout, requestDecision, resolveDecisionCredential, NOUL_SCHEMA, DecisionRequestError } from "./decision-client.js";
+import { estimateDecisionTokens, isDecisionTimeout, readNoulScore, requestDecision, resolveDecisionCredential, DecisionRequestError } from "./decision-client.js";
 import { messageText, takeRecentWithinTokens } from "./whisperer-context.js";
 import { CONVERSATION_INFO, conversationEnvelope, conversationUserText } from "./response-text.js";
 import { SKILL_WHISPERER_TIMEOUT_MS } from "./skill-whisperer.js";
@@ -105,10 +104,7 @@ async function judgeSafetyScenarios(apiKey: string, signal: AbortSignal,
   const questions = Object.fromEntries(scenarios.map((scenario, index) => [key(index), scenarioQuestion(scenario.instructions)]));
   const result = await requestDecision({ apiKey, ...options, signal }, state, questions);
   const answers = record(record(result)?.answers) ?? {};
-  return scenarios.map((_scenario, index) => {
-    const answer = answers[key(index)];
-    return Value.Check(NOUL_SCHEMA, answer) && Number.isFinite(answer.noul) ? answer.noul : undefined;
-  });
+  return scenarios.map((_scenario, index) => readNoulScore(answers[key(index)]));
 }
 
 function safetyContext(prompts: readonly string[]): SafetyContext {

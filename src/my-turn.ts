@@ -1,5 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
-import { DecisionError, noul } from "@unblocklabs/decisions";
+import { noul } from "@unblocklabs/decisions";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { ChatType, UnblockMemoryConfig } from "./config.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
@@ -7,7 +7,7 @@ import { abortable } from "./abortable.js";
 import { isRecord, nonBlank } from "./guards.js";
 import { CONVERSATION_INFO, conversationEnvelope } from "./response-text.js";
 import { messageText, takeRecentWithinTokens } from "./whisperer-context.js";
-import { decideWithModel, estimateDecisionTokens, isDecisionTimeout, resolveDecisionCredential } from "./decision-client.js";
+import { decideWithModel, estimateDecisionTokens, isDecisionTimeout, isInvalidDecisionSchemaError, resolveDecisionCredential } from "./decision-client.js";
 import { hasWhispererTrigger, type WhispererPrompt } from "./whisperer-prompt.js";
 import { WhispererAdmissionTracker } from "./whisperer-admission.js";
 import type { SessionChatType } from "./session-chat-type.js";
@@ -206,7 +206,7 @@ export function registerMyTurn(api: Pick<OpenClawPluginApi, "config" | "on">, co
         record("emitted");
         return { appendContext: HINT };
       } catch (error) {
-        if (error instanceof DecisionError && error.code === "invalid_response" && error.message !== "Decision model returned invalid JSON") {
+        if (isInvalidDecisionSchemaError(error)) {
           record("partial_response");
           return;
         }

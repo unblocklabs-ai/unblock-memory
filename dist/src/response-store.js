@@ -26,6 +26,7 @@ const INCOMPLETE_NON_MEMORY_STAGE = incompleteStageExists(true);
 export class ResponseAuditStore {
     #db;
     #owned;
+    #inFlight = new Set();
     #lease;
     #leaseClockOffset = 0;
     reviews;
@@ -153,6 +154,7 @@ export class ResponseAuditStore {
         return row && typeof row.result === "string" ? JSON.parse(row.result) : undefined;
     }
     attempted(cohort, e, now) {
+        this.#inFlight.clear();
         this.#write(() => this.#db.prepare(`UPDATE response_results SET attempts=attempts+1,attempted_at=?,
       status=CASE WHEN status='ok' THEN 'ok' ELSE 'failed' END
       WHERE cohort=? AND id=? AND input_hash=?`)
@@ -171,11 +173,13 @@ export class ResponseAuditStore {
      * when it fired, in one transaction on this connection. Stages that already settled keep their attempt.
      */
     refundCancelled(cohort, e, inFlightStageKeys) {
+        const keys = inFlightStageKeys ?? [...this.#inFlight];
+        this.#inFlight.clear();
         this.#write(() => {
             this.stale(cohort, e);
             const refund = this.#db.prepare(`UPDATE response_stages SET attempts=MAX(0,attempts-1),attempted_at=NULL,status='pending'
         WHERE key=? AND status='failed'`);
-            for (const key of inFlightStageKeys)
+            for (const key of keys)
                 refund.run(key);
         });
     }
@@ -262,11 +266,17 @@ export class ResponseAuditStore {
                     throw new Error("Response stage in backoff or retry exhausted");
             }
         });
+        for (const key of keys)
+            this.#inFlight.add(key);
     }
-    /** Hook: these begun stage attempts finished with their own failure (subclasses track in-flight work). */
-    stageSettled(_keys) { }
+    /** Mark begun stage attempts as settled with their own failure so cancellation will not refund them. */
+    stageSettled(keys) {
+        for (const key of keys)
+            this.#inFlight.delete(key);
+    }
     stageSave(key, result, now) {
         this.#write(() => this.#db.prepare("UPDATE response_stages SET status='ok',result=?,assessed_at=? WHERE key=?").run(JSON.stringify(result), now, key));
+        this.#inFlight.delete(key);
     }
     retryFailed(cohort) {
         return immediateTransaction(this.#db, () => {

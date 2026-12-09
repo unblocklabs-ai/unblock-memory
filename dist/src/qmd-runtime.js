@@ -51,6 +51,11 @@ export class QmdMemoryRuntime {
     #onError;
     #recallLedgerEnabled;
     #candidatesPerLane;
+    #embeddings;
+    #legacyImport;
+    #sessionCurrent;
+    #sessionScope;
+    #legacyRecall;
     #managers = new Map();
     #activeSessionSyncs = new Map();
     #pendingSessionSyncStarts = new Set();
@@ -115,9 +120,7 @@ export class QmdMemoryRuntime {
     async syncFleetCommons(params, signal) {
         if (!this.#fleetCommons?.enabled)
             return { status: "disabled" };
-        const { manager, error } = await this.getMemorySearchManager(params);
-        if (!manager)
-            throw new Error(error ?? "memory unavailable");
+        const manager = await this.#requireManager(params, true);
         return manager.syncFleetCommons(signal);
     }
     /** Background sync of one open manager: errors and rejected entries are reported, never thrown. */
@@ -252,11 +255,6 @@ export class QmdMemoryRuntime {
         this.#sessionScope = options.sessionScope;
         this.#legacyRecall = options.legacyRecall;
     }
-    #embeddings;
-    #legacyImport;
-    #sessionCurrent;
-    #sessionScope;
-    #legacyRecall;
     memoryDatabasePath(agentId) {
         return this.#env(agentId)?.dbPath ?? curationDatabasePath(this.#stateDir(agentId));
     }
@@ -278,10 +276,14 @@ export class QmdMemoryRuntime {
         return this.#getManager(params, true);
     }
     async syncExtracted(params, signal) {
-        const { manager, error } = await this.#getManager(params, false);
-        if (!manager)
-            throw new Error(error ?? "Extraction index unavailable");
+        const manager = await this.#requireManager(params, false, "Extraction index unavailable");
         await manager.syncExtracted(signal);
+    }
+    async #requireManager(params, startMemory, fallbackError = "memory unavailable") {
+        const { manager, error } = await (startMemory ? this.getMemorySearchManager(params) : this.#getManager(params, false));
+        if (!manager)
+            throw new Error(error ?? fallbackError);
+        return manager;
     }
     async #getManager(params, startMemory) {
         while (true) {
@@ -549,6 +551,18 @@ export class QmdMemoryRuntime {
     #managerCloseFailures() {
         return [...this.#managers.values()].flatMap(slot => slot.status === "failed" ? [slot] : []);
     }
+    async #drainAllWork(shouldContinue = () => true) {
+        while (shouldContinue() && this.#hasWorkToDrain()) {
+            // Withdraw manager readiness before waiting for any sync that may be awaiting it.
+            const batch = this.#closeManagerBatch();
+            await this.#drainSessionSyncs();
+            await batch;
+        }
+        // A settled sync's snapshot thread (or audit read) may still be terminating: retire/stop only once all have exited.
+        if (shouldContinue()) {
+            await Promise.all([this.#sessionSyncWorkers.drain(), this.responseTranscriptWorkers.drain()]);
+        }
+    }
     prepareReload(change) {
         // QMD embeds locally rather than via host MemoryEmbeddingProviderAdapter instances,
         // so only retiring this runtime affects its managers and session syncs.
@@ -569,15 +583,7 @@ export class QmdMemoryRuntime {
                     drainPromise = (async () => {
                         if (resumed)
                             return { errors: [] };
-                        do {
-                            // Withdraw manager readiness before waiting for any sync that may be awaiting it.
-                            const batch = this.#closeManagerBatch();
-                            await this.#drainSessionSyncs();
-                            await batch;
-                        } while (!resumed && this.#hasWorkToDrain());
-                        // A settled sync's snapshot thread may still be terminating: retired means none of them is still live.
-                        if (!resumed)
-                            await Promise.all([this.#sessionSyncWorkers.drain(), this.responseTranscriptWorkers.drain()]);
+                        await this.#drainAllWork(() => !resumed);
                         return { errors: this.#managerCloseFailures().map(slot => slot.error) };
                     })();
                 }
@@ -631,13 +637,7 @@ export class QmdMemoryRuntime {
         this.#fenceWorkers();
         this.stopSessionSyncSchedule();
         try {
-            while (this.#hasWorkToDrain()) {
-                const batch = this.#closeManagerBatch();
-                await this.#drainSessionSyncs();
-                await batch;
-            }
-            // An aborted sync (or audit read) settles at once but its thread is still terminating: stop only once it exited.
-            await Promise.all([this.#sessionSyncWorkers.drain(), this.responseTranscriptWorkers.drain()]);
+            await this.#drainAllWork();
         }
         finally {
             this.#closeAllFences = Math.max(0, this.#closeAllFences - 1);
@@ -647,7 +647,7 @@ export class QmdMemoryRuntime {
         if (failure)
             throw failure.error;
     }
-    async close() {
+    close() {
         if (this.#closePromise)
             return this.#closePromise;
         this.#shutdownStarted = true;
@@ -655,15 +655,13 @@ export class QmdMemoryRuntime {
         this.stopFleetCommonsSchedule();
         this.#fleetCommonsLifetime.abort(new Error("memory runtime is closing"));
         this.#interruptSessionSyncs();
-        const closing = (async () => { await this.closeAllMemorySearchManagers(); })();
+        const closing = this.closeAllMemorySearchManagers();
         this.#closePromise = closing;
         return closing;
     }
     async searchSkills(params, query, minScore, limit, signal) {
         signal?.throwIfAborted();
-        const { manager, error } = await this.#getManager(params, false);
-        if (!manager)
-            throw new Error(error ?? "memory unavailable");
+        const manager = await this.#requireManager(params, false);
         return manager.searchSkills(query, minScore, limit, signal);
     }
     async committedCollectionGenerations(params, corpora) {
@@ -672,9 +670,7 @@ export class QmdMemoryRuntime {
     }
     async listSkills(params) {
         // The first-use memory sync can load QMD embeddings; the catalog does not need it.
-        const { manager, error } = await this.#getManager(params, false);
-        if (!manager)
-            throw new Error(error ?? "memory unavailable");
+        const manager = await this.#requireManager(params, false);
         return manager.listSkills();
     }
     resolveSkillPath(params, path) {
