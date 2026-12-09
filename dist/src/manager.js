@@ -1139,7 +1139,7 @@ export class QmdMemoryManager {
                 signal: options.signal,
                 ...(options.beforeWrite ? { beforeWrite: options.beforeWrite } : {}),
                 ...(options.workers ? { workers: options.workers } : {}),
-                state: { read: () => state.readManifest(), write: manifest => {
+                state: { manifestSource: state.manifestSource, revision: () => state.revision(), read: () => state.readManifest(), write: manifest => {
                         if (options.persist)
                             options.persist(manifest);
                         else

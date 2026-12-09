@@ -1,7 +1,7 @@
 import { type TranscriptReadLimits } from "./agent-transcript.js";
 import type { ChatType } from "./config.js";
 import { createSessionProjector, type SessionMetadata, type SessionProjectionInput } from "./session-projector.js";
-import type { IndexedSession, SessionManifest } from "./session-sync-state.js";
+import { type IndexedSession, type ManifestSource, type SessionManifest } from "./session-sync-state.js";
 import { createWorkerTracker, type WorkerTracker } from "./worker-threads.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 /** v10: Loggie retry copies are deduplicated before retention, so v9 documents must reproject on upgrade. */
@@ -128,15 +128,16 @@ export type SessionIndex = {
 };
 /** Durable manifest storage (SQLite); `write` may be fenced by the caller's WorkStore claim. */
 export type SessionManifestStore = {
+    manifestSource?: ManifestSource;
+    revision?(): number;
     read(): SessionManifest;
     write(manifest: SessionManifest): void;
 };
-/** The slice of a manifest a snapshot compares against: cloned to the worker without the bulky message spans. */
-type SnapshotManifest = Pick<SessionManifest, "projectionKey" | "ignoredSessions" | "failedSessions" | "coldSessions" | "preservedSessionPaths"> & {
+/** Only stores without a persisted manifest send this slice across the worker boundary. */
+type SnapshotManifest = Pick<SessionManifest, "projectionKey" | "ignoredSessions" | "failedSessions" | "coldSessions" | "preservedSessionPaths" | "generation" | "indexSignature" | "lastSuccessfulSyncAt" | "lastIndexedAt"> & {
     sessions: Record<string, Pick<IndexedSession, "documentPath" | "projectionKey" | "sourceFingerprint" | "projectorVersion">>;
 };
-/** Plain, structured-cloneable inputs of one snapshot pass (the `session-sync-worker` `workerData`). */
-export type SnapshotRequest = {
+type SnapshotOptions = {
     databasePath: string;
     transcriptSource?: TranscriptSourceDescriptor;
     agentId: string;
@@ -145,19 +146,32 @@ export type SnapshotRequest = {
     maxAgeDays?: number;
     retentionAsOfMs?: number;
     force: boolean;
-    previousManifest: SnapshotManifest;
     currentProjectionKey: string;
     /** Per-session read limits (`0` = unlimited, the default). */
     limits?: TranscriptReadLimits;
     /** Streams changed windows through the projector; omitted = metadata-only (changed windows are `needs-read`). */
     projection?: Pick<ProjectionOptions, "agentName" | "timezone" | "syntheticInput">;
 };
+type ResolvedSnapshot = SnapshotOptions & {
+    previousManifest: SnapshotManifest;
+};
+type ManifestInput = {
+    manifestSource: ManifestSource;
+} | {
+    previousManifest: SnapshotManifest;
+};
+export type SnapshotRequest = SnapshotOptions & ManifestInput & ({
+    mode: "unchanged-check";
+    indexSignature: string;
+} | {
+    mode?: undefined;
+});
 /**
  * Hands every snapshot window to `consume` inside one read-only snapshot transaction. Rows stream one at a time into
  * the window's projector and are discarded at once, so even a ~100 MB transcript needs only its compact projection
  * resident. Runs on the `session-sync-worker` thread (see {@link streamSnapshot}).
  */
-export declare function readSnapshot(params: SnapshotRequest, consume: (window: SnapshotWindow) => void): void | Promise<void>;
+export declare function readSnapshot(params: ResolvedSnapshot, consume: (window: SnapshotWindow) => void): void | Promise<void>;
 /** One runtime's session-sync worker threads, each tracked from spawn until its thread has actually exited. */
 export type SessionSyncWorkerTracker = WorkerTracker;
 export declare const createSessionSyncWorkerTracker: typeof createWorkerTracker;
@@ -175,12 +189,17 @@ export type SnapshotWorkerData = {
     request: SnapshotRequest;
     control: SharedArrayBuffer;
 };
+export declare function runWorkerSnapshot(request: SnapshotRequest, consume: (window: SnapshotWindow) => void): Promise<{
+    scanned: number;
+    lastSuccessfulSyncAt: number;
+    lastIndexedAt: number | undefined;
+} | null | undefined>;
 /**
  * Quiet check without opening QMD: proves nothing changed since the last certified sync. Requires a manifest
  * produced by the projected-collection pipeline (a legacy import always reconciles first).
  */
 export declare function unchangedSessionSync(params: ProjectionOptions & {
-    state: Pick<SessionManifestStore, "read">;
+    state: Omit<SessionManifestStore, "write">;
     signal?: AbortSignal;
     workers?: SessionSyncWorkerTracker;
 }, indexPath: string): Promise<SessionSyncResult | undefined>;

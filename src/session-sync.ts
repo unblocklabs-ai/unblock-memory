@@ -15,7 +15,7 @@ import {
   type SessionMetadata,
   type SessionProjectionInput,
 } from "./session-projector.js";
-import type { IndexedSession, SessionManifest } from "./session-sync-state.js";
+import { readSessionManifestSnapshot, type IndexedSession, type ManifestSource, type SessionManifest } from "./session-sync-state.js";
 import { createWorkerTracker, resolveWorkerSpec, spawnQuietWorker, type WorkerTracker } from "./worker-threads.js";
 import type { OodaTranscriptSourceDescriptor, TranscriptSourceDescriptor } from "./transcript-source.js";
 import { OodaTranscriptSource, oodaMessageEvent, visibleOodaEvent, type OodaBranch } from "./ooda-transcript-reader.js";
@@ -214,7 +214,12 @@ export type SessionIndex = {
 };
 
 /** Durable manifest storage (SQLite); `write` may be fenced by the caller's WorkStore claim. */
-export type SessionManifestStore = { read(): SessionManifest; write(manifest: SessionManifest): void };
+export type SessionManifestStore = {
+  manifestSource?: ManifestSource;
+  revision?(): number;
+  read(): SessionManifest;
+  write(manifest: SessionManifest): void;
+};
 
 function projectionKey(params: ProjectionOptions): string {
   return JSON.stringify([PROJECTOR_VERSION, params.databasePath, params.agentId,
@@ -261,14 +266,17 @@ function assertSchema(db: DatabaseSync, expectedAgentId: string, columns: Return
   assertAgentTranscriptIdentity(db, expectedAgentId, version);
 }
 
-/** The slice of a manifest a snapshot compares against: cloned to the worker without the bulky message spans. */
+/** Only stores without a persisted manifest send this slice across the worker boundary. */
 type SnapshotManifest =
-  Pick<SessionManifest, "projectionKey" | "ignoredSessions" | "failedSessions" | "coldSessions" | "preservedSessionPaths"> & {
+  Pick<SessionManifest, "projectionKey" | "ignoredSessions" | "failedSessions" | "coldSessions" | "preservedSessionPaths" |
+    "generation" | "indexSignature" | "lastSuccessfulSyncAt" | "lastIndexedAt"> & {
   sessions: Record<string, Pick<IndexedSession, "documentPath" | "projectionKey" | "sourceFingerprint" | "projectorVersion">>;
 };
 
 function snapshotManifest(manifest: SessionManifest): SnapshotManifest {
   return {
+    generation: manifest.generation, indexSignature: manifest.indexSignature,
+    lastSuccessfulSyncAt: manifest.lastSuccessfulSyncAt, lastIndexedAt: manifest.lastIndexedAt,
     ...(manifest.projectionKey !== undefined ? { projectionKey: manifest.projectionKey } : {}),
     ...(manifest.ignoredSessions ? { ignoredSessions: manifest.ignoredSessions } : {}),
     ...(manifest.failedSessions ? { failedSessions: manifest.failedSessions } : {}),
@@ -282,8 +290,7 @@ function snapshotManifest(manifest: SessionManifest): SnapshotManifest {
   };
 }
 
-/** Plain, structured-cloneable inputs of one snapshot pass (the `session-sync-worker` `workerData`). */
-export type SnapshotRequest = {
+type SnapshotOptions = {
   databasePath: string;
   transcriptSource?: TranscriptSourceDescriptor;
   agentId: string;
@@ -292,7 +299,6 @@ export type SnapshotRequest = {
   maxAgeDays?: number;
   retentionAsOfMs?: number;
   force: boolean;
-  previousManifest: SnapshotManifest;
   currentProjectionKey: string;
   /** Per-session read limits (`0` = unlimited, the default). */
   limits?: TranscriptReadLimits;
@@ -300,12 +306,17 @@ export type SnapshotRequest = {
   projection?: Pick<ProjectionOptions, "agentName" | "timezone" | "syntheticInput">;
 };
 
+type ResolvedSnapshot = SnapshotOptions & { previousManifest: SnapshotManifest };
+type ManifestInput = { manifestSource: ManifestSource } | { previousManifest: SnapshotManifest };
+export type SnapshotRequest = SnapshotOptions & ManifestInput & ({ mode: "unchanged-check"; indexSignature: string } | { mode?: undefined });
+type UnchangedResult = { scanned: number; lastSuccessfulSyncAt: number; lastIndexedAt?: number };
+
 /**
  * Hands every snapshot window to `consume` inside one read-only snapshot transaction. Rows stream one at a time into
  * the window's projector and are discarded at once, so even a ~100 MB transcript needs only its compact projection
  * resident. Runs on the `session-sync-worker` thread (see {@link streamSnapshot}).
  */
-export function readSnapshot(params: SnapshotRequest, consume: (window: SnapshotWindow) => void): void | Promise<void> {
+export function readSnapshot(params: ResolvedSnapshot, consume: (window: SnapshotWindow) => void): void | Promise<void> {
   const source = params.transcriptSource;
   if (source && source.agentId !== params.agentId) throw new Error("Transcript source agent mismatch");
   if (source?.kind === "ooda") return readOodaSnapshot(source, params, consume);
@@ -416,7 +427,7 @@ export function readSnapshot(params: SnapshotRequest, consume: (window: Snapshot
   }
 }
 
-function snapshotUnchanged(params: SnapshotRequest, window: WindowRow, documentPath: string, sourceFingerprint: string) {
+function snapshotUnchanged(params: ResolvedSnapshot, window: WindowRow, documentPath: string, sourceFingerprint: string) {
   const manifest = params.previousManifest;
   const previous = manifest.sessions[window.sessionId];
   const cold = manifest.coldSessions?.[window.sessionId];
@@ -428,7 +439,7 @@ function snapshotUnchanged(params: SnapshotRequest, window: WindowRow, documentP
       : manifest.projectionKey === params.currentProjectionKey && manifest.ignoredSessions?.[window.sessionId] === sourceFingerprint));
 }
 
-async function readOodaSnapshot(source: OodaTranscriptSourceDescriptor, params: SnapshotRequest, consume: (window: SnapshotWindow) => void) {
+async function readOodaSnapshot(source: OodaTranscriptSourceDescriptor, params: ResolvedSnapshot, consume: (window: SnapshotWindow) => void) {
   using transcripts = await OodaTranscriptSource.open(source);
   const [includeAutomation, maxAgeDays] = retentionPolicy(params);
   const cutoff = (params.retentionAsOfMs ?? Date.now()) - maxAgeDays * 86_400_000;
@@ -511,7 +522,35 @@ function releaseWorkerSlot(): void {
 export type SnapshotWorkerData = { request: SnapshotRequest; control: SharedArrayBuffer };
 
 type WorkerMessage = { type: "window"; window: SnapshotWindow } | { type: "done"; count: number } |
+  { type: "unchanged"; result: UnchangedResult | null } |
   { type: "error"; message: string };
+
+function certified(manifest: SnapshotManifest, key: string, signature: string | undefined):
+  manifest is SnapshotManifest & { lastSuccessfulSyncAt: number } {
+  return !!manifest.lastSuccessfulSyncAt && manifest.generation !== undefined && manifest.projectionKey === key &&
+    !!signature && manifest.indexSignature === signature && !Object.keys(manifest.failedSessions ?? {}).length &&
+    !hasUnownedUnavailableSessions(manifest);
+}
+
+export async function runWorkerSnapshot(request: SnapshotRequest, consume: (window: SnapshotWindow) => void) {
+  const manifest = "previousManifest" in request ? request.previousManifest :
+    readSessionManifestSnapshot(request.manifestSource.databasePath, request.manifestSource.agentId, request.manifestSource.legacyDir);
+  const snapshot = { ...request, previousManifest: manifest };
+  if (request.mode !== "unchanged-check") {
+    await readSnapshot(snapshot, consume);
+    return;
+  }
+  if (!certified(manifest, request.currentProjectionKey, request.indexSignature)) return null;
+  const ids = new Set<string>();
+  let changed = false;
+  await readSnapshot(snapshot, window => {
+    ids.add(window.row.sessionId);
+    if (window.transcript.state !== "unchanged") changed = true;
+  });
+  if (changed || [manifest.sessions, manifest.ignoredSessions, manifest.coldSessions, manifest.preservedSessionPaths]
+    .some(entries => entries && Object.keys(entries).some(id => !ids.has(id)))) return null;
+  return { scanned: ids.size, lastSuccessfulSyncAt: manifest.lastSuccessfulSyncAt, lastIndexedAt: manifest.lastIndexedAt };
+}
 
 /**
  * Runs one {@link readSnapshot} pass (catalog query, `zstd` decompression, Markdown projection) on a single
@@ -519,12 +558,12 @@ type WorkerMessage = { type: "window"; window: SnapshotWindow } | { type: "done"
  * stream back one message each, in snapshot order, and `consume` runs on this thread as each arrives; the worker
  * blocks until each window is acknowledged, so at most one is in flight. Spawning waits for a process-wide worker slot
  * (abortable while queued); `prepare` builds the request only once a slot is held, so a queued pass retains nothing
- * bulky, and returning `undefined` skips the pass (resolving `false`). Abort, or a throwing `consume`, wakes and
+ * bulky, and returning `undefined` skips the pass. Quiet checks return only their summary. Abort, or a throwing `consume`, wakes and
  * terminates the worker, which `workers` tracks until it exits. Compiled builds always run off-thread; only a source
  * (`.ts`) checkout whose harness cannot load a worker falls back inline.
  */
 async function streamSnapshot(prepare: () => SnapshotRequest | undefined, consume: (window: SnapshotWindow) => void,
-  signal: AbortSignal | undefined, workers: SessionSyncWorkerTracker): Promise<boolean> {
+  signal: AbortSignal | undefined, workers: SessionSyncWorkerTracker): Promise<UnchangedResult | null | undefined> {
   signal?.throwIfAborted();
   await acquireWorkerSlot(signal);
   const shared = new SharedArrayBuffer(4), control = new Int32Array(shared);
@@ -534,7 +573,7 @@ async function streamSnapshot(prepare: () => SnapshotRequest | undefined, consum
     signal?.throwIfAborted();
     workers.admit(); // Checked once the slot is held: a fence raised while this pass queued still stops it.
     request = prepare();
-    if (!request) { releaseWorkerSlot(); return false; }
+    if (!request) { releaseWorkerSlot(); return; }
     worker = spawnQuietWorker(spec, { workerData: { request, control: shared } satisfies SnapshotWorkerData });
   } catch (error) {
     releaseWorkerSlot();
@@ -545,7 +584,7 @@ async function streamSnapshot(prepare: () => SnapshotRequest | undefined, consum
   workers.track(exited); // Untracked before its slot passes on, so no tracker ever overcounts the cap.
   void exited.then(releaseWorkerSlot);
   const acknowledge = (value: number) => { Atomics.store(control, 0, value); Atomics.notify(control, 0); };
-  return new Promise<boolean>((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     let settled = false, online = false, received = 0;
     const finish = (settle: () => void) => {
       if (settled) return;
@@ -564,15 +603,16 @@ async function streamSnapshot(prepare: () => SnapshotRequest | undefined, consum
         try { consume(message.window); } catch (error) { finish(() => reject(error)); return; }
         acknowledge(received += 1);
       } else if (message.type === "done") {
-        if (message.count === received) finish(() => resolve(true));
+        if (message.count === received) finish(() => resolve(undefined));
         else finish(() => reject(new Error(`Session sync worker posted ${message.count} windows; ${received} arrived`)));
-      } else finish(() => reject(new Error(message.message)));
+      } else if (message.type === "unchanged") finish(() => resolve(message.result));
+      else finish(() => reject(new Error(message.message)));
     });
     worker.once("messageerror", error => finish(() => reject(error)));
     worker.once("error", error => finish(() => {
       if (online || spec.compiled) { reject(error); return; }
-      if (spawnedRequest.transcriptSource?.kind === "ooda") { reject(error); return; }
-      try { readSnapshot(spawnedRequest, consume); resolve(true); } catch (inlineError) { reject(inlineError); }
+      if ("manifestSource" in spawnedRequest || spawnedRequest.transcriptSource?.kind === "ooda") { reject(error); return; }
+      resolve(runWorkerSnapshot(spawnedRequest, consume));
     }));
     worker.once("exit", code => finish(() => reject(new Error(`Session sync worker exited with code ${code}`))));
   });
@@ -583,20 +623,26 @@ async function streamSnapshot(prepare: () => SnapshotRequest | undefined, consum
  * produced by the projected-collection pipeline (a legacy import always reconciles first).
  */
 export async function unchangedSessionSync(
-  params: ProjectionOptions & { state: Pick<SessionManifestStore, "read">; signal?: AbortSignal;
+  params: ProjectionOptions & { state: Omit<SessionManifestStore, "write">; signal?: AbortSignal;
     workers?: SessionSyncWorkerTracker },
   indexPath: string,
 ): Promise<SessionSyncResult | undefined> {
   const currentProjectionKey = projectionKey(params);
-  let manifest = undefined as SessionManifest | undefined, changed = false;
-  const ids = new Set<string>();
-  // Read (and parse) the manifest only once a worker slot is held: queued checks must not each retain one.
-  const streamed = await streamSnapshot(() => {
-    manifest = params.state.read();
-    if (!manifest.lastSuccessfulSyncAt || manifest.generation === undefined ||
-      manifest.projectionKey !== currentProjectionKey || !manifest.indexSignature ||
-      manifest.indexSignature !== sessionIndexSignature(indexPath) ||
-      Object.keys(manifest.failedSessions ?? {}).length > 0 || hasUnownedUnavailableSessions(manifest)) return undefined;
+  let signatureBefore: string | undefined, revisionBefore: number | undefined;
+  const result = await streamSnapshot(() => {
+    const { manifestSource } = params.state;
+    revisionBefore = params.state.revision?.();
+    signatureBefore = sessionIndexSignature(indexPath);
+    let input: ManifestInput;
+    if (manifestSource) {
+      if (!revisionBefore) return; // Require a persisted SQLite revision; never certify a legacy sidecar.
+      input = { manifestSource };
+    } else {
+      const manifest = params.state.read();
+      if (!certified(manifest, currentProjectionKey, signatureBefore)) return;
+      input = { previousManifest: snapshotManifest(manifest) };
+    }
+    if (!signatureBefore) return;
     return {
       databasePath: params.databasePath,
       transcriptSource: params.transcriptSource,
@@ -605,24 +651,17 @@ export async function unchangedSessionSync(
       includeAutomation: params.includeAutomation,
       maxAgeDays: params.maxAgeDays,
       retentionAsOfMs: Date.now(),
-      previousManifest: snapshotManifest(manifest),
+      mode: "unchanged-check",
+      indexSignature: signatureBefore,
+      ...input,
       currentProjectionKey,
       force: false,
     };
-  }, window => {
-    ids.add(window.row.sessionId);
-    if (window.transcript.state !== "unchanged") changed = true;
-  }, params.signal, params.workers ?? defaultSessionSyncWorkers);
-  if (!streamed || !manifest?.lastSuccessfulSyncAt) return;
-  // Re-prove the index is still the certified one: another writer may have changed it while the worker ran.
-  if (changed || Object.keys(manifest.sessions).some(id => !ids.has(id)) ||
-    Object.keys(manifest.ignoredSessions ?? {}).some(id => !ids.has(id)) ||
-    Object.keys(manifest.coldSessions ?? {}).some(id => !ids.has(id)) ||
-    Object.keys(manifest.preservedSessionPaths ?? {}).some(id => !ids.has(id)) ||
-    manifest.indexSignature !== sessionIndexSignature(indexPath)) return;
-  return { scanned: ids.size, unchanged: ids.size, updated: 0, removed: 0,
-    skipped: 0, failed: 0, embedded: 0, lastSuccessfulSyncAt: manifest.lastSuccessfulSyncAt,
-    lastCheckedAt: Date.now(), lastIndexedAt: manifest.lastIndexedAt, skipReason: "no_changes" };
+  }, () => { throw new Error("Unexpected window from quiet worker"); }, params.signal, params.workers ?? defaultSessionSyncWorkers);
+  if (!result || signatureBefore !== sessionIndexSignature(indexPath) ||
+    (revisionBefore !== undefined && params.state.revision?.() !== revisionBefore)) return;
+  return { ...result, unchanged: result.scanned, updated: 0, removed: 0, skipped: 0, failed: 0, embedded: 0,
+    lastCheckedAt: Date.now(), skipReason: "no_changes" };
 }
 
 export function projectionHash(content: string): string {
@@ -790,6 +829,7 @@ async function syncSessionSnapshot(params: SessionSyncParams) {
   const generationBefore = await index.generation();
   // Read (and validate) the manifest only once a worker slot is held: queued syncs must not each retain one.
   let previousManifest!: SessionManifest, reconcile = false;
+  let revisionBefore: number | undefined;
   const sessions: Record<string, IndexedSession> = {};
   const ignoredSessions: Record<string, string> = {};
   const failedSessions: Record<string, string> = {};
@@ -871,6 +911,8 @@ async function syncSessionSnapshot(params: SessionSyncParams) {
     }
   };
   await streamSnapshot(() => {
+    const { manifestSource } = params.state;
+    revisionBefore = manifestSource ? params.state.revision?.() : undefined;
     previousManifest = params.state.read();
     for (const [, path] of ownedDocumentPaths(previousManifest)) assertDocumentPath(path);
     reconcile = params.force === true || previousManifest.generation !== generationBefore ||
@@ -884,7 +926,7 @@ async function syncSessionSnapshot(params: SessionSyncParams) {
       maxAgeDays: params.maxAgeDays,
       retentionAsOfMs: Date.now(),
       force: reconcile,
-      previousManifest: snapshotManifest(previousManifest),
+      ...(manifestSource && revisionBefore ? { manifestSource } : { previousManifest: snapshotManifest(previousManifest) }),
       currentProjectionKey,
       ...(params.limits ? { limits: params.limits } : {}),
       projection: {
@@ -895,6 +937,8 @@ async function syncSessionSnapshot(params: SessionSyncParams) {
     };
   }, consume, signal, params.workers ?? defaultSessionSyncWorkers);
   signal?.throwIfAborted();
+  // The worker and parent must have compared against the same persisted manifest.
+  if (revisionBefore && params.state.revision?.() !== revisionBefore) return;
 
   // Manifest-less crash recovery: QMD may hold an unrecorded window's document at the path it was issued under, which
   // can differ from today's (e.g. its conversation has since gained a native channel id). The filename depends only on

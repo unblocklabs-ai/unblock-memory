@@ -1,6 +1,7 @@
 import { lstatSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { DEFAULTS } from "./defaults.js";
 import { immediateTransaction } from "./memory-database.js";
 import type { SessionMetadata, SessionMessageSpan } from "./session-projector.js";
 import type { SessionSyncResult } from "./session-sync.js";
@@ -43,6 +44,8 @@ export type IndexedSession = SessionMetadata & {
   sourceFingerprint?: string;
   messages?: SessionMessageSpan[];
 };
+
+export type ManifestSource = { databasePath: string; agentId: string; legacyDir?: string };
 
 export type SessionManifest = {
   version: number;
@@ -152,6 +155,7 @@ function ensureSchema(db: DatabaseSync): void {
  * Writes are single statements, so callers may wrap them in a WorkStore fence (`withFence`/`commitWithDomain`).
  */
 export class SessionSyncState {
+  readonly manifestSource?: ManifestSource;
   readonly #db: DatabaseSync;
   readonly #agentId: string;
   readonly #legacyDir?: string;
@@ -161,6 +165,10 @@ export class SessionSyncState {
     this.#db = db;
     this.#agentId = agentId;
     this.#legacyDir = legacyDir;
+    const databasePath = db.location();
+    if (databasePath && lstatSync(databasePath, { throwIfNoEntry: false })?.isFile()) {
+      this.manifestSource = { databasePath, agentId, legacyDir };
+    }
   }
 
   /** Bumps on every manifest write; 0 before the first manifest exists. */
@@ -223,6 +231,7 @@ export function readSessionManifestSnapshot(databasePath: string, agentId: strin
   if (lstatSync(databasePath, { throwIfNoEntry: false })) {
     const db = new DatabaseSync(databasePath, { readOnly: true });
     try {
+      db.exec(`PRAGMA busy_timeout=${DEFAULTS.sqlite.mainBusyTimeoutMs}`);
       const table = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_sync_state'").get();
       const stored = table ? storedManifestJson(db, agentId) : undefined;
       if (typeof stored === "string") return parseSessionManifest(JSON.parse(stored), databasePath);
@@ -235,7 +244,9 @@ export function readSessionManifestSnapshot(databasePath: string, agentId: strin
  * The legacy sidecars may retire once the SQLite manifest certifies a QMD collection generation and every window
  * that still fails (unreadable) or is host-archived (cold) has no usable legacy disk projection left to lose.
  */
-export function legacySessionArtifactsRetirable(stateDir: string, manifest: SessionManifest): boolean {
+export function legacySessionArtifactsRetirable(stateDir: string, read: () => SessionManifest): boolean {
+  if (![...LEGACY_ARTIFACTS, LEGACY_PROJECTION_DIR].some(name => lstatSync(join(stateDir, name), { throwIfNoEntry: false }))) return false;
+  const manifest = read();
   if (manifest.generation === undefined) return false;
   return [...Object.keys(manifest.failedSessions ?? {}), ...Object.keys(manifest.coldSessions ?? {})].every(sessionId => {
     const documentPath = manifest.sessions[sessionId]?.documentPath ?? manifest.preservedSessionPaths?.[sessionId];

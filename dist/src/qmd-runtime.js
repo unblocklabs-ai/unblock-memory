@@ -425,7 +425,8 @@ export class QmdMemoryRuntime {
         try {
             const sessions = this.#sessionConfig(params.cfg, params.agentId);
             let result = !force && sessions
-                ? await unchangedSessionSync({ ...sessions, state: { read: () => state.readManifest() }, signal: abort.signal,
+                ? await unchangedSessionSync({ ...sessions, state: { manifestSource: state.manifestSource,
+                        revision: () => state.revision(), read: () => state.readManifest() }, signal: abort.signal,
                     workers: this.#sessionSyncWorkers }, this.#indexPath(params.agentId))
                 : undefined;
             if (!result) {
@@ -455,7 +456,7 @@ export class QmdMemoryRuntime {
             // a still-failing (cold, unreadable) window still has a usable legacy disk projection.
             try {
                 const legacyDir = this.#legacySessionStateDir(params.agentId);
-                if (legacyDir && state.revision() > 0 && legacySessionArtifactsRetirable(legacyDir, state.readManifest())) {
+                if (legacyDir && state.revision() > 0 && legacySessionArtifactsRetirable(legacyDir, () => state.readManifest())) {
                     removeLegacySessionSyncArtifacts(legacyDir);
                 }
             }

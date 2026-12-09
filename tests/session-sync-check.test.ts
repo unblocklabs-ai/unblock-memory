@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createSessionSyncWorkerTracker, syncSessionProjections, unchangedSessionSync } from "../src/session-sync.js";
 import { MEMORY_DATABASE } from "../src/memory-database.js";
+import { SessionSyncState } from "../src/session-sync-state.js";
 import { QmdMemoryRuntime } from "../src/runtime.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
 import { fakeSessionIndex, sqliteSessionState } from "./helpers/session-index.js";
@@ -69,11 +70,14 @@ test("quiet checks avoid manager initialization, persist empty sessions, and res
     }
     throw Error("sync did not finish");
   };
+  const reads = t.mock.method(SessionSyncState.prototype, "readManifest");
   await runtime.startSessionSync({ cfg, agentId: "main" });
   const status = await wait();
   assert.equal(status.status, "completed");
   if (status.status === "completed") assert.equal(status.skipReason, "no_changes");
   assert.equal(managerCalls, 0);
+  assert.equal(reads.mock.callCount(), 0, "neither the quiet check nor routine cleanup loads the manifest");
+  reads.mock.restore();
   await runtime.startSessionSync({ cfg, agentId: "main" }, true);
   assert.equal((await wait()).status, "completed");
   assert.equal(managerCalls, 1);

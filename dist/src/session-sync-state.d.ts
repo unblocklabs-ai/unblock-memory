@@ -13,6 +13,11 @@ export type IndexedSession = SessionMetadata & {
     sourceFingerprint?: string;
     messages?: SessionMessageSpan[];
 };
+export type ManifestSource = {
+    databasePath: string;
+    agentId: string;
+    legacyDir?: string;
+};
 export type SessionManifest = {
     version: number;
     lastSuccessfulSyncAt?: number;
@@ -53,6 +58,7 @@ export type SessionSyncReceipt = {
  */
 export declare class SessionSyncState {
     #private;
+    readonly manifestSource?: ManifestSource;
     constructor(db: DatabaseSync, agentId: string, legacyDir?: string);
     /** Bumps on every manifest write; 0 before the first manifest exists. */
     revision(): number;
@@ -69,7 +75,7 @@ export declare function readSessionManifestSnapshot(databasePath: string, agentI
  * The legacy sidecars may retire once the SQLite manifest certifies a QMD collection generation and every window
  * that still fails (unreadable) or is host-archived (cold) has no usable legacy disk projection left to lose.
  */
-export declare function legacySessionArtifactsRetirable(stateDir: string, manifest: SessionManifest): boolean;
+export declare function legacySessionArtifactsRetirable(stateDir: string, read: () => SessionManifest): boolean;
 /**
  * Best-effort removal of retired sidecars once SQLite owns the manifest: the legacy JSON files, the
  * SQLite/PID lock files, and the private `sessions/**\/*.md` projections (plaintext transcripts).

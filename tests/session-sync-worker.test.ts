@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { after, before } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { Worker } from "node:worker_threads";
+import threads, { Worker, type WorkerOptions } from "node:worker_threads";
 import { createStore } from "@unblocklabs/qmd";
 import { AgentTranscriptReader } from "../src/agent-transcript.js";
 import { abortable } from "../src/abortable.js";
@@ -218,6 +219,66 @@ function memoryState() {
   let manifest: SessionManifest = { version: 1, sessions: {} };
   return { read: () => manifest, write: (next: SessionManifest) => { manifest = next; } };
 }
+
+test("file-backed checks send one reply for a multi-MB manifest and reject stale proofs", async t => {
+  const count = 128, { root, databasePath } = await manyWindowsDatabase(t, count);
+  using db = new DatabaseSync(databasePath);
+  // Generations also appear in source fingerprints: both the stored manifest and its snapshot are large.
+  db.prepare("UPDATE transcript_rewrite_watermarks SET generation=?").run("g".repeat(12 * 1024));
+  const indexPath = join(root, "index.sqlite"), fake = fakeSessionIndex({ path: indexPath });
+  const sqlite = sqliteSessionState(join(root, MEMORY_DATABASE));
+  t.after(sqlite.close);
+  const state = { ...sqlite.store, manifestSource: sqlite.state.manifestSource, revision: () => sqlite.state.revision() };
+  const params = { ...AGENT, databasePath, state, index: fake.index };
+  const { manifest } = await syncSessionProjections(params);
+  const bytes = Buffer.byteLength(JSON.stringify(manifest));
+  assert.ok(bytes >= 3 * 1024 * 1024);
+
+  const requests: number[] = [], replies: string[] = [];
+  const OriginalWorker = threads.Worker;
+  threads.Worker = class extends OriginalWorker {
+    constructor(file: string | URL, options: WorkerOptions = {}) {
+      super(file, options);
+      requests.push(Buffer.byteLength(JSON.stringify(options.workerData)));
+      this.on("message", message => replies.push(message.type));
+    }
+  };
+  syncBuiltinESMExports();
+  t.after(() => { threads.Worker = OriginalWorker; syncBuiltinESMExports(); });
+  const quiet = (workers?: SessionSyncWorkerTracker) => unchangedSessionSync({ ...params, workers,
+    state: { ...state, read: () => assert.fail("main-thread manifest read") } }, indexPath);
+  let last = performance.now(), gap = 0;
+  const sample = () => { const now = performance.now(); gap = Math.max(gap, now - last); last = now; };
+  const timer = setInterval(sample, 2);
+  const result = await quiet().finally(() => { clearInterval(timer); sample(); });
+  assert.equal(result?.skipReason, "no_changes");
+  assert.equal(result.scanned, count);
+  assert.deepEqual(replies, ["unchanged"]);
+  assert.ok(gap < 250, `main-thread gap: ${gap.toFixed(1)} ms`);
+  t.diagnostic(`${bytes} byte manifest: max main-thread gap ${gap.toFixed(1)} ms, quiet workerData ${requests[0]} bytes`);
+
+  const workers = createSessionSyncWorkerTracker();
+  const pending = quiet(workers);
+  await until(() => workers.size > 0);
+  state.write(manifest); // Same contents and index, newer persisted revision.
+  assert.equal(await pending, undefined);
+  db.exec("DELETE FROM session_windows WHERE session_id='s1'");
+  assert.equal(await quiet(), undefined, "deleted session");
+  insertSession(db, { sessionId: "new", chatType: "channel",
+    message: { type: "message", message: { role: "user", content: "New decision" } } });
+  const synced = await syncSessionProjections(params);
+  assert.equal(synced.result.removed, 1);
+  assert.equal(synced.result.updated, 1);
+  assert.ok(!fake.documents.has(manifest.sessions.s1!.documentPath));
+  assert.match(fake.content(synced.manifest.sessions.new!.documentPath)!, /New decision/);
+  const reconciled = await syncSessionProjections({ ...params, force: true });
+  assert.equal(fake.documents.size, count);
+  assert.equal(fake.stats.replaces, 2);
+  assert.ok(fake.documents.has(reconciled.manifest.sessions.s0!.documentPath));
+  db.exec("UPDATE transcript_rewrite_watermarks SET generation='changed' WHERE session_id='s2'");
+  assert.equal(await quiet(), undefined, "changed session");
+  assert.ok(requests.every(bytes => bytes < 2048), `workerData sizes: ${requests}`);
+});
 
 test("the worker keeps at most one unacknowledged window in flight while the parent stalls, and aborts while blocked",
   async t => {

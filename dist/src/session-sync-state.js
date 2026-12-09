@@ -1,6 +1,7 @@
 import { lstatSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { DEFAULTS } from "./defaults.js";
 import { immediateTransaction } from "./memory-database.js";
 // Session sync bookkeeping lives in `unblock-memory.sqlite`, next to the WorkStore row that fences it.
 // Keep this module free of `openclaw`: offline tools and tests open it directly.
@@ -114,6 +115,7 @@ function ensureSchema(db) {
  * Writes are single statements, so callers may wrap them in a WorkStore fence (`withFence`/`commitWithDomain`).
  */
 export class SessionSyncState {
+    manifestSource;
     #db;
     #agentId;
     #legacyDir;
@@ -122,6 +124,10 @@ export class SessionSyncState {
         this.#db = db;
         this.#agentId = agentId;
         this.#legacyDir = legacyDir;
+        const databasePath = db.location();
+        if (databasePath && lstatSync(databasePath, { throwIfNoEntry: false })?.isFile()) {
+            this.manifestSource = { databasePath, agentId, legacyDir };
+        }
     }
     /** Bumps on every manifest write; 0 before the first manifest exists. */
     revision() {
@@ -184,6 +190,7 @@ export function readSessionManifestSnapshot(databasePath, agentId, legacyDir) {
     if (lstatSync(databasePath, { throwIfNoEntry: false })) {
         const db = new DatabaseSync(databasePath, { readOnly: true });
         try {
+            db.exec(`PRAGMA busy_timeout=${DEFAULTS.sqlite.mainBusyTimeoutMs}`);
             const table = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_sync_state'").get();
             const stored = table ? storedManifestJson(db, agentId) : undefined;
             if (typeof stored === "string")
@@ -199,7 +206,10 @@ export function readSessionManifestSnapshot(databasePath, agentId, legacyDir) {
  * The legacy sidecars may retire once the SQLite manifest certifies a QMD collection generation and every window
  * that still fails (unreadable) or is host-archived (cold) has no usable legacy disk projection left to lose.
  */
-export function legacySessionArtifactsRetirable(stateDir, manifest) {
+export function legacySessionArtifactsRetirable(stateDir, read) {
+    if (![...LEGACY_ARTIFACTS, LEGACY_PROJECTION_DIR].some(name => lstatSync(join(stateDir, name), { throwIfNoEntry: false })))
+        return false;
+    const manifest = read();
     if (manifest.generation === undefined)
         return false;
     return [...Object.keys(manifest.failedSessions ?? {}), ...Object.keys(manifest.coldSessions ?? {})].every(sessionId => {
