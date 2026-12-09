@@ -48,12 +48,23 @@ test("structured logs retain the legacy message and reject private or malformed 
   assert.doesNotMatch(JSON.stringify(rows), /private|SECRET_TOKEN/i);
   assert.equal(rows[1]!.data?.errorCode, 517);
   assert.deepEqual(Object.keys(rows[2]!.data!).sort(), ["event_type", "issue_group", "issue_type", "msg"]);
+
+  const fallbackLines: string[] = [];
+  emitFleetEvent(
+    {
+      logger: { warn: assert.fail, info: assert.fail, error: assert.fail, debug: line => fallbackLines.push(line) },
+      runtime: { logging: { shouldLogVerbose: () => false, getChildLogger: () => ({ warn: assert.fail, info: assert.fail, error: assert.fail }) } },
+    },
+    "inside_out_deferred",
+    counts,
+  );
+  assert.equal(fallbackLines.length, 1);
+  assert.equal(JSON.parse(fallbackLines[0]!).event_type, "inside_out_deferred");
 });
 
-test("replay emitted lines against the fleet classifier", {
-  skip: !process.env.FLEET_OBSERVABILITY_SRC && "set FLEET_OBSERVABILITY_SRC to the fleet-observability src directory",
-}, t => {
-  const replay = spawnSync("python3", ["-B", "-c", `
+if (process.env.FLEET_OBSERVABILITY_SRC) {
+  test("replay emitted lines against the fleet classifier", t => {
+    const replay = spawnSync("python3", ["-B", "-c", `
 import json, sys
 from fleet_observability.log_classification import classify_record, sample_records, is_safe_taxonomy_label
 for line in sys.stdin:
@@ -65,10 +76,10 @@ for line in sys.stdin:
     body = classify_record(*native).classification
     flat = classify_record("1", labels, row).classification
     assert (flat.event_type, flat.issue_group, flat.issue_type) == (row["event_type"], row["issue_group"], row["issue_type"])
-    if row["issue_group"] != "none":
-        assert flat.confidence == "source", flat
+    assert flat.confidence == "source" and body.confidence == "source", (flat, body)
     print(f"{row['event_type']}: flattened={flat.confidence}, native={body.confidence}")
 `], { input: samples().join("\n"), encoding: "utf8", env: { ...process.env, PYTHONPATH: process.env.FLEET_OBSERVABILITY_SRC } });
-  assert.equal(replay.status, 0, replay.error?.message ?? replay.stderr);
-  t.diagnostic(replay.stdout.trim());
-});
+    assert.equal(replay.status, 0, replay.error?.message ?? replay.stderr);
+    t.diagnostic(replay.stdout.trim());
+  });
+}
