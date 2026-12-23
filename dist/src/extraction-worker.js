@@ -6,8 +6,8 @@ import { createDisposableLongSignal, setPeriodicTimer } from "./long-timer.js";
 import { isSqliteBusy } from "./sqlite-busy.js";
 import { HEARTBEAT_BUSY_TIMEOUT_MS } from "./work-store.js";
 import { extractionProposalLimits, LEGACY_EXTRACTION_PROPOSAL_LIMITS } from "./extraction-config.js";
-import { extractWithDecisionModel, validateExtractedMemories, EXTRACTION_VERSION, } from "./extraction-model.js";
-import { buildCompleteRevision, ExtractionLeaseLostError, extractionPolicyFingerprint, ExtractionStore, } from "./extraction-store.js";
+import { emptyProposalDrops, extractWithDecisionModel, validateExtractedMemories, EXTRACTION_VERSION, } from "./extraction-model.js";
+import { buildCompleteRevision, emptyWouldPassAt, ExtractionLeaseLostError, extractionPolicyFingerprint, ExtractionStore, FUNNEL_WHAT_IF_THRESHOLDS, } from "./extraction-store.js";
 import { bindExtractionPageReader } from "./extraction-source.js";
 import { checkpointFence, prepareExtractionChunk } from "./extraction-chunk.js";
 import { openWorkerReader, ReaderWorkerFailure, resolveWorkerSpec, serveWorkerReader } from "./worker-threads.js";
@@ -26,7 +26,11 @@ async function validateProposals(params) {
     const { proposals, messages, newIds, apiKey, config, signal, validate } = params;
     const messageById = new Map(messages.map(m => [m.id, m]));
     const accepted = [];
-    let rejected = 0;
+    const rejections = { invalidEvidence: 0, stateTooLarge: 0, supportBelowThreshold: 0,
+        retentionBelowThreshold: 0, notSupported: 0, evidenceUnavailable: 0 };
+    const rejectedScores = [];
+    const wouldPassAt = emptyWouldPassAt();
+    const score = (value) => Math.round(value * 1000) / 1000;
     signal.throwIfAborted();
     const judgments = proposals.length ? await validate({
         proposals, messages, newIds,
@@ -37,7 +41,32 @@ async function validateProposals(params) {
     for (const [order, proposal] of proposals.entries()) {
         const judgment = judgments[order];
         if (!judgment.accepted) {
-            rejected++;
+            if (judgment.reason !== "judged") {
+                rejections[judgment.reason === "invalid_evidence" ? "invalidEvidence" : "stateTooLarge"]++;
+                continue;
+            }
+            // Match validator order: support choice first, then support threshold, then retention threshold.
+            // When a custom/mock validator omits `supportChoice`, infer `"n"` if both scores already cleared.
+            const { scores, thresholds, supportChoice } = judgment;
+            const choiceRejected = supportChoice !== undefined && supportChoice !== "supported";
+            const gate = choiceRejected
+                ? "n"
+                : scores.supported < thresholds.minSupport
+                    ? "s"
+                    : scores.useful < thresholds.minRetention
+                        ? "r"
+                        : "n";
+            rejections[gate === "s" ? "supportBelowThreshold" : gate === "r" ? "retentionBelowThreshold" : "notSupported"]++;
+            rejectedScores.push([score(scores.supported), score(scores.useful), gate]);
+            if (gate !== "n") {
+                // Compute hypothetical validation passes from unrounded scores before serialization.
+                for (const threshold of FUNNEL_WHAT_IF_THRESHOLDS) {
+                    if (scores.supported >= threshold && scores.useful >= threshold) {
+                        const key = String(threshold);
+                        wouldPassAt[key]++;
+                    }
+                }
+            }
             continue;
         }
         let observedAt = -Infinity;
@@ -54,12 +83,13 @@ async function validateProposals(params) {
             mappedEvidence.push({ ...item, messageId: message.sourceMessageId ?? item.messageId });
         }
         if (missingEvidence || !Number.isFinite(observedAt)) {
-            rejected++;
+            rejections.evidenceUnavailable++;
             continue;
         }
         accepted.push({ proposal: { ...proposal, evidence: mappedEvidence }, judgment, observedAt });
     }
-    return { accepted, rejected };
+    const rejected = Object.values(rejections).reduce((sum, count) => sum + count, 0);
+    return { accepted, rejected, rejections, rejectedScores, wouldPassAt };
 }
 async function processSession(params) {
     const { session, store, owner, config, since, version, policyFingerprint, keys, signal, leaseAbort, source, extract, validate, } = params;
@@ -155,11 +185,12 @@ async function processSession(params) {
         const newIds = page.eligibleIds;
         const effExtraction = effectiveExtraction(config.decisionModel, config.extractionModel);
         stage = "propose";
+        const drops = emptyProposalDrops();
         const proposals = newIds.length ? await extract({ messages, newIds, apiKey: keys.extractor, signal,
             ...extractionProposalLimits(extractionConfig),
-            endpoint: effExtraction.endpoint ?? null, model: effExtraction.model }, page.inputTokens) : [];
+            endpoint: effExtraction.endpoint ?? null, model: effExtraction.model }, page.inputTokens, drops) : [];
         stage = "validate";
-        const { accepted, rejected } = await validateProposals({
+        const { accepted, rejected, rejections, rejectedScores, wouldPassAt } = await validateProposals({
             proposals,
             messages,
             newIds,
@@ -193,6 +224,7 @@ async function processSession(params) {
             replayedFences: page.exhausted ? replayAnchors : undefined,
             completeRevision: page.exhausted ? expectedCompleteRevision : undefined,
             policyFingerprint,
+            funnel: { newMessages: newIds.length, drops, proposed: proposals.length, rejections, rejectedScores, wouldPassAt, accepted: accepted.length },
         });
         return sessionOutcome({ processed: 1, accepted: written, rejected, more: !page.exhausted });
     }
