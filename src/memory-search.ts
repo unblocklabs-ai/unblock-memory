@@ -305,12 +305,15 @@ function reserveByTopic<T>(
   topicCount: number,
   limit: number,
   pickBestForTopic: (ordered: readonly T[], topic: number) => T | undefined,
+  /** Lower-priority reservations, made after every topic has its slot and before the fill. Must respect `limit`. */
+  reserveMore?: (picked: Set<T>) => void,
 ): T[] {
   const picked = new Set<T>();
   for (let topic = 0; topic < topicCount && picked.size < limit; topic++) {
     const best = pickBestForTopic(ordered, topic);
     if (best) picked.add(best);
   }
+  reserveMore?.(picked);
   for (const entry of ordered) {
     if (picked.size >= limit) break;
     picked.add(entry);
@@ -318,11 +321,52 @@ function reserveByTopic<T>(
   return ordered.filter(entry => picked.has(entry));
 }
 
-/** Reserve the best eligible candidate of each topic first, then fill by fused score up to `limit`. */
-function reserveTopicCandidates(
+/**
+ * Take each corpus's best candidates in rounds (every corpus's first, then every corpus's second, ...) until each
+ * has `perCorpus` slots or `limit` is reached. Corpora go in order of their best fused score, so a tight limit
+ * favours the strongest corpus first. Candidates already picked count toward their corpus's share.
+ */
+function reserveCorpusCandidates(ranked: readonly SearchEntry[], picked: Set<SearchEntry>, limit: number, perCorpus: number): void {
+  const unpickedByCorpus = new Map<string, SearchEntry[]>();
+  const countByCorpus = new Map<string, number>();
+  for (const candidate of ranked) {
+    const corpus = candidate.hit.corpus;
+    let unpicked = unpickedByCorpus.get(corpus);
+    if (!unpicked) { unpicked = []; unpickedByCorpus.set(corpus, unpicked); }
+    if (picked.has(candidate)) countByCorpus.set(corpus, (countByCorpus.get(corpus) ?? 0) + 1);
+    else unpicked.push(candidate);
+  }
+  let maxCorpusTotal = 0;
+  for (const [corpus, entries] of unpickedByCorpus) {
+    const total = (countByCorpus.get(corpus) ?? 0) + entries.length;
+    if (total > maxCorpusTotal) maxCorpusTotal = total;
+  }
+  const maxRounds = Math.min(perCorpus, maxCorpusTotal);
+  const cursors = new Map<string, number>();
+  for (let round = 0; round < maxRounds && picked.size < limit; round++) {
+    for (const [corpus, entries] of unpickedByCorpus) {
+      if (picked.size >= limit) return;
+      const count = countByCorpus.get(corpus) ?? 0;
+      if (count > round) continue;
+      const index = cursors.get(corpus) ?? 0;
+      const candidate = entries[index];
+      if (!candidate) continue;
+      picked.add(candidate);
+      countByCorpus.set(corpus, count + 1);
+      cursors.set(corpus, index + 1);
+    }
+  }
+}
+
+/**
+ * Reserve the best eligible candidate of each topic first, then (opt-in) `minPerCorpus` slots for every corpus
+ * that has candidates, then fill by fused score up to `limit`.
+ */
+function reserveJudgeCandidates(
   candidates: readonly SearchEntry[],
   topicCount: number,
   limit: number,
+  minPerCorpus = 0,
 ): SearchEntry[] {
   const ranked = [...candidates].sort((a, b) => b.hit.score - a.hit.score);
   // Keep the judge pool in fused-score order regardless of reservation order.
@@ -335,7 +379,7 @@ function reserveTopicCandidates(
     }
     // A passage that is already the best hit of an earlier topic covers this topic too.
     return best;
-  });
+  }, minPerCorpus > 0 ? picked => reserveCorpusCandidates(ranked, picked, limit, minPerCorpus) : undefined);
 }
 
 /**
@@ -457,6 +501,11 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
   allowRetrievalFallback?: boolean;
   /** Cap top retrieval-ranked candidates sent to the decision endpoint (after dedup and cooldown filtering). */
   maxJudgeCandidates?: number;
+  /**
+   * With a judge cap, reserve this many judge slots for every corpus that has candidates before filling by fused
+   * score, so one large corpus cannot take the whole cap. Unset or `0` keeps pure fused-score selection.
+   */
+  minJudgePerCorpus?: number;
   /** Judgments in flight at once (default 8; `0` = unlimited). Every judged candidate is still judged. */
   maxConcurrentJudgments?: number;
   minUsefulness?: number; excludedPassages?: ReadonlyMap<string, number>;
@@ -553,10 +602,13 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
   const maxJudge = options.maxJudgeCandidates && Number.isFinite(options.maxJudgeCandidates)
     ? Math.max(0, Math.floor(options.maxJudgeCandidates))
     : undefined;
+  const minJudgePerCorpus = options.minJudgePerCorpus && Number.isFinite(options.minJudgePerCorpus)
+    ? Math.max(0, Math.floor(options.minJudgePerCorpus))
+    : 0;
   const judgePool = maxJudge === undefined
     ? candidates
-    : topicCount
-      ? reserveTopicCandidates(candidates, topicCount, maxJudge)
+    : topicCount || minJudgePerCorpus
+      ? reserveJudgeCandidates(candidates, topicCount, maxJudge, minJudgePerCorpus)
       : [...candidates].sort((a, b) => b.hit.score - a.hit.score).slice(0, maxJudge);
   const minUsefulness = options.minUsefulness ?? 0.7;
   type Disposition = "queued" | "inFlight" | "succeeded" | "failed" | "providerTimeout";
