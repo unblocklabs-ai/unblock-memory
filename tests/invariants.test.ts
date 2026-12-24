@@ -53,8 +53,10 @@ test("check-invariants passes on the live repo and fires positive controls for e
   assert.ok(clean.checkedFiles > 100, "checked the live src/ tree");
   const run = (overrides: Record<string, string>): InvariantResult => checkInvariants({ overrides, oldProgram: clean.program });
 
-  // Positive controls 1–5 + negative control for unrelated 3-state status union in one incremental program reuse.
+  // Positive controls 1–6 + negative control for unrelated 3-state status union in one incremental program reuse.
   const combined = run({
+    "src/cycle-a.ts": 'import "./cycle-b.js"; export const value = 1;',
+    "src/cycle-b.ts": 'export { value } from "./cycle-a.js";',
     "src/steward-pass.ts": readFileSync(new URL("../src/steward-pass.ts", import.meta.url), "utf8") +
       "\nlet consecutiveInvalidOutput = 0;",
     "src/invalid-probe.ts": "let consecutiveInvalidOutput = 0; let consecutiveSuccesses = 0;",
@@ -96,6 +98,10 @@ test("check-invariants passes on the live repo and fires positive controls for e
       }
     `,
   });
+  const cycles = combined.violations.filter(v => v.rule === "runtime-cycle");
+  assert.equal(cycles.length, 1, JSON.stringify(cycles));
+  assert.match(cycles[0].message, /cycle-a\.ts/u);
+  assert.match(cycles[0].message, /cycle-b\.ts/u);
   const closedHits = combined.violations.filter(v => v.rule === "closed-union-policy" && v.file === "src/invariant-probe.ts");
   assert.equal(closedHits.length, 5, JSON.stringify(closedHits));
   assert.ok(!closedHits.some(v => v.line === 8), "unrelated 3-state status union must not false-positive");
@@ -111,7 +117,15 @@ test("check-invariants passes on the live repo and fires positive controls for e
 
   // Fail-closed control: renaming/removing a required owner symbol must fail loudly instead of blinding the checker.
   const missingOwner = run({
+    "src/cycle-a.ts": 'import "./cycle-b.js"; export type A = string; export const value = 1;',
+    "src/cycle-b.ts": `
+      import type { A } from "./cycle-a.js";
+      import { type A as B, value } from "./cycle-a.js";
+      export type C = [A, B, typeof value];
+      export const load = () => import("./cycle-a.js");
+    `,
     "src/synthetic-input.ts": `export const renamedHelper = () => false;`,
   });
+  assert.ok(!missingOwner.violations.some(v => v.rule === "runtime-cycle"));
   assert.ok(missingOwner.violations.some(v => v.rule === "owner-symbol-missing" && v.file === "src/synthetic-input.ts"));
 });

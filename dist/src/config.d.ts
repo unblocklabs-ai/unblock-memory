@@ -1,4 +1,4 @@
-import { DEFAULTS } from "./defaults.js";
+import { DEFAULTS, WHISPERER_NAMES } from "./defaults.js";
 import { type ExtractionConfig } from "./extraction-config.js";
 import { type FleetCommonsConfig } from "./fleet-commons.js";
 import { type ResponseAuditConfig } from "./response-config.js";
@@ -52,7 +52,7 @@ export type ExtractionModelPluginConfig = {
     timeoutMs?: number;
 };
 export declare const HOST_PROMPT_HOOK_TIMEOUT_MS = 15000;
-export declare const WHISPERER_NAMES: readonly ["memory", "skill", "people", "myTurn", "expectations", "safety"];
+export { WHISPERER_NAMES };
 export type WhispererName = (typeof WHISPERER_NAMES)[number];
 export type WhispererTriggersConfig = {
     cron: readonly WhispererName[];
@@ -207,4 +207,3 @@ export type UnblockMemoryConfig = {
 export declare const DEFAULT_PEOPLE_CONFIG: UnblockMemoryConfig["people"];
 export type MemoryWhispererMode = "v2" | "legacy";
 export declare function resolveConfig(value: unknown, host?: "openclaw" | "ooda", importedCorpora?: readonly string[]): UnblockMemoryConfig;
-export {};

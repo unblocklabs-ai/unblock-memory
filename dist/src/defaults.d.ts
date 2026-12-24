@@ -1,4 +1,5 @@
 import type bundledDefaults from "../defaults.json";
+export declare const WHISPERER_NAMES: readonly ["memory", "skill", "people", "myTurn", "expectations", "safety"];
 type ReadonlyDefaults<T> = {
     readonly [K in keyof T]: ReadonlyDefaults<T[K]>;
 };

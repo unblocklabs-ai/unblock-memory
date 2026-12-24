@@ -1,6 +1,6 @@
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { WakeContext } from "@unblocklabs/ooda-sdk";
-import { type WhispererName, type WhispererTriggersConfig } from "./config.js";
+import type { WhispererName, WhispererTriggersConfig } from "./config.js";
 import type { WhispererTurnOutcome } from "./fallback-search.js";
 declare const apiTypes: OpenClawPluginApi;
 type PromptHook = Parameters<typeof apiTypes.on<"before_prompt_build">>[1];
@@ -69,7 +69,7 @@ export declare function registerWhispererPrompt(api: OpenClawPluginApi, whispere
 export declare function createWhispererPrompt(logger: Pick<OpenClawPluginApi["logger"], "warn">, whisperers: Partial<Record<WhispererName, WhispererPrompt>>, triggers: WhispererTriggersConfig, observeTurn?: WhispererTurnObserver, pinTurn?: WhispererTurnPin, credentialForBuild?: () => PromptCredential, maxInjectedChars?: number): (surface: WhispererSurface, event: Parameters<PromptHook>[0], context: PromptContext, deadline?: AbortSignal) => Promise<{
     appendContext: string;
     delivered: {
-        name: "people" | "myTurn" | "expectations" | "memory" | "skill" | "safety";
+        name: "memory" | "skill" | "people" | "myTurn" | "expectations" | "safety";
         chars: number;
     }[];
 } | undefined>;

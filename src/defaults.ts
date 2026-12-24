@@ -5,6 +5,8 @@ import type bundledDefaults from "../defaults.json";
 import { isRecord } from "./guards.js";
 import { MAX_TIMEOUT_MS } from "./long-timer.js";
 
+export const WHISPERER_NAMES = ["memory", "skill", "people", "myTurn", "expectations", "safety"] as const;
+
 type ReadonlyDefaults<T> = { readonly [K in keyof T]: ReadonlyDefaults<T[K]> };
 type OperationalDefaults = ReadonlyDefaults<typeof bundledDefaults>;
 type RecordValue = Record<string, unknown>;

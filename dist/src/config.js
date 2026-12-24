@@ -1,4 +1,4 @@
-import { DEFAULTS } from "./defaults.js";
+import { DEFAULTS, WHISPERER_NAMES } from "./defaults.js";
 import { isAbsolute } from "node:path";
 import { isRecord } from "./guards.js";
 import { MAX_TIMEOUT_MS } from "./long-timer.js";
@@ -29,7 +29,7 @@ export const DEFAULT_CORPORA = [
     },
 ];
 export const HOST_PROMPT_HOOK_TIMEOUT_MS = 15_000;
-export const WHISPERER_NAMES = ["memory", "skill", "people", "myTurn", "expectations", "safety"];
+export { WHISPERER_NAMES };
 const RETRIEVAL_DEFAULTS = DEFAULTS.retrieval;
 const skill = DEFAULTS.skillWhisperer;
 const SKILL_LIMITS = { maxCandidates: skill.maxCandidates, maxDirectCatalogSkills: skill.maxDirectCatalogSkills,

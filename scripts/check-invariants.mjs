@@ -14,6 +14,7 @@
  *      `.channel === "analysis"` outside the explicit canonical reader allowlists.
  *   5. snapshot-visitor-wrapper: Inside `#withPreviewSnapshot(...)` callbacks in
  *      `src/ooda-transcript-reader.ts`, call `callVisit(visit, ...)` instead of direct `visit(...)`.
+ *   6. runtime-cycle: Static ESM imports and re-exports must be acyclic.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
@@ -218,6 +219,77 @@ function isAnalysisChannelComparison(node) {
   return check(node.left, node.right) || check(node.right, node.left);
 }
 
+// Only static ESM declarations participate in module linking. Dynamic imports
+// and worker entry points do not create static edges in the parent realm.
+function checkRuntimeCycles(files, program, checker, report) {
+  const graph = new Map();
+  for (const sf of files.keys()) {
+    const edges = new Map();
+    for (const stmt of sf.statements) {
+      if (!ts.isImportDeclaration(stmt) && !ts.isExportDeclaration(stmt)) continue;
+      if (!stmt.moduleSpecifier || stmt.isTypeOnly || stmt.importClause?.isTypeOnly) continue;
+      const target = checker.getSymbolAtLocation(stmt.moduleSpecifier)?.valueDeclaration;
+      if (files.has(target)) edges.set(stmt, target);
+    }
+    graph.set(sf, edges);
+  }
+
+  // Only ask tsc for JS on a potential cycle. It also elides unused bindings
+  // and imports used solely as types, even without an explicit `type`.
+  const verified = new Set();
+  function verify(sf) {
+    if (verified.has(sf)) return;
+    verified.add(sf);
+    const emitted = new Set();
+    program.emit(sf, () => {}, undefined, false, { after: [() => js => {
+      for (const stmt of js.statements) {
+        if (stmt.moduleSpecifier) emitted.add(stmt.moduleSpecifier.text);
+      }
+      return js;
+    }] });
+    const edges = graph.get(sf);
+    for (const stmt of edges.keys()) {
+      if (!emitted.has(stmt.moduleSpecifier.text)) edges.delete(stmt);
+    }
+  }
+
+  // Restart the search after pruning edges so a discarded path cannot
+  // hide another cycle through the same files.
+  for (let cycle = findCycle(graph); cycle; cycle = findCycle(graph)) {
+    if (cycle.some(sf => !verified.has(sf))) {
+      cycle.forEach(verify);
+      continue;
+    }
+    const sf = cycle.at(-1);
+    const [stmt] = [...graph.get(sf)].find(([, target]) => target === cycle[0]);
+    report("runtime-cycle", files.get(sf), sf, stmt, [...cycle, cycle[0]].map(file => files.get(file)).join(" -> "));
+    return;
+  }
+}
+
+function findCycle(graph) {
+  const active = new Set();
+  const done = new Set();
+  function visit(sf) {
+    if (done.has(sf)) return;
+    if (active.has(sf)) {
+      const path = [...active];
+      return path.slice(path.indexOf(sf));
+    }
+    active.add(sf);
+    for (const target of graph.get(sf).values()) {
+      const cycle = visit(target);
+      if (cycle) return cycle;
+    }
+    active.delete(sf);
+    done.add(sf);
+  }
+  for (const sf of graph.keys()) {
+    const cycle = visit(sf);
+    if (cycle) return cycle;
+  }
+}
+
 /**
  * Run all invariant checks against `rootDir` (optionally applying in-memory `overrides`:
  * `Record<relPath, string>` for positive-control tests without mutating disk).
@@ -246,7 +318,7 @@ export function checkInvariants({ rootDir = DEFAULT_ROOT, overrides = {}, oldPro
     return origGetSourceFile(fileName, languageVersion, onError, shouldCreate);
   };
 
-  const program = ts.createProgram({ rootNames, options: { ...parsed.options, noEmit: true }, host, oldProgram });
+  const program = ts.createProgram({ rootNames, options: { ...parsed.options, noEmit: false, declaration: false }, host, oldProgram });
   const checker = program.getTypeChecker();
   const violations = [];
 
@@ -285,11 +357,13 @@ export function checkInvariants({ rootDir = DEFAULT_ROOT, overrides = {}, oldPro
     }
   }
 
+  const files = new Map();
   for (const sf of program.getSourceFiles()) {
     if (sf.isDeclarationFile) continue;
     const rel = normalizeRel(rootDir, sf.fileName);
     if (!rel.startsWith("src/") && rel !== "index.ts") continue;
 
+    files.set(sf, rel);
     const visitAst = (node, insidePreviewSnapshot) => {
       // Rule 1: closed-union-policy (type-aware: ===, !==, ==, !=, switch, .includes, .has)
       if (ts.isBinaryExpression(node) && (
@@ -418,7 +492,8 @@ export function checkInvariants({ rootDir = DEFAULT_ROOT, overrides = {}, oldPro
     visitAst(sf, false);
   }
 
-  return { ok: violations.length === 0, violations, program, checkedFiles: program.getSourceFiles().filter(sf => !sf.isDeclarationFile && (normalizeRel(rootDir, sf.fileName).startsWith("src/") || normalizeRel(rootDir, sf.fileName) === "index.ts")).length };
+  checkRuntimeCycles(files, program, checker, report);
+  return { ok: violations.length === 0, violations, program, checkedFiles: files.size };
 }
 
 const isCli = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -437,5 +512,5 @@ if (isCli) {
     }
     process.exit(1);
   }
-  console.log(`check-invariants: OK — 5 architectural invariants verified across ${result.checkedFiles} files (${elapsedMs}ms).`);
+  console.log(`check-invariants: OK — 6 architectural invariants verified across ${result.checkedFiles} files (${elapsedMs}ms).`);
 }

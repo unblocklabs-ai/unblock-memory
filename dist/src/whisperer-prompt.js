@@ -1,4 +1,4 @@
-import { WHISPERER_NAMES as ORDER } from "./config.js";
+import { WHISPERER_NAMES as ORDER } from "./defaults.js";
 import { nonBlank } from "./guards.js";
 import { abortable } from "./abortable.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";

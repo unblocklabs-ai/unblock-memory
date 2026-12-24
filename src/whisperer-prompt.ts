@@ -1,6 +1,7 @@
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { WakeContext } from "@unblocklabs/ooda-sdk";
-import { WHISPERER_NAMES as ORDER, type WhispererName, type WhispererTriggersConfig } from "./config.js";
+import { WHISPERER_NAMES as ORDER } from "./defaults.js";
+import type { WhispererName, WhispererTriggersConfig } from "./config.js";
 import type { WhispererTurnOutcome } from "./fallback-search.js";
 import { nonBlank } from "./guards.js";
 import { abortable } from "./abortable.js";

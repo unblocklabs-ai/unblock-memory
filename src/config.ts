@@ -1,4 +1,4 @@
-import { DEFAULTS } from "./defaults.js";
+import { DEFAULTS, WHISPERER_NAMES } from "./defaults.js";
 import { isAbsolute } from "node:path";
 import { isRecord } from "./guards.js";
 import { MAX_TIMEOUT_MS } from "./long-timer.js";
@@ -87,7 +87,7 @@ export type ExtractionModelPluginConfig = {
 };
 
 export const HOST_PROMPT_HOOK_TIMEOUT_MS = 15_000;
-export const WHISPERER_NAMES = ["memory", "skill", "people", "myTurn", "expectations", "safety"] as const;
+export { WHISPERER_NAMES };
 export type WhispererName = (typeof WHISPERER_NAMES)[number];
 export type WhispererTriggersConfig = {
   cron: readonly WhispererName[];

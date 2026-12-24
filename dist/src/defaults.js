@@ -3,6 +3,7 @@ import { basename, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isRecord } from "./guards.js";
 import { MAX_TIMEOUT_MS } from "./long-timer.js";
+export const WHISPERER_NAMES = ["memory", "skill", "people", "myTurn", "expectations", "safety"];
 const here = new URL(import.meta.url);
 // Use the package-root copy even when tsc emits a type-import copy under dist/.
 const bundledPath = new URL(basename(fileURLToPath(new URL("../", here))) === "dist"
