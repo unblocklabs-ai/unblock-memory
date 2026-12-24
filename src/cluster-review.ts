@@ -2,7 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import type { QMDStore } from "@unblocklabs/qmd";
 import { readAnalysisSummary, readCluster } from "./analysis.js";
 import { parseSafeVirtualPath, type ResolvedSource } from "./sources.js";
-import { decisionModelScope, DEFAULT_DECISION_MODEL } from "./decision-client.js";
+import { decisionModelScope, DEFAULT_DECISION_MODEL, type DecisionReviewOptions } from "./decision-client.js";
 import { reviewClusterDefects } from "./decision-review.js";
 import { chunkFingerprint } from "./curation.js";
 
@@ -13,9 +13,8 @@ function indexedChunk(db: QMDStore["internal"]["db"], safe: { source: ResolvedSo
 }
 
 /** Inspect center and edge samples; never extrapolate their labels to the rest of a cluster. */
-export async function reviewClusterIngestion(params: {
+export async function reviewClusterIngestion(params: DecisionReviewOptions & {
   db: QMDStore["internal"]["db"]; sources: readonly ResolvedSource[]; clusterId: string;
-  apiKey: string; endpoint?: string; model?: string; timeoutMs: number; signal: AbortSignal;
   read?: <T>(run: () => T) => Promise<T>;
 }) {
   params.signal.throwIfAborted();

@@ -16,6 +16,7 @@ import { isDossierVerifiedInTransaction, PeopleStore, peopleStoreOptions, record
 import { isAnalysisApproved } from "./people-learning-config.js";
 import { inTransaction, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
 import type { PeopleManifestEnsureResult } from "./people-learning-runtime.js";
+import { STEWARD_CONFIDENCE_RANK, type StewardConfidence } from "./steward-confidence.js";
 import { createStewardBreaker, resolveStewardPassLimits, type StewardBreaker } from "./steward-pass.js";
 import { isProviderWideFailure, type StewardErrorCode, type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import { sliceHeadSafe } from "./text-span.js";
@@ -58,8 +59,8 @@ const DEFAULT_LEASE_MS = DEFAULTS.steward.leaseMs;
 const DOSSIER_REASON_CHARS = LIMITS.maxDossierReasonChars;
 
 type PeopleLearningMode = "publish" | "shadow";
-type Confidence = "low" | "medium" | "high";
-const CONFIDENCE_RANK: Record<Confidence, number> = { low: 0, medium: 1, high: 2 };
+type Confidence = StewardConfidence;
+const CONFIDENCE_RANK = STEWARD_CONFIDENCE_RANK;
 
 const DISPOSITIONS = ["revalidated", "corrected", "retired", "unresolved"] as const;
 type Disposition = typeof DISPOSITIONS[number];
@@ -329,8 +330,7 @@ export type PeopleShadowPassResult = {
   items: { scope: string; outcome: PeopleShadowItemOutcome; detail?: string }[];
 };
 
-type UsageTotals = { requests: number; inputTokens: number; outputTokens: number; cachedInputTokens: number; reasoningTokens: number;
-  costUsd?: number; unreportedRequests: number };
+type UsageTotals = Required<Omit<StewardUsage, "costUsd">> & Pick<StewardUsage, "costUsd"> & { unreportedRequests: number };
 
 /* ───────────────────────────── Reading (read-only) ───────────────────────────── */
 

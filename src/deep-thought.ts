@@ -16,6 +16,7 @@ import { searchMemory, type MemoryCandidateManager } from "./memory-search.js";
 import { prepareQueryConversation } from "./query-contract.js";
 import { selectJudgeConversation } from "./judge-context.js";
 import { getContext, type MemoryToolContext } from "./tool-context.js";
+import { STEWARD_CONFIDENCES } from "./steward-confidence.js";
 import type { StewardConfig } from "./steward-config.js";
 import type { StewardErrorCode, StewardRunner, StewardToolDef, StewardUsage } from "./steward-runner.js";
 
@@ -132,41 +133,13 @@ type DeepThoughtPeopleSource = {
   };
 };
 
-export type DeepThoughtConfig = {
-  enabled: boolean;
-  /** Maximum investigation turns (`0` = unlimited). */
-  maxTurns: number;
-  /** Maximum tool calls per investigation (`0` = unlimited). */
-  maxToolCalls: number;
-  /** Wall-clock timeout in ms (`0` = unlimited). */
-  timeoutMs: number;
-  /** Sync fast-path wait window in ms before handing off a running `jobId` (`0` = wait until completion). */
-  syncWaitMs?: number;
-  /** How long finished background jobs remain collectible in ms (`0` = until process exit). */
-  jobRetentionMs?: number;
-  /** Reserve ms for forced wrap-up when `timeoutMs > 0` (`0` = disabled). */
-  wrapUpReserveMs?: number;
-  /** Maximum concurrent deep_thought calls (`0` = unlimited). */
-  maxConcurrent?: number;
-  /** Maximum client-side input tokens per model turn (`0` = unlimited). */
-  maxInputTokens?: number;
-  /** Maximum characters returned per tool result (`0` = unlimited). */
-  maxToolResultChars?: number;
-  /** Search ranking inside deep_thought: local hybrid retrieval (`"retrieval"`) or decision model (`"decision"`). */
-  searchRanking?: "retrieval" | "decision";
-  /** Minimum decision-model usefulness (0..1) when `searchRanking === "decision"`. */
-  searchMinUsefulness?: number;
-  /** Default results per `search_memory` call when the curator omits `maxResults`. */
-  defaultSearchResults?: number;
-  /** Maximum characters per `search_memory` snippet (`0` = unlimited). */
-  maxSnippetChars?: number;
-  /** Maximum characters per citation quote (`0` = unlimited). */
-  maxQuoteChars?: number;
-  /** Maximum people returned by `lookup_person` (`0` = unlimited). */
-  maxPeopleMatches?: number;
-  model?: string;
-  reasoning?: StewardConfig["reasoning"];
-};
+type ResolvedDeepThoughtConfig = StewardConfig["deepThought"];
+type RequiredDeepThoughtKey = "enabled" | "maxTurns" | "maxToolCalls" | "timeoutMs";
+
+export type DeepThoughtConfig =
+  Pick<ResolvedDeepThoughtConfig, RequiredDeepThoughtKey> &
+  Partial<Omit<ResolvedDeepThoughtConfig, RequiredDeepThoughtKey>> &
+  { model?: string };
 
 export type DeepThoughtDeps = {
   runtime: DeepThoughtRuntime;
@@ -384,7 +357,7 @@ async function captureGenerations(deps: DeepThoughtDeps, corpora: readonly strin
   } catch { return undefined; }
 }
 
-const CONFIDENCE_LEVELS: readonly string[] = ["high", "medium", "low"];
+const CONFIDENCE_LEVELS: readonly string[] = STEWARD_CONFIDENCES;
 
 /** Current process-wide in-flight `deep_thought` investigations (diagnostics/tests). */
 export function activeDeepThoughts(): number {

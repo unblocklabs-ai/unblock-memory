@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { DEFAULTS } from "./defaults.js";
 import { createMemoryReaders, HOT_PATH_BUSY_TIMEOUT_MS, tableExists } from "./memory-database.js";
-import { conversationAudienceKey, directAudienceKey } from "./expectations-store.js";
+import { conversationAudienceKey, directAudienceKey, type ExpectationChatType } from "./expectations-store.js";
 import { nonBlank, record } from "./guards.js";
 import { queryUserText } from "./response-text.js";
 import { WhispererAdmissionTracker } from "./whisperer-admission.js";
@@ -26,9 +26,8 @@ export const EXPECTATIONS_WHISPERER_DEFAULTS: Readonly<ExpectationsWhispererConf
   includeWorkspaceBlockers: true,
 });
 
-type ChatType = "workspace" | "channel" | "group" | "direct";
 type TurnAudience = {
-  chatType?: ChatType;
+  chatType?: ExpectationChatType;
   /** The conversation's native id (scopes channel/group audiences). */
   channelId?: string;
   /** Every channel id the host exposed for this turn (`nativeChannelId`, `chatId`, `channelContext.chat.id`, `channelId`). */
@@ -70,7 +69,7 @@ type ExpectationRow = {
   id: string;
   kind: ExpectationKind;
   audience_key: string;
-  chat_type: ChatType;
+  chat_type: ExpectationChatType;
   channel: string | null;
   subject_person_id: string | null;
   subject_label: string | null;

@@ -12,6 +12,7 @@ import { manifestRevision, LEARNING_RECEIPT_SCHEMA, PeopleLearningStore } from "
 import { isDossierVerifiedInTransaction, PeopleStore, peopleStoreOptions, recordDossierVerificationInTransaction, writeDossierInTransaction } from "./people-database.js";
 import { isAnalysisApproved } from "./people-learning-config.js";
 import { inTransaction, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
+import { STEWARD_CONFIDENCE_RANK } from "./steward-confidence.js";
 import { createStewardBreaker, resolveStewardPassLimits } from "./steward-pass.js";
 import { isProviderWideFailure } from "./steward-runner.js";
 import { sliceHeadSafe } from "./text-span.js";
@@ -50,7 +51,7 @@ const PROMPT_VERSION = 2;
 const DEFAULT_LEASE_MS = DEFAULTS.steward.leaseMs;
 /** The People store's own audit-reason column limit (`people-store.ts` dossierReason). */
 const DOSSIER_REASON_CHARS = LIMITS.maxDossierReasonChars;
-const CONFIDENCE_RANK = { low: 0, medium: 1, high: 2 };
+const CONFIDENCE_RANK = STEWARD_CONFIDENCE_RANK;
 const DISPOSITIONS = ["revalidated", "corrected", "retired", "unresolved"];
 export const PEOPLE_SHADOW_PROPOSAL_SCHEMA = Type.Object({
     disposition: Type.Enum(DISPOSITIONS),

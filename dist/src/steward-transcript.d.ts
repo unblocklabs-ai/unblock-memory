@@ -5,11 +5,12 @@ import type { ChatType } from "./config.js";
 import { classifySyntheticInput, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { type OodaTranscriptSource } from "./ooda-transcript-reader.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
+import { type TranscriptRole } from "./whisperer-context.js";
 /**
  * Transcript mechanics shared by the Captain's Log and Expectations Steward passes. Audience admission, per-pass filters
  * and malformed-event errors, session caps and message projection stay with each pass.
  */
-export type TranscriptRole = "user" | "assistant";
+export type { TranscriptRole };
 export declare const UNSEEN_SEQUENCE = -1;
 type ClassifiedInput = ReturnType<typeof classifySyntheticInput>;
 /** Routine status/health acknowledgments skipped by Captain's Log and Expectations. */
@@ -235,4 +236,3 @@ export declare function budgetSequencePrefix<T extends {
 };
 /** A redacted, human-readable channel label (`#name` when present); never for DMs or opaque native ids. */
 export declare function humanChannelLabel(chatType: ChatType, rawLabel: string | null | undefined): string | undefined;
-export {};

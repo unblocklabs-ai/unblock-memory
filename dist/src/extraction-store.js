@@ -1,8 +1,7 @@
 import { DEFAULTS } from "./defaults.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
-import { HOT_PATH_BUSY_TIMEOUT_MS, immediateTransaction, openMemoryDatabase, readTableColumns, readTransaction, requireRegularFile, tableExists, withBusyTimeout } from "./memory-database.js";
+import { HOT_PATH_BUSY_TIMEOUT_MS, immediateTransaction, openMemoryDatabase, readTableColumns, readTransaction, tableExists, withBusyTimeout, withReadOnlyMemoryDb } from "./memory-database.js";
 import { jsonHash } from "./json-hash.js";
 /** Thresholds at which the report says how many threshold rejections would have passed validation. */
 export const FUNNEL_WHAT_IF_THRESHOLDS = [0.8, 0.7, 0.6, 0.5];
@@ -292,19 +291,14 @@ export function extractionReport(db, limit = 0, cursor) {
     });
 }
 function withReadOnly(path, busyTimeoutMs, empty, read) {
+    // Keep `existsSync` before `withReadOnlyMemoryDb` so dangling symlinks still read as empty rather than throwing on `lstatSync`.
     if (!existsSync(path))
         return empty;
-    requireRegularFile(path);
-    const db = new DatabaseSync(path, { readOnly: true });
-    try {
-        db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${Math.max(0, Math.trunc(busyTimeoutMs ?? HOT_PATH_BUSY_TIMEOUT_MS))}`);
+    return withReadOnlyMemoryDb(path, empty, db => {
         if (!tableExists(db, "extracted_memories") || !tableExists(db, "extraction_sessions"))
             return empty;
         return read(db);
-    }
-    finally {
-        db.close();
-    }
+    }, { queryOnly: true, busyTimeoutMs: busyTimeoutMs ?? HOT_PATH_BUSY_TIMEOUT_MS });
 }
 export class ExtractionStore {
     db;

@@ -1,6 +1,7 @@
 import type { ChatType } from "./config.js";
 import { type OodaBranch } from "./ooda-transcript-reader.js";
 import type { OodaTranscriptSourceDescriptor } from "./transcript-source.js";
+import { type TranscriptRole as Role } from "./whisperer-context.js";
 type Access = {
     databasePath: string;
     agentId: string;
@@ -31,7 +32,6 @@ type Page = {
     limit?: number;
     offset?: number;
 };
-type Role = "user" | "assistant";
 type Unavailable = {
     status: "unavailable";
     reason: string;

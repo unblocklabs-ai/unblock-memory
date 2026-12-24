@@ -8,6 +8,7 @@ import {
   decisionModelScope,
   DEFAULT_DECISION_MODEL,
   isInvalidDecisionSchemaError,
+  type DecisionReviewOptions,
 } from "./decision-client.js";
 import { MEMORY_PASSAGE_CHARS } from "./memory-passage.js";
 import { decisionStateBytes } from "./decision-packs.js";
@@ -124,12 +125,7 @@ export function qualityJudgeVersion(model = DEFAULT_DECISION_MODEL, endpoint?: s
 export type QualityJudgment = { noise: number; evidence: number };
 
 /** Judge one bounded pack. These indicators never authorize deletion or rewriting. */
-export async function judgeQuality(params: {
-  apiKey: string;
-  endpoint?: string;
-  model?: string;
-  timeoutMs: number;
-  signal: AbortSignal;
+export async function judgeQuality(params: DecisionReviewOptions & {
   chunks: readonly { text: string; sourceKind: "files" | "sessions" }[];
 }): Promise<QualityJudgment[]> {
   const { chunks } = params;

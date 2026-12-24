@@ -1,6 +1,7 @@
 import type { QMDStore } from "@unblocklabs/qmd";
 import type { CurationStore, MaintenanceTask } from "./curation.js";
 import { type ResolvedSource } from "./sources.js";
+import type { DecisionReviewOptions } from "./decision-client.js";
 import { qualityTriage } from "./quality-triage.js";
 export type QualityCursor = {
     documentId: number;
@@ -9,18 +10,13 @@ export type QualityCursor = {
 type QualityStructure = "empty" | "encoded_message" | "serialized_message" | "plain_or_structured";
 /** A formatting clue, never proof that JSON or structured data is worthless. */
 export declare function qualityStructure(text: string): QualityStructure;
-export declare function auditQualityPage(params: {
+export declare function auditQualityPage(params: DecisionReviewOptions & {
     db: QMDStore["internal"]["db"];
     curation: CurationStore;
     sources: readonly ResolvedSource[];
-    apiKey: string;
-    endpoint?: string;
-    model?: string;
-    timeoutMs: number;
     minNoise: number;
     limit?: number;
     after?: QualityCursor;
-    signal: AbortSignal;
     isActive: () => boolean;
 }): Promise<{
     status: "ok" | "partial";

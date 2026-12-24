@@ -24,6 +24,7 @@ import { registerReviewTools } from "./review-tools.js";
 import { registerCurationTools } from "./curation-tools.js";
 import { registerResponseAudit } from "./response-runtime.js";
 import { registerInsideOut } from "./inside-out-runtime.js";
+import { localDateFormatter } from "./local-date.js";
 import { resolveTimezone } from "./session-projector.js";
 import { promptDecisionCredential, resolveDecisionCredential } from "./decision-client.js";
 import { scheduleO200kWarmup } from "./o200k.js";
@@ -50,18 +51,6 @@ import {
   normalizeWhispererBudgets,
 } from "./host-wiring.js";
 
-
-function formatDateInTimezone(timestamp: number, timezone: string): string {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: timezone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(new Date(timestamp));
-  const part = (type: Intl.DateTimeFormatPartTypes) =>
-    parts.find((entry) => entry.type === type)?.value;
-  return `${part("year")}-${part("month")}-${part("day")}`;
-}
 
 function nonNegativeInteger(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
@@ -101,7 +90,7 @@ export function resolveFlushPlan(params: { cfg?: OpenClawConfig; nowMs?: number 
     ? configured.model.trim() : "";
 
   const nowMs = params.nowMs ?? Date.now();
-  const date = formatDateInTimezone(nowMs, resolveTimezone(params.cfg?.agents?.defaults?.userTimezone?.trim()));
+  const date = localDateFormatter(resolveTimezone(params.cfg?.agents?.defaults?.userTimezone?.trim()))(nowMs);
   const target = `memory/${date}.md`;
   return {
     softThresholdTokens: nonNegativeInteger(configured?.softThresholdTokens, 4000),

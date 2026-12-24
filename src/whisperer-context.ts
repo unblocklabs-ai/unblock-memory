@@ -1,21 +1,35 @@
 import { DEFAULTS } from "./defaults.js";
+import { record } from "./guards.js";
 export const MAX_SKILL_QUERY_CHARS = DEFAULTS.skillWhisperer.contextMaxChars;
 // Leaves room for the longest decision question under a 32k state-plus-question limit.
 
+export type TranscriptRole = "user" | "assistant";
+
+/** Canonical visible user/assistant content selector: rejects hidden analysis and prefers own `openclawDisplayContent`. */
+export function visibleMessageSource(
+  message: unknown,
+): { role: TranscriptRole; content: unknown; hasDisplayOverride: boolean } | undefined {
+  const msg = record(message);
+  if (!msg || (msg.role !== "user" && msg.role !== "assistant")) return undefined;
+  if (msg.role === "assistant" && msg.channel === "analysis") return undefined;
+  const hasDisplayOverride = msg.role === "assistant" && Object.hasOwn(msg, "openclawDisplayContent");
+  return {
+    role: msg.role,
+    content: hasDisplayOverride ? msg.openclawDisplayContent : msg.content,
+    hasDisplayOverride,
+  };
+}
+
 /** Only visible user/assistant text; never system, tool, image, thinking, hidden analysis, or replaced drafts. */
-export function messageText(message: unknown): { role: "user" | "assistant"; text: string } | undefined {
-  if (!message || typeof message !== "object" || !("role" in message) ||
-    (message.role !== "user" && message.role !== "assistant")) return undefined;
-  if (message.role === "assistant" && "channel" in message && message.channel === "analysis") return undefined;
-  const source = message.role === "assistant" && Object.hasOwn(message, "openclawDisplayContent")
-    ? (message as { openclawDisplayContent?: unknown }).openclawDisplayContent
-    : "content" in message ? (message as { content?: unknown }).content : undefined;
-  const text = typeof source === "string" ? source.trim() :
-    Array.isArray(source) ? source.flatMap((part: unknown) => {
-      return part && typeof part === "object" && "type" in part && part.type === "text" &&
-        "text" in part && typeof part.text === "string" ? [part.text] : [];
+export function messageText(message: unknown): { role: TranscriptRole; text: string } | undefined {
+  const visible = visibleMessageSource(message);
+  if (!visible) return undefined;
+  const text = typeof visible.content === "string" ? visible.content.trim() :
+    Array.isArray(visible.content) ? visible.content.flatMap((part: unknown) => {
+      const block = record(part);
+      return block?.type === "text" && typeof block.text === "string" ? [block.text] : [];
     }).join("\n").trim() : "";
-  return text ? { role: message.role, text } : undefined;
+  return text ? { role: visible.role, text } : undefined;
 }
 
 export function recentSkillMessages(messages: readonly unknown[], limit: number) {

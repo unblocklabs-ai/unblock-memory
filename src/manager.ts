@@ -17,7 +17,7 @@ import {
 import type { AllowedDocumentPaths, QMDStore, VectorSearchResult } from "@unblocklabs/qmd";
 import chokidar, { type FSWatcher } from "chokidar";
 import picomatch from "picomatch";
-import { isScalar, parseDocument } from "yaml";
+import { parseSkillFrontmatter, skillFrontmatterValue } from "./skill-frontmatter.js";
 import {
   ensureMemoryAnalysisSchema,
   latestAnalysisCollections,
@@ -282,37 +282,11 @@ function readSkillSource(source: ResolvedSource): SkillCatalogEntry[] {
   return entries;
 }
 
-type SkillFrontmatter = { source: string; document: ReturnType<typeof parseDocument> };
-
-function parseSkillFrontmatter(body: string): SkillFrontmatter | undefined {
-  const source = /^\uFEFF?---[ \t]*\r?\n((?:[^\n]*\n)*?)---[ \t]*(?:\r?\n|$)/u.exec(body)?.[1];
-  if (source === undefined) return;
-  return { source, document: parseDocument(source, { schema: "failsafe" }) };
-}
-
-function frontmatterValue(
-  frontmatter: SkillFrontmatter | undefined,
-  key: "name" | "description",
-): string | undefined {
-  if (frontmatter === undefined) return;
-  const { source, document } = frontmatter;
-  const scalar = document.get(key, true);
-  // Some existing skills use unquoted punctuation that is invalid YAML.
-  if (!isScalar(scalar) && document.errors.length) {
-    const raw = new RegExp(`^${key}:[ \\t]*(.+)$`, "mu").exec(source)?.[1]?.trim();
-    if (raw) return raw;
-  }
-  if (!isScalar(scalar) || typeof scalar.value !== "string") return;
-  return scalar.type === "BLOCK_FOLDED" || scalar.type === "BLOCK_LITERAL"
-    ? scalar.value
-    : scalar.value.trim();
-}
-
 export function readSkillCatalogEntry(path: string): SkillCatalogEntry {
   const frontmatter = parseSkillFrontmatter(readFileSync(path, "utf8"));
   return {
-    name: frontmatterValue(frontmatter, "name") || basename(dirname(path)),
-    description: frontmatterValue(frontmatter, "description") ?? "",
+    name: skillFrontmatterValue(frontmatter, "name") || basename(dirname(path)),
+    description: skillFrontmatterValue(frontmatter, "description") ?? "",
     path,
   };
 }

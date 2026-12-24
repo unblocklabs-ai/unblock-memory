@@ -12,6 +12,7 @@ import { searchMemory } from "./memory-search.js";
 import { prepareQueryConversation } from "./query-contract.js";
 import { selectJudgeConversation } from "./judge-context.js";
 import { getContext } from "./tool-context.js";
+import { STEWARD_CONFIDENCES } from "./steward-confidence.js";
 /* ───────────────────────────── Contracts ───────────────────────────── */
 const ISO_TIMESTAMP_PATTERN = "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?(?:Z|[+-]\\d{2}:\\d{2})$";
 const PEOPLE_PAGE = 100;
@@ -211,7 +212,7 @@ async function captureGenerations(deps, corpora) {
         return undefined;
     }
 }
-const CONFIDENCE_LEVELS = ["high", "medium", "low"];
+const CONFIDENCE_LEVELS = STEWARD_CONFIDENCES;
 /** Current process-wide in-flight `deep_thought` investigations (diagnostics/tests). */
 export function activeDeepThoughts() {
     return activeCounter().active;

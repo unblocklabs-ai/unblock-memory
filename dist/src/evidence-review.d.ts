@@ -1,5 +1,6 @@
 import type { QMDStore } from "@unblocklabs/qmd";
 import { type ResolvedSource } from "./sources.js";
+import { type DecisionReviewOptions } from "./decision-client.js";
 export type EvidenceCitation = {
     path: string;
     from: number;
@@ -9,16 +10,11 @@ export declare function readActiveDocument(db: QMDStore["internal"]["db"], colle
     hash: string;
     doc: string;
 } | undefined;
-export declare function reviewIndexedClaim(params: {
+export declare function reviewIndexedClaim(params: DecisionReviewOptions & {
     db: QMDStore["internal"]["db"];
     sources: readonly ResolvedSource[];
     claim: string;
     citations: readonly EvidenceCitation[];
-    apiKey: string;
-    endpoint?: string;
-    model?: string;
-    timeoutMs: number;
-    signal: AbortSignal;
     personBackground?: {
         name: string;
         agentName: string;

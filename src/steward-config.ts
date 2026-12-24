@@ -10,11 +10,12 @@ import { MAINTENANCE_DEFAULTS } from "./steward-maintenance.js";
 import { SKILLS_DEFAULTS } from "./steward-skills.js";
 import { SKILL_PROPOSAL_KINDS, type SkillProposalKind } from "./skill-proposals-store.js";
 import { DEFAULTS } from "./defaults.js";
+import { STEWARD_CONFIDENCES } from "./steward-confidence.js";
 
 const efforts = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
 const searchRankings = ["retrieval", "decision"] as const;
 const peopleModes = ["publish", "shadow"] as const;
-const confidences = ["high", "medium", "low"] as const;
+const confidences = STEWARD_CONFIDENCES;
 const chatTypes = ["channel", "group", "direct"] as const;
 const expectationChatTypes = ["workspace", "channel", "group", "direct"] as const;
 /** `recall_queries.chat_type` values a skills replay may quote; `"unknown"` covers rows recorded without one. */

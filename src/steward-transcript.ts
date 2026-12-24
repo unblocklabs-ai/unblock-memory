@@ -14,13 +14,14 @@ import { classifySyntheticInput, isSyntheticEvidence, syntheticFamilyEnabled, ty
 import { resolveWorkerSpec, spawnWorker } from "./worker-threads.js";
 import { oodaTranscriptEvent, visibleOodaEvent, type OodaBranch, type OodaTranscriptSource } from "./ooda-transcript-reader.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
+import { messageText, type TranscriptRole } from "./whisperer-context.js";
 
 /**
  * Transcript mechanics shared by the Captain's Log and Expectations Steward passes. Audience admission, per-pass filters
  * and malformed-event errors, session caps and message projection stay with each pass.
  */
 
-export type TranscriptRole = "user" | "assistant";
+export type { TranscriptRole };
 export const UNSEEN_SEQUENCE = -1;
 type ClassifiedInput = ReturnType<typeof classifySyntheticInput>;
 
@@ -325,22 +326,15 @@ export function visibleTranscriptMessage(parsed: unknown, injectedContext: RegEx
   { role: TranscriptRole; input: ClassifiedInput; eventId?: string } | undefined {
   const event = record(parsed);
   const message = event?.type === "message" ? record(event.message) : undefined;
-  if (message?.role !== "user" && message?.role !== "assistant") return undefined;
-  if (message.role === "assistant" && message.channel === "analysis") return undefined;
-  const content = message.role === "assistant" && Object.hasOwn(message, "openclawDisplayContent")
-    ? message.openclawDisplayContent : message.content;
-  const raw = (typeof content === "string" ? content : Array.isArray(content)
-    ? content.flatMap(value => {
-      const block = record(value);
-      return block?.type === "text" && typeof block.text === "string" ? [block.text] : [];
-    }).join("\n") : "").trim();
-  const text = message.role === "user" ? stripInjectedUserScaffolding(raw) : raw;
+  const visible = message ? messageText(message) : undefined;
+  if (!message || !visible) return undefined;
+  const text = visible.role === "user" ? stripInjectedUserScaffolding(visible.text) : visible.text;
   if (!text || injectedContext.test(text)) return undefined;
-  const input = classifySyntheticInput({ text, role: message.role,
+  const input = classifySyntheticInput({ text, role: visible.role,
     inputProvenance: message.inputProvenance ?? message.provenance ?? event?.inputProvenance,
     display: message.display ?? event?.display,
   }, syntheticInput);
-  return { role: message.role, input, ...(typeof event?.id === "string" && event.id ? { eventId: event.id } : {}) };
+  return { role: visible.role, input, ...(typeof event?.id === "string" && event.id ? { eventId: event.id } : {}) };
 }
 
 /**

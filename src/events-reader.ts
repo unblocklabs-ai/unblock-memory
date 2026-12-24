@@ -12,6 +12,7 @@ import { detachString, nonBlank, record } from "./guards.js";
 import { chatTypeFromSessionKey, isStandaloneAutomationSession } from "./session-chat-type.js";
 import { OodaTranscriptSource, oodaMessageEvent, visibleOodaEvent, type OodaBranch } from "./ooda-transcript-reader.js";
 import type { OodaTranscriptSourceDescriptor } from "./transcript-source.js";
+import { visibleMessageSource, type TranscriptRole as Role } from "./whisperer-context.js";
 
 const defaults = DEFAULTS.eventsTools;
 type Access = {
@@ -33,7 +34,6 @@ type OodaAccess = Omit<Access, "databasePath" | "sessionVisible"> & {
 export type EventAccess = Access | OodaAccess;
 type Filters = { channel?: string; chatType?: ChatType; since?: string; until?: string };
 type Page = { limit?: number; offset?: number };
-type Role = "user" | "assistant";
 type Unavailable = { status: "unavailable"; reason: string };
 type WindowFilters = Pick<Filters, "channel" | "chatType"> & { sessionId?: string };
 
@@ -425,12 +425,11 @@ function messageContent(message: Record<string, unknown>): string | undefined {
 /** Preserve whitespace; never fall back from a display override to the raw draft. */
 function visibleText(event: Record<string, unknown>) {
   const message = event.type === "message" ? record(event.message) : undefined;
-  if (!message || (message.role !== "user" && message.role !== "assistant") ||
-    (message.role === "assistant" && message.channel === "analysis")) return;
-  const display = message.role === "assistant" && Object.hasOwn(message, "openclawDisplayContent");
-  const content = display ? messageContent({ content: message.openclawDisplayContent }) : messageContent(message);
+  const visible = message ? visibleMessageSource(message) : undefined;
+  if (!message || !visible) return;
+  const content = visible.hasDisplayOverride ? messageContent({ content: visible.content }) : messageContent(message);
   const text = content === undefined ? undefined : redactText(content);
-  return { role: message.role, text, message } as const;
+  return { role: visible.role, text, message } as const;
 }
 
 function timestamp(value: unknown): number | undefined {

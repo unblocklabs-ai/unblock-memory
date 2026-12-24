@@ -3,7 +3,9 @@ import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 import type { DatabaseSync } from "node:sqlite";
 import { Type, type Static } from "typebox";
 import { type DeepThoughtAudienceIdentity } from "./deep-thought-store.js";
+import { type ExpectationChatType } from "./expectations-store.js";
 import type { DeepThoughtOutcome } from "./deep-thought.js";
+import { type StewardConfidence } from "./steward-confidence.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import type { WorkStore } from "./work-store.js";
 import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
@@ -32,7 +34,7 @@ import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
 export declare const OVERNIGHT_KIND = "overnight_thinking";
 /** Idempotent; safe both standalone and inside an open transaction (it never nests `BEGIN`). */
 export declare function ensureOvernightThinkingSchema(db: DatabaseSync): void;
-export type OvernightConfidence = "high" | "medium" | "low";
+export type OvernightConfidence = StewardConfidence;
 export type VoltaireShiftType = "updated" | "contradicted" | "resolved";
 export type ShortfallRootCause = "missed_memory" | "stale_memory" | "wrong_skill" | "noisy_whisper" | "other";
 /** `{corpus, path, quote}` per the overnight contract; `deep_thought`'s own `{source, lines?, date?, quote}` is accepted too. */
@@ -256,7 +258,7 @@ export declare const POSTMORTEM_SCHEMA: Type.TObject<{
     confidence: Type.TUnion<[Type.TLiteral<"high">, Type.TLiteral<"medium">, Type.TLiteral<"low">]>;
 }>;
 export type ShortfallDiagnosis = Static<typeof POSTMORTEM_SCHEMA>;
-export type OvernightDailyLogChatType = "workspace" | "channel" | "group" | "direct";
+export type OvernightDailyLogChatType = ExpectationChatType;
 /** Safe defaults: shared audiences over curated corpora. Everything else is an explicit opt-in. */
 export declare const OVERNIGHT_DAILY_LOG_DEFAULTS: {
     chatTypes: readonly OvernightDailyLogChatType[];

@@ -1,15 +1,11 @@
 import type { QMDStore } from "@unblocklabs/qmd";
 import { type ResolvedSource } from "./sources.js";
+import { type DecisionReviewOptions } from "./decision-client.js";
 /** Inspect center and edge samples; never extrapolate their labels to the rest of a cluster. */
-export declare function reviewClusterIngestion(params: {
+export declare function reviewClusterIngestion(params: DecisionReviewOptions & {
     db: QMDStore["internal"]["db"];
     sources: readonly ResolvedSource[];
     clusterId: string;
-    apiKey: string;
-    endpoint?: string;
-    model?: string;
-    timeoutMs: number;
-    signal: AbortSignal;
     read?: <T>(run: () => T) => Promise<T>;
 }): Promise<{
     status: "unavailable";

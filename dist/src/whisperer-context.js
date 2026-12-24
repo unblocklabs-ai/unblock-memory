@@ -1,22 +1,31 @@
 import { DEFAULTS } from "./defaults.js";
+import { record } from "./guards.js";
 export const MAX_SKILL_QUERY_CHARS = DEFAULTS.skillWhisperer.contextMaxChars;
-// Leaves room for the longest decision question under a 32k state-plus-question limit.
+/** Canonical visible user/assistant content selector: rejects hidden analysis and prefers own `openclawDisplayContent`. */
+export function visibleMessageSource(message) {
+    const msg = record(message);
+    if (!msg || (msg.role !== "user" && msg.role !== "assistant"))
+        return undefined;
+    if (msg.role === "assistant" && msg.channel === "analysis")
+        return undefined;
+    const hasDisplayOverride = msg.role === "assistant" && Object.hasOwn(msg, "openclawDisplayContent");
+    return {
+        role: msg.role,
+        content: hasDisplayOverride ? msg.openclawDisplayContent : msg.content,
+        hasDisplayOverride,
+    };
+}
 /** Only visible user/assistant text; never system, tool, image, thinking, hidden analysis, or replaced drafts. */
 export function messageText(message) {
-    if (!message || typeof message !== "object" || !("role" in message) ||
-        (message.role !== "user" && message.role !== "assistant"))
+    const visible = visibleMessageSource(message);
+    if (!visible)
         return undefined;
-    if (message.role === "assistant" && "channel" in message && message.channel === "analysis")
-        return undefined;
-    const source = message.role === "assistant" && Object.hasOwn(message, "openclawDisplayContent")
-        ? message.openclawDisplayContent
-        : "content" in message ? message.content : undefined;
-    const text = typeof source === "string" ? source.trim() :
-        Array.isArray(source) ? source.flatMap((part) => {
-            return part && typeof part === "object" && "type" in part && part.type === "text" &&
-                "text" in part && typeof part.text === "string" ? [part.text] : [];
+    const text = typeof visible.content === "string" ? visible.content.trim() :
+        Array.isArray(visible.content) ? visible.content.flatMap((part) => {
+            const block = record(part);
+            return block?.type === "text" && typeof block.text === "string" ? [block.text] : [];
         }).join("\n").trim() : "";
-    return text ? { role: message.role, text } : undefined;
+    return text ? { role: visible.role, text } : undefined;
 }
 export function recentSkillMessages(messages, limit) {
     const history = [];

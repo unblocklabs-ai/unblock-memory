@@ -12,6 +12,7 @@ import { stripInjectedUserScaffolding } from "./response-text.js";
 import { classifySyntheticInput, isSyntheticEvidence, syntheticFamilyEnabled } from "./synthetic-input.js";
 import { resolveWorkerSpec, spawnWorker } from "./worker-threads.js";
 import { oodaTranscriptEvent, visibleOodaEvent } from "./ooda-transcript-reader.js";
+import { messageText } from "./whisperer-context.js";
 export const UNSEEN_SEQUENCE = -1;
 /** Routine status/health acknowledgments skipped by Captain's Log and Expectations. */
 export const ROUTINE_PING = /^(?:\/?(?:status|health)(?:\s+(?:check|ping|update))?|ping|pong|ok|no reply|nothing new|no action needed|(?:nothing|no changes|no issues|no updates)(?: to report| found)?|all (?:good|systems (?:operational|healthy))|(?:everything|systems?) (?:is |are )?(?:ok|healthy|operational))[.!?\s]*$/iu;
@@ -267,25 +268,17 @@ export function isCronSessionKey(sessionKey, syntheticInput) {
 export function visibleTranscriptMessage(parsed, injectedContext, syntheticInput) {
     const event = record(parsed);
     const message = event?.type === "message" ? record(event.message) : undefined;
-    if (message?.role !== "user" && message?.role !== "assistant")
+    const visible = message ? messageText(message) : undefined;
+    if (!message || !visible)
         return undefined;
-    if (message.role === "assistant" && message.channel === "analysis")
-        return undefined;
-    const content = message.role === "assistant" && Object.hasOwn(message, "openclawDisplayContent")
-        ? message.openclawDisplayContent : message.content;
-    const raw = (typeof content === "string" ? content : Array.isArray(content)
-        ? content.flatMap(value => {
-            const block = record(value);
-            return block?.type === "text" && typeof block.text === "string" ? [block.text] : [];
-        }).join("\n") : "").trim();
-    const text = message.role === "user" ? stripInjectedUserScaffolding(raw) : raw;
+    const text = visible.role === "user" ? stripInjectedUserScaffolding(visible.text) : visible.text;
     if (!text || injectedContext.test(text))
         return undefined;
-    const input = classifySyntheticInput({ text, role: message.role,
+    const input = classifySyntheticInput({ text, role: visible.role,
         inputProvenance: message.inputProvenance ?? message.provenance ?? event?.inputProvenance,
         display: message.display ?? event?.display,
     }, syntheticInput);
-    return { role: message.role, input, ...(typeof event?.id === "string" && event.id ? { eventId: event.id } : {}) };
+    return { role: visible.role, input, ...(typeof event?.id === "string" && event.id ? { eventId: event.id } : {}) };
 }
 /**
  * Per-session unattended-turn tracking, fed every visible message in active order. A cron wrapper or a non-alias

@@ -1,13 +1,4 @@
-/** Calendar arithmetic is local-date arithmetic, never a subtraction of 24 hours. */
-function localDateFormatter(timezone) {
-    const format = new Intl.DateTimeFormat("en-US", { timeZone: timezone,
-        year: "numeric", month: "2-digit", day: "2-digit" });
-    return now => {
-        const parts = format.formatToParts(now);
-        const part = (type) => parts.find(p => p.type === type).value;
-        return `${part("year")}-${part("month")}-${part("day")}`;
-    };
-}
+import { localDateFormatter } from "./local-date.js";
 export function shiftDate(day, days) {
     if (!/^\d{4}-\d{2}-\d{2}$/u.test(day) || new Date(`${day}T12:00:00Z`).toISOString().slice(0, 10) !== day)
         throw new Error("Invalid local date");

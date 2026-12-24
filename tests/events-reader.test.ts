@@ -409,7 +409,8 @@ test("search and read share whitespace-preserving visible text across active pro
     { seq: 4, id: "display-string", at: baseTime + 4, message: { ...assistant("public draft"), openclawDisplayContent: "   public result  " } },
     { seq: 5, id: "message-text", at: baseTime + 5, message: { role: "assistant", text: "\tpublic fallback\n " } },
     { seq: 6, id: "cleared", message: { ...assistant("release cleared-only"), openclawDisplayContent: [] } },
-    { seq: 7, id: "rewound", inactive: true, message: user("release rewound-only"), fts: "release rewound-only" },
+    { seq: 7, id: "cleared-text", message: { role: "assistant", text: "release raw-text-fallback", openclawDisplayContent: null } },
+    { seq: 8, id: "rewound", inactive: true, message: user("release rewound-only"), fts: "release rewound-only" },
   ] });
   for (const id of ["dirty", "cold", "lagging", "pending-context"]) {
     insertEventSession(db, { id, dirty: id === "dirty", rows: [message(0, id, "release")] });
@@ -425,7 +426,7 @@ test("search and read share whitespace-preserving visible text across active pro
     assert.deepEqual(results.skipped, { cold: 1, stale: 3 });
     assert.deepEqual(new Set(results.hits.map(h => h.score)).size, 1);
     assert.ok(results.hits.every(h => h.snippet === visible));
-    for (const query of ["draft-only", "analysis-only", "cleared-only", "rewound-only"]) {
+    for (const query of ["draft-only", "analysis-only", "cleared-only", "raw-text-fallback", "rewound-only"]) {
       assert.equal(ok(await searchEventTranscripts({ ...access, query })).totalMatched, 0);
     }
     assert.equal(ok(await searchEventTranscripts({ ...access, query: "release NOT draft" })).totalMatched, 3);
