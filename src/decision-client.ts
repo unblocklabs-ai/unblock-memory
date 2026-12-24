@@ -28,13 +28,15 @@ export const NOUL_SCHEMA = Type.Object({
 });
 export const NOUL_ANSWERS_SCHEMA = Type.Object({ answers: Type.Record(Type.String(), NOUL_SCHEMA) });
 
-type DecisionRequestOptions = {
+export type DecisionRequestOptions = {
   apiKey: string;
   endpoint?: string;
   model?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
 };
+
+export type BoundDecisionRequestOptions = DecisionRequestOptions & Required<Pick<DecisionRequestOptions, "timeoutMs" | "signal">>;
 
 export const DEFAULT_DECISION_MODEL = DEFAULTS.decisionModel.model;
 export function decisionModelScope(model = DEFAULT_DECISION_MODEL, endpoint = DEFAULTS.decisionModel.endpoint): string {

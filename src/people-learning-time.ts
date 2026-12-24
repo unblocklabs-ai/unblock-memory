@@ -1,5 +1,5 @@
 /** Calendar arithmetic is local-date arithmetic, never a subtraction of 24 hours. */
-function localDateFormatter(timezone: string): (now: number) => string {
+export function localDateFormatter(timezone: string): (now: number) => string {
   const format = new Intl.DateTimeFormat("en-US", { timeZone: timezone,
     year: "numeric", month: "2-digit", day: "2-digit" });
   return now => {

@@ -12,13 +12,14 @@ export declare const NOUL_ANSWERS_SCHEMA: Type.TObject<{
         noul: Type.TNumber;
     }>>;
 }>;
-type DecisionRequestOptions = {
+export type DecisionRequestOptions = {
     apiKey: string;
     endpoint?: string;
     model?: string;
     timeoutMs?: number;
     signal?: AbortSignal;
 };
+export type BoundDecisionRequestOptions = DecisionRequestOptions & Required<Pick<DecisionRequestOptions, "timeoutMs" | "signal">>;
 export declare const DEFAULT_DECISION_MODEL: string;
 export declare function decisionModelScope(model?: string, endpoint?: string): string;
 /** The only origin that may use the ambient `CODEX_LB_API_KEY`. */

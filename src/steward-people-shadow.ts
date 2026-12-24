@@ -14,6 +14,7 @@ import { isDossierVerifiedInTransaction, PeopleStore, peopleStoreOptions, record
 import { isAnalysisApproved } from "./people-learning-config.js";
 import { inTransaction, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
 import type { PeopleManifestEnsureResult } from "./people-learning-runtime.js";
+import type { StewardConfidence } from "./steward-config.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import { startWorkHeartbeat, WorkFenceLostError, type WorkClaim, type WorkItem, type WorkStore } from "./work-store.js";
 
@@ -54,7 +55,7 @@ const DEFAULT_LEASE_MS = DEFAULTS.steward.leaseMs;
 const DOSSIER_REASON_CHARS = LIMITS.maxDossierReasonChars;
 
 type PeopleLearningMode = "publish" | "shadow";
-type Confidence = "low" | "medium" | "high";
+type Confidence = StewardConfidence;
 const CONFIDENCE_RANK: Record<Confidence, number> = { low: 0, medium: 1, high: 2 };
 
 const DISPOSITIONS = ["revalidated", "corrected", "retired", "unresolved"] as const;

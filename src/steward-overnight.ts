@@ -8,7 +8,7 @@ import {
   insertFreshObservationInTransaction, normalizeDeepThoughtQuestion,
 } from "./deep-thought-store.js";
 import { DEFAULTS } from "./defaults.js";
-import { redactSecrets, redactStructured, WORKSPACE_AUDIENCE } from "./expectations-store.js";
+import { redactSecrets, redactStructured, WORKSPACE_AUDIENCE, type ExpectationChatType } from "./expectations-store.js";
 import { nonBlank } from "./guards.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { MEMORY_CRYSTALS_COMPONENT, MEMORY_CRYSTALS_SCHEMA_VERSION, recordCoreMemory } from "./memory-crystals.js";
@@ -16,6 +16,7 @@ import { ensureSchemaUnderWriteLock, tableExists, withReadOnlyMemoryDb } from ".
 import { resolveTimezone } from "./session-projector.js";
 import { appendDailyLogFile } from "./steward-captains-log.js";
 import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
+import type { StewardConfidence } from "./steward-config.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import type { WorkClaim, WorkStore } from "./work-store.js";
 import { humanEvidenceText, syntheticFamilyEnabled, type SyntheticInputFilterConfig } from "./synthetic-input.js";
@@ -109,7 +110,7 @@ export function ensureOvernightThinkingSchema(db: DatabaseSync): void {
 
 /* ───────────────────────────── Types ───────────────────────────── */
 
-export type OvernightConfidence = "high" | "medium" | "low";
+export type OvernightConfidence = StewardConfidence;
 export type VoltaireShiftType = "updated" | "contradicted" | "resolved";
 export type ShortfallRootCause = "missed_memory" | "stale_memory" | "wrong_skill" | "noisy_whisper" | "other";
 
@@ -269,7 +270,7 @@ const POSTMORTEM_PROMPT = `You diagnose why an agent turn flagged "hurt" by the 
 /* ───────────────────────────── Small helpers ───────────────────────────── */
 
 const RANK: Record<OvernightConfidence, number> = { low: 0, medium: 1, high: 2 };
-export type OvernightDailyLogChatType = "workspace" | "channel" | "group" | "direct";
+export type OvernightDailyLogChatType = ExpectationChatType;
 /** Safe defaults: shared audiences over curated corpora. Everything else is an explicit opt-in. */
 export const OVERNIGHT_DAILY_LOG_DEFAULTS = {
   chatTypes: ["workspace", "channel"] as readonly OvernightDailyLogChatType[],

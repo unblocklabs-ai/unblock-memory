@@ -1,10 +1,5 @@
-type RequestOptions = {
-    apiKey: string;
-    endpoint?: string;
-    model?: string;
-    timeoutMs: number;
-    signal: AbortSignal;
-};
+import { type BoundDecisionRequestOptions } from "./decision-client.js";
+type RequestOptions = BoundDecisionRequestOptions;
 /** The source is an indexed snapshot, not proof of current truth or permission to write. */
 export declare function reviewClaim(params: RequestOptions & {
     claim: string;

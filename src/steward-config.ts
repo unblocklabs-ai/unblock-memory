@@ -13,6 +13,7 @@ const efforts = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
 const searchRankings = ["retrieval", "decision"] as const;
 const peopleModes = ["publish", "shadow"] as const;
 const confidences = ["high", "medium", "low"] as const;
+export type StewardConfidence = typeof confidences[number];
 const chatTypes = ["channel", "group", "direct"] as const;
 const expectationChatTypes = ["workspace", "channel", "group", "direct"] as const;
 /** `recall_queries.chat_type` values a skills replay may quote; `"unknown"` covers rows recorded without one. */

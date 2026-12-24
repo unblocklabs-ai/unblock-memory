@@ -5,6 +5,7 @@ import { SKILLS_DEFAULTS } from "./steward-skills.js";
 declare const efforts: readonly ["off", "minimal", "low", "medium", "high", "xhigh"];
 declare const peopleModes: readonly ["publish", "shadow"];
 declare const confidences: readonly ["high", "medium", "low"];
+export type StewardConfidence = typeof confidences[number];
 type StewardDeepThoughtConfig = {
     enabled: boolean;
     /** Maximum investigation turns (`0` = unlimited). */

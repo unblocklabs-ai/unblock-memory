@@ -1,10 +1,10 @@
 import { DEFAULTS } from "./defaults.js";
 import { choice, noul } from "@unblocklabs/decisions";
 import { backgroundWordCount, PEOPLE_BACKGROUND_MAX_WORDS } from "./people-background.js";
-import { decideWithModel } from "./decision-client.js";
+import { decideWithModel, type BoundDecisionRequestOptions } from "./decision-client.js";
 import { packDecisionState } from "./decision-packs.js";
 
-type RequestOptions = { apiKey: string; endpoint?: string; model?: string; timeoutMs: number; signal: AbortSignal };
+type RequestOptions = BoundDecisionRequestOptions;
 
 const RELATION_CRITERIA = {
   supports: { definition: "The evidence directly supports the whole claim with its exact qualifications." },
