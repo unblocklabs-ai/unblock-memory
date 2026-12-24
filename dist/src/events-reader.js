@@ -58,6 +58,7 @@ import { redactSecrets, redactStructured } from "./expectations-store.js";
 import { detachString, nonBlank, record } from "./guards.js";
 import { chatTypeFromSessionKey, isStandaloneAutomationSession } from "./session-chat-type.js";
 import { OodaTranscriptSource, oodaMessageEvent, visibleOodaEvent } from "./ooda-transcript-reader.js";
+import { visibleMessageSource } from "./whisperer-context.js";
 const defaults = DEFAULTS.eventsTools;
 const MAX = Number.MAX_SAFE_INTEGER;
 const limitSql = (limit) => limit || -1;
@@ -454,13 +455,12 @@ function messageContent(message) {
 /** Preserve whitespace; never fall back from a display override to the raw draft. */
 function visibleText(event) {
     const message = event.type === "message" ? record(event.message) : undefined;
-    if (!message || (message.role !== "user" && message.role !== "assistant") ||
-        (message.role === "assistant" && message.channel === "analysis"))
+    const visible = message ? visibleMessageSource(message) : undefined;
+    if (!message || !visible)
         return;
-    const display = message.role === "assistant" && Object.hasOwn(message, "openclawDisplayContent");
-    const content = display ? messageContent({ content: message.openclawDisplayContent }) : messageContent(message);
+    const content = visible.hasDisplayOverride ? messageContent({ content: visible.content }) : messageContent(message);
     const text = content === undefined ? undefined : redactText(content);
-    return { role: message.role, text, message };
+    return { role: visible.role, text, message };
 }
 function timestamp(value) {
     if (typeof value !== "number" && (typeof value !== "string" || !value.trim()))

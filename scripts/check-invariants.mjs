@@ -24,9 +24,7 @@ const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 const DISPLAY_OVERRIDE_OWNERS = new Set([
   "src/whisperer-context.ts",
-  "src/steward-transcript.ts",
   "src/session-projector.ts",
-  "src/events-reader.ts",
   "src/ooda-transcript-reader.ts",
   "src/people-learning-inventory.ts",
 ]);

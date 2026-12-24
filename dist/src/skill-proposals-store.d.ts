@@ -251,9 +251,8 @@ export declare function summarizeSkillProposals(db: DatabaseSync, agentId: strin
 /** Open `path` read-only (never creating it), run `fn`, close. A missing file yields `fallback`. */
 export declare function withReadOnlySkillProposals<T>(path: string, fallback: T, fn: (db: DatabaseSync) => T): T;
 /**
- * The frontmatter `description` (plain, quoted or block scalar), or `undefined` when absent. Parsed with the same `yaml`
- * package and schema as the skills catalog; like the catalog, frontmatter that is not valid YAML (an unquoted `: ` in a
- * legacy description) falls back to the raw `description:` line.
+ * The frontmatter `description` (plain, quoted or block scalar), trimmed, or `undefined` when absent. Shares YAML
+ * framing, `failsafe` parsing, and malformed-YAML line fallback with the skills catalog (`skill-frontmatter.ts`).
  */
 export declare function readSkillDescription(content: string): string | undefined;
 /**

@@ -1,12 +1,6 @@
-type RequestOptions = {
-    apiKey: string;
-    endpoint?: string;
-    model?: string;
-    timeoutMs: number;
-    signal: AbortSignal;
-};
+import { type DecisionReviewOptions } from "./decision-client.js";
 /** The source is an indexed snapshot, not proof of current truth or permission to write. */
-export declare function reviewClaim(params: RequestOptions & {
+export declare function reviewClaim(params: DecisionReviewOptions & {
     claim: string;
     evidence: readonly string[];
     personBackground?: {
@@ -36,7 +30,7 @@ type RedundancyPair = {
     later: number;
 };
 /** Directional coverage, not topic similarity. Each pack shares its referenced excerpts. */
-export declare function reviewMemoryRedundancy(params: RequestOptions & {
+export declare function reviewMemoryRedundancy(params: DecisionReviewOptions & {
     excerpts: readonly string[];
 }): Promise<{
     redundant: number;
@@ -50,7 +44,7 @@ export declare function complementaryIndices(count: number, pairs: readonly (Red
     redundant: number[];
 };
 /** Classify defects per member. No cluster-wide judgment or generated repair instructions. */
-export declare function reviewClusterDefects(params: RequestOptions & {
+export declare function reviewClusterDefects(params: DecisionReviewOptions & {
     excerpts: readonly string[];
 }): Promise<{
     defect: "encoding" | "wrapper" | "boilerplate" | "none_or_uncertain";

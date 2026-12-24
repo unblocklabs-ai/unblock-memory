@@ -9,7 +9,7 @@ type SafetyPluginConfig = Pick<UnblockMemoryConfig, "safetyWhisperer" | "decisio
  */
 export declare function safetyConversation(prompt: string, messages: readonly unknown[], historyMessages: number, senderId?: string): {
     history: {
-        role: "user" | "assistant";
+        role: import("./whisperer-context.js").TranscriptRole;
         content: string;
     }[];
     channelContext?: string | undefined;

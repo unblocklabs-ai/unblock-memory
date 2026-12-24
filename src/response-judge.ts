@@ -7,6 +7,7 @@ import {
   decisionModelScope,
   DEFAULT_DECISION_MODEL,
   NOUL_SCHEMA as noulSchema,
+  type DecisionReviewOptions,
 } from "./decision-client.js";
 import type { ResponseEpisode } from "./response-episodes.js";
 
@@ -21,13 +22,7 @@ export const RESPONSE_STAGE_VERSIONS = {
   memory: "memory-v2-isolated",
 } as const;
 
-export type ResponseJudgeParams = {
-  apiKey: string;
-  endpoint?: string;
-  model?: string;
-  timeoutMs: number;
-  signal: AbortSignal;
-};
+export type ResponseJudgeParams = DecisionReviewOptions;
 
 const probability = Type.Number({ minimum: 0, maximum: 1 });
 const scoreSchema = Type.Object({

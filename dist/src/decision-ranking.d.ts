@@ -1,6 +1,7 @@
 import { type NoulQuestion } from "@unblocklabs/decisions";
 import { type SelectedJudgeConversation } from "./judge-context.js";
 import type { QueryConversation } from "./query-contract.js";
+import { type DecisionReviewOptions } from "./decision-client.js";
 /** Rank independent applicability judgments; only code maps answers to catalog entries. */
 export declare function scoreSkillCatalog(params: {
     apiKey: string;
@@ -39,12 +40,7 @@ export type QualityJudgment = {
     evidence: number;
 };
 /** Judge one bounded pack. These indicators never authorize deletion or rewriting. */
-export declare function judgeQuality(params: {
-    apiKey: string;
-    endpoint?: string;
-    model?: string;
-    timeoutMs: number;
-    signal: AbortSignal;
+export declare function judgeQuality(params: DecisionReviewOptions & {
     chunks: readonly {
         text: string;
         sourceKind: "files" | "sessions";

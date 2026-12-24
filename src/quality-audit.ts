@@ -3,6 +3,7 @@ import type { QMDStore } from "@unblocklabs/qmd";
 import type { CurationStore, MaintenanceTask } from "./curation.js";
 import { chunkFingerprint } from "./curation.js";
 import { parseSafeVirtualPath, type ResolvedSource } from "./sources.js";
+import type { DecisionReviewOptions } from "./decision-client.js";
 import { judgeQuality, qualityJudgeVersion, type QualityJudgment } from "./decision-ranking.js";
 import { packDecisionState } from "./decision-packs.js";
 import { qualityTriage } from "./quality-triage.js";
@@ -61,9 +62,7 @@ function captureCandidate(row: ChunkRow, source: ResolvedSource, policy: string,
 }
 
 /** Judges uncached candidates; returns fulfilled answers (failed packs are dropped) and over-budget cache keys. */
-async function inferMissingJudgments(batch: readonly QualityCandidate[], options: {
-  apiKey: string; endpoint?: string; model?: string; timeoutMs: number; signal: AbortSignal;
-}) {
+async function inferMissingJudgments(batch: readonly QualityCandidate[], options: DecisionReviewOptions) {
   const missing = [...new Map(batch.filter(item => item.eligible && item.text.length <= MAX_CHUNK_CHARS &&
     item.structure !== "empty" && !item.judgment).map(item => [item.cacheKey, item])).values()];
   const packs = packDecisionState(missing, DEFAULTS.quality.judgeBatchSize, DEFAULTS.quality.judgeBatchMaxStateBytes,
@@ -82,18 +81,13 @@ async function inferMissingJudgments(batch: readonly QualityCandidate[], options
   return { answers, oversized };
 }
 
-export async function auditQualityPage(params: {
+export async function auditQualityPage(params: DecisionReviewOptions & {
   db: QMDStore["internal"]["db"];
   curation: CurationStore;
   sources: readonly ResolvedSource[];
-  apiKey: string;
-  endpoint?: string;
-  model?: string;
-  timeoutMs: number;
   minNoise: number;
   limit?: number;
   after?: QualityCursor;
-  signal: AbortSignal;
   isActive: () => boolean;
 }) {
   const { db, curation, signal } = params;

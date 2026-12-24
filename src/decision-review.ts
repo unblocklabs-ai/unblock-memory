@@ -1,10 +1,8 @@
 import { DEFAULTS } from "./defaults.js";
 import { choice, noul } from "@unblocklabs/decisions";
 import { backgroundWordCount, PEOPLE_BACKGROUND_MAX_WORDS } from "./people-background.js";
-import { decideWithModel } from "./decision-client.js";
+import { decideWithModel, type DecisionReviewOptions } from "./decision-client.js";
 import { packDecisionState } from "./decision-packs.js";
-
-type RequestOptions = { apiKey: string; endpoint?: string; model?: string; timeoutMs: number; signal: AbortSignal };
 
 const RELATION_CRITERIA = {
   supports: { definition: "The evidence directly supports the whole claim with its exact qualifications." },
@@ -156,7 +154,7 @@ const CLUSTER_DEFECT_QUESTIONS = {
 } as const;
 
 /** The source is an indexed snapshot, not proof of current truth or permission to write. */
-export async function reviewClaim(params: RequestOptions & {
+export async function reviewClaim(params: DecisionReviewOptions & {
   claim: string;
   evidence: readonly string[];
   personBackground?: { name: string; agentName: string; kind?: "interaction"; inferred?: boolean };
@@ -202,7 +200,7 @@ export async function reviewClaim(params: RequestOptions & {
 type RedundancyPair = { earlier: number; later: number };
 
 /** Directional coverage, not topic similarity. Each pack shares its referenced excerpts. */
-export async function reviewMemoryRedundancy(params: RequestOptions & { excerpts: readonly string[] }) {
+export async function reviewMemoryRedundancy(params: DecisionReviewOptions & { excerpts: readonly string[] }) {
   const { maxRedundancyCandidates, maxRedundancyPairs, maxRedundancyStateBytes } = DEFAULTS.review;
   if (params.excerpts.length > maxRedundancyCandidates) throw new Error("Too many redundancy candidates");
   const excerpts = params.excerpts.map((text, id) => ({ id, text }));
@@ -237,7 +235,7 @@ export function complementaryIndices(count: number, pairs: readonly (RedundancyP
 }
 
 /** Classify defects per member. No cluster-wide judgment or generated repair instructions. */
-export async function reviewClusterDefects(params: RequestOptions & { excerpts: readonly string[] }) {
+export async function reviewClusterDefects(params: DecisionReviewOptions & { excerpts: readonly string[] }) {
   if (params.excerpts.length > DEFAULTS.review.clusterCenterSamples + DEFAULTS.review.clusterEdgeSamples) throw new Error("Too many cluster members");
   if (!params.excerpts.length) return [];
   return Promise.all(params.excerpts.map(async excerpt => {

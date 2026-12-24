@@ -1,13 +1,14 @@
 import { Type, type Static } from "typebox";
 import type { UnblockMemoryConfig } from "./config.js";
 import type { PeopleManifestEnsureResult } from "./people-learning-runtime.js";
+import { type StewardConfidence } from "./steward-confidence.js";
 import { type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import { type WorkStore } from "./work-store.js";
 export declare const PEOPLE_SHADOW_KIND = "people_shadow";
 /** Interaction-learning work kind; scope `<manifestId>:<personId>:interactions`. */
 export declare const PEOPLE_INTERACTIONS_KIND = "people_interactions";
 type PeopleLearningMode = "publish" | "shadow";
-type Confidence = "low" | "medium" | "high";
+type Confidence = StewardConfidence;
 declare const DISPOSITIONS: readonly ["revalidated", "corrected", "retired", "unresolved"];
 type Disposition = typeof DISPOSITIONS[number];
 export declare const PEOPLE_SHADOW_PROPOSAL_SCHEMA: Type.TObject<{
@@ -244,13 +245,7 @@ export type PeopleShadowPassResult = {
         detail?: string;
     }[];
 };
-type UsageTotals = {
-    requests: number;
-    inputTokens: number;
-    outputTokens: number;
-    cachedInputTokens: number;
-    reasoningTokens: number;
-    costUsd?: number;
+type UsageTotals = Required<Omit<StewardUsage, "costUsd">> & Pick<StewardUsage, "costUsd"> & {
     unreportedRequests: number;
 };
 /**

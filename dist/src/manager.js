@@ -10,7 +10,7 @@ import { extractedRevisionGenerationKey, readExtractedRevision } from "./extract
 import { FLEET_COMMONS_COLLECTION, FLEET_COMMONS_PREFIX, FleetCommonsReader, feedOrigin, fleetCommonsDocument, fleetCommonsHit, fleetCommonsPath, fleetCommonsUri, syncFleetCommons, } from "./fleet-commons.js";
 import chokidar from "chokidar";
 import picomatch from "picomatch";
-import { isScalar, parseDocument } from "yaml";
+import { parseSkillFrontmatter, skillFrontmatterValue } from "./skill-frontmatter.js";
 import { ensureMemoryAnalysisSchema, latestAnalysisCollections, latestAnalysisRunId, markMemoryAnalysisStale, readAnalysisSummary, readSnapshot, inspectCluster, sessionPathAllowed, sessionUriAllowed, readClusters, runAnalysisWorker, } from "./analysis.js";
 import { CurationStore, } from "./curation.js";
 import { projectionHash, sessionMetadataByPath, syncSessionProjections, PROJECTOR_VERSION, } from "./session-sync.js";
@@ -135,34 +135,11 @@ function readSkillSource(source) {
     visit(source.root);
     return entries;
 }
-function parseSkillFrontmatter(body) {
-    const source = /^\uFEFF?---[ \t]*\r?\n((?:[^\n]*\n)*?)---[ \t]*(?:\r?\n|$)/u.exec(body)?.[1];
-    if (source === undefined)
-        return;
-    return { source, document: parseDocument(source, { schema: "failsafe" }) };
-}
-function frontmatterValue(frontmatter, key) {
-    if (frontmatter === undefined)
-        return;
-    const { source, document } = frontmatter;
-    const scalar = document.get(key, true);
-    // Some existing skills use unquoted punctuation that is invalid YAML.
-    if (!isScalar(scalar) && document.errors.length) {
-        const raw = new RegExp(`^${key}:[ \\t]*(.+)$`, "mu").exec(source)?.[1]?.trim();
-        if (raw)
-            return raw;
-    }
-    if (!isScalar(scalar) || typeof scalar.value !== "string")
-        return;
-    return scalar.type === "BLOCK_FOLDED" || scalar.type === "BLOCK_LITERAL"
-        ? scalar.value
-        : scalar.value.trim();
-}
 export function readSkillCatalogEntry(path) {
     const frontmatter = parseSkillFrontmatter(readFileSync(path, "utf8"));
     return {
-        name: frontmatterValue(frontmatter, "name") || basename(dirname(path)),
-        description: frontmatterValue(frontmatter, "description") ?? "",
+        name: skillFrontmatterValue(frontmatter, "name") || basename(dirname(path)),
+        description: skillFrontmatterValue(frontmatter, "description") ?? "",
         path,
     };
 }

@@ -5,9 +5,10 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { setTimeout as delayAsync } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import picomatch from "picomatch";
-import { isMap, isNode, isScalar, parseDocument } from "yaml";
+import { isMap, isNode, isScalar } from "yaml";
 import { DEFAULTS } from "./defaults.js";
 import { ensureSchemaUnderWriteLock, immediateTransaction, inTransaction, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
+import { matchSkillFrontmatter, parseSkillFrontmatter, parseSkillFrontmatterDocument, skillFrontmatterValue, splitFrontmatterBom, } from "./skill-frontmatter.js";
 // Loaded by plain-Node workers and offline tools (`memory-steward skills`): keep this module free of `openclaw`.
 /**
  * Durable, review-only skill proposals. The Steward writes `pending` rows; nothing here ever touches a live `SKILL.md`
@@ -1071,15 +1072,8 @@ export function withReadOnlySkillProposals(path, fallback, fn) {
     return withReadOnlyMemoryDb(path, fallback, fn, { queryOnly: true });
 }
 /* ───────────────────────────── SKILL.md text helpers ───────────────────────────── */
-/** Same frontmatter framing as the skills catalog (`manager.ts`): `---` line, YAML lines, `---` line. */
-const FRONTMATTER = /^(---[ \t]*\r?\n)((?:[^\n]*\n)*?)(---[ \t]*(?:\r?\n|$))/u;
-const BOM = "﻿";
 const DESCRIPTION_LINE = /^description[ \t]*:/u;
-/** `[bom, rest]`: a leading UTF-8 BOM is carried through every rewrite untouched. */
-const splitBom = (content) => content.startsWith(BOM) ? [BOM, content.slice(1)] : ["", content];
 const eolOf = (content) => content.includes("\r\n") ? "\r\n" : "\n";
-/** Parsed exactly like the skills catalog does (`failsafe`: every scalar is a string, so routing reads what it sees). */
-const parseFrontmatter = (source) => parseDocument(source, { schema: "failsafe" });
 /** The top-level `description` pair of a parsed frontmatter document (quoted or plain key, block or flow map). */
 function descriptionPair(document) {
     const contents = document.contents;
@@ -1092,19 +1086,11 @@ function scalarText(document) {
     return isScalar(value) && typeof value.value === "string" ? value.value.trim() : undefined;
 }
 /**
- * The frontmatter `description` (plain, quoted or block scalar), or `undefined` when absent. Parsed with the same `yaml`
- * package and schema as the skills catalog; like the catalog, frontmatter that is not valid YAML (an unquoted `: ` in a
- * legacy description) falls back to the raw `description:` line.
+ * The frontmatter `description` (plain, quoted or block scalar), trimmed, or `undefined` when absent. Shares YAML
+ * framing, `failsafe` parsing, and malformed-YAML line fallback with the skills catalog (`skill-frontmatter.ts`).
  */
 export function readSkillDescription(content) {
-    const match = FRONTMATTER.exec(splitBom(content)[1]);
-    if (!match)
-        return undefined;
-    const document = parseFrontmatter(match[2]);
-    const text = scalarText(document);
-    if (text !== undefined || !document.errors.length)
-        return text;
-    return /^description:[ \t]*(.+)$/mu.exec(match[2])?.[1]?.trim() || undefined;
+    return skillFrontmatterValue(parseSkillFrontmatter(content), "description")?.trim();
 }
 /** Legacy fallback for frontmatter the YAML parser rejects: one past the last line of the scalar at `lines[index]`. */
 function scalarEnd(lines, index) {
@@ -1119,7 +1105,7 @@ function scalarEnd(lines, index) {
 }
 /** Rewrite the description inside frontmatter `source` (the text between the `---` lines, including its last newline). */
 function rewriteFrontmatter(source, value, newline) {
-    const document = parseFrontmatter(source);
+    const document = parseSkillFrontmatterDocument(source);
     const pair = document.errors.length ? undefined : descriptionPair(document);
     const range = isNode(pair?.value) ? pair.value.range ?? undefined : undefined;
     if (pair && range) {
@@ -1161,28 +1147,28 @@ function rewriteFrontmatter(source, value, newline) {
 export function replaceSkillDescription(content, description, name) {
     const proposed = description.replace(/\s+/gu, " ").trim();
     const value = JSON.stringify(proposed);
-    const [bom, body] = splitBom(content);
-    const match = FRONTMATTER.exec(body);
+    const match = matchSkillFrontmatter(content);
     let updated, before, after;
     if (!match) {
+        const [bom, body] = splitFrontmatterBom(content);
         const eol = eolOf(body);
         after = [...(name ? [`name: ${JSON.stringify(name)}`] : []), `description: ${value}`].join(eol) + eol;
         updated = `${bom}---${eol}${after}---${eol}${eol}${body}`;
     }
     else {
-        const newline = match[1].endsWith("\r\n") ? "\r\n" : "\n";
-        before = match[2];
+        const newline = match.open.endsWith("\r\n") ? "\r\n" : "\n";
+        before = match.source;
         after = rewriteFrontmatter(before, value, newline);
-        updated = `${bom}${match[1]}${after}${match[3]}${body.slice(match[0].length)}`;
+        updated = `${match.bom}${match.open}${after}${match.close}${match.body.slice(match.blockLength)}`;
     }
-    const document = parseFrontmatter(after);
+    const document = parseSkillFrontmatterDocument(after);
     const fail = (why) => { throw new SkillProposalError("invalid_input", `Rewritten SKILL.md frontmatter ${why}`); };
     if (document.errors.length)
         fail(`is not valid YAML (${document.errors.map(error => error.code).join(", ")})`);
     if (scalarText(document) !== proposed || readSkillDescription(updated) !== proposed)
         fail("does not read back as the proposed description");
     if (before !== undefined) {
-        const original = parseFrontmatter(before);
+        const original = parseSkillFrontmatterDocument(before);
         if (!original.errors.length) {
             const others = (doc) => {
                 const data = doc.toJS();
@@ -1229,10 +1215,10 @@ function fencedLines(lines) {
 }
 /** How many leading rows (`\n`-terminated lines) the YAML frontmatter block occupies, its closing `---` included; 0 if none. */
 function frontmatterRows(content) {
-    const match = FRONTMATTER.exec(splitBom(content)[1]);
+    const match = matchSkillFrontmatter(content);
     if (!match)
         return 0;
-    const block = match[0];
+    const block = match.body.slice(0, match.blockLength);
     return (block.match(/\n/gu)?.length ?? 0) + (block.endsWith("\n") ? 0 : 1);
 }
 /** `lines[i]` is setext heading text underlined (`===` = h1, `---` = h2) by `lines[i + 1]`, outside any fence. */

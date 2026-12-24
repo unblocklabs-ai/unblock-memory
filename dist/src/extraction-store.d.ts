@@ -1,4 +1,4 @@
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import type { ExtractionMessage, MemoryProposal, ProposalDrops } from "./extraction-model.js";
 import type { SessionMetadata } from "./session-projector.js";
 export type ExtractionSession = SessionMetadata & {

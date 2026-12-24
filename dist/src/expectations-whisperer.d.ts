@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
+import { type ExpectationChatType } from "./expectations-store.js";
 import { type WhispererPrompt } from "./whisperer-prompt.js";
 export type ExpectationsWhispererConfig = {
     enabled: boolean;
@@ -10,9 +11,8 @@ export type ExpectationsWhispererConfig = {
     includeWorkspaceBlockers: boolean;
 };
 export declare const EXPECTATIONS_WHISPERER_DEFAULTS: Readonly<ExpectationsWhispererConfig>;
-type ChatType = "workspace" | "channel" | "group" | "direct";
 type TurnAudience = {
-    chatType?: ChatType;
+    chatType?: ExpectationChatType;
     /** The conversation's native id (scopes channel/group audiences). */
     channelId?: string;
     /** Every channel id the host exposed for this turn (`nativeChannelId`, `chatId`, `channelContext.chat.id`, `channelId`). */

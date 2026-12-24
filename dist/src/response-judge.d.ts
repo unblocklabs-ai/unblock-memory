@@ -1,4 +1,5 @@
 import { Type, type Static } from "typebox";
+import { type DecisionReviewOptions } from "./decision-client.js";
 import type { ResponseEpisode } from "./response-episodes.js";
 export declare function responseRubricVersion(model?: string, endpoint?: string): string;
 export declare const RESPONSE_STAGE_VERSIONS: {
@@ -8,13 +9,7 @@ export declare const RESPONSE_STAGE_VERSIONS: {
     readonly retrospective: "retrospective-v9";
     readonly memory: "memory-v2-isolated";
 };
-export type ResponseJudgeParams = {
-    apiKey: string;
-    endpoint?: string;
-    model?: string;
-    timeoutMs: number;
-    signal: AbortSignal;
-};
+export type ResponseJudgeParams = DecisionReviewOptions;
 declare const qualitySchema: Type.TObject<{
     taskType: Type.TObject<{
         type: Type.TLiteral<"choice">;

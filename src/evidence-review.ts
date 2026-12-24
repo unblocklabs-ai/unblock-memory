@@ -2,7 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import { createHash } from "node:crypto";
 import type { QMDStore } from "@unblocklabs/qmd";
 import { parseSafeVirtualPath, type ResolvedSource } from "./sources.js";
-import { decisionModelScope, DEFAULT_DECISION_MODEL } from "./decision-client.js";
+import { decisionModelScope, DEFAULT_DECISION_MODEL, type DecisionReviewOptions } from "./decision-client.js";
 import { reviewClaim } from "./decision-review.js";
 
 export type EvidenceCitation = { path: string; from: number; lines: number };
@@ -12,10 +12,9 @@ export function readActiveDocument(db: QMDStore["internal"]["db"], collection: s
     WHERE d.active = 1 AND d.collection = ? AND d.path = ?`).get<{ hash: string; doc: string }>(collection, path);
 }
 
-export async function reviewIndexedClaim(params: {
+export async function reviewIndexedClaim(params: DecisionReviewOptions & {
   db: QMDStore["internal"]["db"]; sources: readonly ResolvedSource[];
   claim: string; citations: readonly EvidenceCitation[];
-  apiKey: string; endpoint?: string; model?: string; timeoutMs: number; signal: AbortSignal;
   personBackground?: { name: string; agentName: string; kind?: "interaction"; inferred?: boolean };
   read?: <T>(run: () => T) => Promise<T>;
 }) {

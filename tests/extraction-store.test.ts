@@ -15,6 +15,12 @@ test("read-only extraction readers refuse a symlinked database instead of disclo
   await symlink(other, link);
   assert.throws(() => readExtractedRecords(link), /symlink/u);
   assert.throws(() => readExtractedKeys(link), /symlink/u);
+  const dangling = join(root, "dangling.sqlite");
+  await symlink(join(root, "nonexistent.sqlite"), dangling);
+  assert.deepEqual(readExtractedRecords(dangling), [], "a dangling symlink still reads as empty");
+  const uninitialized = join(root, "other-tables.sqlite");
+  new DatabaseSync(uninitialized).close();
+  assert.deepEqual(readExtractedRecords(uninitialized), [], "a database without extraction tables reads as empty");
   assert.deepEqual(readExtractedRecords(join(root, "missing.sqlite")), [], "a missing store still reads as empty");
 });
 
