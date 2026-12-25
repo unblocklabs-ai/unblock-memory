@@ -12,7 +12,7 @@ export declare const NOUL_ANSWERS_SCHEMA: Type.TObject<{
         noul: Type.TNumber;
     }>>;
 }>;
-export type DecisionRequestOptions = {
+type DecisionRequestOptions = {
     apiKey: string;
     endpoint?: string;
     model?: string;

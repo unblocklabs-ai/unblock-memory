@@ -97,4 +97,6 @@ export declare function sessionSnippetMessages(content: string, selected: {
 /** `hashSessionId` forces the reserved-namespace session component (the collision alternative for a literal id). */
 export declare function sessionDocumentPath(metadata: SessionMetadata, hashSessionId?: boolean): string;
 export declare function resolveTimezone(configured?: string): string;
+/** Calendar arithmetic is local-date arithmetic, never a subtraction of 24 hours. */
+export declare function localDateFormatter(timezone: string): (now: number) => string;
 export {};

@@ -1,5 +1,3 @@
-/** Calendar arithmetic is local-date arithmetic, never a subtraction of 24 hours. */
-export declare function localDateFormatter(timezone: string): (now: number) => string;
 export declare function shiftDate(day: string, days: number): string;
 export declare function reviewWindow(now: number, timezone: string, kind: "nightly" | "weekly", day?: string): {
     localDay: string;

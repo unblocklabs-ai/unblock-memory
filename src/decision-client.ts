@@ -28,7 +28,7 @@ export const NOUL_SCHEMA = Type.Object({
 });
 export const NOUL_ANSWERS_SCHEMA = Type.Object({ answers: Type.Record(Type.String(), NOUL_SCHEMA) });
 
-export type DecisionRequestOptions = {
+type DecisionRequestOptions = {
   apiKey: string;
   endpoint?: string;
   model?: string;
