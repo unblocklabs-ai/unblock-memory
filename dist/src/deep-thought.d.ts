@@ -96,6 +96,7 @@ type DeepThoughtPeopleSource = {
         } | undefined;
     };
 };
+/** Intentionally derived from `StewardConfig["deepThought"]` so invocation knobs stay in lockstep with resolved config. */
 export type DeepThoughtConfig = Partial<StewardConfig["deepThought"]> & Pick<StewardConfig["deepThought"], "enabled" | "maxTurns" | "maxToolCalls" | "timeoutMs"> & {
     model?: string;
 };

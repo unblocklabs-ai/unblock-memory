@@ -1,4 +1,4 @@
-import { localDateFormatter } from "./session-projector.js";
+import { localDateFormatter } from "./local-time.js";
 export function shiftDate(day, days) {
     if (!/^\d{4}-\d{2}-\d{2}$/u.test(day) || new Date(`${day}T12:00:00Z`).toISOString().slice(0, 10) !== day)
         throw new Error("Invalid local date");
