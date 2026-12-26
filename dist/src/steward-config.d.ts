@@ -153,6 +153,8 @@ type StewardExpectationsConfig = {
     mirrorSelfWork: boolean;
     /** Under OODA with `host.signals`: verify open expectations against Signal Bus signals and emit `expectation.resolved`. */
     signalBridge: boolean;
+    /** Surprise (`0..1`) at which `expectation.resolved` is gated `auto`, whether the outcome held or broke. */
+    minSurprise: number;
 };
 /** Memory Crystals: cluster → STM crystal synthesis, STM→LTM promotion and STM decay (`steward-crystals.ts`). */
 type StewardCrystalsConfig = {
@@ -288,6 +290,7 @@ export type StewardConfig = {
     skills: StewardSkillsConfig;
     maintenance: StewardMaintenanceConfig;
 };
+export declare const DEFAULT_STEWARD_CONFIG: StewardConfig;
 export declare function resolveStewardConfig(value: unknown): StewardConfig;
 /**
  * Bind the runner's resolveApiKey callback to its destination. Never inherit another origin's key. Explicit

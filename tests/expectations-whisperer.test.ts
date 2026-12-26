@@ -11,6 +11,7 @@ import {
   type ExpectationsWhispererConfig,
 } from "../src/expectations-whisperer.js";
 import { ensureExpectationsSchema } from "../src/expectations-store.js";
+import { openMemoryDatabase } from "../src/memory-database.js";
 import { createWhispererPrompt, type WhispererContribution } from "../src/whisperer-prompt.js";
 import { runPlainNode } from "./helpers/plain-node.js";
 
@@ -464,4 +465,78 @@ test("session recall scope 'all' widens only the operator's DM: a private expect
   assert.deepEqual(hints(await turn(dm, 2)), [], "another person's DM never sees the operator's DM");
   const own = { sessionKey: "agent:bill:slack:direct:U_OWNER", chatId: "D_OWNER", senderId: "U_OWNER", chatType: "direct" };
   assert.deepEqual(hints(await turn(own, 3, "trusted_operator")).map(item => item.id), ["boss-dm"], "the operator's own DM sees every audience");
+});
+
+const OWN_DM = { sessionKey: "agent:bill:slack:direct:U_OWNER", chatId: "D_OWNER", senderId: "U_OWNER", chatType: "direct" };
+const OPERATOR = { conversationId: "c1", principal: { medium: "slack", chatType: "direct", trustTier: "trusted_operator" } };
+
+test("a widened operator DM needs a topical match for other audiences' overdue expectations, unless opted in or scheduled", async t => {
+  const { db, whisper } = fixture(t, "file");
+  const client = { audience: "channel:slack:team1:c_client", chatType: "channel" as const, dueAtMs: 1 };
+  seed(db, { ...client, id: "fga-ads", trigger: { channels: ["C_CLIENT"], keywords: ["meta ads"] } },
+    { ...client, id: "cherry-invoice", trigger: { keywords: ["invoice"] } },
+    { ...client, id: "about-owner", trigger: { senderIds: ["U_OWNER"] } },
+    { id: "legacy-log", dueAtMs: 1 },
+    { id: "own", audience: "direct:slack:team1:U_OWNER", chatType: "direct", dueAtMs: 1 },
+    { id: "workspace", dueAtMs: 1 });
+  db.exec("UPDATE expectations SET source_kind='captains_log' WHERE id='legacy-log'");
+  let run = 0;
+  const ids = async (prompt: string, config: Partial<ExpectationsWhispererConfig> = {}, context: Partial<Context> = {}) =>
+    hints(await whisper({ cooldownTurns: 0, maxHints: 0, allAudiences: () => true, ...config } as Partial<ExpectationsWhispererConfig>)(
+      { prompt, messages: [] }, { ...shared, ...OWN_DM, runId: `foreign-${++run}`, ooda: OPERATOR, ...context } as Context)).map(item => item.id).sort();
+  const everything = ["about-owner", "cherry-invoice", "fga-ads", "legacy-log", "own", "workspace"];
+  assert.deepEqual(await ids("Solder the relay board"), ["about-owner", "own", "workspace"]);
+  assert.deepEqual(await ids("Did the invoice go out?"), ["about-owner", "cherry-invoice", "own", "workspace"]);
+  assert.deepEqual(await ids("Solder the relay board", { includeForeignOverdueInDirect: true }), everything);
+  for (const trigger of ["heartbeat", "cron"]) assert.deepEqual(await ids("Brief", {}, { trigger }), everything);
+  assert.deepEqual(await ids("Status", {}, { sessionKey: "agent:bill:slack:channel:C_CLIENT", chatId: "C_CLIENT", chatType: "channel" }),
+    ["about-owner", "cherry-invoice", "fga-ads", "workspace"], "a deadline still suffices inside the row's own conversation");
+});
+
+test("a persisted wake context shows an expectation once per state, across cooldowns and restarts, until it is reset", async t => {
+  const dir = mkdtempDisposableSync(join(tmpdir(), "expectations-persisted-"));
+  const path = join(dir.path, "unblock-memory.sqlite");
+  const db = openMemoryDatabase(path);
+  t.after(() => { db.close(); dir.remove(); });
+  ensureExpectationsSchema(db);
+  seed(db, { id: "late", dueAtMs: 1 });
+  const open = () => {
+    const stops: (() => void)[] = [];
+    const whisper = createExpectationsWhisperer({ on: (name, callback) => { if (name === "gateway_stop") stops.push(callback as () => void); } },
+      () => path, { cooldownTurns: 1 });
+    return { whisper, stop: () => stops.forEach(stop => stop()) };
+  };
+  let h = open(), run = 0;
+  t.after(() => h.stop());
+  const turn = async (wakeContextPersisted: boolean, context: Partial<Context> = {}) => {
+    const built = await h.whisper(event, { ...shared, runId: `persisted-${++run}`, wakeContextPersisted, ...context } as Context, "user") as
+      WhispererContribution | undefined;
+    return hints(built?.finalize?.()).map(item => item.id);
+  };
+  const turns = async (persisted: boolean) => [await turn(persisted), await turn(persisted), await turn(persisted), await turn(persisted)];
+  assert.deepEqual(await turns(false), [["late"], [], ["late"], []], "positive control: the turn cooldown repeats it");
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='expectation_wake_deliveries'").get(), undefined,
+    "non-persisting hosts write nothing");
+  assert.deepEqual(await turns(true), [["late"], [], [], []]);
+  h.stop();
+  h = open();
+  assert.deepEqual(await turn(true), [], "a restart does not repeat it");
+  assert.deepEqual(await turn(true, { senderId: "U_BOB" }), ["late"], "another principal never saw it");
+  assert.doesNotMatch(JSON.stringify(db.prepare("SELECT * FROM expectation_wake_deliveries").all()), /U_BOB|U_ALICE/u);
+
+  db.exec("UPDATE expectations SET updated_at_ms = updated_at_ms + 1, summary = 'changed'");
+  assert.deepEqual([await turn(true), await turn(true)], [["late"], []], "an updated row is new information, once");
+  h.whisper.onWakeContextReset(AGENT, "session");
+  assert.deepEqual([await turn(true), await turn(true)], [["late"], []], "a reset shows it once more");
+  h.whisper.onWakeContextReset(AGENT, "another-session");
+  assert.deepEqual(await turn(true), []);
+
+  // A reset the locked store cannot apply yet is retried, never lost.
+  db.exec("BEGIN IMMEDIATE");
+  h.whisper.onWakeContextReset(AGENT, "session");
+  db.exec("COMMIT");
+  assert.deepEqual([await turn(true), await turn(true)], [["late"], []]);
+  h.stop();
+  h = open();
+  assert.deepEqual(await turn(true), []);
 });

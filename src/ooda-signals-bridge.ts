@@ -3,6 +3,7 @@ import { ExpectationsStore, listExpectations, SIGNAL_DECISION_SOURCE, type Expec
 import { sliceHeadSafe } from "./text-span.js";
 import { decisionErrorFields, type HostDecisionCredential } from "./decision-client.js";
 import { isRecord } from "./guards.js";
+import { DEFAULT_STEWARD_CONFIG } from "./steward-config.js";
 import { defaultExpectationDecide, verifyExpectationsFromSignal, type ExpectationDecide, type ExpectationDecisionModel,
   type ResolvedExpectation } from "./steward-expectations.js";
 
@@ -85,8 +86,10 @@ function mayInform(signal: SignalAudience, item: Pick<Expectation, "audienceKey"
 
 const OUTCOMES: Partial<Record<ResolvedExpectationStatus, "resolved" | "broken">> = { kept: "resolved", right: "resolved", broken: "broken", wrong: "broken" };
 
-/** `expectation.resolved` for a kept/right (`resolved`) or broken/wrong (`broken`) outcome; expiries and dismissals emit nothing. */
-export function expectationResolvedSignal({ item, status, surprise }: ResolvedExpectation): SignalInput | undefined {
+/** `expectation.resolved` for a kept/right (`resolved`) or broken/wrong (`broken`) outcome; expiries and dismissals
+ * emit nothing. Only `minSurprise` decides the gate, for broken outcomes too: a harmless overrun must not wake anyone. */
+export function expectationResolvedSignal({ item, status, surprise }: ResolvedExpectation,
+  minSurprise: number = DEFAULT_STEWARD_CONFIG.expectations.minSurprise): SignalInput | undefined {
   const outcome = OUTCOMES[status];
   if (!outcome) return;
   const score = Math.max(0, Math.min(1, surprise));
@@ -95,7 +98,7 @@ export function expectationResolvedSignal({ item, status, surprise }: ResolvedEx
   return {
     source: SOURCE, kind: "expectation.resolved", key, dedupeKey: `${key}:${outcome}:r${item.revision}`, audience: expectationAudience(item), summary,
     payload: { expectationId: item.id, kind: item.kind, status: outcome, surprise: score, expectedState: item.expectedState, summary },
-    gate: outcome === "broken" || score >= 0.5 ? "auto" : "skip",
+    gate: score >= minSurprise ? "auto" : "skip",
   };
 }
 
@@ -113,6 +116,8 @@ export type ExpectationSignalsOptions = {
     hostCredential?: HostDecisionCredential;
   };
   maxSignalVerifyAttempts?: number;
+  /** Surprise (0..1) at which a resolution is emitted with `gate: "auto"`. */
+  minSurprise?: number;
   now?: () => number;
 };
 
@@ -134,7 +139,7 @@ export function createExpectationSignals(options: ExpectationSignalsOptions) {
 
   function emitResolved(resolved: readonly ResolvedExpectation[]) {
     for (const entry of resolved) {
-      const input = expectationResolvedSignal(entry);
+      const input = expectationResolvedSignal(entry, options.minSurprise);
       if (!input) continue;
       const emit = signals!.emit(input).catch(warn);
       emits.add(emit);

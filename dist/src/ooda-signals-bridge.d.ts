@@ -16,8 +16,9 @@ export type SignalDecisionState = {
 export declare function fallbackMatchSignal(match: SignalMatch, signal: MatchableSignal): boolean;
 /** Keywords define an expectation's topic; without them its channels or people do. Each clause is any-of. */
 export declare function triggerMatches(item: Pick<Expectation, "triggerSpec" | "subjectPersonId">): SignalMatch[];
-/** `expectation.resolved` for a kept/right (`resolved`) or broken/wrong (`broken`) outcome; expiries and dismissals emit nothing. */
-export declare function expectationResolvedSignal({ item, status, surprise }: ResolvedExpectation): SignalInput | undefined;
+/** `expectation.resolved` for a kept/right (`resolved`) or broken/wrong (`broken`) outcome; expiries and dismissals
+ * emit nothing. Only `minSurprise` decides the gate, for broken outcomes too: a harmless overrun must not wake anyone. */
+export declare function expectationResolvedSignal({ item, status, surprise }: ResolvedExpectation, minSurprise?: number): SignalInput | undefined;
 export type ExpectationSignalsOptions = {
     signals: OodaSignals | undefined;
     agentId: string;
@@ -35,6 +36,8 @@ export type ExpectationSignalsOptions = {
         hostCredential?: HostDecisionCredential;
     };
     maxSignalVerifyAttempts?: number;
+    /** Surprise (0..1) at which a resolution is emitted with `gate: "auto"`. */
+    minSurprise?: number;
     now?: () => number;
 };
 export declare function createExpectationSignals(options: ExpectationSignalsOptions): {

@@ -167,6 +167,8 @@ type StewardExpectationsConfig = {
   mirrorSelfWork: boolean;
   /** Under OODA with `host.signals`: verify open expectations against Signal Bus signals and emit `expectation.resolved`. */
   signalBridge: boolean;
+  /** Surprise (`0..1`) at which `expectation.resolved` is gated `auto`, whether the outcome held or broke. */
+  minSurprise: number;
 };
 /** Memory Crystals: cluster → STM crystal synthesis, STM→LTM promotion and STM decay (`steward-crystals.ts`). */
 type StewardCrystalsConfig = {
@@ -286,7 +288,7 @@ export type StewardConfig = {
   maintenance: StewardMaintenanceConfig;
 };
 
-const DEFAULT_STEWARD_CONFIG: StewardConfig = {
+export const DEFAULT_STEWARD_CONFIG: StewardConfig = {
   enabled: true, model: "gpt-6.2-sol", reasoning: "medium", endpoint: "https://codex.unblocklabs.ai/v1/responses",
   maxActiveBackground: DEFAULTS.steward.maxActiveBackground,
   maxPassMinutes: DEFAULTS.steward.maxPassMinutes,
@@ -368,6 +370,7 @@ const DEFAULT_STEWARD_CONFIG: StewardConfig = {
     decisionBatchSize: 24,
     mirrorSelfWork: true,
     signalBridge: true,
+    minSurprise: 0.5,
   },
   crystals: { enabled: true, ...CRYSTALS_DEFAULTS, allowedCorpora: [...CRYSTALS_DEFAULTS.allowedCorpora] },
   overnight: {
@@ -639,6 +642,7 @@ function resolveExpectations(value: unknown): StewardExpectationsConfig {
     decisionBatchSize: f.int("decisionBatchSize"),
     mirrorSelfWork: f.bool("mirrorSelfWork"),
     signalBridge: f.bool("signalBridge"),
+    minSurprise: f.unit("minSurprise"),
   };
 }
 

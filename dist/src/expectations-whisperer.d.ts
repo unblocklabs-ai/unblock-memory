@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { type ExpectationChatType } from "./expectations-store.js";
-import { type WhispererPrompt } from "./whisperer-prompt.js";
+import { type PersistedWakeWhisperer } from "./whisperer-prompt.js";
 export type ExpectationsWhispererConfig = {
     enabled: boolean;
     maxHints: number;
@@ -9,6 +9,8 @@ export type ExpectationsWhispererConfig = {
     dueLeadMs: number;
     maxPayloadChars: number;
     includeWorkspaceBlockers: boolean;
+    /** Let a widened operator DM show other audiences' rows merely because they are due or overdue. */
+    includeForeignOverdueInDirect: boolean;
 };
 export declare const EXPECTATIONS_WHISPERER_DEFAULTS: Readonly<ExpectationsWhispererConfig>;
 type TurnAudience = {
@@ -29,6 +31,7 @@ export type ExpectationsQuery = TurnAudience & {
     personId?: string;
     dueLeadMs?: number;
     includeWorkspaceBlockers?: boolean;
+    includeForeignOverdueInDirect?: boolean;
     /** Read every audience. Honored only on a direct (private) turn: a shared turn never sees another audience's rows. */
     allAudiences?: boolean;
 };
@@ -49,8 +52,8 @@ type TriggeredExpectation = {
 };
 /** Return eligible, triggered open rows in display order. Does not write or apply session/payload limits. */
 export declare function selectTriggeredExpectations(db: DatabaseSync, query: ExpectationsQuery): TriggeredExpectation[];
-export declare function createExpectationsWhisperer(api: Pick<OpenClawPluginApi, "on">, dbPathForAgent: (agentId: string) => string, config?: Partial<ExpectationsWhispererConfig> & {
+export declare function createExpectationsWhisperer(api: Pick<OpenClawPluginApi, "on"> & Partial<Pick<OpenClawPluginApi, "logger">>, dbPathForAgent: (agentId: string) => string, config?: Partial<ExpectationsWhispererConfig> & {
     busyTimeoutMs?: number;
     allAudiences?: (conversationId: string) => boolean;
-}): WhispererPrompt;
+}): PersistedWakeWhisperer;
 export {};

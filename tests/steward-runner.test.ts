@@ -73,7 +73,7 @@ test("config defaults, nested overrides and strict boundaries", () => {
       maxCharsPerSession: 0, timeoutMs: 0, excludeChatTypes: ["direct"],
       extract: true, blockerAutoExpireMinutes: 4320, undatedExpireMinutes: 20160, overdueGraceMinutes: 10080,
       decisionResolveChatTypes: ["workspace", "channel"], decisionResolveMinConfidence: 0.85,
-      decisionResolveTimeoutMs: 15_000, decisionBatchSize: 24, mirrorSelfWork: true, signalBridge: true,
+      decisionResolveTimeoutMs: 15_000, decisionBatchSize: 24, mirrorSelfWork: true, signalBridge: true, minSurprise: 0.5,
     },
     crystals: {
       enabled: true, intervalMinutes: 360, reclusterMinIntervalMinutes: 720, autoRecluster: true, minClusterSize: 3,

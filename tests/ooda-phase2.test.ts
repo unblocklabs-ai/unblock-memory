@@ -517,3 +517,41 @@ test("OODA Skill Whisperer finds lexical skills and preserves explicit skills_re
   assert.match(block, /<skill name="operator-handbook"/);
   assert.deepEqual(modelCalls.map(method => method.mock.callCount()), [0, 0, 0]);
 });
+
+test("OODA persisted wakes emit only what is new, across restarts, until the host resets the wake context", async t => {
+  const h = await oodaMemory(t, { skillWhisperer: { enabled: true } });
+  const directory = join(h.workspace, "skills", "magnetometer");
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, "SKILL.md"), "---\nname: magnetometer\ndescription: Calibrate the magnetometer before field inspection.\n---\nCalibrate.\n");
+  await h.service.start();
+  await h.sync();
+  using db = openMemoryDatabase(join(h.state, MEMORY_DATABASE));
+  upsertExpectation(db, { agentId: "bill", kind: "commitment", dedupKey: "fuse", sourceKind: "manual", sourceRef: "manual:1",
+    audienceKey: directAudienceKey("slack", "work", "U_MIRA")!, chatType: "direct", summary: "Verify the fuse",
+    expectedState: "Fuse checked", dueAtMs: 1_000 });
+  let run = 0;
+  const tags = async (wakeContextPersisted?: boolean): Promise<string[]> => {
+    const wake = await h.wake("Please calibrate the magnetometer for field inspection.",
+      { runId: `persisted-${++run}`, ...(wakeContextPersisted === undefined ? {} : { wakeContextPersisted }) });
+    return (wake?.contextBlocks?.join("\n") ?? "").match(/<(?:skills|expectations)>/gu) ?? [];
+  };
+  const reset = () => {
+    const contributor = h.contributors.find(({ id }) => id === "unblock-memory-whisperers") as { onWakeContextReset?(sessionId: string): void };
+    assert.ok(contributor.onWakeContextReset);
+    contributor.onWakeContextReset(h.main.context.sessionId);
+  };
+  const both = ["<skills>", "<expectations>"];
+  assert.deepEqual(await tags(true), both);
+  assert.deepEqual(await tags(true), []);
+  await h.service.stop();
+  await h.service.start();
+  assert.deepEqual(await tags(true), [], "a daemon restart repeats nothing");
+  reset();
+  assert.deepEqual([await tags(true), await tags(true)], [both, []]);
+  await h.service.stop();
+  reset();
+  await h.service.start();
+  assert.deepEqual([await tags(true), await tags(true)], [both, []], "a reset reported while no instance runs is not lost");
+  assert.ok((await tags()).includes("<skills>"), "hosts without the field keep full re-injection");
+  assert.ok((await tags()).includes("<skills>"));
+});

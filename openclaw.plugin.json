@@ -1893,6 +1893,10 @@
           "includeWorkspaceBlockers": {
             "type": "boolean",
             "description": "Surface every open workspace-wide blocker on any eligible user turn, not only on turns whose channel matches it. Default true."
+          },
+          "includeForeignOverdueInDirect": {
+            "type": "boolean",
+            "description": "OODA only: when session recall widens the operator's direct chat to every audience, also surface other conversations' expectations merely because they are due or overdue. Off, they need a channel, person or keyword match; cron and heartbeat turns still see them. Default false."
           }
         },
         "default": {
@@ -2526,6 +2530,12 @@
               "signalBridge": {
                 "type": "boolean",
                 "description": "OODA only (host.signals present): verify open expectations against Signal Bus signals with d1.2 and emit expectation.resolved surprise signals. Default true; a no-op on OpenClaw."
+              },
+              "minSurprise": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "OODA only: surprise score at which expectation.resolved is emitted with gate auto instead of skip, for kept and broken outcomes alike. Default 0.5; 0 = always auto."
               }
             }
           },

@@ -390,6 +390,7 @@ function instance(host, settings, diagnostics) {
         verify: config.steward.enabled && config.decisionModel.enabled ? { decisionModel: config.decisionModel, minConfidence: expectations.decisionResolveMinConfidence,
             timeoutMs: expectations.decisionResolveTimeoutMs, batchSize: expectations.decisionBatchSize,
             allowedChatTypes: expectations.decisionResolveChatTypes, hostCredential } : undefined,
+        minSurprise: expectations.minSurprise,
     }) : undefined;
     const steward = createStewardRuntime({ ...hooks, registrationMode: "full" }, { config: config.steward, pluginConfig: config, hostCredential,
         timezone: env.timezone,
@@ -548,7 +549,7 @@ function instance(host, settings, diagnostics) {
             agentId: ctx.agentId, sessionId: ctx.sessionId, sessionKey: ctx.sessionKey, runId: ctx.runId, trigger: surface,
             messageProvider: principal.medium, accountId: principal.accountId, senderId: principal.userId,
             chatId: principal.channelId, chatType: principal.chatType, threadId: principal.threadId, workspaceDir: env.workspaceDir,
-            ooda: ctx, abortSignal,
+            ooda: ctx, abortSignal, wakeContextPersisted: ctx.wakeContextPersisted === true,
             ...(!internalWake && surface === "user" && principal.isBot === false ? { inputProvenance: { kind: "external_user" } } : {}),
         };
         // A retrieval wake holds back commit-triggered sync until it settles or its deadline passes, whichever comes first.
@@ -576,6 +577,11 @@ function instance(host, settings, diagnostics) {
                 work.abort(deadline.signal.reason);
         }));
     }
+    /** The host dropped the session's persisted wake context (compaction, principal change): emit full blocks again. */
+    function onWakeContextReset(sessionId) {
+        for (const whisperer of [whisperers.skill, whisperers.expectations])
+            whisperer?.onWakeContextReset(env.agentId, sessionId);
+    }
     function execute(name, params, ctx) {
         return track((async () => {
             const abortSignal = ctx.signal ? AbortSignal.any([ctx.signal, signal]) : signal;
@@ -598,7 +604,7 @@ function instance(host, settings, diagnostics) {
                 details: record(result.details) };
         })().catch(error => ({ ...jsonResult({ error: error instanceof Error ? error.message : String(error) }), isError: true })));
     }
-    return { tools, start, stop, contribute, execute, observeTool, rpc: operator.rpc, cancel: operator.cancel };
+    return { tools, start, stop, contribute, onWakeContextReset, execute, observeTool, rpc: operator.rpc, cancel: operator.cancel };
 }
 function register(api) {
     const { host } = api;
@@ -608,6 +614,8 @@ function register(api) {
     let current, transition = Promise.resolve();
     let retirementFailure;
     let desiredRunning = false;
+    /** Resets reported while no instance runs (e.g. mid config reload), applied by the next one. */
+    const pendingWakeResets = new Set();
     const serial = (action) => {
         const next = transition.then(action);
         transition = next.catch(() => { });
@@ -621,6 +629,9 @@ function register(api) {
             prepared = undefined;
             next.start();
             current = next;
+            for (const sessionId of pendingWakeResets)
+                next.onWakeContextReset(sessionId);
+            pendingWakeResets.clear();
         }
     };
     const stop = async () => {
@@ -657,6 +668,12 @@ function register(api) {
         kind: "retrieval",
         get deadlineMs() { return settings.wakeDeadlineMs; },
         contribute: ctx => current?.contribute(ctx, "retrieval") ?? Promise.resolve(null),
+        onWakeContextReset(sessionId) {
+            if (current)
+                current.onWakeContextReset(sessionId);
+            else
+                pendingWakeResets.add(sessionId);
+        },
     };
     api.registerWakeContributor(retrievalContributor);
     // Human wakes keep the existing combined prompt; only internal wakes use this unmarked contributor.

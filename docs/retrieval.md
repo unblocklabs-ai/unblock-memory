@@ -568,6 +568,10 @@ clears when the session ends. Inactive entries expire after 30 days. Skills
 appear in activation order in a `<skills>` block (up to 4,000 characters) after
 the user prompt. The block points to `SKILL.md`; it never runs the skill.
 
+On OpenClaw the block is not stored, so every turn repeats all active skills. When
+OODA persists the wake context, a turn emits only skills that context does not show
+yet, and the full list returns once after compaction or another context reset.
+
 **Privacy:** decision requests include up to 12,000 characters of current request
 and visible recent user/assistant text, plus candidate skill names and descriptions.
 Source paths, full skill procedures, system messages, and tool results are not

@@ -4,6 +4,7 @@ import { conversationAudienceKey, directAudienceKey } from "./expectations-store
 import { nonBlank, record } from "./guards.js";
 import { queryUserText } from "./response-text.js";
 import { WhispererAdmissionTracker } from "./whisperer-admission.js";
+import { ExpectationWakeDeliveries } from "./expectation-wake-deliveries.js";
 import { withFinalize } from "./whisperer-prompt.js";
 export const EXPECTATIONS_WHISPERER_DEFAULTS = Object.freeze({
     enabled: true,
@@ -12,6 +13,7 @@ export const EXPECTATIONS_WHISPERER_DEFAULTS = Object.freeze({
     dueLeadMs: 24 * 60 * 60 * 1000,
     maxPayloadChars: 0,
     includeWorkspaceBlockers: true,
+    includeForeignOverdueInDirect: false,
 });
 // Audience keys are exact transport identities (shared with the producers). Trigger channel matching is looser.
 function scopedAudience({ chatType, provider, accountId, senderId, channelId }) {
@@ -70,6 +72,8 @@ function priority(item) {
         return 4;
     return 5;
 }
+/** What a delivered hint showed: a persisted copy is stale only once the row or its due status changes. */
+const hintState = ({ status, updatedAtMs }) => `${status}:${updatedAtMs}`;
 /** Return eligible, triggered open rows in display order. Does not write or apply session/payload limits. */
 export function selectTriggeredExpectations(db, query) {
     return matchTriggers(db, query, loadTriggers(db, query));
@@ -81,17 +85,19 @@ function loadTriggers(db, query, selectedIds) {
     const allAudiences = widened(query);
     // Workspace rows are workspace-approved and visible everywhere. A channel/group/direct row is visible ONLY inside
     // that exact conversation: a private group blocker is never broadcast into DMs or other channels.
+    const ownAudience = `(NOT (source_kind = 'captains_log' AND TRIM(audience_key) IN ('', 'workspace')) AND (
+      (chat_type = 'workspace' AND audience_key = 'workspace')
+      OR (chat_type = ? AND audience_key = ?)
+    ))`;
+    const audience = [query.chatType ?? null, scopedAudience(query)];
     const rows = db.prepare(`
     SELECT id, kind, audience_key, chat_type, channel, subject_person_id, subject_label,
-           summary, expected_state, due_at_ms, trigger_spec_json, updated_at_ms
+           summary, expected_state, due_at_ms, trigger_spec_json, updated_at_ms, NOT coalesce(${ownAudience}, 0) AS foreign_audience
     FROM expectations
     WHERE agent_id = ? AND status = 'open'
     ${selectedIds === undefined ? "" : "AND id IN (SELECT value FROM json_each(?))"}
-    ${allAudiences ? "" : `AND NOT (source_kind = 'captains_log' AND TRIM(audience_key) IN ('', 'workspace')) AND (
-      (chat_type = 'workspace' AND audience_key = 'workspace')
-      OR (chat_type = ? AND audience_key = ?)
-    )`}
-  `).all(query.agentId, ...(selectedIds === undefined ? [] : [selectedIds]), ...(allAudiences ? [] : [query.chatType ?? null, scopedAudience(query)]));
+    ${allAudiences ? "" : `AND ${ownAudience}`}
+  `).all(...audience, query.agentId, ...(selectedIds === undefined ? [] : [selectedIds]), ...(allAudiences ? [] : audience));
     return rows.map(row => {
         const trigger = record(JSON.parse(row.trigger_spec_json));
         const keywordRegexes = strings(trigger?.keywords).flatMap(keyword => {
@@ -145,6 +151,9 @@ function matchTriggers(db, query, rows) {
         if (keywordMatch)
             reasons.push("keyword_match");
         if (!reasons.length)
+            continue;
+        // Another conversation's row needs a topical reason: a deadline alone is not relevant to this chat.
+        if (row.foreign_audience && !query.includeForeignOverdueInDirect && reasons.every(reason => reason === "due_or_overdue"))
             continue;
         triggered.push({
             id: row.id,
@@ -201,12 +210,12 @@ function encodeHint(item) {
     }).replace(/</gu, "\\u003c").replace(/>/gu, "\\u003e").replace(/&/gu, "\\u0026");
 }
 export function createExpectationsWhisperer(api, dbPathForAgent, config = {}) {
-    const { enabled, cooldownTurns, maxHints, maxPayloadChars, dueLeadMs, includeWorkspaceBlockers } = {
+    const { enabled, cooldownTurns, maxHints, maxPayloadChars, dueLeadMs, includeWorkspaceBlockers, includeForeignOverdueInDirect } = {
         ...EXPECTATIONS_WHISPERER_DEFAULTS, ...config,
     };
     const busyTimeoutMs = config.busyTimeoutMs ?? HOT_PATH_BUSY_TIMEOUT_MS;
     if (!enabled)
-        return () => undefined;
+        return Object.assign(() => undefined, { onWakeContextReset() { } });
     const readExpectationsRevision = (db) => {
         if (!tableExists(db, "expectations_revision"))
             return undefined;
@@ -221,8 +230,15 @@ export function createExpectationsWhisperer(api, dbPathForAgent, config = {}) {
         maxSessions: DEFAULTS.memoryWhisperer.maxTrackedSessions,
         maxRunsPerSession: DEFAULTS.memoryWhisperer.maxRunsPerSession,
     });
-    sessions.attach(api, readers.stop);
-    return (event, context, surface) => {
+    const deliveries = new ExpectationWakeDeliveries(dbPathForAgent, busyTimeoutMs, message => api.logger?.warn(message));
+    sessions.attach(api, () => { readers.stop(); deliveries.close(); });
+    api.on("session_end", (event, context) => {
+        // These lifecycle notifications do not end the conversation or drop its context.
+        if (!context.agentId || !event.sessionId || event.reason === "shutdown" || event.reason === "restart")
+            return;
+        deliveries.reset(context.agentId, event.sessionId);
+    });
+    const beforePrompt = (event, context, surface) => {
         const { agentId, sessionId, sessionKey, runId } = context;
         const session = sessionId || sessionKey;
         if (!agentId || !session || !runId)
@@ -243,14 +259,19 @@ export function createExpectationsWhisperer(api, dbPathForAgent, config = {}) {
             return;
         const entry = sessions.admit({ ...target, sessionId, sessionKey, init: recent => recent ?? new Map() });
         const recent = entry.state;
+        // A host that replays earlier blocks still shows every delivered hint, so turn-count cooldowns do not apply.
+        const persisted = context.wakeContextPersisted === true ? deliveries.session(agentId, session, scope) : undefined;
         for (const [id, hint] of recent) {
             if (entry.turn - hint.turn > cooldownTurns)
                 recent.delete(id);
         }
+        const turnSurface = surface ?? context.trigger;
         const query = {
             ...audience, agentId, nowMs: Date.now(),
             prompt: event.currentUserMessage ?? queryUserText(event.prompt, audience.senderId),
             dueLeadMs, includeWorkspaceBlockers,
+            // Scheduled turns (heartbeats, cron briefs) are where a digest across conversations belongs.
+            includeForeignOverdueInDirect: includeForeignOverdueInDirect || turnSurface === "heartbeat" || turnSurface === "cron",
             // Session recall scope `all` widens only the operator's own DM, never a shared turn or another person's DM.
             allAudiences: context.ooda?.principal.trustTier === "trusted_operator" && config.allAudiences?.(context.ooda.conversationId),
         };
@@ -260,14 +281,20 @@ export function createExpectationsWhisperer(api, dbPathForAgent, config = {}) {
         const selected = [];
         let chars = PREFIX.length + SUFFIX.length;
         for (const item of readItems()) {
-            const last = recent.get(item.id);
-            if (last && !(item.status === "overdue" && last.status !== "overdue"))
-                continue;
+            if (persisted) {
+                if (persisted.sent(item.id) === hintState(item))
+                    continue;
+            }
+            else {
+                const last = recent.get(item.id);
+                if (last && !(item.status === "overdue" && last.status !== "overdue"))
+                    continue;
+            }
             const hint = encodeHint(item);
             const cost = hint.length + (selected.length ? 1 : 0);
             if (maxPayloadChars > 0 && chars + cost > maxPayloadChars)
                 continue;
-            selected.push({ id: item.id, hint, status: item.status });
+            selected.push({ id: item.id, hint, status: item.status, updatedAtMs: item.updatedAtMs });
             chars += cost;
             if (maxHints > 0 && selected.length >= maxHints)
                 break;
@@ -285,6 +312,7 @@ export function createExpectationsWhisperer(api, dbPathForAgent, config = {}) {
             return { surviving, rendered: surviving.length ? render(surviving) : undefined };
         };
         const commit = (items) => {
+            persisted?.record(items.map(item => [item.id, hintState(item)]));
             if (cooldownTurns <= 0)
                 return;
             for (const { id, status } of items) {
@@ -313,4 +341,7 @@ export function createExpectationsWhisperer(api, dbPathForAgent, config = {}) {
             commit(selected);
         return contribution(render(selected), selected, signal);
     };
+    return Object.assign(beforePrompt, {
+        onWakeContextReset: (agentId, sessionId) => deliveries.reset(agentId, sessionId),
+    });
 }

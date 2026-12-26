@@ -171,6 +171,22 @@ test("Steward resolutions emit calibrated surprise in the expectation's own audi
   assert.equal(expectationResolvedSignal({ ...base, status: "expired" }), undefined, "expiries and dismissals are not surprises");
 });
 
+test("low-surprise broken outcomes respect minSurprise instead of always waking the agent", async t => {
+  const m = memory(t);
+  const item = m.expect({ summary: "Phase two ends by noon", kind: "prediction" });
+  const gate = (status: "wrong" | "broken" | "right", surprise: number, minSurprise?: number) =>
+    expectationResolvedSignal({ item, status, surprise }, minSurprise)?.gate;
+  for (const status of ["wrong", "broken", "right"] as const) {
+    assert.deepEqual([gate(status, 0.15), gate(status, 0.5), gate(status, 0.65)], ["skip", "auto", "auto"], status);
+    assert.deepEqual([gate(status, 0.15, 0.1), gate(status, 0.65, 0.7), gate(status, 0, 0)], ["auto", "skip", "auto"], status);
+  }
+  const b = bus();
+  const bridge = createExpectationSignals({ signals: b.signals, agentId: "bill", dbPath: m.dbPath, logger: warnings(t), minSurprise: 0.7 })!;
+  bridge.emitResolved([{ item, status: "wrong", surprise: 0.65 }]);
+  await bridge.stop();
+  assert.deepEqual(b.log.map(record => [record.payload.status, record.gate]), [["broken", "skip"]], "the bridge applies its configured threshold");
+});
+
 test("the OODA plugin tails host.signals only while running, no-ops without them, and defaults mirrorSelfWork off", async t => {
   assert.equal(createExpectationSignals({ signals: undefined, agentId: "bill", dbPath: "/unused", logger: warnings(t) }), undefined);
   const b = bus({ source: "ooda-slack", kind: "message.ambient", summary: "Nothing is waiting on this" },

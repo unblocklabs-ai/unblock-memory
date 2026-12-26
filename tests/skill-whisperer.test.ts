@@ -977,3 +977,96 @@ test("real registerSkillWhisperer dropped by aggregate whispererMaxInjectedChars
     [[[],[]],[[entries[0]!.path],[entries[0]!.path]],[[entries[0]!.path],[]]]);
 
 });
+
+test("a persisted wake context gets each skill once, across turns and restarts, and the full set again after a reset", async t => {
+  await using directory = await mkdtempDisposable(join(tmpdir(), "skill-persisted-wake-"));
+  const dbPath = join(directory.path, "memory.sqlite");
+  const entries = [hit("alpha"), hit("beta")];
+  let matches = [entries[0]!];
+  const open = () => harness({ ...catalogRuntime(entries, async () => matches), memoryDatabasePath: () => dbPath }, local);
+  let h = open();
+  t.after(() => h.stop());
+  let run = 0;
+  const turn = (persisted: boolean) => h.prompt(prompt(), { ...ctx(`run-${++run}`), wakeContextPersisted: persisted } as Context);
+  const names = async (persisted = true) => [...((await turn(persisted))?.appendContext ?? "").matchAll(/<skill name="([^"]+)"/gu)].map(m => m[1]);
+  const reset = () => (h.before as unknown as { onWakeContextReset(agentId: string, sessionId: string): void }).onWakeContextReset("main", "thread");
+
+  assert.deepEqual(await names(), ["alpha"]);
+  assert.equal(await turn(true), undefined, "nothing unrendered means no block at all");
+  matches = entries;
+  assert.deepEqual(await names(), ["beta"], "only the newly admitted skill is emitted");
+  assert.deepEqual(await names(), []);
+
+  h.stop();
+  h = open();
+  assert.deepEqual(await names(), [], "a restart does not repeat what the session already holds");
+  assert.deepEqual(await names(false), ["alpha", "beta"], "positive control: a non-persisting turn repeats every active skill");
+  assert.deepEqual(await names(false), ["alpha", "beta"]);
+
+  reset();
+  assert.deepEqual(await names(), ["alpha", "beta"], "the full set returns once after a reset");
+  assert.deepEqual(await names(), []);
+
+  // The reset itself is durable, even when the session is not loaded.
+  h.stop();
+  h = open();
+  reset();
+  h.stop();
+  h = open();
+  assert.deepEqual(await names(), ["alpha", "beta"]);
+
+  entries[0] = { ...entries[0]!, description: "Rewritten instructions." };
+  assert.deepEqual(await names(), ["alpha"], "changed metadata was never rendered, so it is emitted once");
+  assert.deepEqual(await names(), []);
+});
+
+test("persisted wakes emit overflowed skills later, and a reset during a build keeps the undelivered ones owed", async t => {
+  const entries = [hit("alpha"), hit("beta")];
+  const h = harness(catalogRuntime(entries, async () => entries), local, {}, { ...enabled, maxInjectedChars: 260 } as typeof enabled);
+  t.after(() => h.stop());
+  const turn = async (runId: string) => (await h.prompt(prompt(), { ...ctx(runId), wakeContextPersisted: true } as Context))?.appendContext ?? "";
+  const first = await turn("one"), second = await turn("two");
+  assert.match(first, /name="alpha"/);
+  assert.doesNotMatch(first, /name="beta"/, "positive control: the budget fits a single skill");
+  assert.match(second, /name="beta"/);
+  assert.doesNotMatch(second, /name="alpha"/);
+  assert.equal(await turn("three"), "");
+
+  // The host can reset between build and delivery: only what this turn delivers counts as rendered afterwards.
+  const whisperer = h.before as unknown as { onWakeContextReset(agentId: string, sessionId: string): void };
+  whisperer.onWakeContextReset("main", "thread");
+  assert.match(await turn("four"), /name="alpha"/);
+  const built = await h.before(prompt(), { ...ctx("five"), wakeContextPersisted: true } as Context,
+    ...(["user"] as unknown as [])) as unknown as { finalize(): { appendContext: string } | undefined };
+  whisperer.onWakeContextReset("main", "thread");
+  assert.match(built.finalize()?.appendContext ?? "", /name="beta"/);
+  assert.match(await turn("six"), /name="alpha"/, "alpha was wiped by the reset and is owed again");
+  assert.equal(await turn("seven"), "", "beta was delivered after the reset");
+});
+
+test("cron and heartbeat skills are also emitted once when their session's wake context persists", async t => {
+  const { whispererTriggers } = resolveConfig({ whispererTriggers: { cron: ["skill"], heartbeat: ["skill"] } });
+  const entries = [hit("deploy")];
+  const h = harness(catalogRuntime(entries, async () => entries), local, {}, enabled, whispererTriggers);
+  t.after(() => h.stop());
+  for (const trigger of ["cron", "heartbeat"]) {
+    const turn = (n: number, wakeContextPersisted: boolean) =>
+      h.prompt(prompt(), { ...ctx(`${trigger}-${n}`, trigger), trigger, wakeContextPersisted } as Context);
+    assert.ok(await turn(1, true));
+    assert.equal(await turn(2, true), undefined);
+    assert.ok(await turn(3, false), "run-local routing is unchanged without persistence");
+    assert.ok(await turn(4, false));
+  }
+});
+
+test("a dropped persisted block is not marked rendered", async t => {
+  const entries = [hit("deploy")];
+  const h = harness(catalogRuntime(entries, async () => entries), local);
+  t.after(() => h.stop());
+  const build = (runId: string) => h.before(prompt(), { ...ctx(runId), wakeContextPersisted: true } as Context,
+    ...(["user"] as unknown as [])) as Promise<{ finalize?: () => unknown; onDrop?: () => void } | undefined>;
+  (await build("dropped"))?.onDrop?.();
+  const delivered = await build("delivered");
+  assert.ok(delivered?.finalize?.());
+  assert.equal(await build("after"), undefined);
+});

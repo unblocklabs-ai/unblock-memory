@@ -636,7 +636,7 @@ test("steward is optional and enabled by default; host manifest and runtime reso
       maxCharsPerSession: 0, timeoutMs: 0, excludeChatTypes: ["direct"], extract: true,
       blockerAutoExpireMinutes: 4320, undatedExpireMinutes: 20160, overdueGraceMinutes: 10080,
       decisionResolveChatTypes: ["workspace", "channel"], decisionResolveMinConfidence: 0.85,
-      decisionResolveTimeoutMs: 15_000, decisionBatchSize: 24, mirrorSelfWork: true, signalBridge: true,
+      decisionResolveTimeoutMs: 15_000, decisionBatchSize: 24, mirrorSelfWork: true, signalBridge: true, minSurprise: 0.5,
     });
     assert.deepEqual(resolveConfig(fleet).steward, steward);
   }
@@ -670,7 +670,7 @@ test("steward is optional and enabled by default; host manifest and runtime reso
         extract: false, blockerAutoExpireMinutes: 0, undatedExpireMinutes: 0, overdueGraceMinutes: 0,
         decisionResolveChatTypes: ["workspace" as const, "channel" as const, "group" as const, "direct" as const],
         decisionResolveMinConfidence: 0.9, decisionResolveTimeoutMs: 0,
-        decisionBatchSize: 0, mirrorSelfWork: false, signalBridge: false,
+        decisionBatchSize: 0, mirrorSelfWork: false, signalBridge: false, minSurprise: 0,
       },
     },
   };
@@ -742,6 +742,7 @@ test("steward is optional and enabled by default; host manifest and runtime reso
     { steward: { endpoint: "https://user:pass@remote.example/v1/responses" } },
     { steward: { apiKey: "two words" } },
     { steward: { maxActiveBackground: -1 } },
+    { steward: { expectations: { minSurprise: 1.1 } } },
     { steward: { peopleShadow: { includeInteractionLearning: "yes" } } },
     { steward: { peopleShadow: { maxNewClaimsPerPerson: -1 } } },
     { steward: { peopleShadow: { maxInteractionHandles: 1.5 } } },
@@ -761,18 +762,20 @@ test("steward is optional and enabled by default; host manifest and runtime reso
 
 test("expectationsWhisperer is on by default, preserves explicit 0 = unlimited, and host and runtime reject bad shapes", async () => {
   const validate = await manifestValidator("unblock-memory:test:expectations-whisperer");
-  const defaults = { enabled: true, maxHints: 5, cooldownTurns: 10, dueLeadMs: 86_400_000, maxPayloadChars: 0, includeWorkspaceBlockers: true };
+  const defaults = { enabled: true, maxHints: 5, cooldownTurns: 10, dueLeadMs: 86_400_000, maxPayloadChars: 0, includeWorkspaceBlockers: true,
+    includeForeignOverdueInDirect: false };
   assert.deepEqual(resolveConfig({}).expectationsWhisperer, defaults);
   const host = validate({});
   assert.equal(host.ok, true);
   assert.deepEqual(host.value?.expectationsWhisperer, { enabled: true });
   assert.deepEqual(resolveConfig(host.value).expectationsWhisperer, defaults);
-  const zeros = { enabled: false, maxHints: 0, cooldownTurns: 0, dueLeadMs: 0, maxPayloadChars: 0, includeWorkspaceBlockers: false };
+  const zeros = { enabled: false, maxHints: 0, cooldownTurns: 0, dueLeadMs: 0, maxPayloadChars: 0, includeWorkspaceBlockers: false,
+    includeForeignOverdueInDirect: true };
   assert.equal(validate({ expectationsWhisperer: zeros }).ok, true);
   assert.deepEqual(resolveConfig({ expectationsWhisperer: zeros }).expectationsWhisperer, zeros, "0 is never replaced by a default");
   assert.deepEqual(resolveConfig({ expectationsWhisperer: { maxHints: 2, maxPayloadChars: 4_000 } }).expectationsWhisperer,
     { ...defaults, maxHints: 2, maxPayloadChars: 4_000 });
-  for (const expectationsWhisperer of [null, [], "on", { extra: 1 }, { enabled: "yes" }, { includeWorkspaceBlockers: 1 },
+  for (const expectationsWhisperer of [null, [], "on", { extra: 1 }, { enabled: "yes" }, { includeWorkspaceBlockers: 1 }, { includeForeignOverdueInDirect: 1 },
     { maxHints: -1 }, { cooldownTurns: 1.5 }, { dueLeadMs: "1" }, { maxPayloadChars: -5 }]) {
     assert.equal(validate({ expectationsWhisperer }).ok, false, JSON.stringify(expectationsWhisperer));
     assert.throws(() => resolveConfig({ expectationsWhisperer }), /expectationsWhisperer/u, JSON.stringify(expectationsWhisperer));

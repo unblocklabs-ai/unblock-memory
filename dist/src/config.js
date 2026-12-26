@@ -353,12 +353,13 @@ function resolveSkillWhisperer(value, corpora) {
 function resolveExpectationsWhisperer(value) {
     if (value === undefined)
         return { ...EXPECTATIONS_WHISPERER_DEFAULTS };
-    const { enabled, includeWorkspaceBlockers, ...limits } = EXPECTATIONS_WHISPERER_DEFAULTS;
+    const { enabled, includeWorkspaceBlockers, includeForeignOverdueInDirect, ...limits } = EXPECTATIONS_WHISPERER_DEFAULTS;
     const config = checkedConfig(value, Object.keys(EXPECTATIONS_WHISPERER_DEFAULTS), "expectationsWhisperer");
     // `0` is meaningful and preserved: unlimited hints/payload, no cooldown, overdue-only due window.
     return {
         enabled: boolean(config.enabled, enabled, "unblock-memory expectationsWhisperer.enabled"),
         includeWorkspaceBlockers: boolean(config.includeWorkspaceBlockers, includeWorkspaceBlockers, "unblock-memory expectationsWhisperer.includeWorkspaceBlockers"),
+        includeForeignOverdueInDirect: boolean(config.includeForeignOverdueInDirect, includeForeignOverdueInDirect, "unblock-memory expectationsWhisperer.includeForeignOverdueInDirect"),
         ...resolveLimits(config, limits, "expectationsWhisperer"),
     };
 }

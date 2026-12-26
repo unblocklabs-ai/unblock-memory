@@ -9,8 +9,14 @@ type PromptCredential = () => Promise<string | undefined>;
 type PromptContext = Parameters<PromptHook>[1] & {
     ooda?: Pick<WakeContext, "principal" | "conversationId">;
     abortSignal?: AbortSignal;
+    /** The host stores this turn's block in the session and replays it on later turns, so whisperers emit only what is new. */
+    wakeContextPersisted?: boolean;
 };
 export type WhispererPrompt = (event: Parameters<PromptHook>[0], context: PromptContext, surface?: WhispererSurface, credential?: PromptCredential) => ReturnType<PromptHook>;
+/** A whisperer that tracks what a persisting host already replays, and forgets it once the host drops that context. */
+export type PersistedWakeWhisperer = WhispererPrompt & {
+    onWakeContextReset(agentId: string, sessionId: string): void;
+};
 /**
  * One whisperer's contribution. `finalize` is an optional, synchronous re-render invoked once every admitted whisperer has
  * settled, right before the combined prompt is emitted: it returns the contribution as it may be delivered NOW (e.g.

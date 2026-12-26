@@ -174,7 +174,7 @@ function expectationsPassOptions(
   // Signal Bus verification settings belong to `ooda-signals-bridge`, not this pass.
   const { enabled: _enabled, decisionResolveChatTypes: _resolveChatTypes,
     decisionResolveMinConfidence: _resolveMinConfidence, decisionResolveTimeoutMs: _resolveTimeoutMs,
-    decisionBatchSize: _decisionBatchSize, signalBridge: _signalBridge, ...tuning } = stewardConfig.expectations;
+    decisionBatchSize: _decisionBatchSize, signalBridge: _signalBridge, minSurprise: _minSurprise, ...tuning } = stewardConfig.expectations;
   return {
     ...base,
     ...tuning,

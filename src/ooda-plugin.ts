@@ -56,6 +56,9 @@ import {
   normalizeWhispererBudgets,
 } from "./host-wiring.js";
 
+/** Additions to the SDK's wake contract, read structurally so this builds and runs against SDKs without them. */
+type PersistedWakeContext = WakeContext & { wakeContextPersisted?: unknown };
+type ResettableWakeContributor = WakeContributor & { onWakeContextReset?(sessionId: string): void };
 type Settings = ReturnType<typeof resolveOodaConfig>;
 type GetTool = (context: MemoryToolContext) => ReturnType<OpenClawPluginToolFactory>;
 type HookName = Parameters<OpenClawPluginApi["on"]>[0];
@@ -415,6 +418,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     verify: config.steward.enabled && config.decisionModel.enabled ? { decisionModel: config.decisionModel, minConfidence: expectations.decisionResolveMinConfidence,
       timeoutMs: expectations.decisionResolveTimeoutMs, batchSize: expectations.decisionBatchSize,
       allowedChatTypes: expectations.decisionResolveChatTypes, hostCredential } : undefined,
+    minSurprise: expectations.minSurprise,
   }) : undefined;
   const steward = createStewardRuntime({ ...hooks, registrationMode: "full" }, { config: config.steward, pluginConfig: config, hostCredential,
     timezone: env.timezone,
@@ -557,7 +561,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
       agentId: ctx.agentId, sessionId: ctx.sessionId, sessionKey: ctx.sessionKey, runId: ctx.runId, trigger: surface,
       messageProvider: principal.medium, accountId: principal.accountId, senderId: principal.userId,
       chatId: principal.channelId, chatType: principal.chatType, threadId: principal.threadId, workspaceDir: env.workspaceDir,
-      ooda: ctx, abortSignal,
+      ooda: ctx, abortSignal, wakeContextPersisted: (ctx as PersistedWakeContext).wakeContextPersisted === true,
       ...(!internalWake && surface === "user" && principal.isBot === false ? { inputProvenance: { kind: "external_user" as const } } : {}),
     };
     // A retrieval wake holds back commit-triggered sync until it settles or its deadline passes, whichever comes first.
@@ -584,6 +588,11 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
       }));
   }
 
+  /** The host dropped the session's persisted wake context (compaction, principal change): emit full blocks again. */
+  function onWakeContextReset(sessionId: string) {
+    for (const whisperer of [whisperers.skill, whisperers.expectations]) whisperer?.onWakeContextReset(env.agentId, sessionId);
+  }
+
   function execute(name: string, params: Record<string, unknown>, ctx: ToolCallContext): ReturnType<OodaTool["execute"]> {
     return track((async () => {
       const abortSignal = ctx.signal ? AbortSignal.any([ctx.signal, signal]) : signal;
@@ -604,7 +613,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     })().catch(error => ({ ...jsonResult({ error: error instanceof Error ? error.message : String(error) }), isError: true })));
   }
 
-  return { tools, start, stop, contribute, execute, observeTool, rpc: operator.rpc, cancel: operator.cancel };
+  return { tools, start, stop, contribute, onWakeContextReset, execute, observeTool, rpc: operator.rpc, cancel: operator.cancel };
 }
 
 function register(api: OodaPluginApi): void {
@@ -615,6 +624,8 @@ function register(api: OodaPluginApi): void {
   let current: ReturnType<typeof instance> | undefined, transition = Promise.resolve();
   let retirementFailure: PromiseRejectedResult | undefined;
   let desiredRunning = false;
+  /** Resets reported while no instance runs (e.g. mid config reload), applied by the next one. */
+  const pendingWakeResets = new Set<string>();
   const serial = (action: () => Promise<void> | void) => {
     const next = transition.then(action);
     transition = next.catch(() => {});
@@ -627,6 +638,8 @@ function register(api: OodaPluginApi): void {
       prepared = undefined;
       next.start();
       current = next;
+      for (const sessionId of pendingWakeResets) next.onWakeContextReset(sessionId);
+      pendingWakeResets.clear();
     }
   };
   const stop = async () => {
@@ -661,7 +674,11 @@ function register(api: OodaPluginApi): void {
     kind: "retrieval",
     get deadlineMs() { return settings.wakeDeadlineMs; },
     contribute: ctx => current?.contribute(ctx, "retrieval") ?? Promise.resolve(null),
-  } satisfies WakeContributor & { readonly kind: "retrieval" };
+    onWakeContextReset(sessionId) {
+      if (current) current.onWakeContextReset(sessionId);
+      else pendingWakeResets.add(sessionId);
+    },
+  } satisfies ResettableWakeContributor & { readonly kind: "retrieval" };
   api.registerWakeContributor(retrievalContributor);
   // Human wakes keep the existing combined prompt; only internal wakes use this unmarked contributor.
   let safetyRegistered = false;

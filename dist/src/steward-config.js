@@ -17,7 +17,7 @@ const chatTypes = ["channel", "group", "direct"];
 const expectationChatTypes = ["workspace", "channel", "group", "direct"];
 /** `recall_queries.chat_type` values a skills replay may quote; `"unknown"` covers rows recorded without one. */
 const skillReplayChatTypes = ["workspace", "channel", "group", "direct", "unknown"];
-const DEFAULT_STEWARD_CONFIG = {
+export const DEFAULT_STEWARD_CONFIG = {
     enabled: true, model: "gpt-6.2-sol", reasoning: "medium", endpoint: "https://codex.unblocklabs.ai/v1/responses",
     maxActiveBackground: DEFAULTS.steward.maxActiveBackground,
     maxPassMinutes: DEFAULTS.steward.maxPassMinutes,
@@ -99,6 +99,7 @@ const DEFAULT_STEWARD_CONFIG = {
         decisionBatchSize: 24,
         mirrorSelfWork: true,
         signalBridge: true,
+        minSurprise: 0.5,
     },
     crystals: { enabled: true, ...CRYSTALS_DEFAULTS, allowedCorpora: [...CRYSTALS_DEFAULTS.allowedCorpora] },
     overnight: {
@@ -372,6 +373,7 @@ function resolveExpectations(value) {
         decisionBatchSize: f.int("decisionBatchSize"),
         mirrorSelfWork: f.bool("mirrorSelfWork"),
         signalBridge: f.bool("signalBridge"),
+        minSurprise: f.unit("minSurprise"),
     };
 }
 function resolveCrystals(value) {

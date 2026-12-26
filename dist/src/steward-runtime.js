@@ -112,7 +112,7 @@ export function activeBackgroundStewards() {
 /** One Expectations pass, shared by the background tick and `memory-steward expectations --run`. */
 function expectationsPassOptions(stewardConfig, base, runner, databasePath) {
     // Signal Bus verification settings belong to `ooda-signals-bridge`, not this pass.
-    const { enabled: _enabled, decisionResolveChatTypes: _resolveChatTypes, decisionResolveMinConfidence: _resolveMinConfidence, decisionResolveTimeoutMs: _resolveTimeoutMs, decisionBatchSize: _decisionBatchSize, signalBridge: _signalBridge, ...tuning } = stewardConfig.expectations;
+    const { enabled: _enabled, decisionResolveChatTypes: _resolveChatTypes, decisionResolveMinConfidence: _resolveMinConfidence, decisionResolveTimeoutMs: _resolveTimeoutMs, decisionBatchSize: _decisionBatchSize, signalBridge: _signalBridge, minSurprise: _minSurprise, ...tuning } = stewardConfig.expectations;
     return {
         ...base,
         ...tuning,

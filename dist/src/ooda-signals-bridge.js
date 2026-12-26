@@ -2,6 +2,7 @@ import { ExpectationsStore, listExpectations, SIGNAL_DECISION_SOURCE } from "./e
 import { sliceHeadSafe } from "./text-span.js";
 import { decisionErrorFields } from "./decision-client.js";
 import { isRecord } from "./guards.js";
+import { DEFAULT_STEWARD_CONFIG } from "./steward-config.js";
 import { defaultExpectationDecide, verifyExpectationsFromSignal } from "./steward-expectations.js";
 /**
  * OODA Signal Bus bridge (consumer + surprise producer). Tails `host.signals` from a durable cursor, matches open
@@ -84,8 +85,9 @@ function mayInform(signal, item) {
         (signal.accountId === undefined || signal.accountId === target.accountId);
 }
 const OUTCOMES = { kept: "resolved", right: "resolved", broken: "broken", wrong: "broken" };
-/** `expectation.resolved` for a kept/right (`resolved`) or broken/wrong (`broken`) outcome; expiries and dismissals emit nothing. */
-export function expectationResolvedSignal({ item, status, surprise }) {
+/** `expectation.resolved` for a kept/right (`resolved`) or broken/wrong (`broken`) outcome; expiries and dismissals
+ * emit nothing. Only `minSurprise` decides the gate, for broken outcomes too: a harmless overrun must not wake anyone. */
+export function expectationResolvedSignal({ item, status, surprise }, minSurprise = DEFAULT_STEWARD_CONFIG.expectations.minSurprise) {
     const outcome = OUTCOMES[status];
     if (!outcome)
         return;
@@ -95,7 +97,7 @@ export function expectationResolvedSignal({ item, status, surprise }) {
     return {
         source: SOURCE, kind: "expectation.resolved", key, dedupeKey: `${key}:${outcome}:r${item.revision}`, audience: expectationAudience(item), summary,
         payload: { expectationId: item.id, kind: item.kind, status: outcome, surprise: score, expectedState: item.expectedState, summary },
-        gate: outcome === "broken" || score >= 0.5 ? "auto" : "skip",
+        gate: score >= minSurprise ? "auto" : "skip",
     };
 }
 export function createExpectationSignals(options) {
@@ -118,7 +120,7 @@ export function createExpectationSignals(options) {
     };
     function emitResolved(resolved) {
         for (const entry of resolved) {
-            const input = expectationResolvedSignal(entry);
+            const input = expectationResolvedSignal(entry, options.minSurprise);
             if (!input)
                 continue;
             const emit = signals.emit(input).catch(warn);

@@ -24,6 +24,7 @@ import {
   whispererChatType,
   whispererSurface,
   withFinalize,
+  type PersistedWakeWhisperer,
   type WhispererContribution,
   type WhispererPrompt,
   type WhispererSurface,
@@ -191,7 +192,8 @@ function mergeCompactedSkills(inherited: readonly ActiveSkillEntry[], successor:
   for (const entry of inActivationOrder([...successor])) {
     if (!merged.has(entry.canonicalPath)) merged.set(entry.canonicalPath, { ...entry, addedAtMs: addedAtMs++ });
   }
-  return [...merged.values()].slice(0, MAX_ACTIVE_SKILLS);
+  // The successor starts from a compacted context that holds none of the earlier blocks.
+  return [...merged.values()].slice(0, MAX_ACTIVE_SKILLS).map(entry => ({ ...entry, rendered: false }));
 }
 
 function renderSkills(entries: readonly ActiveSkillEntry[], maxChars: number, emitted?: string[]): string | undefined {
@@ -228,7 +230,7 @@ export function registerSkillWhisperer(
   diagnostics?: WhispererDiagnostics,
   recallLedger?: { writer: RecallLedgerWriter; dbPathForAgent: (agentId: string) => string; recipeHash?: string },
   syntheticInput?: SyntheticInputFilterConfig,
-): WhispererPrompt | undefined {
+): PersistedWakeWhisperer | undefined {
   if (!config.enabled) return;
   const recipeHash = nonBlank(recallLedger?.recipeHash) ?? "default";
   // Resolved `skillWhisperer` limits; `0` is unlimited (and `timeoutMs: 0` inherits the host prompt-hook deadline).
@@ -245,6 +247,8 @@ export function registerSkillWhisperer(
   const sessions = new Map<string, SessionState>();
   const ended = new Map<string, Set<string>>();
   const stores = new Map<string, { store: SkillSessionStore; prunedAt: number }>();
+  /** Sessions whose stored `rendered` flags could not be cleared yet; retried before those flags are trusted again. */
+  const owedResets = new Set<string>();
   const persistedUse = new WeakMap<ActiveSkillEntry, number>();
   let stopped = false;
   const paramsFor = (agentId: string) => ({ cfg: api.config, agentId });
@@ -292,6 +296,22 @@ export function registerSkillWhisperer(
     return state;
   };
 
+  const onWakeContextReset = (agentId: string, scope: string) => {
+    if (stopped) return;
+    for (const state of sessions.values()) {
+      if (state.agentId !== agentId || state.scope !== scope) continue;
+      for (const entry of state.skills?.values() ?? []) entry.rendered = false;
+    }
+    const key = sessionKey(agentId, scope);
+    owedResets.add(key);
+    try {
+      storeFor(agentId, true)?.resetRendered(scope);
+      owedResets.delete(key);
+    } catch {
+      api.logger.warn("unblock-memory skill whisperer could not reset rendered skills; retrying on the next turn");
+    }
+  };
+
   const hydrate = (state: SessionState, store: SkillSessionStore | undefined) => {
     if (!state.skills) {
       const entries = store?.list(state.scope) ?? [];
@@ -320,7 +340,10 @@ export function registerSkillWhisperer(
       // A hydrated timestamp can lag the last actual use by one interval. In-memory touches know the exact time.
       const grace = persistedUse.has(entry) ? 0 : RETENTION_TOUCH_MS;
       if (entry.lastUsedAtMs < cutoff - grace || canonical !== entry.canonicalPath) return [];
-      return [live ? { ...entry, name: live.name, description: live.description } : entry];
+      if (!live) return [entry];
+      // Changed metadata was never rendered: the persisted block still shows the old name or description.
+      const rendered = entry.rendered && live.name === entry.name && live.description === entry.description;
+      return [{ ...entry, name: live.name, description: live.description, rendered }];
     });
   };
 
@@ -356,7 +379,9 @@ export function registerSkillWhisperer(
     const hostSignal = hostContext.abortSignal instanceof AbortSignal ? hostContext.abortSignal : undefined;
     const scope = sessionScope(context);
     if (stopped || !hasWhispererTrigger(context.trigger, surface) || !scope || !runId || !agentId) return;
-    const ephemeral = isEphemeral(surface);
+    const persisted = context.wakeContextPersisted === true;
+    // Cron/heartbeat skills are run-local, unless the host replays them: then they stay visible and must be tracked.
+    const ephemeral = isEphemeral(surface) && !persisted;
     const key = sessionKey(agentId, scope, ephemeral);
     if (ended.get(key)?.has(runId)) return;
     const state = stateFor(key, agentId, scope, context);
@@ -475,9 +500,10 @@ export function registerSkillWhisperer(
     const finish = (entries: readonly ActiveSkillEntry[], additions: readonly ActiveSkillEntry[] = []) => {
       const now = Date.now();
       const combined = [...entries, ...additions];
+      const pending = persisted ? combined.filter(entry => !entry.rendered) : combined;
       // Determine which skills actually fit in the rendered block so overflowed pins are not passively refreshed.
       const rendered: string[] = [];
-      renderSkills(combined, limits.maxInjectedChars, rendered);
+      renderSkills(pending, limits.maxInjectedChars, rendered);
       const renderedSet = new Set(rendered);
       const updated: ActiveSkillEntry[] = [];
       const touches: string[] = [];
@@ -485,30 +511,38 @@ export function registerSkillWhisperer(
       for (const entry of entries) {
         const previous = state.skills?.get(entry.canonicalPath) ?? entry;
         const metadataChanged = entry.name !== previous.name || entry.description !== previous.description;
-        if (!renderedSet.has(entry.canonicalPath) && !metadataChanged) continue;
-        const persisted = persistedUse.get(previous) ?? previous.lastUsedAtMs;
+        const newlyRendered = persisted && renderedSet.has(entry.canonicalPath);
+        const visible = renderedSet.has(entry.canonicalPath) || (persisted && entry.rendered);
+        if (!visible && !metadataChanged) continue;
+        const savedUse = persistedUse.get(previous) ?? previous.lastUsedAtMs;
         const next = { ...entry, lastUsedAtMs: now };
-        if (metadataChanged) updated.push(next);
+        if (metadataChanged || newlyRendered) updated.push(next);
         else {
-          const flush = now - persisted >= RETENTION_TOUCH_MS;
+          const flush = now - savedUse >= RETENTION_TOUCH_MS;
           if (flush) touches.push(entry.canonicalPath);
-          reused.push([next, flush ? now : persisted]);
+          reused.push([next, flush ? now : savedUse]);
         }
       }
       const persist = () => {
         store?.touch(state.scope, touches, now);
-        save(state, [...updated, ...additions], store);
-        for (const [entry, persisted] of reused) {
-          persistedUse.set(entry, persisted);
+        save(state, [...updated, ...additions].map(entry => ({ ...entry, rendered: persisted && renderedSet.has(entry.canonicalPath) })), store);
+        for (const [entry, savedUse] of reused) {
+          // A reset may have landed since this turn was built.
+          entry.rendered = state.skills?.get(entry.canonicalPath)?.rendered;
+          persistedUse.set(entry, savedUse);
           state.skills?.set(entry.canonicalPath, entry);
         }
       };
-      return emit(combined, additions, rendered, persist);
+      return emit(pending, additions, rendered, persist);
     };
 
     const run = async () => {
       try {
         if (!ephemeral) store = storeFor(agentId);
+        if (owedResets.has(sessionKey(agentId, scope))) {
+          store?.resetRendered(scope);
+          owedResets.delete(sessionKey(agentId, scope));
+        }
         const skills = hydrate(state, store);
         state.turn += 1;
         const live = runtime.listSkills && await abortable(runtime.listSkills(params), signal);
@@ -603,7 +637,17 @@ export function registerSkillWhisperer(
           return finish(entries);
         } catch (refreshError) {
           api.logger.warn(`unblock-memory skill whisperer could not refresh active skills: ${routingErrorSummary(refreshError)}`);
-          return entries && emit(entries);
+          if (!entries || !persisted) return entries && emit(entries);
+          // Storage is failing: track what is delivered in memory so the next turn does not repeat it.
+          const rendered: string[] = [];
+          const pending = entries.filter(entry => !entry.rendered);
+          renderSkills(pending, limits.maxInjectedChars, rendered);
+          return emit(pending, [], rendered, () => {
+            for (const path of rendered) {
+              const entry = state.skills?.get(path);
+              if (entry) entry.rendered = true;
+            }
+          });
         }
       } finally {
         clearTimeout(timer);
@@ -632,8 +676,10 @@ export function registerSkillWhisperer(
     const runId = context.runId ?? event.runId;
     const ephemeral = sessions.get(sessionKey(agentId, scope, true));
     // Older tool-hook payloads may omit the trigger; a known ephemeral run still must not pin skills.
-    const runLocal = isEphemeral(whispererSurface(context)) ||
-      !!(ephemeral && (!runId || ephemeral.lastRunId === runId || ephemeral.seenRuns.has(runId)));
+    // A cron/heartbeat run in a persisted session is tracked under the durable key instead.
+    const durableRun = !!runId && sessions.get(sessionKey(agentId, scope))?.lastRunId === runId;
+    const runLocal = !durableRun && (isEphemeral(whispererSurface(context)) ||
+      !!(ephemeral && (!runId || ephemeral.lastRunId === runId || ephemeral.seenRuns.has(runId))));
     if (runLocal && !recallLedger) return;
     const key = sessionKey(agentId, scope, runLocal);
     if (ended.has(key) || (runId && sessions.get(key)?.seenRuns.has(runId))) return;
@@ -673,14 +719,15 @@ export function registerSkillWhisperer(
         createdAtMs: now, agentId, sessionId: context.sessionId, sessionKey: context.sessionKey, runId,
         // Whispered means the model was actually shown the skill, not merely that routing admitted it.
         skillPath: canonicalPath, toolName: isRead ? "read" : "skills_read",
-        wasWhispered: prior?.source === "whisperer" && !!state.rendered?.has(canonicalPath),
+        wasWhispered: prior?.source === "whisperer" && (!!prior.rendered || !!state.rendered?.has(canonicalPath)),
         wasPinned: !!prior,
       } });
       if (runLocal || (!prior && skills.size >= MAX_ACTIVE_SKILLS)) return;
       const entry = matchedByName?.[1] ?? catalog?.get(canonicalPath) ?? readSkillCatalogEntry(canonicalPath);
       save(state, [{ canonicalPath, name: entry.name, description: entry.description,
         source: prior?.source ?? "read", score: prior?.score, addedTurn: prior?.addedTurn ?? state.turn,
-        addedAtMs: prior?.addedAtMs ?? nextAddedAt(state.skills?.values() ?? [], now), lastUsedAtMs: now, openedAtMs: now }], store);
+        addedAtMs: prior?.addedAtMs ?? nextAddedAt(state.skills?.values() ?? [], now), lastUsedAtMs: now, openedAtMs: now,
+        rendered: prior?.rendered && prior.name === entry.name && prior.description === entry.description }], store);
     } catch {
       api.logger.warn("unblock-memory skill whisperer could not pin a read skill");
     }
@@ -712,7 +759,10 @@ export function registerSkillWhisperer(
           if (state && !matches(state)) continue;
           if (ephemeral && !state) continue;
           if (state) retireRun(state);
-          if (compacted && !successor) continue;
+          if (compacted && !successor) {
+            if (!ephemeral) onWakeContextReset(agentId, scope);
+            continue;
+          }
           if (state && !ephemeral) previous.set(scope, state);
           state?.lifetime.abort();
           sessions.delete(key);
@@ -752,8 +802,9 @@ export function registerSkillWhisperer(
     for (const state of sessions.values()) state.lifetime.abort();
     sessions.clear();
     ended.clear();
+    owedResets.clear();
     for (const { store } of stores.values()) store.close();
     stores.clear();
   });
-  return beforePrompt;
+  return Object.assign(beforePrompt, { onWakeContextReset });
 }
