@@ -12,8 +12,6 @@ import { markdownWatcher, NativeMarkdownWatcher } from "../src/markdown-watcher.
 import { resolveSource, resolveSources } from "../src/sources.js";
 import { tempDir } from "./helpers/temp-dir.js";
 
-const native = { skip: process.platform === "darwin" ? false : "FSEvents-backed watching is macOS only" };
-
 async function waitFor(check: () => boolean, label: string): Promise<void> {
   const deadline = Date.now() + 8_000;
   while (!check()) {
@@ -101,7 +99,7 @@ test("opens one watch per deduplicated root however many files it holds, and clo
   assert.equal(opened.length, 3, "neither a late event nor the settling rescan reopens a watch");
 });
 
-test("reports nested creates, edits, deletes and directory moves, ignoring everything else", native, async t => {
+test("reports nested creates, edits, deletes and directory moves, ignoring everything else", async t => {
   const root = await tempDir(t, "unblock-memory-watch-tree-");
   const memory = join(root, "memory"), at = (...parts: string[]) => join(memory, ...parts);
   await write(at("a", "one.md"));
@@ -129,7 +127,7 @@ test("reports nested creates, edits, deletes and directory moves, ignoring every
   assert.deepEqual(errors, []);
 });
 
-test("watches a single file through atomic replacement, deletion and recreation, without its siblings", native, async t => {
+test("watches a single file through atomic replacement, deletion and recreation, without its siblings", async t => {
   const root = await tempDir(t, "unblock-memory-watch-file-");
   const file = join(root, "MEMORY.md");
   await write(file);
@@ -145,7 +143,7 @@ test("watches a single file through atomic replacement, deletion and recreation,
   assert.deepEqual([...new Set(events)], [`change ${file}`]);
 });
 
-test("picks up a root that is created late, removed, and recreated", native, async t => {
+test("picks up a root that is created late, removed, and recreated", async t => {
   const root = await tempDir(t, "unblock-memory-watch-missing-");
   const memory = join(root, "not", "yet", "memory"), file = join(memory, "a.md");
   const { expect, errors } = await open(t, [memory], root);
@@ -160,7 +158,7 @@ test("picks up a root that is created late, removed, and recreated", native, asy
   assert.deepEqual(errors, []);
 });
 
-test("follows symlinked directories and files, and survives link cycles", native, async t => {
+test("follows symlinked directories and files, and survives link cycles", async t => {
   const root = await tempDir(t, "unblock-memory-watch-links-");
   const skills = join(root, "skills"), shared = join(root, "shared");
   await write(join(shared, "deploy", "SKILL.md"));
@@ -313,7 +311,9 @@ test("the first sync waits for healthy baselines when another root fails to watc
   assert.match(JSON.stringify(manager.status()), /cannot watch bad/);
 });
 
-test("the manager debounces native events per collection, invalidates skills, and opens no per-file watch", native, async t => {
+test("the manager debounces native events per collection, invalidates skills, and opens no per-file watch", async t => {
+  const origWatch = markdownWatcher.watch;
+  t.mock.method(markdownWatcher, "watch", (paths: readonly string[], workspace?: string) => origWatch(paths, workspace, "darwin"));
   const watch = t.mock.method(fs, "watch");
   const root = await tempDir(t, "unblock-memory-watch-manager-");
   for (let i = 0; i < 30; i++) await write(join(root, "memory", "topics", `${i}.md`));
