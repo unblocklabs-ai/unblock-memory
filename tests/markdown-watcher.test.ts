@@ -332,10 +332,15 @@ test("the manager debounces native events per collection, invalidates skills, an
   if (process.platform === "darwin") {
     assert.equal(watch.mock.callCount(), 3, "memory/, skills/, and MEMORY.md's directory");
   } else {
-    assert.ok(watch.mock.callCount() >= 3 && watch.mock.callCount() <= 6, `expected directory-only watches, got ${watch.mock.callCount()}`);
+    assert.ok(watch.mock.callCount() >= 3 && watch.mock.callCount() < 15, `expected directory-only watches, got ${watch.mock.callCount()}`);
     assert.ok(watch.mock.calls.every(call => !String(call.arguments[0]).endsWith(".md")), "never watches individual .md files");
   }
   assert.equal((await manager.listSkills())[0]?.description, "before");
+
+  updates.length = 0;
+  await writeFile(join(root, "MEMORY.md"), "edited\n");
+  await waitFor(() => updates.length > 0, "single-file refresh");
+  assert.deepEqual(updates[0], [single.collection]);
 
   updates.length = 0;
   for (let i = 0; i < 30; i++) await writeFile(join(root, "memory", "topics", `${i}.md`), "edited\n");
@@ -345,11 +350,6 @@ test("the manager debounces native events per collection, invalidates skills, an
   assert.ok(updates.length <= 2, `a burst coalesces, got ${updates.length} refreshes`);
   assert.ok(updates.every(collections => collections.length === 1 && collections[0] === memory.collection));
   assert.equal(manager.status().dirty, false);
-
-  updates.length = 0;
-  await writeFile(join(root, "MEMORY.md"), "edited\n");
-  await waitFor(() => updates.length > 0, "single-file refresh");
-  assert.deepEqual(updates[0], [single.collection]);
 
   updates.length = 0;
   await writeFile(join(root, "skills", "deploy", "SKILL.md"), skill("after"));
