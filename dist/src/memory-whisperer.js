@@ -566,7 +566,9 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
             derivedEmitted: 0,
             crystalsEmitted: 0,
         };
-        const log = (level, eventName, fields) => api.logger[level]("unblock-memory memory_whisperer " + JSON.stringify({ event: eventName, agentId, runId, sessionId, stage: turn.stage, ...fields }));
+        const log = (level, eventName, fields) => 
+        // `debug` is optional on the host logger.
+        api.logger[level]?.("unblock-memory memory_whisperer " + JSON.stringify({ event: eventName, agentId, runId, sessionId, stage: turn.stage, ...fields }));
         const state = sessions.admit({
             agentId, scope, runId, sessionId, sessionKey,
             init: previous => previous ?? { passages: new Map(), syntheses: new Map(), crystals: new Map() },
@@ -755,7 +757,7 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
                         log("warn", "candidate_failed", { ...fields, ...failureFields(error) });
                     }
                     else {
-                        log("info", "candidate_completed", fields);
+                        log("debug", "candidate_completed", fields);
                     }
                 },
                 ...(recallLedger ? { onTrace: (recorded) => { recall.traces = recorded; } } : {}),

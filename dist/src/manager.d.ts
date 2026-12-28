@@ -77,8 +77,6 @@ export declare function skillCatalogRevision(entries: Iterable<readonly [string,
 export type SkillSearchCandidate = SkillCatalogEntry & {
     score: number;
 };
-/** Ignore dependency and dot-directories below a watch root (the root itself may live under a dot-directory). */
-export declare function ignoredWatchPath(roots: readonly string[], path: string, isDirectory: boolean | undefined): boolean;
 export declare function readSkillCatalogEntry(path: string): SkillCatalogEntry;
 /**
  * Every QMD connection unblock-memory mutates zeroes the pages it frees, so deleted or superseded plaintext never

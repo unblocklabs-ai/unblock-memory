@@ -539,6 +539,7 @@ IDs, candidate index, elapsed time, request timeout, and safe
 failure codes (`timeout`, `cancelled`, `http_error`, `network_error`,
 `invalid_response`, `credentials`, `unavailable`; HTTP failures include the status).
 Unexpected local errors identify the failed stage without dumping the exception.
+Successful per-candidate judgments log at `debug`; summaries log at `info` and failures at `warn`.
 A single completion record per run includes its outcome/reason, available stage
 timings, `mode`, gate score, topic and query/candidate counts, `queryFallback` flag, `requestsSucceeded`/`requestsFailed`,
 partial-result flag, and emitted hint count. Prompt rebuilds reuse the result without

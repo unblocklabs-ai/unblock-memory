@@ -173,11 +173,13 @@ test("one failed candidate preserves other judgments, score alignment, and safe 
       assert.ok(summary.judgeMs >= 0);
       assert.equal(h.diagnostics.snapshot("bill").memory.judge_candidate_failed, 1);
       assert.equal(h.diagnostics.snapshot("bill").memory.failed, undefined);
+      assert.doesNotMatch([...h.logs, ...h.warnings].join(), /candidate_completed/, "routine judgments stay out of info");
+      assert.equal(h.debugs.filter(line => JSON.parse(line.slice(logPrefix.length)).event === "candidate_completed").length, 5);
       const logCount = h.logs.length;
       assert.equal(await h.before(event, context), result);
       assert.equal(h.logs.length, logCount, "prompt rebuild must not repeat work or logs");
       assert.equal(fetch.mock.callCount(), 6);
-      assert.doesNotMatch([...h.logs, ...h.warnings].join(), /fake-secret|private evidence|private generated query|kids names/);
+      assert.doesNotMatch([...h.logs, ...h.warnings, ...h.debugs].join(), /fake-secret|private evidence|private generated query|kids names/);
     });
   }
 });
@@ -636,10 +638,12 @@ function harness(
   const hooks = new Map<string, (...args: never[]) => unknown>();
   const warnings: string[] = [];
   const logs: string[] = [];
+  const debugs: string[] = [];
   const searches: { query: string; options?: CorpusSearchOptions }[] = [];
   const diagnostics = new WhispererDiagnostics();
   let lookups = 0;
-  const api = { config: {}, logger: { warn: (message: string) => warnings.push(message), info: (message: string) => logs.push(message) },
+  const api = { config: {}, logger: { warn: (message: string) => warnings.push(message), info: (message: string) => logs.push(message),
+    debug: (message: string) => debugs.push(message) },
     on: (name: string, handler: (...args: never[]) => unknown) => hooks.set(name, handler),
   } as unknown as OpenClawPluginApi;
   const before = registerMemoryWhisperer(api, {
@@ -657,7 +661,7 @@ function harness(
     },
   }, { ...config, ...options.config }, options.decisionModel ?? decisionModel, diagnostics, options.recallLedger,
   ...(options.whisperer ? [options.whisperer] : []));
-  return { hooks, warnings, logs, searches, diagnostics, lookups: () => lookups,
+  return { hooks, warnings, logs, debugs, searches, diagnostics, lookups: () => lookups,
     /** What the whisperer delivers: an admitted build with nothing to say is an empty `skipped` contribution. */
     before: (before && (async (...args: Parameters<Before>) => {
       const pending = await (before as unknown as Before)(...args) as WhispererContribution | undefined;

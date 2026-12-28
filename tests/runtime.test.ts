@@ -5,7 +5,7 @@ import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { FSWatcher } from "chokidar";
+import { markdownWatcher } from "../src/markdown-watcher.js";
 import { createStore } from "@unblocklabs/qmd";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/plugin-entry";
 import { QmdMemoryManager } from "../src/manager.js";
@@ -140,7 +140,14 @@ test("closes failed startup attempts before retrying and preserves the startup e
   ], { stateRoot: root });
   const params = { cfg: { agents: { defaults: { workspace: root } } }, agentId: "main" };
   const originalClose = QmdMemoryManager.prototype.close;
-  const watcherClose = t.mock.method(FSWatcher.prototype, "close");
+  const watch = markdownWatcher.watch;
+  let watchersClosed = 0;
+  t.mock.method(markdownWatcher, "watch", (...args: Parameters<typeof watch>) => {
+    const watcher = watch(...args);
+    const close = watcher.close.bind(watcher);
+    watcher.close = () => { watchersClosed++; return close(); };
+    return watcher;
+  });
   const closed: QmdMemoryManager[] = [];
   let attempts = 0;
   t.mock.method(QmdMemoryManager.prototype, "sync", async () => {
@@ -155,7 +162,7 @@ test("closes failed startup attempts before retrying and preserves the startup e
   for (let attempt = 1; attempt <= 2; attempt++) {
     assert.deepEqual(await runtime.getMemorySearchManager(params), { manager: null, error: "initial sync failed" });
     assert.equal(closed.length, attempt);
-    assert.equal(watcherClose.mock.callCount(), attempt);
+    assert.equal(watchersClosed, attempt);
   }
   const { manager } = await runtime.getMemorySearchManager(params);
   assert.ok(manager);
@@ -163,7 +170,7 @@ test("closes failed startup attempts before retrying and preserves the startup e
   await runtime.closeAllMemorySearchManagers();
   assert.equal(new Set(closed).size, 3);
   assert.equal(closed.length, 3);
-  assert.equal(watcherClose.mock.callCount(), 3);
+  assert.equal(watchersClosed, 3);
 });
 
 test("failed startup publishes a closing slot and cannot replace a manager whose cleanup failed", async t => {
@@ -244,13 +251,18 @@ test("per-agent close settles when an admitted sync loses its manager immediatel
   } finally { clearTimeout(timer); }
 });
 
-for (const retirement of ["stop", "reload"] as const) test(`${retirement} releases a session sync waiting for Chokidar readiness`, async t => {
+for (const retirement of ["stop", "reload"] as const) test(`${retirement} releases a session sync waiting for watcher readiness`, async t => {
   const root = await tempDir(t, "unblock-memory-watcher-stop-");
   const runtime = new QmdMemoryRuntime([...sessionCorpora, { name: "memory", kind: "files", paths: ["MEMORY.md"] }],
     { stateRoot: root });
   const params = { cfg: { agents: { defaults: { workspace: root } } }, agentId: "main" };
-  // Withhold the platform events, but let real Chokidar close and remove its listeners.
-  t.mock.method(FSWatcher.prototype, "add", function (this: FSWatcher) { return this; });
+  // Withhold readiness, but let the real watcher close and remove its listeners.
+  const watch = markdownWatcher.watch;
+  t.mock.method(markdownWatcher, "watch", (...args: Parameters<typeof watch>) => {
+    const watcher = watch(...args);
+    t.mock.method(watcher, "emit", () => false);
+    return watcher;
+  });
   t.mock.method(QmdMemoryManager.prototype, "sync", async () => {});
 
   assert.equal((await runtime.startSessionSync(params, true)).status, "started");

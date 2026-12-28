@@ -336,7 +336,7 @@ type TurnTelemetry = {
   crystalsEmitted: number;
 };
 
-type TurnLogger = (level: "info" | "warn", event: string, fields: Record<string, string | number | boolean | null | undefined>) => void;
+type TurnLogger = (level: "debug" | "info" | "warn", event: string, fields: Record<string, string | number | boolean | null | undefined>) => void;
 
 function startOptionalLookup<T>(signal: AbortSignal, log: TurnLogger, event: string, lookup?: () => T[] | Promise<T[]>) {
   const result = { matches: [] as T[], pending: Boolean(lookup) };
@@ -815,7 +815,8 @@ export function registerMemoryWhisperer(
       crystalsEmitted: 0,
     };
     const log: TurnLogger = (level, eventName, fields) =>
-      api.logger[level]("unblock-memory memory_whisperer " + JSON.stringify({ event: eventName, agentId, runId, sessionId, stage: turn.stage, ...fields }));
+      // `debug` is optional on the host logger.
+      api.logger[level]?.("unblock-memory memory_whisperer " + JSON.stringify({ event: eventName, agentId, runId, sessionId, stage: turn.stage, ...fields }));
     const state = sessions.admit({
       agentId, scope, runId, sessionId, sessionKey,
       init: previous => previous ?? { passages: new Map(), syntheses: new Map(), crystals: new Map() },
@@ -1002,7 +1003,7 @@ export function registerMemoryWhisperer(
             diagnostics?.record(agentId, "memory", "judge_candidate_failed");
             log("warn", "candidate_failed", { ...fields, ...failureFields(error) });
           } else {
-            log("info", "candidate_completed", fields);
+            log("debug", "candidate_completed", fields);
           }
         },
         ...(recallLedger ? { onTrace: (recorded: RecallCandidateTrace[]) => { recall.traces = recorded; } } : {}),

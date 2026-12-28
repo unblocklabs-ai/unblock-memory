@@ -9,16 +9,15 @@ import { DatabaseSync } from "node:sqlite";
 import type { Worker } from "node:worker_threads";
 import test from "node:test";
 import { createStore, type QMDStore } from "@unblocklabs/qmd";
-import chokidar, { type FSWatcher } from "chokidar";
 import {
   buildReadResult,
   cleanupRemovedDocuments,
   enableSecureDelete,
   expandSessionSearchHit,
-  ignoredWatchPath,
   QmdMemoryManager,
   type ManagerStore,
 } from "../src/manager.js";
+import { ignoredWatchPath, markdownWatcher, type MarkdownWatcher } from "../src/markdown-watcher.js";
 import { clusterReference, ensureMemoryAnalysisSchema } from "../src/analysis.js";
 import { DEFAULTS } from "../src/defaults.js";
 import { resolveConfig } from "../src/config.js";
@@ -387,11 +386,11 @@ test("watches modified and new Markdown, retries failed refreshes, and stops on 
   const knowledgeSource = resolveSource(workspace, "knowledge/**/*.md");
   const updatedCollections: string[][] = [];
 
-  // The manager's real chokidar watcher; `onDelivered` runs once the manager's own listener has handled each event.
-  const watch = chokidar.watch;
-  let managerWatcher: FSWatcher | undefined;
+  // The manager's real platform watcher; `onDelivered` runs once the manager's own listener has handled each event.
+  const watch = markdownWatcher.watch;
+  let managerWatcher: MarkdownWatcher | undefined;
   let onDelivered = (_path: string) => {};
-  t.mock.method(chokidar, "watch", (...args: Parameters<typeof watch>) => {
+  t.mock.method(markdownWatcher, "watch", (...args: Parameters<typeof watch>) => {
     managerWatcher = watch(...args).on("all", (_event, path) => queueMicrotask(() => onDelivered(path)));
     return managerWatcher;
   });
@@ -486,10 +485,10 @@ test("watches modified and new Markdown, retries failed refreshes, and stops on 
   assert.ok(managerWatcher?.closed, "close() closed the manager's watcher");
   assert.equal(managerWatcher.listenerCount("all"), 0, "no listener remains to deliver a later event");
   // An independent watcher proves the post-close write is a real file event; no refresh follows within a debounce of it.
-  const sentinel = watch(existing, { ignoreInitial: true, persistent: false });
+  const sentinel = watch([existing]);
   t.after(() => sentinel.close());
   await once(sentinel, "ready");
-  const changed = once(sentinel, "change");
+  const changed = once(sentinel, "all");
   await writeFile(existing, "after close\n");
   await changed;
   await delay(DEFAULTS.sqlite.watchDebounceMs);
@@ -500,9 +499,9 @@ test("reports dirty and vector unavailable when a watch event arrives during sta
   const workspace = await tempDir(t, "unblock-memory-watch-status-");
   const path = join(workspace, "MEMORY.md");
   await writeFile(path, "initial\n");
-  const watch = chokidar.watch;
+  const watch = markdownWatcher.watch;
   let changeObserved = false;
-  t.mock.method(chokidar, "watch", (...args: Parameters<typeof watch>) => watch(...args).on("change", () => {
+  t.mock.method(markdownWatcher, "watch", (...args: Parameters<typeof watch>) => watch(...args).on("all", () => {
     changeObserved = true;
   }));
   const refreshStarted = deferred<void>();

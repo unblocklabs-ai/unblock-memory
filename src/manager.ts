@@ -15,7 +15,6 @@ import {
   type FleetCommonsSyncResult,
 } from "./fleet-commons.js";
 import type { AllowedDocumentPaths, QMDStore, VectorSearchResult } from "@unblocklabs/qmd";
-import chokidar, { type FSWatcher } from "chokidar";
 import picomatch from "picomatch";
 import { parseSkillFrontmatter, skillFrontmatterValue } from "./skill-frontmatter.js";
 import {
@@ -71,6 +70,7 @@ import { SessionSyncState, type IndexedSession, type SessionManifest } from "./s
 import { openMemoryDatabase } from "./memory-database.js";
 import { parseSessionMessageSpans, sessionContextSpans, sessionSnippetMessages,
   type SessionMetadata } from "./session-projector.js";
+import { markdownWatcher, NativeMarkdownWatcher, type MarkdownWatcher } from "./markdown-watcher.js";
 import { parseSafeVirtualPath, resolveConfiguredSkillPath, sourceMatchesPath, workspaceVirtualPaths, type ResolvedSource } from "./sources.js";
 import { auditQualityPage, type QualityCursor } from "./quality-audit.js";
 import { qualityTaskPresence } from "./quality-triage.js";
@@ -197,8 +197,8 @@ export type SkillSearchCandidate = SkillCatalogEntry & { score: number };
 type AnalysisStore = ManagerStore & Pick<QMDStore, "internal">;
 type SyncPhases = { updateMs: number; purgeMs: number; embedMs: number };
 type Watcher =
-  | { status: "starting"; watcher: FSWatcher; ready: Promise<void>; settle: () => void }
-  | { status: "ready"; watcher: FSWatcher }
+  | { status: "starting"; watcher: MarkdownWatcher; ready: Promise<void>; settle: () => void }
+  | { status: "ready"; watcher: MarkdownWatcher }
   | { status: "closed" };
 type PassageHit = Pick<VectorSearchResult, "file" | "body" | "bestChunk" | "chunkPos" | "chunkLen" | "displayPath" | "score" | "ref"> & {
   modifiedAt?: string;
@@ -215,26 +215,6 @@ type PassageDocument = {
 type SkillIndexEntry = SkillSearchCandidate & {
   embedding: number[];
 };
-
-/** Dependency/VCS/tool trees never hold watched Markdown worth a recursive walk. */
-function isIgnoredWatchDirectory(name: string): boolean {
-  return name === "node_modules" || name.startsWith(".");
-}
-
-/** Ignore dependency and dot-directories below a watch root (the root itself may live under a dot-directory). */
-export function ignoredWatchPath(roots: readonly string[], path: string, isDirectory: boolean | undefined): boolean {
-  // The deepest containing root wins, so an explicitly configured dot-directory corpus nested in a broader root is watched.
-  const root = roots.filter(candidate => path === candidate || path.startsWith(candidate.endsWith(sep) ? candidate : candidate + sep))
-    .reduce<string | undefined>((deepest, candidate) => deepest === undefined || candidate.length > deepest.length ? candidate : deepest, undefined);
-  if (root === undefined) return false;
-  const parts = relative(root, path).split(sep).filter(Boolean);
-  const last = parts.pop();
-  if (parts.some(isIgnoredWatchDirectory)) return true;
-  if (last === undefined) return false;
-  // Before stats arrive, only the unambiguous heavy trees are pruned; other dot-names wait for `isDirectory`.
-  if (last === "node_modules" || last === ".git" || last === ".venv") return true;
-  return isDirectory === true && isIgnoredWatchDirectory(last);
-}
 
 function readSkillSource(source: ResolvedSource): SkillCatalogEntry[] {
   const entries: SkillCatalogEntry[] = [];
@@ -737,12 +717,14 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     this.#watchMemory = true;
     this.#startWatcher();
     const starting = this.#watcher;
+    // Index only after the watcher's baseline: an edit between the index read and the baseline would never be reported.
+    if (starting?.status === "starting") {
+      await starting.ready;
+      this.#assertOpen();
+      if (this.#watcher === starting) this.#watcher = { status: "ready", watcher: starting.watcher };
+    }
     await this.sync({ reason: "first-use" });
     this.#assertOpen();
-    if (starting?.status !== "starting") return;
-    await starting.ready;
-    this.#assertOpen();
-    if (this.#watcher === starting) this.#watcher = { status: "ready", watcher: starting.watcher };
   }
 
   #getSessionState(): SessionSyncState {
@@ -793,12 +775,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       .filter((source) => source.kind !== "sessions" && source.kind !== "legacy")
       .map((source) => source.watchPath))];
     if (paths.length === 0 || this.#watcher) return;
-    const watcher = chokidar.watch(paths, {
-      ignoreInitial: true,
-      persistent: false,
-      ignored: (path, stats) => ignoredWatchPath(paths, path, stats?.isDirectory()) ||
-        Boolean(stats && !stats.isDirectory() && !path.toLowerCase().endsWith(".md")),
-    });
+    const watcher = markdownWatcher.watch(paths, this.#workspaceDir);
     let settle = () => {};
     const ready = new Promise<void>(resolve => { settle = resolve; });
     this.#watcher = { status: "starting", watcher, ready, settle };
@@ -809,7 +786,8 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     });
     watcher.on("error", (error) => {
       this.#watchError = error instanceof Error ? error.message : String(error);
-      settle();
+      // The native watcher still finishes its baseline and reports ready; Chokidar may never do so after an error.
+      if (!(watcher instanceof NativeMarkdownWatcher)) settle();
     });
     watcher.on("all", (_event, path) => {
       if (this.#closed) return;
@@ -2672,7 +2650,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     this.#watchCollections.clear();
     const watcher = this.#watcher;
     this.#watcher = { status: "closed" };
-    // Chokidar removes its listeners in close(); settle our wait before losing both events.
+    // Watchers remove their listeners in close(); settle our wait before losing both events.
     if (watcher?.status === "starting") watcher.settle();
     if (watcher && watcher.status !== "closed") await cleanup(() => watcher.watcher.close());
     await this.#operationChain?.catch(() => undefined);
