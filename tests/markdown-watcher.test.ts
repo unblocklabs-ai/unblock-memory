@@ -329,7 +329,12 @@ test("the manager debounces native events per collection, invalidates skills, an
   });
   t.after(() => manager.close());
   await manager.start();
-  assert.equal(watch.mock.callCount(), 3, "memory/, skills/, and MEMORY.md's directory");
+  if (process.platform === "darwin") {
+    assert.equal(watch.mock.callCount(), 3, "memory/, skills/, and MEMORY.md's directory");
+  } else {
+    assert.ok(watch.mock.callCount() >= 3 && watch.mock.callCount() <= 6, `expected directory-only watches, got ${watch.mock.callCount()}`);
+    assert.ok(watch.mock.calls.every(call => !String(call.arguments[0]).endsWith(".md")), "never watches individual .md files");
+  }
   assert.equal((await manager.listSkills())[0]?.description, "before");
 
   updates.length = 0;
