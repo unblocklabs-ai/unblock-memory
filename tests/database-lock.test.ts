@@ -111,7 +111,7 @@ test("a repaired database needs no further subprocess on reopen", posix, async t
   assert.equal(repair.mock.callCount(), 1);
 });
 
-for (const code of ["EPERM", "ENOTSUP", "EOPNOTSUPP"]) test(`SQLite creates the database when link fails with ${code}`, posix, async t => {
+for (const code of ["EPERM", "ENOSYS", "ENOTSUP", "EOPNOTSUPP"]) test(`SQLite creates the database when link fails with ${code}`, posix, async t => {
   const root = await tempDir(t, "memory-link-"), path = join(root, "shared.sqlite");
   const link = t.mock.method(fs, "linkSync", () => { throw Object.assign(new Error(code), { code }); });
   syncMocks(t);
@@ -135,4 +135,24 @@ test("a successful but ineffective chmod warns and permits SQL", posix, async t 
   assert.equal(repair.mock.callCount(), 1);
   assert.equal(warning.mock.callCount(), 1);
   assert.match(warning.mock.calls[0].arguments[0], /644 after chmod 0600/);
+  openMemoryDatabase(path).close();
+  assert.equal(repair.mock.callCount(), 1);
+  assert.equal(warning.mock.callCount(), 1);
+  fs.chmodSync(path, 0o640);
+  openMemoryDatabase(path).close();
+  assert.equal(repair.mock.callCount(), 2);
+  assert.equal(warning.mock.callCount(), 2);
+});
+
+test("repair failures report only the last diagnostic or terminating signal", posix, async t => {
+  const path = join(await tempDir(t, "memory-mode-"), "shared.sqlite");
+  fs.writeFileSync(path, "");
+  fs.chmodSync(path, 0o644);
+  const failure = new Error("inline script");
+  t.mock.method(childProcess, "execFileSync", () => { throw failure; });
+  syncMocks(t);
+  Object.assign(failure, { status: 1, stderr: Buffer.from("context\nEACCES\n") });
+  assert.throws(() => openMemoryDatabase(path).close(), { message: "Memory database permission repair failed (EACCES)" });
+  Object.assign(failure, { status: null, signal: "SIGKILL" });
+  assert.throws(() => openMemoryDatabase(path).close(), { message: "Memory database permission repair failed (SIGKILL)" });
 });

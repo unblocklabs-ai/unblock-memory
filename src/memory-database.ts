@@ -88,30 +88,54 @@ function repairDatabaseMode(path: string, file: BigIntStats): void {
   const args = ["--input-type=commonjs", "-e", `
     const fs = require("node:fs");
     const { O_RDONLY, O_WRONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
-    if (!O_NOFOLLOW) throw new Error("Cannot safely repair memory database permissions");
-    const [path, dev, ino, access] = process.argv.slice(1);
-    const fd = fs.openSync(path, (access === "r" ? O_RDONLY : O_WRONLY) | O_NOFOLLOW | O_NONBLOCK);
     try {
-      const file = fs.fstatSync(fd, { bigint: true });
-      if (!file.isFile() || file.dev !== BigInt(dev) || file.ino !== BigInt(ino)) {
-        throw new Error("Memory database changed during permission repair");
-      }
-      fs.fchmodSync(fd, 0o600);
-    } finally { fs.closeSync(fd); }
+      if (!O_NOFOLLOW) throw new Error("Cannot safely repair memory database permissions");
+      const [path, dev, ino, access] = process.argv.slice(1);
+      const fd = fs.openSync(path, (access === "r" ? O_RDONLY : O_WRONLY) | O_NOFOLLOW | O_NONBLOCK);
+      try {
+        const file = fs.fstatSync(fd, { bigint: true });
+        if (!file.isFile() || file.dev !== BigInt(dev) || file.ino !== BigInt(ino)) {
+          throw new Error("Memory database changed during permission repair");
+        }
+        fs.fchmodSync(fd, 0o600);
+      } finally { fs.closeSync(fd); }
+    } catch (error) {
+      console.error(error.code ?? error.message);
+      process.exitCode = 1;
+    }
   `, "--", path, String(file.dev), String(file.ino), file.mode & 0o400n ? "r" : "w"];
   try {
     execFileSync(process.execPath, args, { stdio: "pipe", env: {}, timeout: 15_000, killSignal: "SIGKILL" });
   } catch (error) {
-    // execFileSync's message includes the entire inline script.
-    const reason = error instanceof Error && "code" in error ? error.code
-      : error instanceof Error && "status" in error ? `exit ${error.status}` : "unknown error";
-    throw new Error(`Memory database permission repair failed (${reason})`);
+    throw new Error(`Memory database permission repair failed (${repairFailureReason(error)})`);
   }
+}
+
+// execFileSync's message includes the entire inline script.
+function repairFailureReason(error: unknown): string {
+  if (!(error instanceof Error)) return "unknown error";
+  const status = "status" in error ? error.status : undefined;
+  if (status === null && "signal" in error && error.signal) return String(error.signal);
+  const detail = "stderr" in error ? error.stderr?.toString().trim().split("\n").at(-1) : undefined;
+  if (detail) return detail.slice(0, 200);
+  if ("code" in error && error.code) return String(error.code);
+  return status == null ? "unknown error" : `exit ${status}`;
+}
+
+// Some mounts acknowledge chmod without changing the mode.
+const ineffectiveChmod = new Map<string, bigint>();
+
+function inodeKey(file: BigIntStats): string {
+  return `${file.dev}:${file.ino}`;
 }
 
 function checkDatabaseFile(path: string, file: BigIntStats): BigIntStats {
   if (!file.isFile()) throw new Error("Memory database must be a regular file, not a symlink");
-  if (needsModeRepair(file)) repairDatabaseMode(path, file);
+  const key = inodeKey(file);
+  if (ineffectiveChmod.get(key) !== file.mode) {
+    ineffectiveChmod.delete(key);
+    if (needsModeRepair(file)) repairDatabaseMode(path, file);
+  }
   return file;
 }
 
@@ -126,7 +150,7 @@ function prepareDatabaseFile(path: string): BigIntStats | undefined {
     try { linkSync(temp, path); }
     catch (error) {
       const code = error instanceof Error && "code" in error ? error.code : undefined;
-      if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP") {
+      if (code === "EPERM" || code === "ENOSYS" || code === "ENOTSUP" || code === "EOPNOTSUPP") {
         // Let SQLite create the file only if another opener hasn't already won.
         file = lstatSync(path, { bigint: true, throwIfNoEntry: false });
         if (!file) return;
@@ -150,8 +174,9 @@ export function openMemoryDatabase(path: string, { busyTimeoutMs = DEFAULTS.sqli
     if (!live.isFile() || live.dev !== expected.dev || live.ino !== expected.ino) {
       throw new Error("Memory database changed during open");
     }
-    if (needsModeRepair(live)) {
+    if (needsModeRepair(live) && ineffectiveChmod.get(inodeKey(live)) !== live.mode) {
       if (!needsModeRepair(expected)) throw new Error("Memory database permissions changed during open");
+      if (live.mode === expected.mode) ineffectiveChmod.set(inodeKey(live), live.mode);
       console.warn(`Memory database ${path} remains mode ${(live.mode & 0o7777n).toString(8)} after chmod 0600. Check mount permissions.`);
     }
     db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
