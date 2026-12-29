@@ -247,6 +247,8 @@ function isLoopbackAddress(address: string | undefined): boolean {
   return address === "::1" || /^127(?:\.\d{1,3}){3}$/u.test(v4);
 }
 
+// The standalone hub shares one connection per database per process. Closing the
+// setup fd below would drop POSIX locks held by an earlier connection to that inode.
 function openHubDatabase(path: string): DatabaseSync {
   if (path !== ":memory:") {
     // The DB may contain private briefs. Use owner-only permissions and refuse symlinks.

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
@@ -91,4 +91,48 @@ for (const mode of [0o644, 0o600]) test(`opening a ${mode.toString(8)} database 
   assert.throws(() => openMemoryDatabase(path).close());
   assert.equal(fs.statSync(target).mode & 0o7777, 0o644);
   assert.equal(fs.statSync(target).size, 0);
+});
+
+function syncMocks(t: TestContext) {
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+}
+
+test("a repaired database needs no further subprocess on reopen", posix, async t => {
+  const path = join(await tempDir(t, "memory-mode-"), "shared.sqlite");
+  fs.writeFileSync(path, "");
+  fs.chmodSync(path, 0o644);
+  const repair = t.mock.method(childProcess, "execFileSync");
+  syncMocks(t);
+  openMemoryDatabase(path).close();
+  assert.equal(repair.mock.callCount(), 1);
+  assert.equal(fs.statSync(path).mode & 0o7777, 0o600);
+  openMemoryDatabase(path).close();
+  assert.equal(repair.mock.callCount(), 1);
+});
+
+for (const code of ["EPERM", "ENOTSUP", "EOPNOTSUPP"]) test(`SQLite creates the database when link fails with ${code}`, posix, async t => {
+  const root = await tempDir(t, "memory-link-"), path = join(root, "shared.sqlite");
+  const link = t.mock.method(fs, "linkSync", () => { throw Object.assign(new Error(code), { code }); });
+  syncMocks(t);
+  const mask = process.umask(0o022);
+  try { openMemoryDatabase(path).close(); }
+  finally { process.umask(mask); }
+  assert.equal(link.mock.callCount(), 1);
+  assert.deepEqual(fs.readdirSync(root), ["shared.sqlite"]);
+  assert.equal(fs.statSync(path).mode & 0o7777, 0o600);
+});
+
+test("a successful but ineffective chmod warns and permits SQL", posix, async t => {
+  const path = join(await tempDir(t, "memory-mode-"), "shared.sqlite");
+  fs.writeFileSync(path, "");
+  fs.chmodSync(path, 0o644);
+  const repair = t.mock.method(childProcess, "execFileSync", () => Buffer.alloc(0));
+  const warning = t.mock.method(console, "warn", () => {});
+  syncMocks(t);
+  using db = openMemoryDatabase(path);
+  db.exec("CREATE TABLE probe(n)");
+  assert.equal(repair.mock.callCount(), 1);
+  assert.equal(warning.mock.callCount(), 1);
+  assert.match(warning.mock.calls[0].arguments[0], /644 after chmod 0600/);
 });

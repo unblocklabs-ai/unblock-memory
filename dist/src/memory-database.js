@@ -138,7 +138,7 @@ function needsModeRepair(file) {
 // and closes an fd. Only a separate process may do the rare mode repair. Pin
 // the inspected regular file with O_NOFOLLOW + fstat before changing its mode.
 function repairDatabaseMode(path, file) {
-    execFileSync(process.execPath, ["--input-type=commonjs", "-e", `
+    const args = ["--input-type=commonjs", "-e", `
     const fs = require("node:fs");
     const { O_RDONLY, O_WRONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
     if (!O_NOFOLLOW) throw new Error("Cannot safely repair memory database permissions");
@@ -151,7 +151,23 @@ function repairDatabaseMode(path, file) {
       }
       fs.fchmodSync(fd, 0o600);
     } finally { fs.closeSync(fd); }
-  `, "--", path, String(file.dev), String(file.ino), file.mode & 256n ? "r" : "w"], { stdio: "pipe", env: {} });
+  `, "--", path, String(file.dev), String(file.ino), file.mode & 256n ? "r" : "w"];
+    try {
+        execFileSync(process.execPath, args, { stdio: "pipe", env: {}, timeout: 15_000, killSignal: "SIGKILL" });
+    }
+    catch (error) {
+        // execFileSync's message includes the entire inline script.
+        const reason = error instanceof Error && "code" in error ? error.code
+            : error instanceof Error && "status" in error ? `exit ${error.status}` : "unknown error";
+        throw new Error(`Memory database permission repair failed (${reason})`);
+    }
+}
+function checkDatabaseFile(path, file) {
+    if (!file.isFile())
+        throw new Error("Memory database must be a regular file, not a symlink");
+    if (needsModeRepair(file))
+        repairDatabaseMode(path, file);
+    return file;
 }
 function prepareDatabaseFile(path) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -165,19 +181,25 @@ function prepareDatabaseFile(path) {
             linkSync(temp, path);
         }
         catch (error) {
-            if (!(error instanceof Error && "code" in error && error.code === "EEXIST"))
+            const code = error instanceof Error && "code" in error ? error.code : undefined;
+            if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP") {
+                // Let SQLite create the file only if another opener hasn't already won.
+                file = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+                if (!file)
+                    return;
+            }
+            else if (code !== "EEXIST")
                 throw error;
         }
         finally {
-            unlinkSync(temp);
+            try {
+                unlinkSync(temp);
+            }
+            catch { }
         }
-        file = lstatSync(path, { bigint: true });
+        file ??= lstatSync(path, { bigint: true });
     }
-    if (!file.isFile())
-        throw new Error("Memory database must be a regular file, not a symlink");
-    if (needsModeRepair(file))
-        repairDatabaseMode(path, file);
-    return file;
+    return checkDatabaseFile(path, file);
 }
 /** Separate domain stores share settings, not a monolithic data-access API. */
 export function openMemoryDatabase(path, { busyTimeoutMs = DEFAULTS.sqlite.mainBusyTimeoutMs } = {}) {
@@ -185,9 +207,15 @@ export function openMemoryDatabase(path, { busyTimeoutMs = DEFAULTS.sqlite.mainB
     const db = new DatabaseSync(path);
     try {
         // SQLite opens by name. Reject a changed entry before the first SQL statement.
+        const expected = file ?? checkDatabaseFile(path, lstatSync(path, { bigint: true }));
         const live = lstatSync(path, { bigint: true });
-        if (!live.isFile() || live.dev !== file.dev || live.ino !== file.ino || needsModeRepair(live)) {
+        if (!live.isFile() || live.dev !== expected.dev || live.ino !== expected.ino) {
             throw new Error("Memory database changed during open");
+        }
+        if (needsModeRepair(live)) {
+            if (!needsModeRepair(expected))
+                throw new Error("Memory database permissions changed during open");
+            console.warn(`Memory database ${path} remains mode ${(live.mode & 4095n).toString(8)} after chmod 0600. Check mount permissions.`);
         }
         db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
         enableWal(db, busyTimeoutMs);
