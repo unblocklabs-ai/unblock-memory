@@ -1,5 +1,7 @@
 import { DEFAULTS } from "./defaults.js";
-import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { linkSync, lstatSync, mkdirSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
@@ -73,14 +75,60 @@ function enableWal(db: DatabaseSync, busyTimeoutMs: number): void {
   }
 }
 
+// Windows mode bits only reflect the read-only attribute, not a POSIX permission mask.
+function needsModeRepair(file: BigIntStats): boolean {
+  return process.platform !== "win32" && (file.mode & 0o7777n) !== 0o600n;
+}
+
+// On macOS and Linux, closing ANY descriptor for this inode drops this process's
+// POSIX record locks, even from a worker thread. Node's macOS lchmod also opens
+// and closes an fd. Only a separate process may do the rare mode repair. Pin
+// the inspected regular file with O_NOFOLLOW + fstat before changing its mode.
+function repairDatabaseMode(path: string, file: BigIntStats): void {
+  execFileSync(process.execPath, ["--input-type=commonjs", "-e", `
+    const fs = require("node:fs");
+    const { O_RDONLY, O_WRONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+    if (!O_NOFOLLOW) throw new Error("Cannot safely repair memory database permissions");
+    const [path, dev, ino, access] = process.argv.slice(1);
+    const fd = fs.openSync(path, (access === "r" ? O_RDONLY : O_WRONLY) | O_NOFOLLOW | O_NONBLOCK);
+    try {
+      const file = fs.fstatSync(fd, { bigint: true });
+      if (!file.isFile() || file.dev !== BigInt(dev) || file.ino !== BigInt(ino)) {
+        throw new Error("Memory database changed during permission repair");
+      }
+      fs.fchmodSync(fd, 0o600);
+    } finally { fs.closeSync(fd); }
+  `, "--", path, String(file.dev), String(file.ino), file.mode & 0o400n ? "r" : "w"], { stdio: "pipe", env: {} });
+}
+
+function prepareDatabaseFile(path: string): BigIntStats {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  // Close the private file before publishing it. link never replaces a concurrent
+  // winner, whose inode may already be locked by SQLite in this process.
+  let file = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (!file) {
+    const temp = join(dirname(path), `.memory-${randomUUID()}.tmp`);
+    writeFileSync(temp, "", { flag: "wx", mode: 0o600 });
+    try { linkSync(temp, path); }
+    catch (error) { if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error; }
+    finally { unlinkSync(temp); }
+    file = lstatSync(path, { bigint: true });
+  }
+  if (!file.isFile()) throw new Error("Memory database must be a regular file, not a symlink");
+  if (needsModeRepair(file)) repairDatabaseMode(path, file);
+  return file;
+}
+
 /** Separate domain stores share settings, not a monolithic data-access API. */
 export function openMemoryDatabase(path: string, { busyTimeoutMs = DEFAULTS.sqlite.mainBusyTimeoutMs } = {}): DatabaseSync {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  requireRegularFile(path);
-  const descriptor = openSync(path, constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-  try { fchmodSync(descriptor, 0o600); } finally { closeSync(descriptor); }
+  const file = prepareDatabaseFile(path);
   const db = new DatabaseSync(path);
   try {
+    // SQLite opens by name. Reject a changed entry before the first SQL statement.
+    const live = lstatSync(path, { bigint: true });
+    if (!live.isFile() || live.dev !== file.dev || live.ino !== file.ino || needsModeRepair(live)) {
+      throw new Error("Memory database changed during open");
+    }
     db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
     enableWal(db, busyTimeoutMs);
     // Keep SQLite's default `synchronous=FULL`: under WAL, NORMAL can roll back the last commits on power loss, and privacy
