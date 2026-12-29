@@ -1,3 +1,5 @@
+import type { DecisionModelPluginConfig } from "./decision-client.js";
+import type { SyntheticInputFilterConfig } from "./synthetic-input.js";
 export declare const LEASE_MS = 120000;
 export declare const HEARTBEAT_MS = 20000;
 export type InsideOutConfig = {
@@ -11,5 +13,11 @@ export type InsideOutConfig = {
     heartbeatMs?: number;
     /** Concurrent decision-model grading calls per source (`1` = serial, `0` = unlimited). */
     gradeConcurrency?: number;
+};
+/** The plugin config slice the Inside Out pass and its host wiring read. */
+export type InsideOutPluginConfig = {
+    insideOut: InsideOutConfig;
+    decisionModel: DecisionModelPluginConfig;
+    syntheticInput?: SyntheticInputFilterConfig;
 };
 export declare function resolveInsideOut(value: unknown): InsideOutConfig;

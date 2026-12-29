@@ -7,18 +7,18 @@ import type {
 import { IsLiteralString, Type, type Static, type TObject, type TSchema, type TUnion } from "typebox";
 import { Value } from "typebox/value";
 import { record } from "./guards.js";
-import type { UnblockMemoryConfig } from "./config.js";
 import { renderPeopleWhisper } from "./people-hooks.js";
 import { renderPeopleDossier } from "./people-background.js";
 import {
   DossierConflictError,
   PERSON_DOSSIER_WRITE_SCHEMA,
+  type PeopleConfig,
   type PeopleStore,
 } from "./people-database.js";
 import type { PeopleStorePool as PeopleStores } from "./people-store-pool.js";
 import { getContext, type AgentDisplayName } from "./tool-context.js";
 import type { QmdMemoryRuntime } from "./qmd-runtime.js";
-import { reviewPersonDossier } from "./people-dossier-review.js";
+import { reviewPersonDossier, type DossierReviewConfig } from "./people-dossier-review.js";
 import type { DecisionCredentialSource } from "./decision-client.js";
 import {
   syncSlackDirectory,
@@ -295,7 +295,7 @@ function conflictResult(reason: string) {
 
 async function handleReplaceDossier(params: {
   store: PeopleStore;
-  config: UnblockMemoryConfig;
+  config: DossierReviewConfig;
   runtime: QmdMemoryRuntime;
   active: NonNullable<ReturnType<typeof getContext>>;
   input: ReplaceDossierInput;
@@ -367,7 +367,7 @@ async function handleReplaceDossier(params: {
 
 function createInspectTool(
   stores: PeopleStores,
-  config: UnblockMemoryConfig["people"],
+  config: PeopleConfig,
   ctx: OpenClawPluginToolContext,
   host: "openclaw" | "ooda",
 ) {
@@ -419,7 +419,7 @@ function createInspectTool(
   };
 }
 
-function createUpdateTool(stores: PeopleStores, config: UnblockMemoryConfig, runtime: QmdMemoryRuntime, ctx: OpenClawPluginToolContext,
+function createUpdateTool(stores: PeopleStores, config: DossierReviewConfig, runtime: QmdMemoryRuntime, ctx: OpenClawPluginToolContext,
   agentDisplayName: AgentDisplayName | undefined, host: "openclaw" | "ooda", credential?: DecisionCredentialSource) {
   const active = getContext(ctx);
   if (!active) return null;
@@ -526,7 +526,7 @@ function createSyncTool(
 export function registerPeopleTools(
   api: Pick<OpenClawPluginApi, "registerTool">,
   stores: PeopleStores,
-  config: UnblockMemoryConfig,
+  config: DossierReviewConfig & { people: PeopleConfig },
   runtime: QmdMemoryRuntime,
   directoryReader?: SlackDirectoryReader | ((ctx: OpenClawPluginToolContext) => SlackDirectoryReader | undefined),
   agentDisplayName?: AgentDisplayName,

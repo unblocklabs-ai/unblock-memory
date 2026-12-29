@@ -1,5 +1,7 @@
 import { DEFAULTS } from "./defaults.js";
-import type { ChatType, CorpusConfig } from "./config.js";
+import type { DecisionModelPluginConfig } from "./decision-client.js";
+import type { ChatType } from "./session-chat-type.js";
+import type { CorpusConfig } from "./sources.js";
 
 const { maxSessionEvents, maxSessionBytes, maxEpisodeChars, maxFollowupChars, maxFollowupMessages, maxFeedbackMessages,
   memoryCandidateMaxDocChars, memoryCandidateLimit } = DEFAULTS.responseAudit;
@@ -34,6 +36,9 @@ export type ResponseAuditConfig = {
   episodeConcurrency?: number;
   memoryCorpora: string[];
 } & Partial<typeof episodeLimits & typeof memoryLimits>;
+
+/** The plugin config slice every Response Audit consumer (scheduled audit, cohort readers, People learning) reads. */
+export type ResponseAuditPluginConfig = { responseAudit: ResponseAuditConfig; decisionModel: DecisionModelPluginConfig };
 
 export function responseEpisodeLimits(config: Partial<typeof episodeLimits>) {
   return {

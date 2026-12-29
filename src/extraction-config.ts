@@ -1,5 +1,8 @@
 import { DEFAULTS } from "./defaults.js";
-import type { ChatType, CorpusConfig } from "./config.js";
+import type { DecisionModelPluginConfig, ExtractionModelPluginConfig } from "./decision-client.js";
+import type { ChatType } from "./session-chat-type.js";
+import type { CorpusConfig } from "./sources.js";
+import type { SyntheticInputFilterConfig } from "./synthetic-input.js";
 
 export type ExtractionProposalLimits = Partial<Pick<typeof DEFAULTS.extraction,
   "maxProposals" | "maxFactChars" | "maxQuoteChars" | "maxEvidencePerProposal">>;
@@ -23,6 +26,13 @@ export type ExtractionConfig = { enabled: boolean; publish: boolean; intervalMin
   validatorConcurrency?: number;
   /** @deprecated Accepted for existing configs. Observations never replace prior facts. */
   minReplacement: number } & ExtractionProposalLimits;
+/** The plugin config slice the extraction pass and its host wiring read. */
+export type ExtractionPluginConfig = {
+  extraction: ExtractionConfig;
+  decisionModel: DecisionModelPluginConfig;
+  extractionModel?: ExtractionModelPluginConfig;
+  syntheticInput?: SyntheticInputFilterConfig;
+};
 export function resolveExtraction(value: unknown, corpora: readonly CorpusConfig[]): ExtractionConfig {
   const defaults = { enabled: false, publish: false, intervalMinutes: DEFAULTS.extraction.intervalMinutes,
     chatTypes: [], historyMessages: DEFAULTS.extraction.historyMessages, maxBatches: DEFAULTS.extraction.maxBatches,

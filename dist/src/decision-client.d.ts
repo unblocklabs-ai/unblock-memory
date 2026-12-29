@@ -1,6 +1,5 @@
 import { DecisionError, matchesDecisionModel, type DecisionResult, type ExtractionResult, type FieldMap, type QuestionMap } from "@unblocklabs/decisions";
 import { Type } from "typebox";
-import type { UnblockMemoryConfig } from "./config.js";
 export { matchesDecisionModel, DecisionError as DecisionRequestError, };
 export declare const NOUL_SCHEMA: Type.TObject<{
     type: Type.TLiteral<"noul">;
@@ -12,6 +11,23 @@ export declare const NOUL_ANSWERS_SCHEMA: Type.TObject<{
         noul: Type.TNumber;
     }>>;
 }>;
+/** Resolved `decisionModel` plugin settings. */
+export type DecisionModelPluginConfig = {
+    enabled: boolean;
+    endpoint: string;
+    model: string;
+    apiKey?: string;
+    apiKeyFile?: string;
+    timeoutMs: number;
+};
+/** Resolved `extractionModel` overrides; anything omitted derives from `decisionModel`. */
+export type ExtractionModelPluginConfig = {
+    endpoint?: string;
+    model?: string;
+    apiKey?: string;
+    apiKeyFile?: string;
+    timeoutMs?: number;
+};
 export type DecisionRequestOptions = {
     apiKey: string;
     endpoint?: string;
@@ -46,7 +62,7 @@ export type HostDecisionCredential = (endpoint: string) => string | undefined;
  * Resolution order: explicit inline `apiKey`, explicit `apiKeyFile` (a missing file never selects another key), the
  * ambient `CODEX_LB_API_KEY` for the Codex origin only, then the host's provider key for the endpoint origin.
  */
-export declare function resolveDecisionCredential(config: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "apiKey" | "apiKeyFile"> & {
+export declare function resolveDecisionCredential(config: Pick<DecisionModelPluginConfig, "enabled" | "apiKey" | "apiKeyFile"> & {
     endpoint?: string;
 }, hostCredential?: HostDecisionCredential): Promise<string | undefined>;
 export type EffectiveExtractionModel = {
@@ -58,16 +74,16 @@ export type EffectiveExtractionModel = {
  * Effective extraction endpoint, model, and whisperer-stage timeout derived from `decisionModel` + optional
  * `extractionModel` overrides. Always computed at the callsite so hand-spread configs stay consistent.
  */
-export declare function effectiveExtraction(decisionModel: Pick<UnblockMemoryConfig["decisionModel"], "endpoint" | "model" | "timeoutMs">, extractionModel?: UnblockMemoryConfig["extractionModel"]): EffectiveExtractionModel;
+export declare function effectiveExtraction(decisionModel: Pick<DecisionModelPluginConfig, "endpoint" | "model" | "timeoutMs">, extractionModel?: ExtractionModelPluginConfig): EffectiveExtractionModel;
 /** True when extraction reuses `decisionModel`'s exact credential (no explicit key override and same origin). */
-export declare function sharesDecisionCredential(decisionModel: Pick<UnblockMemoryConfig["decisionModel"], "endpoint">, extractionModel?: UnblockMemoryConfig["extractionModel"]): boolean;
+export declare function sharesDecisionCredential(decisionModel: Pick<DecisionModelPluginConfig, "endpoint">, extractionModel?: ExtractionModelPluginConfig): boolean;
 /**
  * Resolve extraction-model credentials with strict origin isolation:
  * 1. Explicit `extractionModel.apiKey` / `apiKeyFile` (fail-closed; never falls back to decision or host).
  * 2. Exact same origin as `decisionModel.endpoint` → reuses `resolveDecisionCredential(decisionModel, hostCredential)`.
  * 3. Distinct origin → resolves for the extraction origin alone (ambient `CODEX_LB_API_KEY` on Codex, else host key).
  */
-export declare function resolveExtractionCredential(decisionModel: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "endpoint" | "apiKey" | "apiKeyFile">, extractionModel?: UnblockMemoryConfig["extractionModel"], hostCredential?: HostDecisionCredential): Promise<string | undefined>;
+export declare function resolveExtractionCredential(decisionModel: Pick<DecisionModelPluginConfig, "enabled" | "endpoint" | "apiKey" | "apiKeyFile">, extractionModel?: ExtractionModelPluginConfig, hostCredential?: HostDecisionCredential): Promise<string | undefined>;
 /** A shared, already-bound credential lookup (e.g. explicit config, then ambient env, then the host's provider key). */
 export type DecisionCredentialSource = () => Promise<string | undefined>;
 /** One build's consumers share credential I/O, but their abort signals and later builds stay independent. */

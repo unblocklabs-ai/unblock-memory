@@ -1,13 +1,15 @@
 import { Type, type Static, type TSchema } from "typebox";
 import { Value } from "typebox/value";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
-import type { UnblockMemoryConfig } from "./config.js";
 import type { QmdMemoryRuntime } from "./qmd-runtime.js";
-import type { DecisionCredentialSource } from "./decision-client.js";
+import type { DecisionCredentialSource, DecisionModelPluginConfig } from "./decision-client.js";
 import { getContext, type MemoryToolContext } from "./tool-context.js";
 import { reviewRequestContext } from "./review-tools.js";
 import { managerUnavailable, ISO_TIMESTAMP_PATTERN, type MemoryManager } from "./memory-tools.js";
+import type { QualityAuditConfig } from "./quality-audit.js";
 import { jsonResult } from "./tool-result.js";
+
+type CurationToolsConfig = { qualityAudit: QualityAuditConfig; decisionModel: DecisionModelPluginConfig };
 
 /** A tool that parses its parameters, then runs against this agent's memory manager (unavailable if none opens). */
 type ManagerToolDescriptor<Parameters extends TSchema> = {
@@ -159,7 +161,7 @@ const auditQualityParameters = Type.Object({
   }, { additionalProperties: false })),
 }, { additionalProperties: false });
 
-function createAuditQualityTool(runtime: QmdMemoryRuntime, ctx: MemoryToolContext, config: UnblockMemoryConfig,
+function createAuditQualityTool(runtime: QmdMemoryRuntime, ctx: MemoryToolContext, config: CurationToolsConfig,
   credential?: DecisionCredentialSource) {
   const active = getContext(ctx);
   if (!active) return null;
@@ -259,7 +261,7 @@ const updateMaintenanceTool = managerTool({
   },
 });
 
-export function registerCurationTools(api: Pick<OpenClawPluginApi, "registerTool">, runtime: QmdMemoryRuntime, config: UnblockMemoryConfig,
+export function registerCurationTools(api: Pick<OpenClawPluginApi, "registerTool">, runtime: QmdMemoryRuntime, config: CurationToolsConfig,
   credential?: DecisionCredentialSource) {
   registerManagerTool(api, runtime, reclusterTool);
   registerManagerTool(api, runtime, listClustersTool);

@@ -2,11 +2,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
-import { HOST_PROMPT_HOOK_TIMEOUT_MS, type UnblockMemoryConfig } from "./config.js";
-import { DEFAULTS } from "./defaults.js";
+import { DEFAULTS, HOST_PROMPT_HOOK_TIMEOUT_MS } from "./defaults.js";
 import { readSkillCatalogEntry, skillCatalogRevision, type SkillCatalogEntry, type SkillSearchCandidate } from "./manager.js";
 import { scoreSkillCatalog } from "./decision-ranking.js";
-import { decisionErrorFields, decisionStageDeadline, isDecisionTimeout, resolveDecisionCredential, DecisionRequestError } from "./decision-client.js";
+import {
+  decisionErrorFields, decisionStageDeadline, isDecisionTimeout, resolveDecisionCredential, DecisionRequestError,
+  type DecisionModelPluginConfig,
+} from "./decision-client.js";
 import { buildSkillWhispererQuery, MAX_SKILL_QUERY_CHARS, recentSkillMessages } from "./whisperer-context.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
 import type { RecallLedgerEvent, RecallLedgerWriter, SkillRoutingRecord } from "./recall-ledger.js";
@@ -29,6 +31,18 @@ import {
   type WhispererPrompt,
   type WhispererSurface,
 } from "./whisperer-prompt.js";
+
+/** Resolved `skillWhisperer` settings. */
+export type SkillWhispererConfig = Partial<Record<
+  "maxCandidates" | "maxDirectCatalogSkills" | "maxMatchesPerTurn" | "maxInjectedChars" | "timeoutMs", number>> & {
+  enabled: boolean;
+  historyMessages: number;
+  minScore: number;
+  /** Legacy fleet setting; active skills no longer cool down. */
+  cooldownTurns: number;
+  /** Retrieval recipe label stamped on skill routing exposures (A/B experiments). Resolved default: `"default"`. */
+  recipeHash?: string;
+};
 
 const settings = DEFAULTS.skillWhisperer;
 // Tracker sizes; `0` = unlimited.
@@ -217,7 +231,7 @@ function renderSkills(entries: readonly ActiveSkillEntry[], maxChars: number, em
 /** Fingerprint the effective routing settings; the legacy cooldown no longer affects routing.
  * @public For callers assigning experiment recipes.
  */
-export function skillRecipeHash(config: UnblockMemoryConfig["skillWhisperer"]): string {
+export function skillRecipeHash(config: SkillWhispererConfig): string {
   const { enabled, historyMessages, minScore } = config;
   return createHash("sha256").update(JSON.stringify(["skill_whisperer", enabled, historyMessages, minScore])).digest("hex");
 }
@@ -225,8 +239,8 @@ export function skillRecipeHash(config: UnblockMemoryConfig["skillWhisperer"]): 
 export function registerSkillWhisperer(
   api: Pick<OpenClawPluginApi, "config" | "on" | "logger">,
   runtime: SkillWhispererRuntime,
-  config: UnblockMemoryConfig["skillWhisperer"],
-  decisionModel: UnblockMemoryConfig["decisionModel"],
+  config: SkillWhispererConfig,
+  decisionModel: DecisionModelPluginConfig,
   diagnostics?: WhispererDiagnostics,
   recallLedger?: { writer: RecallLedgerWriter; dbPathForAgent: (agentId: string) => string; recipeHash?: string },
   syntheticInput?: SyntheticInputFilterConfig,

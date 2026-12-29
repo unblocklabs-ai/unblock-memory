@@ -15,7 +15,6 @@ import {
   type QuestionMap,
 } from "@unblocklabs/decisions";
 import { Type } from "typebox";
-import type { UnblockMemoryConfig } from "./config.js";
 import { DEFAULTS } from "./defaults.js";
 import { record } from "./guards.js";
 
@@ -28,6 +27,25 @@ export const NOUL_SCHEMA = Type.Object({
   type: Type.Literal("noul"), noul: Type.Number({ minimum: 0, maximum: 1 }),
 });
 export const NOUL_ANSWERS_SCHEMA = Type.Object({ answers: Type.Record(Type.String(), NOUL_SCHEMA) });
+
+/** Resolved `decisionModel` plugin settings. */
+export type DecisionModelPluginConfig = {
+  enabled: boolean;
+  endpoint: string;
+  model: string;
+  apiKey?: string;
+  apiKeyFile?: string;
+  timeoutMs: number;
+};
+
+/** Resolved `extractionModel` overrides; anything omitted derives from `decisionModel`. */
+export type ExtractionModelPluginConfig = {
+  endpoint?: string;
+  model?: string;
+  apiKey?: string;
+  apiKeyFile?: string;
+  timeoutMs?: number;
+};
 
 export type DecisionRequestOptions = {
   apiKey: string;
@@ -102,7 +120,7 @@ export type HostDecisionCredential = (endpoint: string) => string | undefined;
  * ambient `CODEX_LB_API_KEY` for the Codex origin only, then the host's provider key for the endpoint origin.
  */
 export async function resolveDecisionCredential(
-  config: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "apiKey" | "apiKeyFile"> & { endpoint?: string },
+  config: Pick<DecisionModelPluginConfig, "enabled" | "apiKey" | "apiKeyFile"> & { endpoint?: string },
   hostCredential?: HostDecisionCredential,
 ): Promise<string | undefined> {
   if (!config.enabled) return undefined;
@@ -150,8 +168,8 @@ function normalizeExtractionEndpoint(endpoint: string): string {
  * `extractionModel` overrides. Always computed at the callsite so hand-spread configs stay consistent.
  */
 export function effectiveExtraction(
-  decisionModel: Pick<UnblockMemoryConfig["decisionModel"], "endpoint" | "model" | "timeoutMs">,
-  extractionModel?: UnblockMemoryConfig["extractionModel"],
+  decisionModel: Pick<DecisionModelPluginConfig, "endpoint" | "model" | "timeoutMs">,
+  extractionModel?: ExtractionModelPluginConfig,
 ): EffectiveExtractionModel {
   const endpoint = extractionModel?.endpoint !== undefined
     ? normalizeExtractionEndpoint(extractionModel.endpoint)
@@ -165,8 +183,8 @@ export function effectiveExtraction(
 
 /** True when extraction reuses `decisionModel`'s exact credential (no explicit key override and same origin). */
 export function sharesDecisionCredential(
-  decisionModel: Pick<UnblockMemoryConfig["decisionModel"], "endpoint">,
-  extractionModel?: UnblockMemoryConfig["extractionModel"],
+  decisionModel: Pick<DecisionModelPluginConfig, "endpoint">,
+  extractionModel?: ExtractionModelPluginConfig,
 ): boolean {
   if (!extractionModel) return true;
   if (extractionModel.apiKey !== undefined || extractionModel.apiKeyFile !== undefined) return false;
@@ -185,8 +203,8 @@ export function sharesDecisionCredential(
  * 3. Distinct origin → resolves for the extraction origin alone (ambient `CODEX_LB_API_KEY` on Codex, else host key).
  */
 export async function resolveExtractionCredential(
-  decisionModel: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "endpoint" | "apiKey" | "apiKeyFile">,
-  extractionModel?: UnblockMemoryConfig["extractionModel"],
+  decisionModel: Pick<DecisionModelPluginConfig, "enabled" | "endpoint" | "apiKey" | "apiKeyFile">,
+  extractionModel?: ExtractionModelPluginConfig,
   hostCredential?: HostDecisionCredential,
 ): Promise<string | undefined> {
   if (!decisionModel.enabled) return undefined;

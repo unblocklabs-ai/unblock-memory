@@ -1,4 +1,24 @@
-import type { ChatType, FileCorpusConfig, SkillCorpusConfig } from "./config.js";
+import type { ChatType } from "./session-chat-type.js";
+export type FileCorpusConfig = {
+    name: string;
+    kind: "files";
+    paths: readonly string[];
+};
+export type SkillCorpusConfig = {
+    name: "skills";
+    kind: "skills";
+    paths: readonly string[];
+};
+type SessionCorpusConfig = {
+    name: "sessions";
+    kind: "sessions";
+    chatTypes: readonly ChatType[];
+    maxExpandedTokens: number;
+    syncIntervalMinutes: number;
+    includeAutomation?: boolean;
+    maxAgeDays?: number;
+};
+export type CorpusConfig = FileCorpusConfig | SkillCorpusConfig | SessionCorpusConfig;
 export type ResolvedSource = {
     collection: string;
     corpus: string;
@@ -29,3 +49,4 @@ export declare function workspaceVirtualPaths(path: string, workspaceDir: string
     relativePath: string;
     normalized: string;
 }, void, unknown>;
+export {};

@@ -204,6 +204,7 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
   const peopleStores = new PeopleStores(peopleStoreOptions(config.people));
   // Always reconcile so disabling PeopleSQL or promoting Steward publishing disables previously owned jobs.
   registerPeopleLearning(api, config, peopleStores, {
+    resolveConfig,
     stewardOwnsPublishing: (resolved) =>
       resolved.steward.enabled && resolved.steward.peopleShadow.enabled && resolved.steward.peopleShadow.mode === "publish",
   });

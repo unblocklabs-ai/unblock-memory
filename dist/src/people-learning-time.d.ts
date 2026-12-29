@@ -31,8 +31,8 @@ export declare function freshPeopleReview(ledger: Pick<PeopleLearningStore, "get
         assertionReviews: {
             correctionsCheckedAt?: string | undefined;
             reason: string;
-            disposition: "retired" | "unresolved" | "revalidated" | "corrected";
             reviewedAt: string;
+            disposition: "retired" | "unresolved" | "revalidated" | "corrected";
             sourceRefs: string[];
             assertionId: string;
         }[];

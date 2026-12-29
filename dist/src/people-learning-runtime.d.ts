@@ -1,7 +1,7 @@
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
-import { type UnblockMemoryConfig } from "./config.js";
 import { PeopleStores } from "./people-store.js";
 import { type inventoryPeople, type ReviewKind } from "./people-learning-inventory.js";
+import { type PeopleLearningPluginConfig } from "./people-learning-config.js";
 type PeopleLearningLimits = Pick<Parameters<typeof inventoryPeople>[0], "maxSessionEvents" | "maxSessionBytes"> & {
     legacyBacklogMaxBytes?: number;
     cachedResponseLookbackDays?: number;
@@ -20,7 +20,7 @@ export type PeopleManifestEnsureResult = {
  */
 export declare function ensurePeopleLearningManifests(options: {
     cfg: OpenClawConfig;
-    config: UnblockMemoryConfig;
+    config: PeopleLearningPluginConfig;
     agentId: string;
     stateRoot?: string;
     stores?: PeopleStores;
@@ -28,16 +28,18 @@ export declare function ensurePeopleLearningManifests(options: {
     limits?: PeopleLearningLimits;
     signal?: AbortSignal;
 }): Promise<PeopleManifestEnsureResult[]>;
-export type RegisterPeopleLearningOptions = {
+export type RegisterPeopleLearningOptions<Config extends PeopleLearningPluginConfig = PeopleLearningPluginConfig> = {
+    /** The host's root config resolver, applied to the live plugin entry on every service start and cron reconcile. */
+    resolveConfig: (pluginConfig: unknown) => Config;
     /**
      * When Steward publishes People Learning directly (`steward.peopleShadow.mode: "publish"`), the legacy
      * `unblock-memory:people-learning:*` crons are disabled (history preserved) and never created. Evaluated against the
      * live plugin config on every reconcile so a reload that switches back to `"shadow"` re-enables them.
      */
-    stewardOwnsPublishing?: boolean | ((config: UnblockMemoryConfig) => boolean);
+    stewardOwnsPublishing?: boolean | ((config: Config) => boolean);
     limits?: PeopleLearningLimits;
 };
-export declare function registerPeopleLearning(api: OpenClawPluginApi, initial: UnblockMemoryConfig, stores: PeopleStores, options?: RegisterPeopleLearningOptions): void;
+export declare function registerPeopleLearning<Config extends PeopleLearningPluginConfig>(api: OpenClawPluginApi, initial: Config, stores: PeopleStores, options: RegisterPeopleLearningOptions<Config>): void;
 /** Operator CLI keeps raw review output private; no main-agent default. */
-export declare function registerPeopleLearningCli(api: OpenClawPluginApi, config: UnblockMemoryConfig, limits?: PeopleLearningLimits): void;
+export declare function registerPeopleLearningCli(api: OpenClawPluginApi, config: PeopleLearningPluginConfig, limits?: PeopleLearningLimits): void;
 export {};

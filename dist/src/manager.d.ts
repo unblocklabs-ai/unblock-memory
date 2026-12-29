@@ -1,9 +1,10 @@
+import { DEFAULTS } from "./defaults.js";
 import type { ExtractionConfig } from "./extraction-config.js";
 import { type FleetCommonsConfig, type FleetCommonsSyncResult } from "./fleet-commons.js";
 import type { QMDStore } from "@unblocklabs/qmd";
 import { type AnalysisRunner, type MemoryAnalysisSummary, type MemoryClusterDetail, type MemoryClusterList, type MemoryClusterSort, type MemoryReclusterOptions } from "./analysis.js";
 import type { CorpusMemorySearchResult, CorpusSearchOptions, MemoryEmbeddingProbeResult, MemoryProviderStatus, MemoryReadCursor, MemoryReadResult, MemoryRequestContext, MemorySearchManagerContract, MemorySyncParams } from "./contracts.js";
-import type { ChatType } from "./config.js";
+import type { ChatType } from "./session-chat-type.js";
 import { CurationStore, type MaintenanceStatus, type MaintenanceTask, type TemporalBasis } from "./curation.js";
 import { type SessionSyncResult, type SessionSyncWorkerTracker } from "./session-sync.js";
 import { type IndexedSession, type SessionManifest } from "./session-sync-state.js";
@@ -19,6 +20,8 @@ import { type QmdMaintenancePolicy } from "./qmd-purge-worker.js";
 import { type LegacyImport } from "./qmd-legacy-import.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 export { expandSessionSearchHit } from "./memory-passage.js";
+/** Resolved `retrieval` settings. */
+export type RetrievalConfig = typeof DEFAULTS.retrieval;
 /**
  * QMD purge maintenance policy (`qmdMaintenance.*`, bundled from `defaults.json`): coalesced FTS optimize for strict
  * appends, freelist-driven VACUUM cooldown, incremental-vacuum batch and the bounded shutdown flush.
@@ -115,17 +118,17 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
                 [k: string]: {
                     calls: number;
                     outcomes: {
+                        cancelled?: number | undefined;
                         ok?: number | undefined;
                         partial?: number | undefined;
-                        cancelled?: number | undefined;
-                        skipped?: number | undefined;
                         empty?: number | undefined;
-                        degraded?: number | undefined;
-                        timed_out?: number | undefined;
                         failed?: number | undefined;
+                        timed_out?: number | undefined;
+                        skipped?: number | undefined;
+                        degraded?: number | undefined;
                     };
                     slowestRecent: {
-                        outcome: "ok" | "partial" | "cancelled" | "skipped" | "empty" | "degraded" | "timed_out" | "failed";
+                        outcome: "cancelled" | "ok" | "partial" | "empty" | "failed" | "timed_out" | "skipped" | "degraded";
                         setupMs?: number | undefined;
                         queueWaitMs?: number | undefined;
                         metadataMs?: number | undefined;

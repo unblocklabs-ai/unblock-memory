@@ -3,7 +3,31 @@ import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import picomatch from "picomatch";
-import type { ChatType, FileCorpusConfig, SkillCorpusConfig } from "./config.js";
+import type { ChatType } from "./session-chat-type.js";
+
+export type FileCorpusConfig = {
+  name: string;
+  kind: "files";
+  paths: readonly string[];
+};
+
+export type SkillCorpusConfig = {
+  name: "skills";
+  kind: "skills";
+  paths: readonly string[];
+};
+
+type SessionCorpusConfig = {
+  name: "sessions";
+  kind: "sessions";
+  chatTypes: readonly ChatType[];
+  maxExpandedTokens: number;
+  syncIntervalMinutes: number;
+  includeAutomation?: boolean;
+  maxAgeDays?: number;
+};
+
+export type CorpusConfig = FileCorpusConfig | SkillCorpusConfig | SessionCorpusConfig;
 
 const GLOB_MAGIC = /[*?[{(]/;
 

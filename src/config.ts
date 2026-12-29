@@ -1,4 +1,4 @@
-import { DEFAULTS, WHISPERER_NAMES } from "./defaults.js";
+import { DEFAULTS, HOST_PROMPT_HOOK_TIMEOUT_MS, WHISPERER_NAMES } from "./defaults.js";
 import { isAbsolute } from "node:path";
 import { isRecord } from "./guards.js";
 import { MAX_TIMEOUT_MS } from "./long-timer.js";
@@ -17,8 +17,18 @@ import { DEFAULT_LEARNING, resolvePeopleLearning, type PeopleLearningConfig } fr
 import { resolveInsideOut, type InsideOutConfig } from "./inside-out-config.js";
 import { resolveSafetyWhisperer, type SafetyWhispererConfig } from "./safety-config.js";
 import { resolveMyTurn, type MyTurnConfig } from "./my-turn.js";
+import type { DecisionModelPluginConfig, ExtractionModelPluginConfig } from "./decision-client.js";
+import type { EventsToolsConfig } from "./events-reader.js";
+import type { EvidenceReviewConfig } from "./evidence-review.js";
+import type { QmdMaintenanceConfig, RetrievalConfig } from "./manager.js";
+import type { MemoryWhispererConfig, MemoryWhispererMode } from "./memory-whisperer.js";
+import type { PeopleConfig } from "./people-database.js";
+import type { QualityAuditConfig } from "./quality-audit.js";
 import type { RecallLedgerConfig } from "./recall-ledger.js";
-import type { QmdMaintenanceConfig } from "./manager.js";
+import type { ChatType, SessionChatType } from "./session-chat-type.js";
+import type { SkillWhispererConfig } from "./skill-whisperer.js";
+import type { CorpusConfig, FileCorpusConfig, SkillCorpusConfig } from "./sources.js";
+import type { WhispererName, WhispererTriggersConfig } from "./whisperer-prompt.js";
 import { resolveStewardConfig, type StewardConfig } from "./steward-config.js";
 import { SYNTHETIC_INPUT_FAMILIES, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { EXPECTATIONS_WHISPERER_DEFAULTS, type ExpectationsWhispererConfig } from "./expectations-whisperer.js";
@@ -30,36 +40,22 @@ import {
   DEFAULT_CRYSTAL_LTM_RANK_BOOST, DEFAULT_CRYSTAL_MATCH_MIN_SHARED_TOKENS, DEFAULT_CRYSTAL_MATCH_MIN_TOKEN_OVERLAP,
 } from "./memory-crystals.js";
 
+/**
+ * Composes every package's own config slice. Lower layers import their slice from its owner, never from here; these
+ * re-exports keep this module's published surface.
+ * @public
+ */
+export type {
+  ChatType, CorpusConfig, DecisionModelPluginConfig, ExtractionModelPluginConfig, FileCorpusConfig, MemoryWhispererMode,
+  SkillCorpusConfig, WhispererName, WhispererTriggersConfig,
+};
+export { HOST_PROMPT_HOOK_TIMEOUT_MS, WHISPERER_NAMES };
+
 const DEFAULT_PATHS = ["MEMORY.md", "USER.md", "memory/*.md", "memory/!(dreaming)/**/*.md"] as const;
 const DEFAULT_SESSION_MAX_EXPANDED_TOKENS = 500;
 
-export type FileCorpusConfig = {
-  name: string;
-  kind: "files";
-  paths: readonly string[];
-};
-
-export type SkillCorpusConfig = {
-  name: "skills";
-  kind: "skills";
-  paths: readonly string[];
-};
-
-const CHAT_TYPES = ["channel", "group", "direct"] as const;
-export type ChatType = (typeof CHAT_TYPES)[number] | "internal";
-const OODA_CHAT_TYPES = [...CHAT_TYPES, "internal"] as const;
-
-type SessionCorpusConfig = {
-  name: "sessions";
-  kind: "sessions";
-  chatTypes: readonly ChatType[];
-  maxExpandedTokens: number;
-  syncIntervalMinutes: number;
-  includeAutomation?: boolean;
-  maxAgeDays?: number;
-};
-
-export type CorpusConfig = FileCorpusConfig | SkillCorpusConfig | SessionCorpusConfig;
+const CHAT_TYPES = ["channel", "group", "direct"] as const satisfies readonly SessionChatType[];
+const OODA_CHAT_TYPES = [...CHAT_TYPES, "internal"] as const satisfies readonly ChatType[];
 
 export const DEFAULT_CORPORA: readonly FileCorpusConfig[] = [
   {
@@ -68,32 +64,6 @@ export const DEFAULT_CORPORA: readonly FileCorpusConfig[] = [
     paths: DEFAULT_PATHS,
   },
 ];
-
-export type DecisionModelPluginConfig = {
-  enabled: boolean;
-  endpoint: string;
-  model: string;
-  apiKey?: string;
-  apiKeyFile?: string;
-  timeoutMs: number;
-};
-
-export type ExtractionModelPluginConfig = {
-  endpoint?: string;
-  model?: string;
-  apiKey?: string;
-  apiKeyFile?: string;
-  timeoutMs?: number;
-};
-
-export const HOST_PROMPT_HOOK_TIMEOUT_MS = 15_000;
-export { WHISPERER_NAMES };
-export type WhispererName = (typeof WHISPERER_NAMES)[number];
-export type WhispererTriggersConfig = {
-  cron: readonly WhispererName[];
-  subagent: readonly WhispererName[];
-  heartbeat: readonly WhispererName[];
-};
 
 const RETRIEVAL_DEFAULTS = DEFAULTS.retrieval;
 const skill = DEFAULTS.skillWhisperer;
@@ -113,8 +83,8 @@ export type UnblockMemoryConfig = {
   /** Off by default: the sanitized fleet-wide Commons feed, projected into QMD as the searchable `"fleet"` corpus. */
   fleetCommons: FleetCommonsConfig;
   corpora: readonly CorpusConfig[];
-  eventsTools: typeof DEFAULTS.eventsTools & { chatTypes: readonly ChatType[] };
-  retrieval: typeof RETRIEVAL_DEFAULTS;
+  eventsTools: EventsToolsConfig;
+  retrieval: RetrievalConfig;
   keepEmbeddingModelWarm: boolean;
   /** Opt-in: register `before_agent_finalize` returning `finalize` to bypass OpenClaw's built-in `openclaw.plan-completion-check` nudge. */
   disablePlanCompletionCheck: boolean;
@@ -122,74 +92,14 @@ export type UnblockMemoryConfig = {
   analysis: { executable?: string };
   decisionModel: DecisionModelPluginConfig;
   extractionModel?: ExtractionModelPluginConfig;
-  qualityAudit: { enabled: boolean; corpora: readonly string[]; minNoise: number };
-  evidenceReview: { enabled: boolean; corpora: readonly string[] };
+  qualityAudit: QualityAuditConfig;
+  evidenceReview: EvidenceReviewConfig;
   responseAudit: ResponseAuditConfig;
   insideOut: InsideOutConfig;
   peoplePrimer: PeoplePrimerConfig;
-  people: {
-    enabled: boolean;
-    whisperer: { enabled: boolean; maxChars: number; siblingChatTypes: readonly ChatType[] };
-    slackDirectory?: { maxEntriesPerRun: number; autoSyncIntervalMinutes: number; autoSyncMaxEntriesPerRun: number };
-    todos: {
-      maxOpen: number;
-      autoResolve: boolean;
-      incompleteIdentityExpireMinutes: number;
-      softDeleteReviewExpireMinutes: number;
-    };
-    learning: PeopleLearningConfig;
-  };
-  skillWhisperer: Partial<typeof SKILL_LIMITS> & {
-    enabled: boolean;
-    historyMessages: number;
-    minScore: number;
-    /** Legacy fleet setting; active skills no longer cool down. */
-    cooldownTurns: number;
-    /** Retrieval recipe label stamped on skill routing exposures (A/B experiments). Resolved default: `"default"`. */
-    recipeHash?: string;
-  };
-  memoryWhisperer: Partial<typeof MEMORY_LIMITS> & {
-    enabled: boolean;
-    complementaryHints: boolean;
-    corpora: readonly string[];
-    minUsefulness: number;
-    maxHints: number;
-    cooldownTurns: number;
-    timeoutMs: number;
-    planningTurnShare?: number;
-    /**
-     * `v2`: d1.2 recall gate + grounded topic extraction. `legacy`: the optional query-model API path.
-     * Always set by `resolveConfig`; hand-built configs that omit it get the operational default (`v2`).
-     */
-    mode?: MemoryWhispererMode;
-    /** Only used by `mode: "legacy"`; still accepted in `v2` so existing fleet configs keep loading. */
-    api: { endpoint: string; apiKeyFile?: string };
-    /** Retrieval recipe label stamped on memory exposures (whisperer + `memory_search`). Resolved default: `"default"`. */
-    recipeHash?: string;
-    /** Whisper fresh, generation-verified `deep_thought` syntheses matching the turn. Resolved default: `true`. */
-    derivedObservations?: boolean;
-    /** Verified syntheses whispered per turn. Resolved default: `2`; `0` = unlimited. */
-    derivedMaxHints?: number;
-    /** Minimum share (0..1) of a stored question's meaningful tokens the turn must cover. Resolved default: `0.45`. */
-    derivedMinTokenOverlap?: number;
-    /** Minimum shared meaningful tokens for a non-exact question match. Resolved default: `2`. */
-    derivedMinSharedTokens?: number;
-    /**
-     * Brightness A/B recipe: re-orders usefulness-qualified finalists by recall, outcome, or emotion evidence. Resolved default:
-     * `recipe: "off"` (no lookup). A non-`off` recipe also stamps `brightness:<recipe>` as `recipeHash` unless one is set.
-     */
-    brightness?: BrightnessConfig;
-    /** Whisper active Memory Crystals (`memory_crystals`) matching the turn. Resolved default: `true`. */
-    crystalsEnabled?: boolean;
-    /** Crystals whispered per turn. Resolved default: `2`; `0` = unlimited. */
-    crystalMaxHints?: number;
-    /** Minimum overlap coefficient (0..1) between the turn and a crystal's title + summary. Resolved default: `0.35`. */
-    crystalMinTokenOverlap?: number;
-    /** Minimum shared meaningful tokens for a crystal match. Resolved default: `2`. */
-    crystalMinSharedTokens?: number;
-    /** Additive rank boost for long-term (`ltm`) crystals. Resolved default: `0.01`. */
-    crystalLtmRankBoost?: number;
-  };
+  people: PeopleConfig & { learning: PeopleLearningConfig };
+  skillWhisperer: SkillWhispererConfig;
+  memoryWhisperer: MemoryWhispererConfig;
   safetyWhisperer: SafetyWhispererConfig;
   /** On by default: open commitments, blockers and todos from the `expectations` table (read-only, zero model cost). */
   expectationsWhisperer: ExpectationsWhispererConfig;
@@ -227,7 +137,7 @@ const DEFAULT_DECISION_MODEL_CONFIG: DecisionModelPluginConfig = {
   timeoutMs: DEFAULTS.decisionModel.timeoutMs,
 };
 
-const DEFAULT_QUALITY_AUDIT: UnblockMemoryConfig["qualityAudit"] = {
+const DEFAULT_QUALITY_AUDIT: QualityAuditConfig = {
   enabled: false, corpora: [], minNoise: DEFAULTS.quality.defaultMinNoise,
 };
 
@@ -243,7 +153,7 @@ function resolveCorpusApproval(config: Record<string, unknown>, label: string, c
   return { enabled, corpora: [...new Set(selected)] };
 }
 
-function resolveQualityAudit(value: unknown, corpora: readonly CorpusConfig[], defaultApproval?: { enabled: boolean; corpora: string[] }): UnblockMemoryConfig["qualityAudit"] {
+function resolveQualityAudit(value: unknown, corpora: readonly CorpusConfig[], defaultApproval?: { enabled: boolean; corpora: string[] }): QualityAuditConfig {
   if (value === undefined && !defaultApproval) return { ...DEFAULT_QUALITY_AUDIT };
   const config: Record<string, unknown> = { ...defaultApproval, ...checkedConfig(value === undefined ? {} : value, ["enabled", "corpora", "minNoise"], "qualityAudit", "") };
   const approval = resolveCorpusApproval(config, "qualityAudit", corpora);
@@ -251,7 +161,7 @@ function resolveQualityAudit(value: unknown, corpora: readonly CorpusConfig[], d
   return { ...approval, minNoise };
 }
 
-function resolveEvidenceReview(value: unknown, corpora: readonly CorpusConfig[], defaultApproval?: { enabled: boolean; corpora: string[] }): UnblockMemoryConfig["evidenceReview"] {
+function resolveEvidenceReview(value: unknown, corpora: readonly CorpusConfig[], defaultApproval?: { enabled: boolean; corpora: string[] }): EvidenceReviewConfig {
   if (value === undefined && !defaultApproval) return { enabled: false, corpora: [] };
   const config = { ...defaultApproval, ...checkedConfig(value === undefined ? {} : value, ["enabled", "corpora"], "evidenceReview", "") };
   try { return resolveCorpusApproval(config, "evidenceReview", corpora); }
@@ -361,7 +271,7 @@ function recipeHash(value: unknown, label: string): string {
   return value.trim();
 }
 
-const DEFAULT_SKILL_WHISPERER: UnblockMemoryConfig["skillWhisperer"] = {
+const DEFAULT_SKILL_WHISPERER: SkillWhispererConfig = {
   ...SKILL_LIMITS,
   enabled: true,
   historyMessages: DEFAULTS.skillWhisperer.defaultHistoryMessages,
@@ -370,10 +280,9 @@ const DEFAULT_SKILL_WHISPERER: UnblockMemoryConfig["skillWhisperer"] = {
   recipeHash: DEFAULT_RECIPE_HASH,
 };
 
-export type MemoryWhispererMode = "v2" | "legacy";
 const MEMORY_WHISPERER_MODES: readonly MemoryWhispererMode[] = ["v2", "legacy"];
 
-const DEFAULT_MEMORY_WHISPERER: UnblockMemoryConfig["memoryWhisperer"] = {
+const DEFAULT_MEMORY_WHISPERER: MemoryWhispererConfig = {
   ...MEMORY_LIMITS,
   planningTurnShare: DEFAULTS.memoryWhisperer.planningTurnShare,
   enabled: false, complementaryHints: false, corpora: [], minUsefulness: DEFAULTS.memoryWhisperer.defaultMinUsefulness,
@@ -413,7 +322,7 @@ function resolveBrightness(value: unknown): BrightnessConfig {
   };
 }
 
-function resolveQueryApi(value: unknown): UnblockMemoryConfig["memoryWhisperer"]["api"] {
+function resolveQueryApi(value: unknown): MemoryWhispererConfig["api"] {
   if (value === undefined) value = {};
   const config = checkedConfig(value, ["endpoint", "apiKeyFile"], "memoryWhisperer.api", "");
   const endpoint = config.endpoint ?? DEFAULT_MEMORY_WHISPERER.api.endpoint;
@@ -434,7 +343,7 @@ function resolveQueryApi(value: unknown): UnblockMemoryConfig["memoryWhisperer"]
 
 function resolveMemoryWhisperer(value: unknown, corpora: readonly CorpusConfig[],
   extraction: Pick<ExtractionConfig, "enabled" | "publish">, fleetCommons: Pick<FleetCommonsConfig, "enabled">,
-  importedCorpora: readonly string[]): UnblockMemoryConfig["memoryWhisperer"] {
+  importedCorpora: readonly string[]): MemoryWhispererConfig {
   if (value === undefined) {
     return { ...DEFAULT_MEMORY_WHISPERER, api: resolveQueryApi(undefined), brightness: resolveBrightness(undefined) };
   }
@@ -511,7 +420,7 @@ function resolveMemoryWhisperer(value: unknown, corpora: readonly CorpusConfig[]
   };
 }
 
-function resolveSkillWhisperer(value: unknown, corpora: readonly CorpusConfig[]): UnblockMemoryConfig["skillWhisperer"] {
+function resolveSkillWhisperer(value: unknown, corpora: readonly CorpusConfig[]): SkillWhispererConfig {
   let skillWhisperer = DEFAULT_SKILL_WHISPERER;
   if (value !== undefined) {
     const config = checkedConfig(value, Object.keys(DEFAULT_SKILL_WHISPERER), "skillWhisperer");
@@ -834,7 +743,7 @@ function resolvePeople(value: unknown, ooda: boolean): UnblockMemoryConfig["peop
   };
 }
 
-function resolveEventsTools(value: unknown, corpora: readonly CorpusConfig[], ooda: boolean): UnblockMemoryConfig["eventsTools"] {
+function resolveEventsTools(value: unknown, corpora: readonly CorpusConfig[], ooda: boolean): EventsToolsConfig {
   const { enabled: fallbackEnabled, ...limits } = DEFAULTS.eventsTools;
   const config = checkedConfig(value === undefined ? {} : value, ["enabled", "chatTypes", ...Object.keys(limits)], "eventsTools");
   const enabled = boolean(config.enabled, fallbackEnabled, "unblock-memory eventsTools.enabled");

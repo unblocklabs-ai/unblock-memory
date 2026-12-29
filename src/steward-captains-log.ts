@@ -7,7 +7,7 @@ import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 import { abortable } from "./abortable.js";
-import type { ChatType } from "./config.js";
+import type { ChatType } from "./session-chat-type.js";
 import { DEFAULTS } from "./defaults.js";
 import { purgedMessageReader } from "./emotion-baselines.js";
 import { readSessionMessageSalience, resolveEmotionalSalienceOptions, salienceKey, type EmotionalSalienceOptions, type EmotionalSalienceSignal } from "./emotional-salience.js";

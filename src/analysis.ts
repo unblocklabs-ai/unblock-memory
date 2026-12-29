@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { QMDStore } from "@unblocklabs/qmd";
-import type { ChatType } from "./config.js";
+import type { ChatType } from "./session-chat-type.js";
 import { chunkFingerprint, type TemporalAnnotation, type CurationStore } from "./curation.js";
 import { DEFAULTS } from "./defaults.js";
 

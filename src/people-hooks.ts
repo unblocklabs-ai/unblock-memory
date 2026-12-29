@@ -1,7 +1,6 @@
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { Principal } from "@unblocklabs/ooda-sdk";
-import type { UnblockMemoryConfig } from "./config.js";
-import type { Person, PeopleStore } from "./people-database.js";
+import type { PeopleConfig, Person, PeopleStore } from "./people-database.js";
 import type { PeopleStorePool as PeopleStores } from "./people-store-pool.js";
 import { nonBlank } from "./guards.js";
 import { HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
@@ -214,7 +213,7 @@ export function oodaCorePersonId(principal: Principal & { personId?: unknown }):
   return principal.personId === null ? null : nonBlank(principal.personId);
 }
 
-export function createOodaPeopleWhisperer(stores: PeopleStores, config: UnblockMemoryConfig["people"]): WhispererPrompt {
+export function createOodaPeopleWhisperer(stores: PeopleStores, config: PeopleConfig): WhispererPrompt {
   return (_event, { ooda, agentId, runId }) => {
     const principal = ooda?.principal;
     const accountScope = nonBlank(principal?.accountId), externalId = nonBlank(principal?.userId);
@@ -236,11 +235,11 @@ export function createOodaPeopleWhisperer(stores: PeopleStores, config: UnblockM
   };
 }
 
+/** @param options Hot-path lock wait per message/turn and unchanged-sighting coalescing window (0 = always write). */
 export function registerPeopleHooks(
   api: OpenClawPluginApi,
   stores: PeopleStores,
-  config: UnblockMemoryConfig["people"],
-  /** Hot-path tuning: lock wait per inbound message/turn and the unchanged-sighting coalescing window (0 = always write). */
+  config: PeopleConfig,
   options: { busyTimeoutMs?: number; observationCoalesceMs?: number;
     sessionAgentId?: (key?: string) => string | undefined } & Partial<CorrelationLimits> = {},
 ): WhispererPrompt | undefined {

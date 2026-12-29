@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 import { isRecord } from "./guards.js";
 import { MAX_TIMEOUT_MS } from "./long-timer.js";
 export const WHISPERER_NAMES = ["memory", "skill", "people", "myTurn", "expectations", "safety"];
+/** The host's own prompt-hook deadline when it configures none. */
+export const HOST_PROMPT_HOOK_TIMEOUT_MS = 15_000;
 const here = new URL(import.meta.url);
 // Use the package-root copy even when tsc emits a type-import copy under dist/.
 const bundledPath = new URL(basename(fileURLToPath(new URL("../", here))) === "dist"

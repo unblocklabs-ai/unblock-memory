@@ -1,28 +1,12 @@
 import { Type, type Static } from "typebox";
 import type { MemoryAnalysisSummary, MemoryClusterDetail, MemoryClusterList, MemoryClusterSort } from "./analysis.js";
+import { CRYSTALS_DEFAULTS } from "./steward-defaults.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import type { WorkStore } from "./work-store.js";
 export declare const CRYSTALS_KIND = "memory_crystals";
-export declare const CRYSTALS_DEFAULTS: {
-    readonly intervalMinutes: 360;
-    readonly reclusterMinIntervalMinutes: 720;
-    readonly autoRecluster: true;
-    readonly minClusterSize: 3;
-    readonly minDistinctSources: 2;
-    readonly minClusterWorthiness: 0.65;
-    readonly maxClustersPerRun: 0;
-    readonly maxMembersPerCluster: 12;
-    /** Cluster members fetched per analysis read (`0` = the whole cluster in one read); independent of `maxMembersPerCluster`. */
-    readonly readPageSize: 50;
-    readonly stmStaleAfterMinutes: 20160;
-    readonly autoPromoteLtm: false;
-    readonly ltmPromoteMinHelped: 0;
-    readonly ltmPromoteMinHits: 5;
-    readonly allowedCorpora: readonly ["memory", "knowledge"];
-    readonly timeoutMs: 0;
-    readonly prioritizeEmotionalSalience: true;
-};
+/** @public Owned by `steward-defaults.ts`; kept on this module's published surface. */
+export { CRYSTALS_DEFAULTS };
 declare const CRYSTAL_SYNTHESIS_SCHEMA: Type.TObject<{
     action: Type.TUnion<[Type.TLiteral<"skip">, Type.TLiteral<"create">, Type.TLiteral<"update">]>;
     targetCrystalId: Type.TOptional<Type.TString>;
@@ -131,4 +115,3 @@ export declare const CRYSTAL_WORTHINESS_QUESTION = "Do these excerpts establish 
 type Excerpt = Pick<AnalysisMember, "text" | "eventTime" | "sourceModifiedAt">;
 /** Run one per-agent scheduled pass. Publish each completed crystal before starting the next synthesis. */
 export declare function runCrystalsPass(options: CrystalsPassOptions): Promise<CrystalsPassResult>;
-export {};

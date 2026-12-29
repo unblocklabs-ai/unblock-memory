@@ -1,9 +1,8 @@
-import type { ChatType, DecisionModelPluginConfig } from "./config.js";
-import { type HostDecisionCredential } from "./decision-client.js";
+import { type DecisionModelPluginConfig, type HostDecisionCredential } from "./decision-client.js";
 import type { ExpectationChatType } from "./expectations-store.js";
-import { MAINTENANCE_DEFAULTS } from "./steward-maintenance.js";
-import { SKILLS_DEFAULTS } from "./steward-skills.js";
+import type { ChatType } from "./session-chat-type.js";
 import { type SkillProposalKind } from "./skill-proposals-store.js";
+import { MAINTENANCE_DEFAULTS, SKILLS_DEFAULTS } from "./steward-defaults.js";
 declare const efforts: readonly ["off", "minimal", "low", "medium", "high", "xhigh"];
 declare const peopleModes: readonly ["publish", "shadow"];
 declare const confidences: readonly ["high", "medium", "low"];

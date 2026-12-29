@@ -50,7 +50,7 @@ import type {
   MemorySyncParams,
   SessionSearchFilter,
 } from "./contracts.js";
-import type { ChatType } from "./config.js";
+import type { ChatType } from "./session-chat-type.js";
 import {
   CurationStore,
   type MaintenanceStatus,
@@ -103,6 +103,9 @@ const WATCH_RETRY_MS = DEFAULTS.sqlite.watchRetryMs;
 const DEFAULT_WATCH_RETRIES = DEFAULTS.manager.watchRetries;
 /** Default exact-duplicate review groups per cluster page (`manager.maxDuplicateGroups`, bundled `10`; `0` = unlimited). */
 const DEFAULT_MAX_DUPLICATE_GROUPS = DEFAULTS.manager.maxDuplicateGroups;
+/** Resolved `retrieval` settings. */
+export type RetrievalConfig = typeof DEFAULTS.retrieval;
+
 /**
  * QMD purge maintenance policy (`qmdMaintenance.*`, bundled from `defaults.json`): coalesced FTS optimize for strict
  * appends, freelist-driven VACUUM cooldown, incremental-vacuum batch and the bounded shutdown flush.

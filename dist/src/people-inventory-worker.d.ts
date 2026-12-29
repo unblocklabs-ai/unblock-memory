@@ -42,8 +42,8 @@ declare function runInventory(request: PeopleInventoryRequest): Promise<{
         assertionReviews: {
             correctionsCheckedAt?: string | undefined;
             reason: string;
-            disposition: "retired" | "unresolved" | "revalidated" | "corrected";
             reviewedAt: string;
+            disposition: "retired" | "unresolved" | "revalidated" | "corrected";
             sourceRefs: string[];
             assertionId: string;
         }[];

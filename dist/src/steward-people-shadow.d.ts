@@ -1,5 +1,5 @@
 import { Type, type Static } from "typebox";
-import type { UnblockMemoryConfig } from "./config.js";
+import { type PeopleLearningPluginConfig } from "./people-learning-config.js";
 import type { PeopleManifestEnsureResult } from "./people-learning-runtime.js";
 import { type StewardConfidence } from "./steward-confidence.js";
 import { type StewardRunner, type StewardUsage } from "./steward-runner.js";
@@ -131,7 +131,7 @@ export type PeopleShadowArtifact = {
 };
 /** Host context that lets a publish pass create missing manifests itself (no People Learning cron needed). */
 export type PeopleInventoryContext = {
-    config: UnblockMemoryConfig;
+    config: PeopleLearningPluginConfig;
     bootstrapDossiers?: boolean;
     ensure(signal?: AbortSignal): Promise<PeopleManifestEnsureResult[]>;
 };

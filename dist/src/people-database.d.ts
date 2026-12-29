@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import type { ChatType } from "./session-chat-type.js";
 import { Type, type Static } from "typebox";
 declare const PERSON_DOSSIER_SCHEMA: Type.TObject<{
     schemaVersion: Type.TLiteral<1>;
@@ -166,6 +167,26 @@ export declare function writeDossierInTransaction(db: DatabaseSync, params: {
     at: string;
     verification?: string;
 }): string;
+/** Resolved `people` settings this package owns; People learning adds its own `learning` section. */
+export type PeopleConfig = {
+    enabled: boolean;
+    whisperer: {
+        enabled: boolean;
+        maxChars: number;
+        siblingChatTypes: readonly ChatType[];
+    };
+    slackDirectory?: {
+        maxEntriesPerRun: number;
+        autoSyncIntervalMinutes: number;
+        autoSyncMaxEntriesPerRun: number;
+    };
+    todos: {
+        maxOpen: number;
+        autoResolve: boolean;
+        incompleteIdentityExpireMinutes: number;
+        softDeleteReviewExpireMinutes: number;
+    };
+};
 export type PeopleStoreOptions = {
     maxOpenTodos: number;
     /** @deprecated Display limits no longer apply to dossier writes. */

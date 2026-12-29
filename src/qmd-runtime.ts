@@ -5,7 +5,6 @@ import { lstatSync } from "node:fs";
 import { MEMORY_DATABASE } from "./memory-database.js";
 import { join } from "node:path";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/plugin-entry";
-import type { CorpusConfig } from "./config.js";
 import type { ExtractionConfig } from "./extraction-config.js";
 import type { FleetCommonsConfig, FleetCommonsSyncResult } from "./fleet-commons.js";
 import type { MemoryPluginRuntimeContract } from "./contracts.js";
@@ -16,7 +15,7 @@ import { createWorkerTracker } from "./worker-threads.js";
 import {
   SessionSyncState, legacySessionArtifactsRetirable, removeLegacySessionSyncArtifacts, type SessionSyncReceipt,
 } from "./session-sync-state.js";
-import { resolveConfiguredSkillPath, resolveSessionSource, resolveSources } from "./sources.js";
+import { resolveConfiguredSkillPath, resolveSessionSource, resolveSources, type CorpusConfig } from "./sources.js";
 import type { AgentEnv } from "./host-env.js";
 import { setLongInterval, type LongTimeout } from "./long-timer.js";
 import { WorkFenceLostError, WorkStore, startWorkHeartbeat, type WorkClaim, type WorkItem } from "./work-store.js";

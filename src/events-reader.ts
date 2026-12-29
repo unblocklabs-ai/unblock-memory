@@ -5,16 +5,16 @@ import {
 } from "./agent-transcript.js";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { CanonicalEvent } from "@unblocklabs/ooda-sdk";
-import type { ChatType } from "./config.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets, redactStructured } from "./expectations-store.js";
 import { detachString, nonBlank, record } from "./guards.js";
-import { chatTypeFromSessionKey, isStandaloneAutomationSession } from "./session-chat-type.js";
+import { chatTypeFromSessionKey, isStandaloneAutomationSession, type ChatType } from "./session-chat-type.js";
 import { OodaTranscriptSource, oodaMessageEvent, visibleOodaEvent, type OodaBranch } from "./ooda-transcript-reader.js";
 import type { OodaTranscriptSourceDescriptor } from "./transcript-source.js";
 import { visibleMessageSource, type TranscriptRole as Role } from "./whisperer-context.js";
 
 const defaults = DEFAULTS.eventsTools;
+export type EventsToolsConfig = typeof DEFAULTS.eventsTools & { chatTypes: readonly ChatType[] };
 type Access = {
   databasePath: string;
   agentId: string;

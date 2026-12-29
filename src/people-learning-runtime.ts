@@ -7,13 +7,12 @@ import type { OpenClawConfig, OpenClawPluginApi, OpenClawPluginServiceContext } 
 import { listAgentIds, jsonResult } from "openclaw/plugin-sdk/agent-runtime";
 import { resolveAgentWorkspaceDir, resolveStateDir } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
-import { resolveConfig, type UnblockMemoryConfig } from "./config.js";
 import { PeopleStores, peopleStoreOptions, recordDossierVerificationInTransaction } from "./people-store.js";
 import { dossierAssertions, lockPeopleArtifacts, withPeopleArtifacts, type inventoryPeople, type ReviewKind, type ReviewManifest } from "./people-learning-inventory.js";
 import type { PeopleInventoryRequest, PeopleInventoryResult } from "./people-inventory-worker.js";
 import { openWorkerReader, resolveWorkerSpec } from "./worker-threads.js";
 import { PeopleLearningStore, LEARNING_RECEIPT_SCHEMA, type LearningReceipt } from "./people-learning-store.js";
-import { isAnalysisApproved, isLearningEnabled, learningForAgent } from "./people-learning-config.js";
+import { isAnalysisApproved, isLearningEnabled, learningForAgent, type PeopleLearningPluginConfig } from "./people-learning-config.js";
 import { resolveTimezone } from "./session-projector.js";
 import { reconcilePeopleLearning, learningSession, LEARNING_TOOLS, type LearningJob } from "./people-learning-cron.js";
 import { MEMORY_DATABASE, hasMemoryTable } from "./memory-database.js";
@@ -61,16 +60,11 @@ function withResponseAuditStore<T>(storePath: string, fn: (store: ResponseAuditS
   finally { store.close(); }
 }
 
-function resolvePluginConfig(cfg: OpenClawConfig, fallback: unknown): UnblockMemoryConfig {
-  const entry = cfg.plugins?.entries?.["unblock-memory"];
-  return resolveConfig(entry ? entry.config : fallback);
-}
-
-function isLearningAuthorized(cfg: OpenClawConfig, config: UnblockMemoryConfig, job: LearningJob): boolean {
+function isLearningAuthorized(cfg: OpenClawConfig, config: PeopleLearningPluginConfig, job: LearningJob): boolean {
   return listAgentIds(cfg).includes(job.agentId) && isLearningEnabled(config, job.agentId, job.kind);
 }
 
-function auditCohort(config: UnblockMemoryConfig) {
+function auditCohort(config: PeopleLearningPluginConfig) {
   return responseCohort(config.responseAudit, config.decisionModel.model, config.decisionModel.endpoint);
 }
 
@@ -88,7 +82,7 @@ function within(parent: string, child: string): boolean {
   return path === "" || (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path));
 }
 
-function reviewPaths(cfg: OpenClawConfig, config: UnblockMemoryConfig, agentId: string, stateRoot: string) {
+function reviewPaths(cfg: OpenClawConfig, config: PeopleLearningPluginConfig, agentId: string, stateRoot: string) {
   if (!listAgentIds(cfg).includes(agentId)) throw new Error("Unknown people-learning agent");
   const state = agentStateDir(agentId, stateRoot), root = join(state, "people-learning");
   const workspace = resolveAgentWorkspaceDir(cfg, agentId);
@@ -109,7 +103,7 @@ function reviewPaths(cfg: OpenClawConfig, config: UnblockMemoryConfig, agentId: 
 
 async function beginReview(
   cfg: OpenClawConfig,
-  config: UnblockMemoryConfig,
+  config: PeopleLearningPluginConfig,
   stores: PeopleStores,
   agentId: string,
   kind: ReviewKind,
@@ -209,7 +203,7 @@ function reviewCohort(manifest: ReviewManifest) {
   ]);
 }
 
-function analysisBasis(config: UnblockMemoryConfig, manifest: ReviewManifest) {
+function analysisBasis(config: PeopleLearningPluginConfig, manifest: ReviewManifest) {
   return jsonHash([auditCohort(config), config.responseAudit.lookbackDays, manifest]);
 }
 
@@ -217,7 +211,7 @@ async function handleSignalsAction(options: {
   params: SignalsParams;
   agentId: string;
   paths: ReviewPaths;
-  analysisConfig: UnblockMemoryConfig;
+  analysisConfig: PeopleLearningPluginConfig;
   analysisGeneration: number;
   analysisSequence: number;
   instanceId: string;
@@ -301,7 +295,7 @@ async function handleSignalsAction(options: {
 async function handleInspectAction(options: {
   params: InspectParams;
   cfg: OpenClawConfig;
-  config: UnblockMemoryConfig;
+  config: PeopleLearningPluginConfig;
   stores: PeopleStores;
   agentId: string;
   stateRoot: string;
@@ -324,7 +318,7 @@ async function handleInspectAction(options: {
 
 function handleCheckpointAction(options: {
   params: CheckpointParams;
-  config: UnblockMemoryConfig;
+  config: PeopleLearningPluginConfig;
   stores: PeopleStores;
   agentId: string;
   paths: ReviewPaths;
@@ -390,7 +384,7 @@ export type PeopleManifestEnsureResult = {
  */
 export async function ensurePeopleLearningManifests(options: {
   cfg: OpenClawConfig;
-  config: UnblockMemoryConfig;
+  config: PeopleLearningPluginConfig;
   agentId: string;
   stateRoot?: string;
   stores?: PeopleStores;
@@ -434,19 +428,25 @@ function isStartupPrepError(error: unknown): boolean {
   return /not completed startup inspection and preparation/i.test(String(error));
 }
 
-export type RegisterPeopleLearningOptions = {
+export type RegisterPeopleLearningOptions<Config extends PeopleLearningPluginConfig = PeopleLearningPluginConfig> = {
+  /** The host's root config resolver, applied to the live plugin entry on every service start and cron reconcile. */
+  resolveConfig: (pluginConfig: unknown) => Config;
   /**
    * When Steward publishes People Learning directly (`steward.peopleShadow.mode: "publish"`), the legacy
    * `unblock-memory:people-learning:*` crons are disabled (history preserved) and never created. Evaluated against the
    * live plugin config on every reconcile so a reload that switches back to `"shadow"` re-enables them.
    */
-  stewardOwnsPublishing?: boolean | ((config: UnblockMemoryConfig) => boolean);
+  stewardOwnsPublishing?: boolean | ((config: Config) => boolean);
   limits?: PeopleLearningLimits;
 };
 
-export function registerPeopleLearning(api: OpenClawPluginApi, initial: UnblockMemoryConfig, stores: PeopleStores,
-  options: RegisterPeopleLearningOptions = {}) {
-  const stewardOwnsPublishing = (current: UnblockMemoryConfig) => typeof options.stewardOwnsPublishing === "function"
+export function registerPeopleLearning<Config extends PeopleLearningPluginConfig>(api: OpenClawPluginApi, initial: Config,
+  stores: PeopleStores, options: RegisterPeopleLearningOptions<Config>) {
+  const resolvePluginConfig = (cfg: OpenClawConfig, fallback: unknown): Config => {
+    const entry = cfg.plugins?.entries?.["unblock-memory"];
+    return options.resolveConfig(entry ? entry.config : fallback);
+  };
+  const stewardOwnsPublishing = (current: Config) => typeof options.stewardOwnsPublishing === "function"
     ? options.stewardOwnsPublishing(current) === true : options.stewardOwnsPublishing === true;
   let cfg = api.config, config = initial, stateRoot = resolveStateDir(), live = false;
   // Separate durable cron declaration recognition from current authorization:
@@ -671,7 +671,7 @@ export function registerPeopleLearning(api: OpenClawPluginApi, initial: UnblockM
 }
 
 /** Operator CLI keeps raw review output private; no main-agent default. */
-export function registerPeopleLearningCli(api: OpenClawPluginApi, config: UnblockMemoryConfig, limits?: PeopleLearningLimits) {
+export function registerPeopleLearningCli(api: OpenClawPluginApi, config: PeopleLearningPluginConfig, limits?: PeopleLearningLimits) {
   api.registerCli(({ program, config: cfg }) => {
     const root = program.command("memory-people-learning").description("Private People Whisperer inventories and durable coverage/backlog");
     root.command("inventory").requiredOption("--agent <id>", "Exact configured agent id")

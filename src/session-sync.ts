@@ -7,8 +7,7 @@ import { posix } from "node:path";
 import type { Worker } from "node:worker_threads";
 import { AgentTranscriptReader, agentTranscriptSchemaVersion, assertAgentTranscriptIdentity, hostSessionCatalog,
   inspectTranscriptColumns, type TranscriptReadLimits } from "./agent-transcript.js";
-import type { ChatType } from "./config.js";
-import { isStandaloneAutomationSession } from "./session-chat-type.js";
+import { isStandaloneAutomationSession, type ChatType } from "./session-chat-type.js";
 import {
   createSessionProjector,
   sessionDocumentPath,

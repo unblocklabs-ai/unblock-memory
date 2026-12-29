@@ -1,10 +1,10 @@
 import type { OpenClawConfig } from "openclaw/plugin-sdk/plugin-entry";
-import type { CorpusConfig } from "./config.js";
 import type { ExtractionConfig } from "./extraction-config.js";
 import type { FleetCommonsConfig, FleetCommonsSyncResult } from "./fleet-commons.js";
 import type { MemoryPluginRuntimeContract } from "./contracts.js";
 import { QmdMemoryManager, type ManagerSessionConfig, type QmdMaintenanceConfig, type SkillCatalogEntry } from "./manager.js";
 import { type SessionSyncResult } from "./session-sync.js";
+import { type CorpusConfig } from "./sources.js";
 import type { AgentEnv } from "./host-env.js";
 export type SessionSyncStatus = {
     status: "idle";

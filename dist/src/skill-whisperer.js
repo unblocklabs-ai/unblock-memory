@@ -1,11 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
-import { HOST_PROMPT_HOOK_TIMEOUT_MS } from "./config.js";
-import { DEFAULTS } from "./defaults.js";
+import { DEFAULTS, HOST_PROMPT_HOOK_TIMEOUT_MS } from "./defaults.js";
 import { readSkillCatalogEntry, skillCatalogRevision } from "./manager.js";
 import { scoreSkillCatalog } from "./decision-ranking.js";
-import { decisionErrorFields, decisionStageDeadline, isDecisionTimeout, resolveDecisionCredential, DecisionRequestError } from "./decision-client.js";
+import { decisionErrorFields, decisionStageDeadline, isDecisionTimeout, resolveDecisionCredential, DecisionRequestError, } from "./decision-client.js";
 import { buildSkillWhispererQuery, MAX_SKILL_QUERY_CHARS, recentSkillMessages } from "./whisperer-context.js";
 import { SkillSessionStore } from "./skill-session-store.js";
 import { abortable } from "./abortable.js";

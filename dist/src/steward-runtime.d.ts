@@ -1,11 +1,13 @@
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { MemoryAnalysisSummary, MemoryClusterDetail, MemoryClusterList, MemoryClusterSort } from "./analysis.js";
-import type { UnblockMemoryConfig } from "./config.js";
 import { type HostDecisionCredential } from "./decision-client.js";
 import { type DeepThoughtDeps } from "./deep-thought.js";
-import { type FleetCommonsSyncResult } from "./fleet-commons.js";
+import { type FleetCommonsConfig, type FleetCommonsSyncResult } from "./fleet-commons.js";
+import type { InsideOutPluginConfig } from "./inside-out-config.js";
 import type { SkillCatalogEntry } from "./manager.js";
+import type { PeopleLearningPluginConfig } from "./people-learning-config.js";
 import { type SlackDirectoryReader } from "./people-directory.js";
+import type { QualityAuditConfig } from "./quality-audit.js";
 import { type SkillSource } from "./skill-proposals-store.js";
 import { type CaptainsLogPassResult } from "./steward-captains-log.js";
 import type { StewardConfig } from "./steward-config.js";
@@ -67,10 +69,15 @@ export type StewardMemoryAccess = {
         agentId: string;
     }): Promise<SkillCatalogEntry[]>;
 };
+/** The plugin config slice the background passes read; hosts pass their full resolved config. */
+export type StewardPluginConfig = PeopleLearningPluginConfig & InsideOutPluginConfig & {
+    qualityAudit: QualityAuditConfig;
+    fleetCommons: Pick<FleetCommonsConfig, "enabled">;
+};
 export type StewardRuntimeOptions = {
     config: StewardConfig;
     /** Full plugin config (needed by publish-mode People Learning inventory and Captain's Log). */
-    pluginConfig?: UnblockMemoryConfig;
+    pluginConfig?: StewardPluginConfig;
     /**
      * OODA's host provider key lookup, consulted only after explicit `decisionModel` config and the ambient Codex key
      * (Crystals worthiness gate, Skills replay, post-Captain's-Log expectation checks). OpenClaw leaves it unset.
@@ -103,7 +110,7 @@ export type StewardRuntimeOptions = {
     memory?(): StewardMemoryAccess | undefined;
 };
 /** Configured skills sources (root + glob) for one agent: the only places `skill-apply` may write a `SKILL.md`. */
-export declare function skillSources(pluginConfig: UnblockMemoryConfig | undefined, workspaceDir: string): SkillSource[] | undefined;
+export declare function skillSources(pluginConfig: StewardPluginConfig | undefined, workspaceDir: string): SkillSource[] | undefined;
 type Paths = Required<Pick<StewardRuntimeOptions, "dbPathForAgent" | "transcriptDbForAgent" | "workspaceDirForAgent" | "listAgents" | "openWorkStore">>;
 export declare function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on" | "logger" | "registrationMode">, options: StewardRuntimeOptions & Paths): {
     owner: string;

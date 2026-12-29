@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import type { RecallHitLocator } from "./contracts.js";
 import { SqliteWriteFailure, type WriteReply } from "./sqlite-write-lane.js";
 import type { SyntheticInputFamily } from "./synthetic-input.js";
 /**
@@ -34,16 +35,8 @@ type RecallRankingMode = "decision" | "retrieval";
 type RecallFallbackReason = "key_unavailable" | "all_judgments_failed";
 export type RecallQueryOutcome = "emitted" | "rejected" | "empty" | "tool_ok" | "degraded" | "partial" | "missing_key" | "unavailable" | "timed_out" | "cancelled" | "skipped" | "failed";
 export type RecallHitDisposition = "emitted" | "returned" | "rank_limit" | "below_threshold" | "judge_failed" | "unjudged_cap" | "unjudged_deadline" | "cooldown" | "redundant" | "payload_limit";
-type ObservedAtBasis = "extracted" | "session_message" | "filename_date" | "unknown";
-export type RecallHitLocator = {
-    rawLeafId: string;
-    docHash?: string;
-    qmdSeq?: number;
-    chunkPos?: number;
-    chunkLen?: number;
-    observedAtMs?: number;
-    observedAtBasis: ObservedAtBasis;
-};
+export type { RecallHitLocator };
+type ObservedAtBasis = RecallHitLocator["observedAtBasis"];
 export type RecallBrightnessTrace = {
     /** Baseline score order among candidates eligible for ranking, before brightness or finalist selection. */
     preBrightnessRank?: number;
@@ -347,4 +340,3 @@ export declare class RecallLedgerWriter {
         errors: number;
     };
 }
-export {};

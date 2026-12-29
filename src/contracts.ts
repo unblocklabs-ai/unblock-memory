@@ -1,9 +1,35 @@
 import type { MemoryPluginCapability } from "openclaw/plugin-sdk/memory-host-core";
 import type { OpenClawPluginToolContext } from "openclaw/plugin-sdk/plugin-entry";
-import type { SessionMetadata, SessionSnippetMessage } from "./session-projector.js";
-import type { ChatType } from "./config.js";
+import type { ChatType } from "./session-chat-type.js";
 import type { RetrievalTimings } from "./retrieval-timing.js";
-import type { RecallHitLocator } from "./recall-ledger.js";
+
+export type SessionMetadata = {
+  sessionId: string;
+  provider?: string;
+  chatType: ChatType;
+  accountId?: string;
+  conversationId?: string;
+  threadId?: string;
+  startedAt: number;
+};
+
+export type SessionSnippetMessage = {
+  type?: "user" | "assistant";
+  name?: string;
+  timestamp?: string;
+  body: string;
+  partial?: true;
+};
+
+export type RecallHitLocator = {
+  rawLeafId: string;
+  docHash?: string;
+  qmdSeq?: number;
+  chunkPos?: number;
+  chunkLen?: number;
+  observedAtMs?: number;
+  observedAtBasis: "extracted" | "session_message" | "filename_date" | "unknown";
+};
 
 export type MemoryPluginRuntimeContract = NonNullable<MemoryPluginCapability["runtime"]>;
 

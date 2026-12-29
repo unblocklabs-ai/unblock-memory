@@ -1,16 +1,16 @@
-import type { UnblockMemoryConfig } from "./config.js";
+import { type ResponseAuditConfig, type ResponseAuditPluginConfig } from "./response-config.js";
 import type { ResolvedSource } from "./sources.js";
 import { type HostDecisionCredential } from "./decision-client.js";
 import type { WorkerTracker } from "./worker-threads.js";
-export declare function configuredResponseCohort(pluginConfig?: Pick<UnblockMemoryConfig, "responseAudit" | "decisionModel">): string | undefined;
-export declare function responseCohort(config: UnblockMemoryConfig["responseAudit"], model?: string, endpoint?: string): string;
+export declare function configuredResponseCohort(pluginConfig?: ResponseAuditPluginConfig): string | undefined;
+export declare function responseCohort(config: ResponseAuditConfig, model?: string, endpoint?: string): string;
 export type ResponseAuditOptions = {
     agentId: string;
     databasePath: string;
     storePath: string;
     indexPath: string;
     transcriptSource?: import("./transcript-source.js").TranscriptSourceDescriptor;
-    config: UnblockMemoryConfig;
+    config: ResponseAuditPluginConfig;
     sources: readonly ResolvedSource[];
     signal?: AbortSignal;
     dryRun?: boolean;

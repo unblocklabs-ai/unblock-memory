@@ -6,7 +6,6 @@ import { Value } from "typebox/value";
 import { listAgentIds, jsonResult } from "openclaw/plugin-sdk/agent-runtime";
 import { resolveAgentWorkspaceDir, resolveStateDir } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
-import { resolveConfig } from "./config.js";
 import { PeopleStores, peopleStoreOptions, recordDossierVerificationInTransaction } from "./people-store.js";
 import { dossierAssertions, lockPeopleArtifacts, withPeopleArtifacts } from "./people-learning-inventory.js";
 import { openWorkerReader, resolveWorkerSpec } from "./worker-threads.js";
@@ -52,10 +51,6 @@ function withResponseAuditStore(storePath, fn) {
     finally {
         store.close();
     }
-}
-function resolvePluginConfig(cfg, fallback) {
-    const entry = cfg.plugins?.entries?.["unblock-memory"];
-    return resolveConfig(entry ? entry.config : fallback);
 }
 function isLearningAuthorized(cfg, config, job) {
     return listAgentIds(cfg).includes(job.agentId) && isLearningEnabled(config, job.agentId, job.kind);
@@ -380,7 +375,11 @@ export async function ensurePeopleLearningManifests(options) {
 function isStartupPrepError(error) {
     return /not completed startup inspection and preparation/i.test(String(error));
 }
-export function registerPeopleLearning(api, initial, stores, options = {}) {
+export function registerPeopleLearning(api, initial, stores, options) {
+    const resolvePluginConfig = (cfg, fallback) => {
+        const entry = cfg.plugins?.entries?.["unblock-memory"];
+        return options.resolveConfig(entry ? entry.config : fallback);
+    };
     const stewardOwnsPublishing = (current) => typeof options.stewardOwnsPublishing === "function"
         ? options.stewardOwnsPublishing(current) === true : options.stewardOwnsPublishing === true;
     let cfg = api.config, config = initial, stateRoot = resolveStateDir(), live = false;

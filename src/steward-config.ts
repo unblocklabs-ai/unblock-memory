@@ -1,16 +1,14 @@
-import type { ChatType, DecisionModelPluginConfig } from "./config.js";
-import { resolveDecisionCredential, sharesDecisionCredential, type HostDecisionCredential } from "./decision-client.js";
+import { resolveDecisionCredential, sharesDecisionCredential, type DecisionModelPluginConfig, type HostDecisionCredential } from "./decision-client.js";
 import type { ExpectationChatType } from "./expectations-store.js";
 import { isAbsolute } from "node:path";
 import { DEFAULT_EMOTIONAL_SALIENCE_OPTIONS } from "./emotional-salience.js";
 import { isHttpsOrLoopbackUrl, isRecord } from "./guards.js";
 import { MAX_TIMEOUT_MS } from "./long-timer.js";
-import { CRYSTALS_DEFAULTS } from "./steward-crystals.js";
-import { MAINTENANCE_DEFAULTS } from "./steward-maintenance.js";
-import { SKILLS_DEFAULTS } from "./steward-skills.js";
+import type { ChatType } from "./session-chat-type.js";
 import { SKILL_PROPOSAL_KINDS, type SkillProposalKind } from "./skill-proposals-store.js";
 import { DEFAULTS } from "./defaults.js";
 import { STEWARD_CONFIDENCES } from "./steward-confidence.js";
+import { CRYSTALS_DEFAULTS, MAINTENANCE_DEFAULTS, SKILLS_DEFAULTS } from "./steward-defaults.js";
 
 const efforts = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
 const searchRankings = ["retrieval", "decision"] as const;

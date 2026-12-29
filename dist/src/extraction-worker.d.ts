@@ -1,5 +1,4 @@
-import type { UnblockMemoryConfig } from "./config.js";
-import { type ExtractionProposalLimits } from "./extraction-config.js";
+import { type ExtractionPluginConfig, type ExtractionProposalLimits } from "./extraction-config.js";
 import { extractWithDecisionModel, validateExtractedMemories } from "./extraction-model.js";
 import { type ExtractionSession } from "./extraction-store.js";
 import { readExtractionPage, type ReadVisibleDelta } from "./extraction-source.js";
@@ -11,7 +10,7 @@ import type { TranscriptSourceDescriptor } from "./transcript-source.js";
  */
 export declare function extractionRunFingerprint(legacyFingerprint: string, config: ExtractionProposalLimits, validatorBatchMaxStateBytes?: number): string;
 export declare function runExtraction(params: {
-    config: UnblockMemoryConfig;
+    config: ExtractionPluginConfig;
     storePath: string;
     agentId: string;
     agentName: string;

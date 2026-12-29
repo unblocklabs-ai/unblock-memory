@@ -3,7 +3,7 @@ import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { choice } from "@unblocklabs/decisions";
 import { abortable } from "./abortable.js";
-import { decideWithModel, DecisionRequestError, resolveDecisionCredential } from "./decision-client.js";
+import { decideWithModel, DecisionRequestError, resolveDecisionCredential, } from "./decision-client.js";
 import { DEFAULTS } from "./defaults.js";
 import { conversationAudienceKey, directAudienceKey, ensureExpectationsSchema, listExpectations, redactSecrets, expectationTtl, expireStaleExpectations, resolveExpectation, syncDeterministicExpectations, touchExpectationEvidence, upsertExpectation, } from "./expectations-store.js";
 import { nonBlank } from "./guards.js";

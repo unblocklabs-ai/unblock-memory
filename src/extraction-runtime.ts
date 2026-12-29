@@ -5,8 +5,7 @@ import { Value } from "typebox/value";
 import { callGatewayFromCli, errorShape, ErrorCodes } from "openclaw/plugin-sdk/gateway-runtime";
 import type { OpenClawPluginApi, OpenClawConfig } from "openclaw/plugin-sdk/plugin-entry";
 import { listAgentIds, resolveAgentIdentity } from "openclaw/plugin-sdk/agent-runtime";
-import type { UnblockMemoryConfig } from "./config.js";
-import type { QmdMemoryRuntime } from "./runtime.js";
+import type { ExtractionPluginConfig } from "./extraction-config.js";
 import { MEMORY_DATABASE, hasMemoryTable } from "./memory-database.js";
 import { ExtractionStore } from "./extraction-store.js";
 import { dateOption } from "./date-option.js";
@@ -21,6 +20,11 @@ const readDelta: ReadVisibleDelta = async request => {
   return sdk.readSessionTranscriptVisibleMessageDelta(request);
 };
 
+/** The only memory-runtime capability extraction needs: publish committed facts into the agent's index. */
+type ExtractionPublisher = {
+  syncExtracted(params: { cfg: OpenClawConfig; agentId: string }, signal: AbortSignal): Promise<unknown>;
+};
+
 /** Bounded, content-free failure summary for logs: error class/code and the first message line, never prompts or transcripts. */
 function extractionFailureLog(agentId: string, error: unknown) {
   const value = error instanceof Error ? error : undefined;
@@ -33,8 +37,8 @@ function extractionFailureLog(agentId: string, error: unknown) {
 
 export function registerExtraction(
   api: OpenClawPluginApi,
-  config: UnblockMemoryConfig,
-  runtime?: QmdMemoryRuntime,
+  config: ExtractionPluginConfig,
+  runtime?: ExtractionPublisher,
   deps?: { runExtraction?: typeof import("./extraction-worker.js").runExtraction },
 ) {
   // gateway_stop aborts `lifetime`; gateway_start replaces an aborted one. Its signal is the stopped flag.

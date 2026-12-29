@@ -4,8 +4,10 @@ import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 import { choice, type ChoiceAnswer, type ChoiceQuestion } from "@unblocklabs/decisions";
 import { abortable } from "./abortable.js";
-import type { ChatType, UnblockMemoryConfig } from "./config.js";
-import { decideWithModel, DecisionRequestError, resolveDecisionCredential, type HostDecisionCredential } from "./decision-client.js";
+import type { ChatType } from "./session-chat-type.js";
+import {
+  decideWithModel, DecisionRequestError, resolveDecisionCredential, type DecisionModelPluginConfig, type HostDecisionCredential,
+} from "./decision-client.js";
 import { DEFAULTS } from "./defaults.js";
 import {
   conversationAudienceKey, directAudienceKey, ensureExpectationsSchema, listExpectations, redactSecrets,
@@ -646,7 +648,7 @@ type DecisionVerdict = Extract<keyof typeof VERDICT_CHOICES, string>;
 type DecisionQuestions = Record<string, ChoiceQuestion<DecisionVerdict>>;
 type OpenExpectations = Record<string, { kind: ExpectationKind; channel?: string; summary: string; expectedState: string }>;
 
-export type ExpectationDecisionModel = Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "endpoint" | "model" | "apiKey" | "apiKeyFile">;
+export type ExpectationDecisionModel = Pick<DecisionModelPluginConfig, "enabled" | "endpoint" | "model" | "apiKey" | "apiKeyFile">;
 
 /** Seam for a batched d1.2 verdict call (defaults to `@unblocklabs/decisions` via `decideWithModel`). */
 export type ExpectationDecide<S> = (state: S, questions: DecisionQuestions,

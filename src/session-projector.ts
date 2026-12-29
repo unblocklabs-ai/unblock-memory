@@ -1,20 +1,12 @@
 import { createHash } from "node:crypto";
-import type { ChatType } from "./config.js";
+import type { SessionMetadata, SessionSnippetMessage } from "./contracts.js";
 import { projectLoggieMessage } from "./loggie-projection.js";
 import { applyProposal, nextMarkdownFence, parseAttachments, parseInternalMessage } from "./session-noise.js";
 import { decodeTranscriptEvent } from "./agent-transcript.js";
 import { detachString, nonBlank, record } from "./guards.js";
 import { classifySyntheticInput, isSyntheticEvidence, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 
-export type SessionMetadata = {
-  sessionId: string;
-  provider?: string;
-  chatType: ChatType;
-  accountId?: string;
-  conversationId?: string;
-  threadId?: string;
-  startedAt: number;
-};
+export type { SessionMetadata, SessionSnippetMessage };
 
 export type SessionProjectionInput = SessionMetadata & {
   label?: string;
@@ -32,14 +24,6 @@ type ProjectedMessage = {
   text: string;
   timestamp: number;
   meeting?: ReturnType<typeof projectLoggieMessage>;
-};
-
-export type SessionSnippetMessage = {
-  type?: "user" | "assistant";
-  name?: string;
-  timestamp?: string;
-  body: string;
-  partial?: true;
 };
 
 /** Character offsets in the exact indexed projection; end excludes message separators. */

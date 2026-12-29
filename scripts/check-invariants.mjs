@@ -15,9 +15,11 @@
  *   5. snapshot-visitor-wrapper: Inside `#withPreviewSnapshot(...)` callbacks in
  *      `src/ooda-transcript-reader.ts`, call `callVisit(visit, ...)` instead of direct `visit(...)`.
  *   6. runtime-cycle: Static ESM imports and re-exports must be acyclic.
+ *   7. package-layer: Every module belongs to exactly one package in `PACKAGE_LAYERS`, and a cross-package reference,
+ *      runtime or type-only, may only point to a strictly lower layer. New, stale and doubly assigned modules fail.
  */
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, relative, resolve } from "node:path";
+import { dirname, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
@@ -75,6 +77,115 @@ const REQUIRED_OWNER_SYMBOLS = [
   { file: "src/whisperer-context.ts", symbol: "messageText" },
   { file: "src/ooda-transcript-reader.ts", symbol: "callVisit" },
   { file: "src/deep-thought.ts", symbol: "DeepThoughtOutcome" },
+];
+
+/**
+ * The canonical package graph: one entry per layer, bottom (L0) first, mapping each package to its `src/` modules
+ * (`index` is the root `index.ts`). A package may use any strictly lower layer, never its own layer's peers or above.
+ * To place a new module, add it to the package that owns its concern; if that creates an inversion, move the shared
+ * type or constant down to its owner (or inject it) instead of raising the module.
+ */
+export const PACKAGE_LAYERS = [
+  // L0: pure utilities, bundled defaults and shared data shapes.
+  {
+    core: [
+      "abortable", "agent-paths", "contracts", "date-option", "defaults", "diagnostics", "fleet-events", "guards", "host-env",
+      "json-hash", "local-date", "long-timer", "o200k", "openclaw-sdk.d", "response-text", "retrieval-telemetry",
+      "retrieval-timing", "running-rank", "session-chat-type", "skill-frontmatter", "sources", "sqlite-busy",
+      "sqlite-write-lane", "startup-jitter", "text-span", "tool-context", "tool-result", "transcript-source",
+      "worker-threads", "workspace-path-classifier",
+    ],
+  },
+  // L1: storage engines and external clients.
+  {
+    storage: [
+      "expectation-wake-deliveries", "expectations-store", "memory-database", "skill-proposals-store", "skill-session-store",
+      "synthetic-input", "work-store",
+    ],
+    "qmd-engine": ["qmd-legacy-import", "qmd-purge-debt", "qmd-purge-worker", "qmd-sqlite", "vector-read-worker"],
+    decisions: ["decision-client", "decision-packs", "judge-context", "query-contract"],
+  },
+  // L2: transcript readers and session projection.
+  {
+    transcripts: [
+      "agent-transcript", "events-reader", "loggie-projection", "ooda-transcript-reader", "session-noise", "session-projector",
+      "session-sync", "session-sync-state", "session-sync-worker", "whisperer-context",
+    ],
+  },
+  // L3: independent domain verticals.
+  {
+    emotion: [
+      "emotion-baselines", "emotional-salience", "inside-out", "inside-out-config", "inside-out-runtime",
+      "inside-out-sources", "inside-out-store", "inside-out-transcript-worker",
+    ],
+    people: [
+      "people-background", "people-database", "people-directory", "people-primer", "people-primer-config", "people-store",
+      "people-store-pool", "people-todos-consumer", "slack-directory",
+    ],
+    extraction: [
+      "extraction-chunk", "extraction-config", "extraction-index", "extraction-model", "extraction-runtime",
+      "extraction-source", "extraction-store", "extraction-transcript-worker", "extraction-worker",
+    ],
+    "response-audit": [
+      "outcome-signals", "response-audit", "response-config", "response-episodes", "response-episodes-worker",
+      "response-identity", "response-judge", "response-memory", "response-outcome", "response-reviews", "response-runtime",
+      "response-stages", "response-store",
+    ],
+  },
+  // L4: synthesis stores, learning and the Steward pass kernel.
+  {
+    "memory-fabric": [
+      "deep-thought-store", "fallback-search", "fleet-commons", "memory-brightness", "memory-brightness-worker",
+      "memory-crystals", "recall-ledger",
+    ],
+    // Depends on `response-audit` by design: a review's `signals` action runs the Response Audit itself, and its
+    // checkpoint is only valid for the exact audit cohort (`responseCohort`) hashed into the run's analysis basis.
+    // A callback would only hide that shared identity, so the L4 -> L3 edge stays direct.
+    "people-learning": [
+      "people-inventory-worker", "people-learning-config", "people-learning-cron", "people-learning-inventory",
+      "people-learning-prompt", "people-learning-runtime", "people-learning-store", "people-learning-time",
+    ],
+    // The pass runner and resolved Steward settings only: no job may be imported from here (see `steward-defaults`).
+    "steward-kernel": ["steward-confidence", "steward-config", "steward-defaults", "steward-pass", "steward-runner"],
+  },
+  // L5: retrieval and curation, plus fleet telemetry snapshots.
+  {
+    retrieval: [
+      "analysis", "cluster-read-worker", "cluster-review", "curation", "decision-ranking", "decision-review",
+      "evidence-review", "manager", "markdown-watcher", "memory-candidates", "memory-passage", "memory-query-v2", "memory-search", "qmd-runtime",
+      "quality-audit", "quality-triage", "query-generator", "runtime",
+    ],
+    "fleet-organism": ["fleet-organism"],
+  },
+  // L6: runtime intelligence.
+  {
+    whisperers: [
+      "expectations-whisperer", "memory-whisperer", "my-turn", "people-hooks", "safety-config", "safety-whisperer",
+      "skill-whisperer", "whisperer-admission", "whisperer-prompt",
+    ],
+    "deep-thought": ["deep-thought"],
+  },
+  // L7: agent-facing tools, root config assembly and scheduled Steward jobs.
+  {
+    tools: [
+      "curation-tools", "events-tools", "host-wiring", "memory-tools", "people-dossier-review", "people-primer-tool",
+      "people-tools", "review-tools",
+    ],
+    config: ["config"],
+    "steward-jobs": [
+      "steward-captains-log", "steward-crystals", "steward-expectations", "steward-maintenance", "steward-overnight",
+      "steward-people-shadow", "steward-runtime", "steward-skills", "steward-transcript", "steward-transcript-worker",
+    ],
+  },
+  // L8: hosts and entry points.
+  {
+    "host-openclaw": ["index", "openclaw-events-tools", "openclaw-steward-runtime", "plugin"],
+    "host-ooda": [
+      "ooda-cli", "ooda-config", "ooda-operator", "ooda-people-inventory", "ooda-plugin", "ooda-reports",
+      "ooda-rpc-methods", "ooda-signals-bridge", "ooda-slack-directory", "ooda-tool-schema",
+    ],
+    "host-hub": ["fleet-organism-hub"],
+  },
 ];
 
 function normalizeRel(rootDir, fileName) {
@@ -290,11 +401,112 @@ function findCycle(graph) {
   }
 }
 
+/** Whether an import/export declaration is erased entirely (`import type`, or only `type` specifiers). */
+function isTypeOnlyDeclaration(decl) {
+  if (ts.isImportEqualsDeclaration(decl) || ts.isExportDeclaration(decl)) {
+    return decl.isTypeOnly || Boolean(decl.exportClause && ts.isNamedExports(decl.exportClause) &&
+      decl.exportClause.elements.length && decl.exportClause.elements.every(element => element.isTypeOnly));
+  }
+  const clause = decl.importClause;
+  if (!clause) return false;
+  const named = clause.namedBindings && ts.isNamedImports(clause.namedBindings) ? clause.namedBindings.elements : [];
+  return clause.isTypeOnly || (!clause.name && named.length > 0 && named.every(element => element.isTypeOnly));
+}
+
+/** `"type"` or `"runtime"` when `node` is a module specifier; `undefined` for any other string literal. */
+function moduleSpecifierKind(node) {
+  const { parent } = node;
+  if ((ts.isImportDeclaration(parent) || ts.isExportDeclaration(parent)) && parent.moduleSpecifier === node) {
+    return isTypeOnlyDeclaration(parent) ? "type" : "runtime";
+  }
+  if (ts.isExternalModuleReference(parent)) return isTypeOnlyDeclaration(parent.parent) ? "type" : "runtime";
+  if (ts.isLiteralTypeNode(parent) && ts.isImportTypeNode(parent.parent)) return "type";
+  if (ts.isModuleDeclaration(parent) && parent.name === node) return "type";
+  if (ts.isCallExpression(parent) && parent.arguments[0] === node &&
+      (parent.expression.kind === ts.SyntaxKind.ImportKeyword || ts.isIdentifier(parent.expression) && parent.expression.text === "require")) {
+    return "runtime";
+  }
+  // Worker entries resolve a source module relative to the importing module.
+  if (ts.isNewExpression(parent) && ts.isIdentifier(parent.expression) && parent.expression.text === "URL" &&
+      parent.arguments?.[0] === node) {
+    const base = parent.arguments[1];
+    if (base && ts.isPropertyAccessExpression(base) && base.name.text === "url" &&
+        ts.isMetaProperty(base.expression) && base.expression.keywordToken === ts.SyntaxKind.ImportKeyword) return "runtime";
+  }
+  return undefined;
+}
+
+/**
+ * Checks every literal reference to another module: static, type-only, `import("...")` types, dynamic imports and worker
+ * entries (`new URL("./x-worker.ts", import.meta.url)`). Specifiers computed at runtime are not visible here.
+ */
+function checkPackageLayers(program, rootDir, layers, report) {
+  const packageOf = new Map();
+  layers.forEach((packages, layer) => {
+    for (const [name, modules] of Object.entries(packages)) {
+      for (const module of modules) {
+        const file = module === "index" ? "index.ts" : `src/${module}.ts`;
+        const owner = packageOf.get(file);
+        if (owner) report("package-layer", file, undefined, undefined, `Assigned to both ${owner.name} and ${name} in PACKAGE_LAYERS`);
+        packageOf.set(file, { name, layer });
+      }
+    }
+  });
+
+  const packageName = JSON.parse(readFileSync(resolve(rootDir, "package.json"), "utf8")).name;
+  const modules = new Map();
+  for (const sf of program.getSourceFiles()) {
+    const rel = normalizeRel(rootDir, sf.fileName);
+    if (rel.startsWith("src/") || rel === "index.ts") modules.set(rel, sf);
+  }
+  for (const file of packageOf.keys()) {
+    if (!modules.has(file)) report("package-layer", file, undefined, undefined, "Listed in PACKAGE_LAYERS but no longer exists; remove the stale entry");
+  }
+
+  const stats = { layers: layers.length, packages: layers.flatMap(Object.keys).length, references: 0, inversions: 0 };
+  for (const [rel, sf] of modules) {
+    const from = packageOf.get(rel);
+    if (!from) {
+      report("package-layer", rel, sf, undefined, "Not assigned to a package; add it to PACKAGE_LAYERS in scripts/check-invariants.mjs");
+    }
+    const visit = node => {
+      ts.forEachChild(node, visit);
+      if (!ts.isStringLiteralLike(node)) return;
+      const kind = moduleSpecifierKind(node);
+      if (!kind) return;
+      if (node.text === packageName || node.text.startsWith(`${packageName}/`)) {
+        report("package-layer", rel, sf, node, `Self-import "${node.text}" bypasses the layered graph; import the source module instead`);
+        return;
+      }
+      if (!/^\.\.?\//u.test(node.text)) return;
+      const path = posix.join(posix.dirname(rel), node.text);
+      const target = [path, path.replace(/js$/u, "ts"), `${path}.ts`].find(file => modules.has(file));
+      if (!target) {
+        // Root JSON manifests are data. Anything else out there (built `dist/`, scripts, tests) would dodge the graph.
+        if (!path.endsWith(".json")) {
+          report("package-layer", rel, sf, node, `"${node.text}" resolves outside the layered graph (src/ and index.ts)`);
+        }
+        return;
+      }
+      const to = packageOf.get(target);
+      if (!from || !to || from.name === to.name) return;
+      stats.references += 1;
+      if (to.layer < from.layer) return;
+      stats.inversions += 1;
+      report("package-layer", rel, sf, node,
+        `${kind === "type" ? "Type-only" : "Runtime"} reference ${to.layer === from.layer ? "sideways" : "upward"}: ` +
+        `${from.name} (L${from.layer}) -> ${to.name} (L${to.layer}) via ${target}; move the shared type or value to its lower-layer owner, or inject it`);
+    };
+    visit(sf);
+  }
+  return stats;
+}
+
 /**
  * Run all invariant checks against `rootDir` (optionally applying in-memory `overrides`:
- * `Record<relPath, string>` for positive-control tests without mutating disk).
+ * `Record<relPath, string>` and `packageLayers` for positive-control tests without mutating disk).
  */
-export function checkInvariants({ rootDir = DEFAULT_ROOT, overrides = {}, oldProgram } = {}) {
+export function checkInvariants({ rootDir = DEFAULT_ROOT, overrides = {}, oldProgram, packageLayers = PACKAGE_LAYERS } = {}) {
   const configPath = resolve(rootDir, "tsconfig.build.json");
   const configFile = ts.readConfigFile(configPath, p => readFileSync(p, "utf8"));
   if (configFile.error) {
@@ -493,7 +705,8 @@ export function checkInvariants({ rootDir = DEFAULT_ROOT, overrides = {}, oldPro
   }
 
   checkRuntimeCycles(files, program, checker, report);
-  return { ok: violations.length === 0, violations, program, checkedFiles: files.size };
+  const graph = checkPackageLayers(program, rootDir, packageLayers, report);
+  return { ok: violations.length === 0, violations, program, checkedFiles: files.size, graph };
 }
 
 const isCli = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -512,5 +725,7 @@ if (isCli) {
     }
     process.exit(1);
   }
-  console.log(`check-invariants: OK — 6 architectural invariants verified across ${result.checkedFiles} files (${elapsedMs}ms).`);
+  const { packages, layers, references, inversions } = result.graph;
+  console.log(`check-invariants: OK — 7 architectural invariants verified across ${result.checkedFiles} files (${elapsedMs}ms); ` +
+    `${packages} packages in ${layers} layers, ${references} cross-package references, ${inversions} inversions.`);
 }

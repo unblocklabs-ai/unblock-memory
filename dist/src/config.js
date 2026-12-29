@@ -1,4 +1,4 @@
-import { DEFAULTS, WHISPERER_NAMES } from "./defaults.js";
+import { DEFAULTS, HOST_PROMPT_HOOK_TIMEOUT_MS, WHISPERER_NAMES } from "./defaults.js";
 import { isAbsolute } from "node:path";
 import { isRecord } from "./guards.js";
 import { MAX_TIMEOUT_MS } from "./long-timer.js";
@@ -17,6 +17,7 @@ import { EXPECTATIONS_WHISPERER_DEFAULTS } from "./expectations-whisperer.js";
 import { DEFAULT_DERIVED_MATCH_MIN_SHARED_TOKENS, DEFAULT_DERIVED_MATCH_MIN_TOKEN_OVERLAP } from "./deep-thought-store.js";
 import { BRIGHTNESS_RECIPES, brightnessRecipeHash, DEFAULT_BRIGHTNESS_CONFIG, } from "./memory-brightness.js";
 import { DEFAULT_CRYSTAL_LTM_RANK_BOOST, DEFAULT_CRYSTAL_MATCH_MIN_SHARED_TOKENS, DEFAULT_CRYSTAL_MATCH_MIN_TOKEN_OVERLAP, } from "./memory-crystals.js";
+export { HOST_PROMPT_HOOK_TIMEOUT_MS, WHISPERER_NAMES };
 const DEFAULT_PATHS = ["MEMORY.md", "USER.md", "memory/*.md", "memory/!(dreaming)/**/*.md"];
 const DEFAULT_SESSION_MAX_EXPANDED_TOKENS = 500;
 const CHAT_TYPES = ["channel", "group", "direct"];
@@ -28,8 +29,6 @@ export const DEFAULT_CORPORA = [
         paths: DEFAULT_PATHS,
     },
 ];
-export const HOST_PROMPT_HOOK_TIMEOUT_MS = 15_000;
-export { WHISPERER_NAMES };
 const RETRIEVAL_DEFAULTS = DEFAULTS.retrieval;
 const skill = DEFAULTS.skillWhisperer;
 const SKILL_LIMITS = { maxCandidates: skill.maxCandidates, maxDirectCatalogSkills: skill.maxDirectCatalogSkills,

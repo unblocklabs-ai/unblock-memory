@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AnyAgentTool, OpenClawPluginToolContext } from "openclaw/plugin-sdk/plugin-entry";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import type { UnblockMemoryConfig } from "./config.js";
+import type { RetrievalConfig } from "./manager.js";
 import type { QmdMemoryRuntime } from "./qmd-runtime.js";
 import { DEFAULTS } from "./defaults.js";
 import { jsonResult } from "./tool-result.js";
@@ -13,7 +13,7 @@ import { prepareQueryConversation, QueryInputBudgetError } from "./query-contrac
 import { selectJudgeConversation } from "./judge-context.js";
 import type { RetrievalObservation } from "./retrieval-telemetry.js";
 import { unaccounted } from "./retrieval-timing.js";
-import { resolveDecisionCredential, type DecisionCredentialSource } from "./decision-client.js";
+import { resolveDecisionCredential, type DecisionCredentialSource, type DecisionModelPluginConfig } from "./decision-client.js";
 import { QmdLaneQueryError, validateLaneQuery } from "./memory-candidates.js";
 import { abortedByTimeout } from "./abortable.js";
 import { nonBlank } from "./guards.js";
@@ -183,7 +183,7 @@ type ToolQueryRequest = {
 function toolQueryRecorder(
   recallLedger: RecallLedgerSink | undefined,
   active: ActiveToolContext,
-  decisionModel: UnblockMemoryConfig["decisionModel"],
+  decisionModel: DecisionModelPluginConfig,
   identity: { eventKey: string; createdAtMs: number },
   request: ToolQueryRequest,
 ) {
@@ -257,8 +257,8 @@ function formatSearchResponse(search: Awaited<ReturnType<typeof searchMemory>>) 
 export function createSearchTool(
   runtime: QmdMemoryRuntime,
   ctx: OpenClawPluginToolContext,
-  decisionModel: UnblockMemoryConfig["decisionModel"],
-  retrieval: UnblockMemoryConfig["retrieval"],
+  decisionModel: DecisionModelPluginConfig,
+  retrieval: RetrievalConfig,
   diagnostics: WhispererDiagnostics,
   recallLedger?: RecallLedgerSink,
   fallback?: FallbackSearchTracker,

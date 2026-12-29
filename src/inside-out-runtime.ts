@@ -5,7 +5,7 @@ import { join, dirname } from "node:path";
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { resolveAgentDir } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import { listAgentIds } from "openclaw/plugin-sdk/agent-runtime";
-import type { UnblockMemoryConfig } from "./config.js";
+import type { InsideOutPluginConfig } from "./inside-out-config.js";
 import { MEMORY_DATABASE } from "./memory-database.js";
 import { dateOption } from "./date-option.js";
 import { interruptInsideOut, linkInsideOutPeople, purgeInsideOutPerson, repairInsideOutIdentities, reportInsideOut, runInsideOut, refreshInsideOutBaselinesAsync, reportInsideOutBaselineOverview, reportInsideOutBaselines, reportInsideOutDrift } from "./inside-out.js";
@@ -58,7 +58,7 @@ import { agentStateDir, agentTranscriptDatabase } from "./agent-paths.js";
 import { afterStartupJitter } from "./startup-jitter.js";
 import { setPeriodicTimer, type LongTimeout } from "./long-timer.js";
 
-export function registerInsideOut(api: OpenClawPluginApi, config: UnblockMemoryConfig) {
+export function registerInsideOut(api: OpenClawPluginApi, config: InsideOutPluginConfig) {
   const paths = (cfg: OpenClawConfig, agentId: string) => {
     if (!listAgentIds(cfg).includes(agentId)) throw new Error("Unknown Inside Out agent");
     const agentDir = resolveAgentDir(cfg, agentId);

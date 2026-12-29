@@ -1,6 +1,8 @@
 // Plain module (no `openclaw` import): loaded by the Gateway hooks and by plain-Node steward workers alike.
 
 export type SessionChatType = "direct" | "group" | "channel";
+/** Every audience a configured corpus or tool may name; `internal` exists only on OODA. */
+export type ChatType = SessionChatType | "internal";
 
 /** Host-owned standalone runs; a heartbeat turn inside an ordinary session is not a standalone window. */
 export function isStandaloneAutomationSession(key: unknown, createdVia: unknown, heartbeatBase: unknown, spawnedBy?: unknown): boolean {

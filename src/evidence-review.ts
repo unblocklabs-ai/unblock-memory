@@ -5,6 +5,8 @@ import { parseSafeVirtualPath, type ResolvedSource } from "./sources.js";
 import { decisionModelScope, DEFAULT_DECISION_MODEL, type DecisionReviewOptions } from "./decision-client.js";
 import { reviewClaim } from "./decision-review.js";
 
+/** Resolved `evidenceReview` settings. */
+export type EvidenceReviewConfig = { enabled: boolean; corpora: readonly string[] };
 export type EvidenceCitation = { path: string; from: number; lines: number };
 
 export function readActiveDocument(db: QMDStore["internal"]["db"], collection: string, path: string) {

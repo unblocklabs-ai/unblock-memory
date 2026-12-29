@@ -3,11 +3,10 @@ import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 import { jsonResult } from "./tool-result.js";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/plugin-entry";
-import type { UnblockMemoryConfig } from "./config.js";
 import type { MemoryReadCursor, MemoryReadResult, MemoryRequestContext } from "./contracts.js";
 import { abortable } from "./abortable.js";
 import { createDisposableLongSignal, setLongTimeout, type LongTimeout } from "./long-timer.js";
-import { resolveDecisionCredential } from "./decision-client.js";
+import { resolveDecisionCredential, type DecisionModelPluginConfig } from "./decision-client.js";
 import { nonBlank } from "./guards.js";
 import { canonicalCorpora, deepThoughtAudienceKey, derivedObservationGenerationsFresh, DEFAULT_DEEP_THOUGHT_JOB_RETENTION_MS,
   type DeepThoughtStore, type DerivedObservationKey } from "./deep-thought-store.js";
@@ -147,7 +146,7 @@ export type DeepThoughtDeps = {
   lifetime?: AbortSignal;
   runner: Pick<StewardRunner, "run">;
   config: DeepThoughtConfig;
-  decisionModel: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "apiKey" | "apiKeyFile" | "endpoint" | "model" | "timeoutMs">;
+  decisionModel: Pick<DecisionModelPluginConfig, "enabled" | "apiKey" | "apiKeyFile" | "endpoint" | "model" | "timeoutMs">;
   people?: { enabled: boolean; stores: DeepThoughtPeopleSource };
   /** Test seam; defaults to the plugin's origin-bound decision credential resolver. */
   resolveCredential?: () => Promise<string | undefined>;

@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { Type } from "typebox";
 import { AgentTranscriptReader } from "./agent-transcript.js";
-import type { ChatType } from "./config.js";
+import type { ChatType } from "./session-chat-type.js";
 import { classifySyntheticInput, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { type OodaTranscriptSource } from "./ooda-transcript-reader.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";

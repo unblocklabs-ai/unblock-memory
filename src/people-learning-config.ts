@@ -1,6 +1,8 @@
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
-import type { UnblockMemoryConfig } from "./config.js";
+import type { PeopleConfig } from "./people-database.js";
+import type { ResponseAuditPluginConfig } from "./response-config.js";
+import type { CorpusConfig } from "./sources.js";
 
 const overrides = Type.Object({
   enabled: Type.Optional(Type.Boolean()),
@@ -17,6 +19,11 @@ export const PEOPLE_LEARNING_SCHEMA = Type.Object({
   agents: Type.Optional(Type.Record(Type.String({ pattern: "^[a-z0-9][a-z0-9_-]*$" }), overrides, { additionalProperties: false })),
 }, { additionalProperties: false });
 export type PeopleLearningConfig = Static<typeof PEOPLE_LEARNING_SCHEMA>;
+/** The plugin config slice People learning reads; hosts pass their full resolved config. */
+export type PeopleLearningPluginConfig = ResponseAuditPluginConfig & {
+  corpora: readonly CorpusConfig[];
+  people: PeopleConfig & { learning: PeopleLearningConfig };
+};
 export const DEFAULT_LEARNING = { enabled: false, nightly: true, weekly: true,
   nightlySchedule: "10 3 * * *", weeklySchedule: "0 4 * * 0", agents: {} };
 
@@ -38,13 +45,13 @@ export function learningForAgent(config: PeopleLearningConfig, agentId: string) 
   return { ...options, enabled: config.enabled !== false && options.enabled };
 }
 
-export function isLearningEnabled({ people }: Pick<UnblockMemoryConfig, "people">, agentId: string, kind?: "nightly" | "weekly") {
+export function isLearningEnabled({ people }: Pick<PeopleLearningPluginConfig, "people">, agentId: string, kind?: "nightly" | "weekly") {
   if (!people.enabled || !people.whisperer.enabled) return false;
   const agent = learningForAgent(people.learning, agentId);
   return agent.enabled && (kind === undefined || agent[kind]);
 }
 
 /** Automatic external analysis requires a scheduled response audit and an enabled decision model. */
-export function isAnalysisApproved(config: Pick<UnblockMemoryConfig, "responseAudit" | "decisionModel">): boolean {
+export function isAnalysisApproved(config: ResponseAuditPluginConfig): boolean {
   return config.responseAudit.enabled && config.decisionModel.enabled && config.responseAudit.intervalMinutes > 0;
 }

@@ -1,3 +1,3 @@
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
-import type { UnblockMemoryConfig } from "./config.js";
-export declare function registerInsideOut(api: OpenClawPluginApi, config: UnblockMemoryConfig): void;
+import type { InsideOutPluginConfig } from "./inside-out-config.js";
+export declare function registerInsideOut(api: OpenClawPluginApi, config: InsideOutPluginConfig): void;

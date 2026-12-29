@@ -1,7 +1,8 @@
 import { DEFAULTS } from "./defaults.js";
 import { setImmediate } from "node:timers/promises";
-import type { UnblockMemoryConfig } from "./config.js";
-import { responseEpisodeLimits, responseLimitOverrides, responseLookbackStart } from "./response-config.js";
+import {
+  responseEpisodeLimits, responseLimitOverrides, responseLookbackStart, type ResponseAuditConfig, type ResponseAuditPluginConfig,
+} from "./response-config.js";
 import type { ResolvedSource } from "./sources.js";
 import { abortable } from "./abortable.js";
 import { decisionModelScope, resolveDecisionCredential, DEFAULT_DECISION_MODEL, type HostDecisionCredential } from "./decision-client.js";
@@ -24,14 +25,14 @@ import { createDisposableLongSignal, setPeriodicTimer } from "./long-timer.js";
 import { isSqliteBusy } from "./sqlite-busy.js";
 import { HEARTBEAT_BUSY_TIMEOUT_MS } from "./work-store.js";
 
-export function configuredResponseCohort(pluginConfig?: Pick<UnblockMemoryConfig, "responseAudit" | "decisionModel">) {
+export function configuredResponseCohort(pluginConfig?: ResponseAuditPluginConfig) {
   const decision = pluginConfig?.decisionModel;
   if (!pluginConfig?.responseAudit?.enabled || !decision?.enabled || typeof decision.model !== "string" ||
       !decision.model.trim() || typeof decision.endpoint !== "string" || !decision.endpoint.trim()) return undefined;
   return responseCohort(pluginConfig.responseAudit, decision.model, decision.endpoint);
 }
 
-export function responseCohort(config: UnblockMemoryConfig["responseAudit"], model = DEFAULT_DECISION_MODEL, endpoint?: string) {
+export function responseCohort(config: ResponseAuditConfig, model = DEFAULT_DECISION_MODEL, endpoint?: string) {
   return responseRubricVersion(model, endpoint) + ":" + jsonHash({
     extractor: RESPONSE_EXTRACTOR_VERSION, historyMessages: config.historyMessages,
     stages: RESPONSE_STAGE_VERSIONS,
@@ -56,7 +57,7 @@ function refundCancelledAttempt(store: ResponseAuditStore, cohort: string, e: Re
 export type ResponseAuditOptions = {
   agentId: string; databasePath: string; storePath: string; indexPath: string;
   transcriptSource?: import("./transcript-source.js").TranscriptSourceDescriptor;
-  config: UnblockMemoryConfig; sources: readonly ResolvedSource[];
+  config: ResponseAuditPluginConfig; sources: readonly ResolvedSource[];
   signal?: AbortSignal; dryRun?: boolean;
   peoplePath?: string;
   /** The owning runtime's transcript worker tracker (default: one module-wide tracker for CLI and tests). */

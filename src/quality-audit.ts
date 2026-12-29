@@ -8,6 +8,8 @@ import { judgeQuality, qualityJudgeVersion, type QualityJudgment } from "./decis
 import { packDecisionState } from "./decision-packs.js";
 import { qualityTriage } from "./quality-triage.js";
 
+/** Resolved `qualityAudit` settings. */
+export type QualityAuditConfig = { enabled: boolean; corpora: readonly string[]; minNoise: number };
 export type QualityCursor = { documentId: number; seq: number };
 type ChunkRow = {
   document_id: number; seq: number; collection: string; path: string;

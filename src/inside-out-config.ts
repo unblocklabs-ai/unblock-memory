@@ -1,4 +1,6 @@
 import { DEFAULTS } from "./defaults.js";
+import type { DecisionModelPluginConfig } from "./decision-client.js";
+import type { SyntheticInputFilterConfig } from "./synthetic-input.js";
 
 export const LEASE_MS = 120_000;
 export const HEARTBEAT_MS = 20_000;
@@ -8,6 +10,12 @@ export type InsideOutConfig = { enabled: boolean; intervalMinutes: number; maxIn
   leaseMs?: number; heartbeatMs?: number;
   /** Concurrent decision-model grading calls per source (`1` = serial, `0` = unlimited). */
   gradeConcurrency?: number };
+/** The plugin config slice the Inside Out pass and its host wiring read. */
+export type InsideOutPluginConfig = {
+  insideOut: InsideOutConfig;
+  decisionModel: DecisionModelPluginConfig;
+  syntheticInput?: SyntheticInputFilterConfig;
+};
 export function resolveInsideOut(value: unknown): InsideOutConfig {
   const defaults: Required<InsideOutConfig> = { enabled: false, intervalMinutes: DEFAULTS.insideOut.defaultIntervalMinutes,
     maxInteractions: DEFAULTS.insideOut.defaultMaxInteractions, maxContextTokens: DEFAULTS.insideOut.defaultMaxContextTokens,

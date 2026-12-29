@@ -5,12 +5,12 @@ import { DatabaseSync } from "node:sqlite";
 import { noul } from "@unblocklabs/decisions";
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { MemoryAnalysisSummary, MemoryClusterDetail, MemoryClusterList, MemoryClusterSort } from "./analysis.js";
-import type { UnblockMemoryConfig } from "./config.js";
 import { decideWithModel, resolveDecisionCredential, type HostDecisionCredential } from "./decision-client.js";
 import { runDeepThoughtInvestigation, type DeepThoughtDeps } from "./deep-thought.js";
 import { DEFAULTS } from "./defaults.js";
 import { EXPECTATION_STATUSES, ExpectationsStore } from "./expectations-store.js";
-import { readFleetCommonsEntries, summarizeFleetCommons, type FleetCommonsSyncResult } from "./fleet-commons.js";
+import { readFleetCommonsEntries, summarizeFleetCommons, type FleetCommonsConfig, type FleetCommonsSyncResult } from "./fleet-commons.js";
+import type { InsideOutPluginConfig } from "./inside-out-config.js";
 import {
   buildNodeBriefSnapshot, buildNodeTelemetrySnapshot, formatPrometheusMetrics, pushNodeSnapshot, renderFleetMorningBrief,
 } from "./fleet-organism.js";
@@ -20,8 +20,10 @@ import { hasMemoryTable, openMemoryPreview, requireRegularFile, tableExists } fr
 import { summarizeOutcomeSignals } from "./outcome-signals.js";
 import { RETIRED_WORK_KINDS, retiredWork } from "./steward-pass.js";
 import { PeopleStore, peopleStoreOptions } from "./people-database.js";
+import type { PeopleLearningPluginConfig } from "./people-learning-config.js";
 import { syncStaleSlackDirectories, type SlackAutoSyncAttempt, type SlackDirectoryReader } from "./people-directory.js";
 import { reconcilePeopleTodos } from "./people-todos-consumer.js";
+import type { QualityAuditConfig } from "./quality-audit.js";
 import { configuredResponseCohort } from "./response-audit.js";
 import { resolveTimezone } from "./session-projector.js";
 import {
@@ -127,10 +129,16 @@ export type StewardMemoryAccess = {
   skillCatalog?(params: { cfg: OpenClawConfig; agentId: string }): Promise<SkillCatalogEntry[]>;
 };
 
+/** The plugin config slice the background passes read; hosts pass their full resolved config. */
+export type StewardPluginConfig = PeopleLearningPluginConfig & InsideOutPluginConfig & {
+  qualityAudit: QualityAuditConfig;
+  fleetCommons: Pick<FleetCommonsConfig, "enabled">;
+};
+
 export type StewardRuntimeOptions = {
   config: StewardConfig;
   /** Full plugin config (needed by publish-mode People Learning inventory and Captain's Log). */
-  pluginConfig?: UnblockMemoryConfig;
+  pluginConfig?: StewardPluginConfig;
   /**
    * OODA's host provider key lookup, consulted only after explicit `decisionModel` config and the ambient Codex key
    * (Crystals worthiness gate, Skills replay, post-Captain's-Log expectation checks). OpenClaw leaves it unset.
@@ -190,7 +198,7 @@ function captainsLogPassOptions<T extends Pick<CaptainsLogPassOptions, "agentId"
   "runner" | "owner" | "timezone" | "signal" | "transcriptSource" | "ignoreDueAt">>(
   stewardConfig: Pick<StewardConfig, "maxPassMinutes" | "provider" | "captainsLog">,
   base: T,
-  pluginConfig: UnblockMemoryConfig | undefined,
+  pluginConfig: StewardPluginConfig | undefined,
 ) {
   const { enabled: _enabled, ...tuning } = stewardConfig.captainsLog;
   return {
@@ -222,7 +230,7 @@ async function maintenancePassOptions(
   base: Pick<StewardMaintenancePassOptions, "agentId" | "workStore" | "owner" | "ignoreDueAt"> & Pick<Partial<StewardMaintenancePassOptions>, "signal">,
   runner: Pick<StewardRunner, "complete"> | undefined,
   manager: StewardMemoryManager,
-  pluginConfig?: UnblockMemoryConfig,
+  pluginConfig?: StewardPluginConfig,
   hostCredential?: HostDecisionCredential,
 ): Promise<StewardMaintenancePassOptions> {
   const maintenance = stewardConfig.maintenance;
@@ -274,7 +282,7 @@ function crystalsPassOptions(
   runner: Pick<StewardRunner, "complete"> | undefined,
   manager: StewardMemoryManager,
   analysisExecutable: boolean,
-  pluginConfig?: UnblockMemoryConfig,
+  pluginConfig?: StewardPluginConfig,
   hostCredential?: HostDecisionCredential,
 ): CrystalsPassOptions {
   const config = stewardConfig.crystals;
@@ -425,7 +433,7 @@ function skillsNotDue(store: WorkStore, agentId: string): StewardSkillsPassResul
  * The production `scoreSkillCatalog` replay credential: the plugin's own `decisionModel` (endpoint, model, key). Undefined
  * (decisionModel disabled, or no key) makes the pass record `replay_unavailable` and skip description updates only.
  */
-async function skillReplayDecision(pluginConfig: UnblockMemoryConfig | undefined,
+async function skillReplayDecision(pluginConfig: StewardPluginConfig | undefined,
   hostCredential?: HostDecisionCredential): Promise<SkillReplayDecision | undefined> {
   const decision = pluginConfig?.decisionModel;
   if (!decision?.enabled) return undefined;
@@ -453,11 +461,11 @@ function skillsPassOptions(
  * The skills-corpus admission check shared by the background tick, `skills --run` and `skill-apply`: never draft or land
  * a proposal without a configured skills corpus. No plugin config (embedded/test hosts) leaves the pass unconfined.
  */
-const skillsCorpusConfigured = (pluginConfig: UnblockMemoryConfig | undefined) =>
+const skillsCorpusConfigured = (pluginConfig: StewardPluginConfig | undefined) =>
   !pluginConfig || pluginConfig.corpora.some(corpus => corpus.kind === "skills");
 
 /** Configured skills sources (root + glob) for one agent: the only places `skill-apply` may write a `SKILL.md`. */
-export function skillSources(pluginConfig: UnblockMemoryConfig | undefined, workspaceDir: string): SkillSource[] | undefined {
+export function skillSources(pluginConfig: StewardPluginConfig | undefined, workspaceDir: string): SkillSource[] | undefined {
   if (!pluginConfig) return undefined;
   const skillCorpora = pluginConfig.corpora.filter(corpus => corpus.kind === "skills");
   return resolveSources(workspaceDir, skillCorpora).filter(source => resolve(source.root) !== bundledSkills)

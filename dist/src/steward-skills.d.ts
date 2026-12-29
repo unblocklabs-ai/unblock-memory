@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { SkillCatalogEntry } from "./manager.js";
 import { scoreSkillCatalog } from "./decision-ranking.js";
 import { type SkillProposalKind, type SkillProposalUpsertResult, type SkillReplayMetrics, type SkillSource } from "./skill-proposals-store.js";
+import { SKILLS_DEFAULTS } from "./steward-defaults.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import type { WorkStore } from "./work-store.js";
@@ -16,68 +17,8 @@ import type { WorkStore } from "./work-store.js";
  * 3. `new_skill` — complete `SKILL.md` drafts mined from procedural, high-signal memory crystals not covered by the catalog.
  */
 export declare const SKILLS_WORK_KIND = "steward_skills";
-export declare const SKILLS_DEFAULTS: {
-    readonly intervalMinutes: 1440;
-    /** History window for routing, opens, outcomes and postmortems (`0` = unlimited). */
-    readonly lookbackDays: 30;
-    readonly enableDescriptionOptimizer: true;
-    readonly enablePitfallPatches: true;
-    readonly enableNewSkills: true;
-    /** Minimum labelled samples (positives + whispered-and-unused) before a skill is considered. */
-    readonly minSamplesPerSkill: 5;
-    readonly minRecallGainPp: 3;
-    readonly maxFalseActivationPp: 1;
-    readonly maxCriticalRegressions: 0;
-    /**
-     * Successfully replayed positives / negatives a candidate needs before the recall / false-activation gates can pass;
-     * fewer makes the replay indeterminate instead of vacuously passing (`0` = no minimum).
-     */
-    readonly minPositivesEvaluated: 1;
-    readonly minNegativesEvaluated: 1;
-    /** Share (`0..1`) of replay examples whose scorer judgment may fail before the replay is indeterminate (`1` = any). */
-    readonly maxReplayFailureRate: 0.25;
-    /** Model calls per phase per pass (`0` = unlimited). */
-    readonly maxDescriptionsPerRun: 3;
-    readonly maxPitfallsPerRun: 3;
-    readonly maxNewSkillsPerRun: 2;
-    /** Positive + negative prompts replayed per candidate (`0` = unlimited). */
-    readonly maxReplayExamples: 40;
-    /** Concurrent replay judgments, each one `scoreCatalog` call (`0` = all at once). */
-    readonly replayConcurrency: 4;
-    /** Per replay judgment (`0` = the decision model's unbounded default). */
-    readonly replayTimeoutMs: 0;
-    /** Replay activation threshold (`undefined` = production `skillWhisperer.minDecisionUsefulness`). */
-    readonly replayMinUsefulness: number;
-    /** Distinct audited shortfall incidents a skill needs before a pitfall patch is drafted. */
-    readonly minPitfallEvidence: 2;
-    /** Evidence items sent per skill (`0` = unlimited). */
-    readonly maxEvidencePerSkill: 12;
-    /** Characters per evidence item / example prompt (`0` = unlimited). */
-    readonly maxEvidenceChars: 1200;
-    /** Characters of the live SKILL.md body sent to the model (`0` = unlimited). */
-    readonly maxSkillBodyChars: 8000;
-    /** Characters of a proposed description (`0` = unlimited). */
-    readonly maxDescriptionChars: 0;
-    /** Crystal corpora allowed into new-skill mining; opt `sessions`/`extracted` in explicitly. */
-    readonly allowedCorpora: readonly ["memory", "knowledge"];
-    /** Crystal audiences allowed into new-skill mining (`"*"` = any audience). */
-    readonly allowedAudiences: readonly ["workspace"];
-    /** Chat types whose historical prompts may be replayed / quoted (`"unknown"` covers rows without one). */
-    readonly allowedChatTypes: readonly ["workspace", "channel"];
-    /** An STM crystal qualifies with at least this many hits, or this brightness; LTM crystals always qualify. */
-    readonly newSkillMinHits: 3;
-    readonly newSkillMinBrightness: 0.75;
-    /** Token overlap coefficient at which a catalog skill already covers a crystal's theme. */
-    readonly coverageMinOverlap: 0.5;
-    /** Per model call (`0` = unlimited; the pass signal still aborts). */
-    readonly timeoutMs: 0;
-    /** Automatically approve and apply qualified pending proposals after drafting (zero human review; rollback snapshot saved). */
-    readonly autoApplyEnabled: true;
-    /** Proposal kinds eligible for autonomous background auto-apply. */
-    readonly autoApplyKinds: readonly SkillProposalKind[];
-    /** Maximum proposals auto-applied per pass (`0` = unlimited). */
-    readonly autoApplyMaxPerRun: 0;
-};
+/** @public Owned by `steward-defaults.ts`; kept on this module's published surface. */
+export { SKILLS_DEFAULTS };
 type ScoreParams = Parameters<typeof scoreSkillCatalog>[0];
 /** Production default: `scoreSkillCatalog`. Tests and offline tools inject a seam with the same contract. */
 export type SkillCatalogScorer = (params: ScoreParams) => Promise<ReadonlyArray<{
@@ -269,4 +210,3 @@ export type AutoApplySkillProposalsResult = {
  * drafts are automatically superseded; transient lock/abort/SQLite-busy errors revert the temporary approval.
  */
 export declare function autoApplySkillProposals(options: AutoApplySkillProposalsOptions): Promise<AutoApplySkillProposalsResult>;
-export {};

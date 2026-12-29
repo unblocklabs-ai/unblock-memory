@@ -5,8 +5,7 @@ import { abortable } from "./abortable.js";
 import { createDisposableLongSignal, setPeriodicTimer } from "./long-timer.js";
 import { isSqliteBusy } from "./sqlite-busy.js";
 import { HEARTBEAT_BUSY_TIMEOUT_MS } from "./work-store.js";
-import type { UnblockMemoryConfig } from "./config.js";
-import { extractionProposalLimits, LEGACY_EXTRACTION_PROPOSAL_LIMITS, type ExtractionProposalLimits } from "./extraction-config.js";
+import { extractionProposalLimits, LEGACY_EXTRACTION_PROPOSAL_LIMITS, type ExtractionPluginConfig, type ExtractionProposalLimits } from "./extraction-config.js";
 import {
   emptyProposalDrops,
   extractWithDecisionModel,
@@ -76,7 +75,7 @@ async function validateProposals(params: {
   messages: ExtractionMessage[];
   newIds: string[];
   apiKey: string;
-  config: UnblockMemoryConfig;
+  config: ExtractionPluginConfig;
   signal: AbortSignal;
   validate: typeof validateExtractedMemories;
 }) {
@@ -155,7 +154,7 @@ async function processSession(params: {
   session: ExtractionSession;
   store: ExtractionStore;
   owner: string;
-  config: UnblockMemoryConfig;
+  config: ExtractionPluginConfig;
   since?: number;
   version: string;
   policyFingerprint: string;
@@ -392,7 +391,7 @@ function openExtractionTranscriptBridge(params: {
   };
 }
 
-export async function runExtraction(params: { config: UnblockMemoryConfig; storePath: string; agentId: string;
+export async function runExtraction(params: { config: ExtractionPluginConfig; storePath: string; agentId: string;
   agentName: string; signal: AbortSignal;
   since?: number; sessionId?: string; scheduled?: boolean; version?: string; readPage?: typeof readExtractionPage; readDelta?: ReadVisibleDelta;
   extract?: typeof extractWithDecisionModel; validate?: typeof validateExtractedMemories;

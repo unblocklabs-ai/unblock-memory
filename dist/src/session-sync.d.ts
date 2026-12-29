@@ -1,5 +1,5 @@
 import { type TranscriptReadLimits } from "./agent-transcript.js";
-import type { ChatType } from "./config.js";
+import { type ChatType } from "./session-chat-type.js";
 import { createSessionProjector, type SessionMetadata, type SessionProjectionInput } from "./session-projector.js";
 import { type IndexedSession, type ManifestSource, type SessionManifest } from "./session-sync-state.js";
 import { createWorkerTracker, type WorkerTracker } from "./worker-threads.js";

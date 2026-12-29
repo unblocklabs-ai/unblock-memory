@@ -1,8 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import { Type, type Static } from "typebox";
 import { type ChoiceAnswer, type ChoiceQuestion } from "@unblocklabs/decisions";
-import type { ChatType, UnblockMemoryConfig } from "./config.js";
-import { type HostDecisionCredential } from "./decision-client.js";
+import type { ChatType } from "./session-chat-type.js";
+import { type DecisionModelPluginConfig, type HostDecisionCredential } from "./decision-client.js";
 import { type DeterministicSyncResult, type Expectation, type ExpectationKind, type ResolvedExpectationStatus } from "./expectations-store.js";
 import { type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import { type PartialMessage, type StewardExcerptInput, type TranscriptRole } from "./steward-transcript.js";
@@ -168,7 +168,7 @@ type OpenExpectations = Record<string, {
     summary: string;
     expectedState: string;
 }>;
-export type ExpectationDecisionModel = Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "endpoint" | "model" | "apiKey" | "apiKeyFile">;
+export type ExpectationDecisionModel = Pick<DecisionModelPluginConfig, "enabled" | "endpoint" | "model" | "apiKey" | "apiKeyFile">;
 /** Seam for a batched d1.2 verdict call (defaults to `@unblocklabs/decisions` via `decideWithModel`). */
 export type ExpectationDecide<S> = (state: S, questions: DecisionQuestions, options: {
     timeoutMs: number;

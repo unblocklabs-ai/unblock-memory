@@ -3,7 +3,6 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, relative, isAbsolute } from "node:path";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
-import type { UnblockMemoryConfig } from "./config.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
 import { jsonHash } from "./json-hash.js";
@@ -13,7 +12,7 @@ import { blurbSentenceSpans, dossierAssertions, withPeopleArtifacts, type Review
 import { manifestRevision, LEARNING_RECEIPT_SCHEMA, PeopleLearningStore, type LearningReceipt } from "./people-learning-store.js";
 import { isDossierVerifiedInTransaction, PeopleStore, peopleStoreOptions, recordDossierVerificationInTransaction, writeDossierInTransaction,
   type PersonDossier } from "./people-database.js";
-import { isAnalysisApproved } from "./people-learning-config.js";
+import { isAnalysisApproved, type PeopleLearningPluginConfig } from "./people-learning-config.js";
 import { inTransaction, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
 import type { PeopleManifestEnsureResult } from "./people-learning-runtime.js";
 import { STEWARD_CONFIDENCE_RANK, type StewardConfidence } from "./steward-confidence.js";
@@ -231,7 +230,7 @@ export type PeopleShadowArtifact = {
 };
 
 /** Host context that lets a publish pass create missing manifests itself (no People Learning cron needed). */
-export type PeopleInventoryContext = { config: UnblockMemoryConfig; bootstrapDossiers?: boolean;
+export type PeopleInventoryContext = { config: PeopleLearningPluginConfig; bootstrapDossiers?: boolean;
   ensure(signal?: AbortSignal): Promise<PeopleManifestEnsureResult[]> };
 
 export type PeopleShadowPassOptions = {

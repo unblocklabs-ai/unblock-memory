@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
+import type { RecallHitLocator } from "./contracts.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
 import { ensureSchemaUnderWriteLock, openMemoryDatabase, readTableColumns, tableExists } from "./memory-database.js";
@@ -72,17 +73,8 @@ export type RecallHitDisposition =
   | "redundant"
   | "payload_limit";
 
-type ObservedAtBasis = "extracted" | "session_message" | "filename_date" | "unknown";
-
-export type RecallHitLocator = {
-  rawLeafId: string;
-  docHash?: string;
-  qmdSeq?: number;
-  chunkPos?: number;
-  chunkLen?: number;
-  observedAtMs?: number;
-  observedAtBasis: ObservedAtBasis;
-};
+export type { RecallHitLocator };
+type ObservedAtBasis = RecallHitLocator["observedAtBasis"];
 
 export type RecallBrightnessTrace = {
   /** Baseline score order among candidates eligible for ranking, before brightness or finalist selection. */

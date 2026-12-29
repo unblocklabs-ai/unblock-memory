@@ -102,8 +102,8 @@ export declare class PeopleLearningStore {
             assertionReviews: {
                 correctionsCheckedAt?: string | undefined;
                 reason: string;
-                disposition: "retired" | "unresolved" | "revalidated" | "corrected";
                 reviewedAt: string;
+                disposition: "retired" | "unresolved" | "revalidated" | "corrected";
                 sourceRefs: string[];
                 assertionId: string;
             }[];
@@ -144,8 +144,8 @@ export declare class PeopleLearningStore {
             assertionReviews: {
                 correctionsCheckedAt?: string | undefined;
                 reason: string;
-                disposition: "retired" | "unresolved" | "revalidated" | "corrected";
                 reviewedAt: string;
+                disposition: "retired" | "unresolved" | "revalidated" | "corrected";
                 sourceRefs: string[];
                 assertionId: string;
             }[];

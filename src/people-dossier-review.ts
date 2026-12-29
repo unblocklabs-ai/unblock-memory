@@ -1,12 +1,15 @@
 import { DEFAULTS } from "./defaults.js";
 import { abortable } from "./abortable.js";
-import type { UnblockMemoryConfig } from "./config.js";
 import type { EvidenceCitation } from "./evidence-review.js";
 import { isInteractionCategory } from "./people-background.js";
+import type { PeoplePrimerConfig } from "./people-primer-config.js";
 import type { Person, PersonDossier } from "./people-store.js";
 import type { QmdMemoryRuntime } from "./qmd-runtime.js";
 import type { getContext } from "./tool-context.js";
-import { resolveDecisionCredential, type DecisionCredentialSource } from "./decision-client.js";
+import { resolveDecisionCredential, type DecisionCredentialSource, type DecisionModelPluginConfig } from "./decision-client.js";
+
+/** Saved-dossier review reuses the approved People Primer corpora and the decision model. */
+export type DossierReviewConfig = { peoplePrimer: PeoplePrimerConfig; decisionModel: DecisionModelPluginConfig };
 
 /** `maxCitations: 0` = unlimited distinct evidence ranges per assertion (shared with `evidence-review.ts`). */
 type CitationLimits = { maxCitationLines: number; maxCitations: number };
@@ -20,7 +23,7 @@ export function peopleCitationLimits(options: Partial<CitationLimits> = {}): Cit
 
 /** Review every saved assertion against its own evidence, including interaction lessons. */
 export async function reviewPersonDossier(params: {
-  config: UnblockMemoryConfig;
+  config: DossierReviewConfig;
   runtime: QmdMemoryRuntime;
   active: NonNullable<ReturnType<typeof getContext>>;
   person: Person;

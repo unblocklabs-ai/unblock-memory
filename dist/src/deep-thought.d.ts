@@ -1,8 +1,8 @@
 import { Type, type Static } from "typebox";
 import { jsonResult } from "./tool-result.js";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/plugin-entry";
-import type { UnblockMemoryConfig } from "./config.js";
 import type { MemoryReadCursor, MemoryReadResult, MemoryRequestContext } from "./contracts.js";
+import { type DecisionModelPluginConfig } from "./decision-client.js";
 import { type DeepThoughtStore } from "./deep-thought-store.js";
 import { type MemoryCandidateManager } from "./memory-search.js";
 import { getContext, type MemoryToolContext } from "./tool-context.js";
@@ -114,7 +114,7 @@ export type DeepThoughtDeps = {
     lifetime?: AbortSignal;
     runner: Pick<StewardRunner, "run">;
     config: DeepThoughtConfig;
-    decisionModel: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "apiKey" | "apiKeyFile" | "endpoint" | "model" | "timeoutMs">;
+    decisionModel: Pick<DecisionModelPluginConfig, "enabled" | "apiKey" | "apiKeyFile" | "endpoint" | "model" | "timeoutMs">;
     people?: {
         enabled: boolean;
         stores: DeepThoughtPeopleSource;

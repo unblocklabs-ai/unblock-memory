@@ -1,11 +1,12 @@
 import { DEFAULTS } from "./defaults.js";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
-import type { UnblockMemoryConfig } from "./config.js";
-import type { SafetyChannel, SafetyRequestor, SafetyScenario } from "./safety-config.js";
-import { estimateDecisionTokens, isDecisionTimeout, readNoulScore, requestDecision, resolveDecisionCredential, DecisionRequestError } from "./decision-client.js";
+import type { SafetyChannel, SafetyRequestor, SafetyScenario, SafetyWhispererConfig } from "./safety-config.js";
+import { estimateDecisionTokens, isDecisionTimeout, readNoulScore, requestDecision, resolveDecisionCredential, DecisionRequestError,
+  type DecisionModelPluginConfig } from "./decision-client.js";
 import { messageText, takeRecentWithinTokens } from "./whisperer-context.js";
 import { CONVERSATION_INFO, conversationEnvelope, conversationUserText } from "./response-text.js";
-import { SKILL_WHISPERER_TIMEOUT_MS } from "./skill-whisperer.js";
+import type { MemoryWhispererConfig } from "./memory-whisperer.js";
+import { SKILL_WHISPERER_TIMEOUT_MS, type SkillWhispererConfig } from "./skill-whisperer.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
 import { abortable } from "./abortable.js";
 import { nonBlank, record } from "./guards.js";
@@ -17,7 +18,13 @@ const { stateMaxTokens: MAX_STATE_TOKENS } = DEFAULTS.safetyWhisperer;
 const MAX_SESSIONS = DEFAULTS.safetyWhisperer.maxTrackedSessions || Number.POSITIVE_INFINITY;
 const RUNS_PER_SESSION = DEFAULTS.safetyWhisperer.maxRunsPerSession || Number.POSITIVE_INFINITY;
 
-type SafetyPluginConfig = Pick<UnblockMemoryConfig, "safetyWhisperer" | "decisionModel" | "memoryWhisperer" | "skillWhisperer">;
+/** The Safety settings plus the sibling whisperer deadlines `safetyStatus` compares against the host hook timeout. */
+export type SafetyPluginConfig = {
+  safetyWhisperer: SafetyWhispererConfig;
+  decisionModel: DecisionModelPluginConfig;
+  memoryWhisperer: Pick<MemoryWhispererConfig, "enabled" | "timeoutMs">;
+  skillWhisperer: Pick<SkillWhispererConfig, "enabled" | "timeoutMs">;
+};
 type Turn = ReturnType<typeof trustedWhispererOrigin>;
 type SafetyContext = { appendContext: string };
 

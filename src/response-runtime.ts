@@ -5,10 +5,9 @@ import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plug
 import { resolveAgentWorkspaceDir } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import { listAgentIds } from "openclaw/plugin-sdk/agent-runtime";
 import { normalizeAgentIdStrict } from "openclaw/plugin-sdk/routing";
-import type { UnblockMemoryConfig } from "./config.js";
-import { resolveSources } from "./sources.js";
+import { resolveSources, type CorpusConfig } from "./sources.js";
 import { auditResponses, responseCohort } from "./response-audit.js";
-import { responseLookbackStart } from "./response-config.js";
+import { responseLookbackStart, type ResponseAuditPluginConfig } from "./response-config.js";
 import { ResponseAuditStore } from "./response-store.js";
 import type { ResponseReviewStatus } from "./response-reviews.js";
 import { dateOption } from "./date-option.js";
@@ -26,7 +25,7 @@ const nonNegativeOption = (value: string, flag: string) => {
 };
 
 /** `workers`: the owning runtime's transcript worker tracker, once it exists (scheduled audits only). */
-export function registerResponseAudit(api: OpenClawPluginApi, config: UnblockMemoryConfig, workers?: () => WorkerTracker | undefined) {
+export function registerResponseAudit(api: OpenClawPluginApi, config: ResponseAuditPluginConfig & { corpora: readonly CorpusConfig[] }, workers?: () => WorkerTracker | undefined) {
   const options = (cfg: OpenClawConfig, id: string) => {
     const normalized = normalizeAgentIdStrict(id);
     if (!normalized.ok || !listAgentIds(cfg).includes(normalized.value)) throw new Error("Unknown response-audit agent");

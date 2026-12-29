@@ -2,7 +2,6 @@ import { DEFAULTS } from "./defaults.js";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { abortable, abortedByTimeout } from "./abortable.js";
-import type { UnblockMemoryConfig } from "./config.js";
 import { messageText } from "./whisperer-context.js";
 import { CONVERSATION_INFO, queryUserText } from "./response-text.js";
 import { parseQueryPair, prepareQueryConversation, type QueryConversation, type QueryPair } from "./query-contract.js";
@@ -172,9 +171,12 @@ function throwIfQueryAborted(signal: AbortSignal): void {
   signal.throwIfAborted();
 }
 
+/** Resolved `memoryWhisperer.api` settings for the optional query-model API. */
+export type QueryApiConfig = { endpoint: string; apiKeyFile?: string };
+
 /** The host owns model warmth/lifecycle; the plugin only sends bounded, cancellable requests. */
 export class ApiQueryGenerator {
-  constructor(private readonly config: UnblockMemoryConfig["memoryWhisperer"]["api"]) {}
+  constructor(private readonly config: QueryApiConfig) {}
 
   async generate(conversation: QueryConversation, signal: AbortSignal): Promise<QueryPair> {
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(DEFAULTS.memoryWhisperer.queryClientTimeoutMs)]);

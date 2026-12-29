@@ -6,6 +6,8 @@ import { isRecord } from "./guards.js";
 import { MAX_TIMEOUT_MS } from "./long-timer.js";
 
 export const WHISPERER_NAMES = ["memory", "skill", "people", "myTurn", "expectations", "safety"] as const;
+/** The host's own prompt-hook deadline when it configures none. */
+export const HOST_PROMPT_HOOK_TIMEOUT_MS = 15_000;
 
 type ReadonlyDefaults<T> = { readonly [K in keyof T]: ReadonlyDefaults<T[K]> };
 type OperationalDefaults = ReadonlyDefaults<typeof bundledDefaults>;

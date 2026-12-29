@@ -5,7 +5,7 @@ import { Value } from "typebox/value";
 import { abortable } from "./abortable.js";
 import { record } from "./guards.js";
 import { hostSessionCatalog } from "./agent-transcript.js";
-import type { ChatType } from "./config.js";
+import type { ChatType } from "./session-chat-type.js";
 import type { ExtractionSession } from "./extraction-store.js";
 import type { ExtractionMessage } from "./extraction-model.js";
 import { projectDecodedMessage, projectMessage, type SessionProjectionInput } from "./session-projector.js";

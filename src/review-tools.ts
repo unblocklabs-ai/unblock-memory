@@ -3,7 +3,6 @@ import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { jsonResult } from "./tool-result.js";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
-import type { UnblockMemoryConfig } from "./config.js";
 import type { QmdMemoryRuntime } from "./qmd-runtime.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
 import { getContext } from "./tool-context.js";
@@ -12,9 +11,23 @@ import {
   resolveExtractionCredential,
   sharesDecisionCredential,
   type DecisionCredentialSource,
+  type DecisionModelPluginConfig,
+  type ExtractionModelPluginConfig,
 } from "./decision-client.js";
-import { safetyStatus } from "./safety-whisperer.js";
+import type { EvidenceReviewConfig } from "./evidence-review.js";
+import type { MemoryWhispererConfig } from "./memory-whisperer.js";
+import type { MyTurnConfig } from "./my-turn.js";
+import type { QualityAuditConfig } from "./quality-audit.js";
+import { safetyStatus, type SafetyPluginConfig } from "./safety-whisperer.js";
 import { abortable } from "./abortable.js";
+
+type ReviewToolsConfig = SafetyPluginConfig & {
+  extractionModel?: ExtractionModelPluginConfig;
+  memoryWhisperer: Pick<MemoryWhispererConfig, "complementaryHints">;
+  myTurn: Pick<MyTurnConfig, "enabled">;
+  qualityAudit: QualityAuditConfig;
+  evidenceReview: EvidenceReviewConfig;
+};
 
 const { maxCitations, maxCitationPathChars } = DEFAULTS.review;
 const claimParameters = Type.Object({
@@ -29,7 +42,7 @@ const noParameters = Type.Object({}, { additionalProperties: false });
 
 /** Bound initialization as well as inference, without cancelling shared managers. */
 export async function reviewRequestContext(runtime: QmdMemoryRuntime, active: NonNullable<ReturnType<typeof getContext>>,
-  decisionModel: UnblockMemoryConfig["decisionModel"], signal?: AbortSignal, credential?: DecisionCredentialSource) {
+  decisionModel: DecisionModelPluginConfig, signal?: AbortSignal, credential?: DecisionCredentialSource) {
   const deadline = AbortSignal.timeout(DEFAULTS.review.toolTimeoutMs);
   const combined = signal ? AbortSignal.any([signal, deadline]) : deadline;
   const apiKey = await abortable(credential ? credential() : resolveDecisionCredential(decisionModel), combined);
@@ -46,7 +59,7 @@ type ReviewRequest = Omit<ReadyReview, "status" | "manager">;
 async function runReview(
   runtime: QmdMemoryRuntime,
   active: NonNullable<ReturnType<typeof getContext>>,
-  decisionModel: UnblockMemoryConfig["decisionModel"],
+  decisionModel: DecisionModelPluginConfig,
   signal: AbortSignal | undefined,
   review: (manager: ReadyReview["manager"], request: ReviewRequest) => Promise<unknown>,
   unavailable: { status: "unavailable"; reason: string; needsReview?: true },
@@ -61,7 +74,7 @@ async function runReview(
 }
 
 export function registerReviewTools(api: Pick<OpenClawPluginApi, "registerTool" | "config">, runtime: QmdMemoryRuntime,
-  config: UnblockMemoryConfig, diagnostics: WhispererDiagnostics, includeDiagnostics = true,
+  config: ReviewToolsConfig, diagnostics: WhispererDiagnostics, includeDiagnostics = true,
   credential: DecisionCredentialSource = () => resolveDecisionCredential(config.decisionModel)) {
   if (includeDiagnostics) api.registerTool(ctx => {
     const active = getContext(ctx);

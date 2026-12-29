@@ -1,5 +1,7 @@
 import type bundledDefaults from "../defaults.json";
 export declare const WHISPERER_NAMES: readonly ["memory", "skill", "people", "myTurn", "expectations", "safety"];
+/** The host's own prompt-hook deadline when it configures none. */
+export declare const HOST_PROMPT_HOOK_TIMEOUT_MS = 15000;
 type ReadonlyDefaults<T> = {
     readonly [K in keyof T]: ReadonlyDefaults<T[K]>;
 };

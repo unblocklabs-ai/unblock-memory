@@ -1,7 +1,6 @@
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { WakeContext } from "@unblocklabs/ooda-sdk";
 import { WHISPERER_NAMES as ORDER } from "./defaults.js";
-import type { WhispererName, WhispererTriggersConfig } from "./config.js";
 import type { WhispererTurnOutcome } from "./fallback-search.js";
 import { nonBlank } from "./guards.js";
 import { abortable } from "./abortable.js";
@@ -9,6 +8,12 @@ import { chatTypeFromSessionKey } from "./session-chat-type.js";
 
 declare const apiTypes: OpenClawPluginApi;
 type PromptHook = Parameters<typeof apiTypes.on<"before_prompt_build">>[1];
+export type WhispererName = (typeof ORDER)[number];
+export type WhispererTriggersConfig = {
+  cron: readonly WhispererName[];
+  subagent: readonly WhispererName[];
+  heartbeat: readonly WhispererName[];
+};
 export type WhispererSurface = "user" | keyof WhispererTriggersConfig;
 type PromptCredential = () => Promise<string | undefined>;
 type PromptContext = Parameters<PromptHook>[1] & {

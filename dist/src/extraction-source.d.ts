@@ -1,4 +1,4 @@
-import type { ChatType } from "./config.js";
+import type { ChatType } from "./session-chat-type.js";
 import type { ExtractionSession } from "./extraction-store.js";
 import type { ExtractionMessage } from "./extraction-model.js";
 import { type SessionProjectionInput } from "./session-projector.js";

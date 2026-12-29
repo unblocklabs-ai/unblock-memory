@@ -1,27 +1,42 @@
 import { DEFAULTS } from "./defaults.js";
-import type { UnblockMemoryConfig } from "./config.js";
-import type { HostDecisionCredential } from "./decision-client.js";
+import type { DecisionModelPluginConfig, ExtractionModelPluginConfig, HostDecisionCredential } from "./decision-client.js";
 import { emitFleetEvent } from "./fleet-events.js";
 import { FallbackSearchTracker } from "./fallback-search.js";
 import { nonBlank } from "./guards.js";
+import type { InsideOutConfig } from "./inside-out-config.js";
 import type { SkillCatalogEntry } from "./manager.js";
 import { configuredResponseCohort } from "./response-audit.js";
 import { brightnessRecipeHash } from "./memory-brightness.js";
-import type { MemoryWhispererOptions } from "./memory-whisperer.js";
+import type { MemoryWhispererConfig, MemoryWhispererOptions } from "./memory-whisperer.js";
 import type { RecallLedgerSink } from "./memory-tools.js";
-import { RecallLedgerWriter } from "./recall-ledger.js";
+import { RecallLedgerWriter, type RecallLedgerConfig } from "./recall-ledger.js";
+import type { ResponseAuditPluginConfig } from "./response-config.js";
 import { queryUserText } from "./response-text.js";
-import { classifySyntheticInput } from "./synthetic-input.js";
+import type { SafetyPluginConfig } from "./safety-whisperer.js";
+import type { CorpusConfig } from "./sources.js";
+import { classifySyntheticInput, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { trustedWhispererOrigin, type WhispererTurnObserver } from "./whisperer-prompt.js";
 
 type FleetEventHost = Parameters<typeof emitFleetEvent>[0];
+type RecallTelemetryConfig = {
+  memoryWhisperer: MemoryWhispererConfig;
+  decisionModel: DecisionModelPluginConfig;
+  recallLedger: RecallLedgerConfig;
+  syntheticInput?: SyntheticInputFilterConfig;
+};
+type MemoryWhispererWiringConfig = ResponseAuditPluginConfig & {
+  memoryWhisperer: MemoryWhispererConfig;
+  insideOut: InsideOutConfig;
+  extractionModel?: ExtractionModelPluginConfig;
+  syntheticInput?: SyntheticInputFilterConfig;
+};
 
 /**
  * Shared recall-ledger, Brightness recipe, and fallback-search turn telemetry wiring for both OpenClaw and OODA hosts.
  * Keeps `onDrop` queue-full reporting and `brightness.recipe !== "off"` filtering identical across hosts.
  */
 export function createRecallTelemetry(options: {
-  config: UnblockMemoryConfig;
+  config: RecallTelemetryConfig;
   host: FleetEventHost;
   dbPathForAgent: (agentId: string) => string;
   /** Fixed agent ID for single-agent hosts (OODA); falls back to `context.agentId ?? ""`. */
@@ -82,7 +97,7 @@ export function createRecallTelemetry(options: {
 
 /** Build shared `registerMemoryWhisperer` options for OpenClaw and OODA hosts, preserving host-specific audience hooks. */
 export function buildMemoryWhispererOptions(options: {
-  config: UnblockMemoryConfig;
+  config: MemoryWhispererWiringConfig;
   dbPathForAgent: (agentId: string) => string;
   getCollectionGenerations: NonNullable<MemoryWhispererOptions["derivedObservations"]>["getCollectionGenerations"];
   telemetry: Pick<ReturnType<typeof createRecallTelemetry>, "trackCrystals" | "writer" | "brightness">;
@@ -150,14 +165,16 @@ export async function canonicalSkillCatalog<P>(runtime: SkillCatalogRuntime<P>, 
 }
 
 /** Expand the repo-wide `0 = unlimited` convention for session expansion tokens before handing corpora to the runtime. */
-export function normalizeRuntimeCorpora(corpora: UnblockMemoryConfig["corpora"]): UnblockMemoryConfig["corpora"] {
+export function normalizeRuntimeCorpora(corpora: readonly CorpusConfig[]): readonly CorpusConfig[] {
   return corpora.map(corpus => corpus.kind === "sessions" && corpus.maxExpandedTokens === 0
     ? { ...corpus, maxExpandedTokens: Infinity } : corpus);
 }
 
 /** Expand `0 = inherit host deadline` and `0 = unlimited hints` consistently across OpenClaw and OODA hosts. */
-export function normalizeWhispererBudgets(config: UnblockMemoryConfig, whispererDeadlineMs: number) {
-  const whisperer = config.memoryWhisperer;
+export function normalizeWhispererBudgets<Config extends SafetyPluginConfig & { memoryWhisperer: MemoryWhispererConfig }>(
+  config: Config, whispererDeadlineMs: number,
+) {
+  const whisperer: MemoryWhispererConfig = config.memoryWhisperer;
   return {
     memory: {
       ...whisperer,

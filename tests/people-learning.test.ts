@@ -228,7 +228,7 @@ test("registerPeopleLearning evaluates stewardOwnsPublishing against the live co
     registerTool() {},
     on(name: string, handler: (...args: unknown[]) => unknown) { hooks.set(name, handler); },
   } as unknown as OpenClawPluginApi;
-  registerPeopleLearning(api, enabled(), stores, { stewardOwnsPublishing: () => stewardPublishes });
+  registerPeopleLearning(api, enabled(), stores, { resolveConfig, stewardOwnsPublishing: () => stewardPublishes });
   await service!.start({ config: hostConfig, stateDir: root, logger: api.logger,
     getCron: () => ({ ...h.cron, remove: async () => ({}), removeStaleJobFamily: async () => 0 }) });
   await hooks.get("gateway_start")!({}, {});
@@ -765,7 +765,7 @@ test("registered service reconciles after startup/reload and only exposes privat
     registerTool(value: OpenClawPluginToolFactory) { factory = value; },
     on(name: string, handler: (...args: unknown[]) => unknown) { hooks.set(name, handler); },
   } as unknown as OpenClawPluginApi;
-  registerPeopleLearning(api, enabled(), stores);
+  registerPeopleLearning(api, enabled(), stores, { resolveConfig });
   let cronVersion = 0;
   await service!.start({ config: hostConfig, stateDir: root, logger: api.logger, getCron: () => {
     const captured = cronVersion;
@@ -858,7 +858,7 @@ test("weekly checkpoints discover every statement in a newly saved participant d
     registerTool(value: OpenClawPluginToolFactory) { factory = value; },
     on(name: string, handler: (...args: unknown[]) => unknown) { hooks.set(name, handler); },
   } as unknown as OpenClawPluginApi;
-  registerPeopleLearning(api, enabled(), f.stores);
+  registerPeopleLearning(api, enabled(), f.stores, { resolveConfig });
   await service!.start({ config: hostConfig, stateDir: f.root, logger: api.logger,
     getCron: () => ({ ...h.cron, remove: async () => ({}), removeStaleJobFamily: async () => 0 }) });
   await hooks.get("gateway_start")!({}, {});
@@ -963,7 +963,7 @@ test("startup inspection deferral coalesces boot hooks quietly, retries quickly,
     registerTool() {},
     on(name: string, handler: (...args: unknown[]) => unknown) { hooks.set(name, handler); },
   } as unknown as OpenClawPluginApi;
-  registerPeopleLearning(api, enabled(), stores);
+  registerPeopleLearning(api, enabled(), stores, { resolveConfig });
   await service!.start({
     config: hostConfig, stateDir: root, logger: api.logger,
     getCron: () => ({ ...h.cron, remove: async () => ({}), removeStaleJobFamily: async () => 0 }),
@@ -1098,7 +1098,7 @@ test("stale receipt patches after manifest refresh are rejected in store, verifi
     registerTool(v: OpenClawPluginToolFactory) { factory = v; },
     on(name: string, fn: (...args: unknown[]) => unknown) { hooks.set(name, fn); },
   } as unknown as OpenClawPluginApi;
-  registerPeopleLearning(api, enabled(), f.stores);
+  registerPeopleLearning(api, enabled(), f.stores, { resolveConfig });
   await service!.start({ config: hostConfig, stateDir: f.root, logger: api.logger,
     getCron: () => ({ ...h.cron, remove: async () => ({}), removeStaleJobFamily: async () => 0 }) });
   await hooks.get("gateway_start")!({}, {});
@@ -1202,7 +1202,7 @@ test("older in-flight analysis cannot overwrite or regress a newer analysis resu
     registerTool(v: OpenClawPluginToolFactory) { factory = v; },
     on(name: string, fn: (...args: unknown[]) => unknown) { hooks.set(name, fn); },
   } as unknown as OpenClawPluginApi;
-  registerPeopleLearning(api, resolveConfig(automaticU1), f.stores);
+  registerPeopleLearning(api, resolveConfig(automaticU1), f.stores, { resolveConfig });
   await service!.start({ config: hostConfig, stateDir: f.root, logger: api.logger,
     getCron: () => ({ ...h.cron, remove: async () => ({}), removeStaleJobFamily: async () => 0 }) });
   await hooks.get("gateway_start")!({}, {});
@@ -1327,7 +1327,7 @@ test("private artifacts publish atomically, replace truncated files, reject syml
     registerTool(v: OpenClawPluginToolFactory) { factory = v; },
     on(name: string, fn: (...args: unknown[]) => unknown) { hooks.set(name, fn); },
   } as unknown as OpenClawPluginApi;
-  registerPeopleLearning(api, enabled(), f.stores);
+  registerPeopleLearning(api, enabled(), f.stores, { resolveConfig });
   await service!.start({ config: hostConfig, stateDir: f.root, logger: api.logger,
     getCron: () => ({ ...h.cron, remove: async () => ({}), removeStaleJobFamily: async () => 0 }) });
   await hooks.get("gateway_start")!({}, {});
@@ -1372,7 +1372,7 @@ test("missing or throwing getCron schedules retries and transient reconcile fail
     registerTool(v: OpenClawPluginToolFactory) { factory = v; },
     on(name: string, fn: (...args: unknown[]) => unknown) { hooks.set(name, fn); },
   } as unknown as OpenClawPluginApi;
-  registerPeopleLearning(api, enabled(), stores);
+  registerPeopleLearning(api, enabled(), stores, { resolveConfig });
 
   let getCronMode: "missing" | "throw_prep" | "partial_fail" | "list_fail" | "ok" = "missing";
   const baseAdd = h.cron.add.bind(h.cron);
@@ -1473,7 +1473,7 @@ test("service reload (stop -> start) with transient getCron or cron.list failure
     registerTool(v: OpenClawPluginToolFactory) { factory = v; },
     on(name: string, fn: (...args: unknown[]) => unknown) { hooks.set(name, fn); },
   } as unknown as OpenClawPluginApi;
-  registerPeopleLearning(api, enabled(), stores);
+  registerPeopleLearning(api, enabled(), stores, { resolveConfig });
 
   let mode: "ok" | "no_cron" | "list_fail" = "ok";
   const baseList = h.cron.list.bind(h.cron);
@@ -1573,7 +1573,7 @@ test("exact agent-scoped legacy cron jobs and duplicates are recognized before a
     registerTool() {},
     on(name: string, fn: (...args: unknown[]) => unknown) { hooks.set(name, fn); },
   } as unknown as OpenClawPluginApi;
-  registerPeopleLearning(api, resolveConfig(pluginConfig), stores);
+  registerPeopleLearning(api, resolveConfig(pluginConfig), stores, { resolveConfig });
   service!.start({
     config: hostConfig, stateDir: root, logger: api.logger,
     getCron: () => ({ ...h.cron, remove: async () => ({}), removeStaleJobFamily: async () => 0 }),
@@ -1703,7 +1703,7 @@ test("pre-checkpoint manifest refresh rejects stale/unversioned receipts and con
     registerTool(v: OpenClawPluginToolFactory) { factory = v; },
     on(name: string, fn: (...args: unknown[]) => unknown) { hooks.set(name, fn); },
   } as unknown as OpenClawPluginApi;
-  registerPeopleLearning(api, enabled(), f.stores);
+  registerPeopleLearning(api, enabled(), f.stores, { resolveConfig });
   service!.start({ config: hostConfig, stateDir: f.root, logger: api.logger,
     getCron: () => ({ ...h.cron, remove: async () => ({}), removeStaleJobFamily: async () => 0 }) });
   await hooks.get("gateway_start")!({}, {});
@@ -1805,7 +1805,7 @@ test("finalization commits staged-revision check, all dossier verifications, and
       registerTool(v: OpenClawPluginToolFactory) { factory = v; },
       on(name: string, fn: (...args: unknown[]) => unknown) { hooks.set(name, fn); },
     } as unknown as OpenClawPluginApi;
-    registerPeopleLearning(api, enabled(), f.stores);
+    registerPeopleLearning(api, enabled(), f.stores, { resolveConfig });
     service!.start({ config: hostConfig, stateDir: f.root, logger: api.logger,
       getCron: () => ({ ...h.cron, remove: async () => ({}), removeStaleJobFamily: async () => 0 }) });
     await hooks.get("gateway_start")!({}, {});

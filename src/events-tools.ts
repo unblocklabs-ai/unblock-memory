@@ -1,9 +1,8 @@
 import type { OpenClawPluginApi, OpenClawPluginToolContext } from "openclaw/plugin-sdk/plugin-entry";
 import { Type, type Static, type TObject, type TProperties } from "typebox";
 import { Value } from "typebox/value";
-import type { UnblockMemoryConfig } from "./config.js";
 import { listEventSessions, listOodaEventSessions, readSessionEvents, readOodaSessionEvents,
-  searchEventTranscripts, searchOodaEventTranscripts, type EventAccess } from "./events-reader.js";
+  searchEventTranscripts, searchOodaEventTranscripts, type EventAccess, type EventsToolsConfig } from "./events-reader.js";
 import { jsonResult } from "./tool-result.js";
 
 const text = (description: string) => Type.String({ pattern: "\\S", description });
@@ -46,7 +45,7 @@ const read = {
 
 export function registerEventsTools(
   api: Pick<OpenClawPluginApi, "registerTool"> & Partial<Pick<OpenClawPluginApi, "logger">>,
-  config: UnblockMemoryConfig["eventsTools"],
+  config: EventsToolsConfig,
   access: (ctx: OpenClawPluginToolContext) => EventAccess | undefined, alwaysRegister = false) {
   if (!config.enabled && !alwaysRegister) return;
   const chatTypes = alwaysRegister ? {

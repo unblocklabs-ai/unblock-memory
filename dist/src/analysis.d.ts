@@ -1,5 +1,5 @@
 import type { QMDStore } from "@unblocklabs/qmd";
-import type { ChatType } from "./config.js";
+import type { ChatType } from "./session-chat-type.js";
 import { type TemporalAnnotation } from "./curation.js";
 type AnalysisDatabase = QMDStore["internal"]["db"];
 /** Display alias caps (`0` = unlimited). Aliases are display-only; never use them for access control. */

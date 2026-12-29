@@ -1,5 +1,7 @@
 import { Type, type Static } from "typebox";
-import type { UnblockMemoryConfig } from "./config.js";
+import type { PeopleConfig } from "./people-database.js";
+import type { ResponseAuditPluginConfig } from "./response-config.js";
+import type { CorpusConfig } from "./sources.js";
 export declare const PEOPLE_LEARNING_SCHEMA: Type.TObject<{
     agents: Type.TOptional<Type.TRecord<"^.*$", Type.TObject<{
         enabled: Type.TOptional<Type.TBoolean>;
@@ -19,6 +21,13 @@ export declare const PEOPLE_LEARNING_SCHEMA: Type.TObject<{
     legacyJobIds: Type.TOptional<Type.TArray<Type.TString>>;
 }>;
 export type PeopleLearningConfig = Static<typeof PEOPLE_LEARNING_SCHEMA>;
+/** The plugin config slice People learning reads; hosts pass their full resolved config. */
+export type PeopleLearningPluginConfig = ResponseAuditPluginConfig & {
+    corpora: readonly CorpusConfig[];
+    people: PeopleConfig & {
+        learning: PeopleLearningConfig;
+    };
+};
 export declare const DEFAULT_LEARNING: {
     enabled: boolean;
     nightly: boolean;
@@ -38,6 +47,6 @@ export declare function learningForAgent(config: PeopleLearningConfig, agentId: 
     legacyJobIds?: string[] | undefined;
     agents: {};
 };
-export declare function isLearningEnabled({ people }: Pick<UnblockMemoryConfig, "people">, agentId: string, kind?: "nightly" | "weekly"): boolean;
+export declare function isLearningEnabled({ people }: Pick<PeopleLearningPluginConfig, "people">, agentId: string, kind?: "nightly" | "weekly"): boolean;
 /** Automatic external analysis requires a scheduled response audit and an enabled decision model. */
-export declare function isAnalysisApproved(config: Pick<UnblockMemoryConfig, "responseAudit" | "decisionModel">): boolean;
+export declare function isAnalysisApproved(config: ResponseAuditPluginConfig): boolean;

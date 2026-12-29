@@ -1,7 +1,7 @@
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
-import type { CorpusConfig } from "./config.js";
 import { DEFAULTS } from "./defaults.js";
+import type { CorpusConfig } from "./sources.js";
 
 export const peoplePrimerSchema = Type.Object({
   enabled: Type.Boolean({ default: false }),

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 // @ts-expect-error — ESM script without a declaration file
-import { checkInvariants } from "../scripts/check-invariants.mjs";
+import { checkInvariants, PACKAGE_LAYERS } from "../scripts/check-invariants.mjs";
 import { classifyStewardFailure, createStewardBreaker } from "../src/steward-pass.js";
 import { STEWARD_ERROR_CODES, type StewardErrorCode } from "../src/steward-runner.js";
 
@@ -10,6 +10,7 @@ type InvariantResult = {
   ok: boolean;
   checkedFiles: number;
   program: unknown;
+  graph: { layers: number; packages: number; references: number; inversions: number };
   violations: Array<{ rule: string; file: string; line: number; column: number; message: string }>;
 };
 
@@ -51,14 +52,36 @@ test("check-invariants passes on the live repo and fires positive controls for e
   const clean = checkInvariants() as InvariantResult;
   assert.equal(clean.ok, true, JSON.stringify(clean.violations));
   assert.ok(clean.checkedFiles > 100, "checked the live src/ tree");
-  const run = (overrides: Record<string, string>): InvariantResult => checkInvariants({ overrides, oldProgram: clean.program });
+  assert.equal(clean.graph.inversions, 0);
+  assert.ok(clean.graph.references > 500, "resolved the live cross-package references");
+  const run = (overrides: Record<string, string>, packageLayers = PACKAGE_LAYERS): InvariantResult =>
+    checkInvariants({ overrides, packageLayers, oldProgram: clean.program });
+  // One L3 probe package, plus a stale entry and a module two packages claim.
+  const probeLayers = (PACKAGE_LAYERS as Record<string, string[]>[]).map((packages, layer) =>
+    layer === 3 ? { ...packages, probe: ["layer-probe", "layer-gone", "guards"] } : packages);
 
-  // Positive controls 1–6 + negative control for unrelated 3-state status union in one incremental program reuse.
+  // Positive controls 1–7 + negative control for unrelated 3-state status union in one incremental program reuse.
   const combined = run({
     "src/cycle-a.ts": 'import "./cycle-b.js"; export const value = 1;',
     "src/cycle-b.ts": 'export { value } from "./cycle-a.js";',
     "src/steward-pass.ts": readFileSync(new URL("../src/steward-pass.ts", import.meta.url), "utf8") +
       "\nlet consecutiveInvalidOutput = 0;",
+    "src/layer-probe.ts": [
+      'import type { UnblockMemoryConfig } from "./config.js";',
+      'import { type PeopleStore } from "./people-database.js";',
+      'import { DEFAULT_CORPORA } from "./config.js";',
+      'export { type StewardConfig } from "./steward-config.js";',
+      'export type Plugin = typeof import("./plugin.js");',
+      'export const load = () => import("./runtime.js");',
+      'export const worker = new URL("./steward-transcript-worker.ts", import.meta.url);',
+      'import "../dist/src/config.js";',
+      'import "@unblocklabs/unblock-memory/ooda";',
+      'import type { ChatType } from "./session-chat-type.js";',
+      'import { DEFAULTS } from "./defaults.js";',
+      'import manifest from "../ooda.plugin.json" with { type: "json" };',
+      'export const text = "./not-a-module.js";',
+      'export const example = "./config.js";', // Same path as the upward imports, used only as data.
+    ].join("\n"),
     "src/invalid-probe.ts": "let consecutiveInvalidOutput = 0; let consecutiveSuccesses = 0;",
     "src/invariant-probe.ts": `
       import type { StewardErrorCode } from "./steward-runner.js";
@@ -97,7 +120,25 @@ test("check-invariants passes on the live repo and fires positive controls for e
         }
       }
     `,
-  });
+  }, probeLayers);
+  // 7. package-layer: every reference form crossing up or sideways fails; downward ones, JSON and plain strings do not.
+  const layerHits = combined.violations.filter(v => v.rule === "package-layer");
+  const probeHits = layerHits.filter(v => v.file === "src/layer-probe.ts").sort((a, b) => a.line - b.line);
+  assert.deepEqual(probeHits.map(v => [v.line, v.message.split(/ via |[:;] | resolves | bypasses /u, 2).join(" | ")]), [
+    [1, "Type-only reference upward | probe (L3) -> config (L7)"],
+    [2, "Type-only reference sideways | probe (L3) -> people (L3)"],
+    [3, "Runtime reference upward | probe (L3) -> config (L7)"],
+    [4, "Type-only reference upward | probe (L3) -> steward-kernel (L4)"],
+    [5, "Type-only reference upward | probe (L3) -> host-openclaw (L8)"],
+    [6, "Runtime reference upward | probe (L3) -> retrieval (L5)"],
+    [7, "Runtime reference upward | probe (L3) -> steward-jobs (L7)"],
+    [8, '"../dist/src/config.js" | outside the layered graph (src/ and index.ts)'],
+    [9, 'Self-import "@unblocklabs/unblock-memory/ooda" | the layered graph'],
+  ]);
+  const layerMessage = (file: string) => layerHits.find(v => v.file === file)?.message ?? "";
+  assert.match(layerMessage("src/invariant-probe.ts"), /Not assigned to a package/u);
+  assert.match(layerMessage("src/layer-gone.ts"), /no longer exists/u);
+  assert.match(layerMessage("src/guards.ts"), /both core and probe/u);
   const cycles = combined.violations.filter(v => v.rule === "runtime-cycle");
   assert.equal(cycles.length, 1, JSON.stringify(cycles));
   assert.match(cycles[0].message, /cycle-a\.ts/u);

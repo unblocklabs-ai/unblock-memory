@@ -1,10 +1,10 @@
 import type { TranscriptReadLimits } from "./agent-transcript.js";
 import { DatabaseSync } from "node:sqlite";
-import type { UnblockMemoryConfig } from "./config.js";
 import { type HostDecisionCredential } from "./decision-client.js";
 import { type InsideOutSource, type InsideOutSourcePaths, type InsideOutTranscriptUnavailable, type UserTurnClassifier } from "./inside-out-sources.js";
 import { emotionBaselineHistory, type SentimentDriftOptions } from "./emotion-baselines.js";
 import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
+import { type InsideOutPluginConfig } from "./inside-out-config.js";
 export { linkInsideOutPeople, purgeInsideOutPerson, refreshInsideOutBaselines, refreshInsideOutBaselinesAsync } from "./inside-out-store.js";
 /** One fenced `mode='run'` singleton per agent store replaces the old process-local lock. */
 export declare const INSIDE_OUT_WORK_KIND = "inside_out_grade";
@@ -60,7 +60,7 @@ type InsideOutRunResult = {
 };
 type InsideOutRunOptions = InsideOutSourcePaths & {
     storePath: string;
-    config: UnblockMemoryConfig;
+    config: InsideOutPluginConfig;
     signal?: AbortSignal;
     retry?: boolean;
     sessionId?: string;

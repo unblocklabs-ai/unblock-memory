@@ -1,23 +1,11 @@
 import type { CurationStore, MaintenanceStatus, MaintenanceTask } from "./curation.js";
 import type { QualityCursor } from "./quality-audit.js";
+import { MAINTENANCE_DEFAULTS } from "./steward-defaults.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import type { WorkStore } from "./work-store.js";
 export declare const MAINTENANCE_KIND = "steward_maintenance";
-export declare const MAINTENANCE_DEFAULTS: {
-    readonly intervalMinutes: 360;
-    /** Maximum pending maintenance tasks processed per pass (`0` = unlimited). */
-    readonly maxTasksPerRun: 0;
-    /** Deterministic failures on unchanged model input before deferral (`0` = unlimited). */
-    readonly maxTaskAttempts: 3;
-    /** Maximum document characters sent to the model per task (`0` = unlimited). */
-    readonly maxContextChars: 8000;
-    /** Per model call timeout in ms (`0` = unlimited). */
-    readonly timeoutMs: 0;
-    /** Run incremental `quality_audit` pages before draining `maintenance_tasks` when `qualityAudit.enabled` + decision key exist. */
-    readonly autoAuditQuality: true;
-    /** Maximum `quality_audit` pages scanned per pass (`0` = until cursor exhausted). */
-    readonly auditMaxPagesPerRun: 5;
-};
+/** @public Owned by `steward-defaults.ts`; kept on this module's published surface. */
+export { MAINTENANCE_DEFAULTS };
 type MaintenanceTaskWithPresence = MaintenanceTask & {
     indexPresence?: "present_in_index" | "not_present_in_index";
 };
@@ -106,4 +94,3 @@ export type StewardMaintenancePassResult = {
     reason?: string;
 };
 export declare function runStewardMaintenancePass(options: StewardMaintenancePassOptions): Promise<StewardMaintenancePassResult>;
-export {};

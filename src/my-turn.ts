@@ -1,16 +1,16 @@
 import { DEFAULTS } from "./defaults.js";
 import { noul } from "@unblocklabs/decisions";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
-import type { ChatType, UnblockMemoryConfig } from "./config.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
 import { abortable } from "./abortable.js";
 import { isRecord, nonBlank } from "./guards.js";
 import { CONVERSATION_INFO, conversationEnvelope } from "./response-text.js";
 import { messageText, takeRecentWithinTokens } from "./whisperer-context.js";
-import { decideWithModel, estimateDecisionTokens, isDecisionTimeout, isInvalidDecisionSchemaError, resolveDecisionCredential } from "./decision-client.js";
+import { decideWithModel, estimateDecisionTokens, isDecisionTimeout, isInvalidDecisionSchemaError, resolveDecisionCredential,
+  type DecisionModelPluginConfig } from "./decision-client.js";
 import { hasWhispererTrigger, type WhispererPrompt } from "./whisperer-prompt.js";
 import { WhispererAdmissionTracker } from "./whisperer-admission.js";
-import type { SessionChatType } from "./session-chat-type.js";
+import type { ChatType, SessionChatType } from "./session-chat-type.js";
 import type { AgentDisplayName } from "./tool-context.js";
 
 const DEFAULT_CHAT_TYPES = ["group", "channel"] as const;
@@ -150,7 +150,7 @@ function buildMyTurnState(params: {
 }
 
 export function registerMyTurn(api: Pick<OpenClawPluginApi, "config" | "on">, config: MyTurnConfig,
-  decisionModel: UnblockMemoryConfig["decisionModel"], diagnostics?: WhispererDiagnostics,
+  decisionModel: DecisionModelPluginConfig, diagnostics?: WhispererDiagnostics,
   host?: { agentName: AgentDisplayName;
     allowedProvider?: (sessionKey: string, agentId: string, provider: string | undefined, allowed: readonly SessionChatType[]) => string | undefined },
 ): WhispererPrompt | undefined {

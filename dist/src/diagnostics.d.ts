@@ -12,17 +12,17 @@ export declare class WhispererDiagnostics {
     measureSearch(agentId: string, observation: Parameters<RetrievalTelemetry["record"]>[1]): void;
     snapshot(agentId: string): {
         skill: {
-            unavailable?: number | undefined;
             cancelled?: number | undefined;
-            emitted?: number | undefined;
+            unavailable?: number | undefined;
             rejected?: number | undefined;
-            missing_key?: number | undefined;
-            timed_out?: number | undefined;
             failed?: number | undefined;
-            payload_limit?: number | undefined;
+            timed_out?: number | undefined;
+            missing_key?: number | undefined;
             decision_disabled?: number | undefined;
             no_candidates?: number | undefined;
+            emitted?: number | undefined;
             active_reused?: number | undefined;
+            payload_limit?: number | undefined;
             redundancy_unavailable?: number | undefined;
             queries_generated?: number | undefined;
             generation_fallback?: number | undefined;
@@ -42,17 +42,17 @@ export declare class WhispererDiagnostics {
             partial_response?: number | undefined;
         };
         memory: {
-            unavailable?: number | undefined;
             cancelled?: number | undefined;
-            emitted?: number | undefined;
+            unavailable?: number | undefined;
             rejected?: number | undefined;
-            missing_key?: number | undefined;
-            timed_out?: number | undefined;
             failed?: number | undefined;
-            payload_limit?: number | undefined;
+            timed_out?: number | undefined;
+            missing_key?: number | undefined;
             decision_disabled?: number | undefined;
             no_candidates?: number | undefined;
+            emitted?: number | undefined;
             active_reused?: number | undefined;
+            payload_limit?: number | undefined;
             redundancy_unavailable?: number | undefined;
             queries_generated?: number | undefined;
             generation_fallback?: number | undefined;
@@ -72,17 +72,17 @@ export declare class WhispererDiagnostics {
             partial_response?: number | undefined;
         };
         myTurn: {
-            unavailable?: number | undefined;
             cancelled?: number | undefined;
-            emitted?: number | undefined;
+            unavailable?: number | undefined;
             rejected?: number | undefined;
-            missing_key?: number | undefined;
-            timed_out?: number | undefined;
             failed?: number | undefined;
-            payload_limit?: number | undefined;
+            timed_out?: number | undefined;
+            missing_key?: number | undefined;
             decision_disabled?: number | undefined;
             no_candidates?: number | undefined;
+            emitted?: number | undefined;
             active_reused?: number | undefined;
+            payload_limit?: number | undefined;
             redundancy_unavailable?: number | undefined;
             queries_generated?: number | undefined;
             generation_fallback?: number | undefined;
@@ -105,17 +105,17 @@ export declare class WhispererDiagnostics {
             matchedScenarios: {
                 [k: string]: number;
             };
-            unavailable?: number | undefined;
             cancelled?: number | undefined;
-            emitted?: number | undefined;
+            unavailable?: number | undefined;
             rejected?: number | undefined;
-            missing_key?: number | undefined;
-            timed_out?: number | undefined;
             failed?: number | undefined;
-            payload_limit?: number | undefined;
+            timed_out?: number | undefined;
+            missing_key?: number | undefined;
             decision_disabled?: number | undefined;
             no_candidates?: number | undefined;
+            emitted?: number | undefined;
             active_reused?: number | undefined;
+            payload_limit?: number | undefined;
             redundancy_unavailable?: number | undefined;
             queries_generated?: number | undefined;
             generation_fallback?: number | undefined;
@@ -140,17 +140,17 @@ export declare class WhispererDiagnostics {
                 [k: string]: {
                     calls: number;
                     outcomes: {
+                        cancelled?: number | undefined;
                         ok?: number | undefined;
                         partial?: number | undefined;
-                        cancelled?: number | undefined;
-                        skipped?: number | undefined;
                         empty?: number | undefined;
-                        degraded?: number | undefined;
-                        timed_out?: number | undefined;
                         failed?: number | undefined;
+                        timed_out?: number | undefined;
+                        skipped?: number | undefined;
+                        degraded?: number | undefined;
                     };
                     slowestRecent: {
-                        outcome: "ok" | "partial" | "cancelled" | "skipped" | "empty" | "degraded" | "timed_out" | "failed";
+                        outcome: "cancelled" | "ok" | "partial" | "empty" | "failed" | "timed_out" | "skipped" | "degraded";
                         setupMs?: number | undefined;
                         queueWaitMs?: number | undefined;
                         metadataMs?: number | undefined;

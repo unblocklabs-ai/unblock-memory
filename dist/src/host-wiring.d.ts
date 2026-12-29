@@ -1,19 +1,35 @@
-import type { UnblockMemoryConfig } from "./config.js";
-import type { HostDecisionCredential } from "./decision-client.js";
+import type { DecisionModelPluginConfig, ExtractionModelPluginConfig, HostDecisionCredential } from "./decision-client.js";
 import { emitFleetEvent } from "./fleet-events.js";
 import { FallbackSearchTracker } from "./fallback-search.js";
+import type { InsideOutConfig } from "./inside-out-config.js";
 import type { SkillCatalogEntry } from "./manager.js";
-import type { MemoryWhispererOptions } from "./memory-whisperer.js";
+import type { MemoryWhispererConfig, MemoryWhispererOptions } from "./memory-whisperer.js";
 import type { RecallLedgerSink } from "./memory-tools.js";
-import { RecallLedgerWriter } from "./recall-ledger.js";
+import { RecallLedgerWriter, type RecallLedgerConfig } from "./recall-ledger.js";
+import type { ResponseAuditPluginConfig } from "./response-config.js";
+import type { SafetyPluginConfig } from "./safety-whisperer.js";
+import type { CorpusConfig } from "./sources.js";
+import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { type WhispererTurnObserver } from "./whisperer-prompt.js";
 type FleetEventHost = Parameters<typeof emitFleetEvent>[0];
+type RecallTelemetryConfig = {
+    memoryWhisperer: MemoryWhispererConfig;
+    decisionModel: DecisionModelPluginConfig;
+    recallLedger: RecallLedgerConfig;
+    syntheticInput?: SyntheticInputFilterConfig;
+};
+type MemoryWhispererWiringConfig = ResponseAuditPluginConfig & {
+    memoryWhisperer: MemoryWhispererConfig;
+    insideOut: InsideOutConfig;
+    extractionModel?: ExtractionModelPluginConfig;
+    syntheticInput?: SyntheticInputFilterConfig;
+};
 /**
  * Shared recall-ledger, Brightness recipe, and fallback-search turn telemetry wiring for both OpenClaw and OODA hosts.
  * Keeps `onDrop` queue-full reporting and `brightness.recipe !== "off"` filtering identical across hosts.
  */
 export declare function createRecallTelemetry(options: {
-    config: UnblockMemoryConfig;
+    config: RecallTelemetryConfig;
     host: FleetEventHost;
     dbPathForAgent: (agentId: string) => string;
     /** Fixed agent ID for single-agent hosts (OODA); falls back to `context.agentId ?? ""`. */
@@ -33,7 +49,7 @@ export declare function createRecallTelemetry(options: {
 };
 /** Build shared `registerMemoryWhisperer` options for OpenClaw and OODA hosts, preserving host-specific audience hooks. */
 export declare function buildMemoryWhispererOptions(options: {
-    config: UnblockMemoryConfig;
+    config: MemoryWhispererWiringConfig;
     dbPathForAgent: (agentId: string) => string;
     getCollectionGenerations: NonNullable<MemoryWhispererOptions["derivedObservations"]>["getCollectionGenerations"];
     telemetry: Pick<ReturnType<typeof createRecallTelemetry>, "trackCrystals" | "writer" | "brightness">;
@@ -48,36 +64,35 @@ type SkillCatalogRuntime<P> = {
 /** Canonical skill paths only (what `skill_open_events` records), first entry per canonical file. */
 export declare function canonicalSkillCatalog<P>(runtime: SkillCatalogRuntime<P>, params: P): Promise<SkillCatalogEntry[]>;
 /** Expand the repo-wide `0 = unlimited` convention for session expansion tokens before handing corpora to the runtime. */
-export declare function normalizeRuntimeCorpora(corpora: UnblockMemoryConfig["corpora"]): UnblockMemoryConfig["corpora"];
+export declare function normalizeRuntimeCorpora(corpora: readonly CorpusConfig[]): readonly CorpusConfig[];
 /** Expand `0 = inherit host deadline` and `0 = unlimited hints` consistently across OpenClaw and OODA hosts. */
-export declare function normalizeWhispererBudgets(config: UnblockMemoryConfig, whispererDeadlineMs: number): {
+export declare function normalizeWhispererBudgets<Config extends SafetyPluginConfig & {
+    memoryWhisperer: MemoryWhispererConfig;
+}>(config: Config, whispererDeadlineMs: number): {
     memory: {
         maxHints: number;
         timeoutMs: number;
         minJudgeBudgetMs: number | undefined;
         maxJudgeCandidates?: number | undefined;
-        maxConcurrentJudgments?: number | undefined;
         minJudgePerCorpus?: number | undefined;
-        maxFinalists?: number | undefined;
+        maxConcurrentJudgments?: number | undefined;
         renderReserveMs?: number | undefined;
-        judgeConversationMaxBytes?: number | undefined;
-        judgeConversationMaxTokens?: number | undefined;
+        maxFinalists?: number | undefined;
         maxInjectedChars?: number | undefined;
+        judgeConversationMaxTokens?: number | undefined;
+        judgeConversationMaxBytes?: number | undefined;
         maxTopics?: number | undefined;
-        planningTimeoutMs?: number | undefined;
         gateTimeoutMs?: number | undefined;
         extractTimeoutMs?: number | undefined;
+        planningTimeoutMs?: number | undefined;
         enabled: boolean;
         complementaryHints: boolean;
         corpora: readonly string[];
         minUsefulness: number;
         cooldownTurns: number;
         planningTurnShare?: number;
-        mode?: import("./config.js").MemoryWhispererMode;
-        api: {
-            endpoint: string;
-            apiKeyFile?: string;
-        };
+        mode?: import("./memory-whisperer.js").MemoryWhispererMode;
+        api: import("./query-generator.js").QueryApiConfig;
         recipeHash?: string;
         derivedObservations?: boolean;
         derivedMaxHints?: number;
@@ -90,6 +105,6 @@ export declare function normalizeWhispererBudgets(config: UnblockMemoryConfig, w
         crystalMinSharedTokens?: number;
         crystalLtmRankBoost?: number;
     };
-    safetyConfig: UnblockMemoryConfig;
+    safetyConfig: Config;
 };
 export {};

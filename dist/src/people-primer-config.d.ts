@@ -1,5 +1,5 @@
 import { Type, type Static } from "typebox";
-import type { CorpusConfig } from "./config.js";
+import type { CorpusConfig } from "./sources.js";
 export declare const peoplePrimerSchema: Type.TObject<{
     enabled: Type.TBoolean;
     corpora: Type.TArray<Type.TString>;

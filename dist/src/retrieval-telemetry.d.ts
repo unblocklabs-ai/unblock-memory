@@ -17,14 +17,14 @@ export declare class RetrievalTelemetry {
             [k: string]: {
                 calls: number;
                 outcomes: {
+                    cancelled?: number | undefined;
                     ok?: number | undefined;
                     partial?: number | undefined;
-                    cancelled?: number | undefined;
-                    skipped?: number | undefined;
                     empty?: number | undefined;
-                    degraded?: number | undefined;
-                    timed_out?: number | undefined;
                     failed?: number | undefined;
+                    timed_out?: number | undefined;
+                    skipped?: number | undefined;
+                    degraded?: number | undefined;
                 };
                 slowestRecent: {
                     outcome: RetrievalOutcome;

@@ -2,6 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import type { ChatType } from "./session-chat-type.js";
 import { ensureSchemaUnderWriteLock, immediateTransaction, inTransaction, openMemoryDatabase, tableExists, withBusyTimeout } from "./memory-database.js";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
@@ -574,6 +575,19 @@ export function writeDossierInTransaction(
   }
   return changeId;
 }
+
+/** Resolved `people` settings this package owns; People learning adds its own `learning` section. */
+export type PeopleConfig = {
+  enabled: boolean;
+  whisperer: { enabled: boolean; maxChars: number; siblingChatTypes: readonly ChatType[] };
+  slackDirectory?: { maxEntriesPerRun: number; autoSyncIntervalMinutes: number; autoSyncMaxEntriesPerRun: number };
+  todos: {
+    maxOpen: number;
+    autoResolve: boolean;
+    incompleteIdentityExpireMinutes: number;
+    softDeleteReviewExpireMinutes: number;
+  };
+};
 
 export type PeopleStoreOptions = {
   maxOpenTodos: number;

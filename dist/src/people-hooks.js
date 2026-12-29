@@ -183,9 +183,8 @@ export function createOodaPeopleWhisperer(stores, config) {
         return peopleReceipt(store, find, JSON.stringify([ooda.conversationId, principal.threadId]), runId, config.whisperer.maxChars, HOT_PATH_BUSY_TIMEOUT_MS);
     };
 }
-export function registerPeopleHooks(api, stores, config, 
-/** Hot-path tuning: lock wait per inbound message/turn and the unchanged-sighting coalescing window (0 = always write). */
-options = {}) {
+/** @param options Hot-path lock wait per message/turn and unchanged-sighting coalescing window (0 = always write). */
+export function registerPeopleHooks(api, stores, config, options = {}) {
     const busyTimeoutMs = options.busyTimeoutMs ?? HOT_PATH_BUSY_TIMEOUT_MS;
     const limits = {
         maxCorrelationEntries: (options.maxCorrelationEntries ?? MAX_CORRELATION_ENTRIES) || Infinity,

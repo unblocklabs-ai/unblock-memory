@@ -1,6 +1,11 @@
 import type { QMDStore } from "@unblocklabs/qmd";
 import { type ResolvedSource } from "./sources.js";
 import { type DecisionReviewOptions } from "./decision-client.js";
+/** Resolved `evidenceReview` settings. */
+export type EvidenceReviewConfig = {
+    enabled: boolean;
+    corpora: readonly string[];
+};
 export type EvidenceCitation = {
     path: string;
     from: number;

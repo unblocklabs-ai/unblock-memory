@@ -1,6 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
-import type { UnblockMemoryConfig } from "./config.js";
 import type { CorpusMemorySearchResult } from "./contracts.js";
 import {
   CODEX_ORIGIN,
@@ -11,11 +10,13 @@ import {
   resolveExtractionCredential,
   sharesDecisionCredential,
   DecisionRequestError,
+  type DecisionModelPluginConfig,
+  type ExtractionModelPluginConfig,
   type HostDecisionCredential,
 } from "./decision-client.js";
 import { complementaryIndices, reviewMemoryRedundancy } from "./decision-review.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
-import { ApiQueryGenerator, fallbackQueries, QueryApiError, visibleQueryConversation } from "./query-generator.js";
+import { ApiQueryGenerator, fallbackQueries, QueryApiError, visibleQueryConversation, type QueryApiConfig } from "./query-generator.js";
 import { queryUserText } from "./response-text.js";
 import { classifySyntheticInput, type SyntheticInputFamily, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { selectJudgeConversation } from "./judge-context.js";
@@ -54,6 +55,55 @@ import { createBrightnessWorkerPool, type BrightnessConfig } from "./memory-brig
 import { crystalDeliveryVersions, createCrystalLookup, recordCrystalHitsAtPath, type CrystalMatch, type CrystalTier } from "./memory-crystals.js";
 import { filterActiveFleetCitations } from "./fleet-commons.js";
 import type { WhispererTurnOutcome } from "./fallback-search.js";
+
+export type MemoryWhispererMode = "v2" | "legacy";
+
+/** Resolved `memoryWhisperer` settings. */
+export type MemoryWhispererConfig = Partial<Record<
+  "maxJudgeCandidates" | "maxConcurrentJudgments" | "minJudgePerCorpus" | "maxFinalists" | "minJudgeBudgetMs" |
+  "renderReserveMs" | "judgeConversationMaxBytes" | "judgeConversationMaxTokens" | "maxInjectedChars" | "maxTopics" |
+  "planningTimeoutMs" | "gateTimeoutMs" | "extractTimeoutMs", number>> & {
+  enabled: boolean;
+  complementaryHints: boolean;
+  corpora: readonly string[];
+  minUsefulness: number;
+  maxHints: number;
+  cooldownTurns: number;
+  timeoutMs: number;
+  planningTurnShare?: number;
+  /**
+   * `v2`: d1.2 recall gate + grounded topic extraction. `legacy`: the optional query-model API path.
+   * Always set by `resolveConfig`; hand-built configs that omit it get the operational default (`v2`).
+   */
+  mode?: MemoryWhispererMode;
+  /** Only used by `mode: "legacy"`; still accepted in `v2` so existing fleet configs keep loading. */
+  api: QueryApiConfig;
+  /** Retrieval recipe label stamped on memory exposures (whisperer + `memory_search`). Resolved default: `"default"`. */
+  recipeHash?: string;
+  /** Whisper fresh, generation-verified `deep_thought` syntheses matching the turn. Resolved default: `true`. */
+  derivedObservations?: boolean;
+  /** Verified syntheses whispered per turn. Resolved default: `2`; `0` = unlimited. */
+  derivedMaxHints?: number;
+  /** Minimum share (0..1) of a stored question's meaningful tokens the turn must cover. Resolved default: `0.45`. */
+  derivedMinTokenOverlap?: number;
+  /** Minimum shared meaningful tokens for a non-exact question match. Resolved default: `2`. */
+  derivedMinSharedTokens?: number;
+  /**
+   * Brightness A/B recipe: re-orders usefulness-qualified finalists by recall, outcome, or emotion evidence. Resolved default:
+   * `recipe: "off"` (no lookup). A non-`off` recipe also stamps `brightness:<recipe>` as `recipeHash` unless one is set.
+   */
+  brightness?: BrightnessConfig;
+  /** Whisper active Memory Crystals (`memory_crystals`) matching the turn. Resolved default: `true`. */
+  crystalsEnabled?: boolean;
+  /** Crystals whispered per turn. Resolved default: `2`; `0` = unlimited. */
+  crystalMaxHints?: number;
+  /** Minimum overlap coefficient (0..1) between the turn and a crystal's title + summary. Resolved default: `0.35`. */
+  crystalMinTokenOverlap?: number;
+  /** Minimum shared meaningful tokens for a crystal match. Resolved default: `2`. */
+  crystalMinSharedTokens?: number;
+  /** Additive rank boost for long-term (`ltm`) crystals. Resolved default: `0.01`. */
+  crystalLtmRankBoost?: number;
+};
 
 const MAX_GENERATION_TIMEOUT_MS = DEFAULTS.memoryWhisperer.maxQueryGenMs;
 // Tracker sizes; `0` = unlimited.
@@ -153,7 +203,7 @@ type BrightnessWhisperOptions = BrightnessConfig & { responseCohort?: string; db
 
 export type MemoryWhispererOptions = {
   syntheticInput?: SyntheticInputFilterConfig;
-  extractionModel?: UnblockMemoryConfig["extractionModel"];
+  extractionModel?: ExtractionModelPluginConfig;
   hostCredential?: HostDecisionCredential;
   derivedObservations?: DerivedObservationWhisperOptions;
   crystals?: CrystalWhisperOptions;
@@ -407,11 +457,11 @@ async function planQueriesV2(params: {
   corpora: readonly string[];
   asOf: string;
   apiKey: string;
-  decisionModel: UnblockMemoryConfig["decisionModel"];
+  decisionModel: DecisionModelPluginConfig;
   extraction?: { apiKey?: string; endpoint?: string | null; model: string; timeoutMs?: number };
   turnTimeoutMs: number;
   /** Resolved `memoryWhisperer` planning limits (`0` keeps each one's documented unlimited/inherit meaning). */
-  limits: Pick<UnblockMemoryConfig["memoryWhisperer"],
+  limits: Pick<MemoryWhispererConfig,
     "maxTopics" | "gateTimeoutMs" | "extractTimeoutMs" | "planningTurnShare" | "planningTimeoutMs">;
   signal: AbortSignal;
   turn: TurnTelemetry;
@@ -456,8 +506,8 @@ async function planQueriesV2(params: {
 
 async function selectComplementaryHints(params: {
   ranked: readonly RankedHint[];
-  config: UnblockMemoryConfig["memoryWhisperer"];
-  decisionModel: UnblockMemoryConfig["decisionModel"];
+  config: MemoryWhispererConfig;
+  decisionModel: DecisionModelPluginConfig;
   apiKey: string;
   signal: AbortSignal;
   stageSignal: AbortSignal;
@@ -636,9 +686,9 @@ function finalizeTurnDiagnostics(params: {
  * The message names configuration surfaces only: never a key, file path or resolver error text.
  */
 export async function warnIfMemoryWhispererCredentialMissing(params: {
-  config: Pick<UnblockMemoryConfig["memoryWhisperer"], "enabled">;
-  decisionModel: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "endpoint" | "apiKey" | "apiKeyFile">;
-  extractionModel?: UnblockMemoryConfig["extractionModel"];
+  config: Pick<MemoryWhispererConfig, "enabled">;
+  decisionModel: Pick<DecisionModelPluginConfig, "enabled" | "endpoint" | "apiKey" | "apiKeyFile">;
+  extractionModel?: ExtractionModelPluginConfig;
   resolve: () => Promise<string | undefined>;
   resolveExtraction?: () => Promise<string | undefined>;
   warn: (message: string) => void;
@@ -705,8 +755,8 @@ export async function warnIfMemoryWhispererCredentialMissing(params: {
 export function registerMemoryWhisperer(
   api: Pick<OpenClawPluginApi, "config" | "on" | "logger">,
   runtime: MemoryWhispererRuntime,
-  config: UnblockMemoryConfig["memoryWhisperer"],
-  decisionModel: UnblockMemoryConfig["decisionModel"],
+  config: MemoryWhispererConfig,
+  decisionModel: DecisionModelPluginConfig,
   diagnostics?: WhispererDiagnostics,
   recallLedger?: RecallLedgerSink,
   options: MemoryWhispererOptions = {},

@@ -1,7 +1,11 @@
-import type { ChatType } from "./config.js";
+import { DEFAULTS } from "./defaults.js";
+import { type ChatType } from "./session-chat-type.js";
 import { type OodaBranch } from "./ooda-transcript-reader.js";
 import type { OodaTranscriptSourceDescriptor } from "./transcript-source.js";
 import { type TranscriptRole as Role } from "./whisperer-context.js";
+export type EventsToolsConfig = typeof DEFAULTS.eventsTools & {
+    chatTypes: readonly ChatType[];
+};
 type Access = {
     databasePath: string;
     agentId: string;

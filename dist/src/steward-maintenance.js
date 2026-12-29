@@ -4,25 +4,13 @@ import { Value } from "typebox/value";
 import { abortable } from "./abortable.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
+import { MAINTENANCE_DEFAULTS } from "./steward-defaults.js";
 import { withStewardRun, classifyStewardFailure, createStewardBreaker, createSystemicInvalidGuard, mergeCompletionUsage, releaseScheduledAttempt, resolveStewardPassLimits, scheduledRetryDueAt, } from "./steward-pass.js";
 import { sliceHeadSafe } from "./text-span.js";
 // Loaded by plain-Node workers and OODA: keep this module free of `openclaw`.
 export const MAINTENANCE_KIND = "steward_maintenance";
-export const MAINTENANCE_DEFAULTS = {
-    intervalMinutes: 360,
-    /** Maximum pending maintenance tasks processed per pass (`0` = unlimited). */
-    maxTasksPerRun: 0,
-    /** Deterministic failures on unchanged model input before deferral (`0` = unlimited). */
-    maxTaskAttempts: 3,
-    /** Maximum document characters sent to the model per task (`0` = unlimited). */
-    maxContextChars: 8000,
-    /** Per model call timeout in ms (`0` = unlimited). */
-    timeoutMs: 0,
-    /** Run incremental `quality_audit` pages before draining `maintenance_tasks` when `qualityAudit.enabled` + decision key exist. */
-    autoAuditQuality: true,
-    /** Maximum `quality_audit` pages scanned per pass (`0` = until cursor exhausted). */
-    auditMaxPagesPerRun: 5,
-};
+/** @public Owned by `steward-defaults.ts`; kept on this module's published surface. */
+export { MAINTENANCE_DEFAULTS };
 const MINUTE_MS = 60_000;
 const WATERMARK = Type.Object({
     schemaVersion: Type.Literal(1),

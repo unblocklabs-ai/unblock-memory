@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { Type, type Static } from "typebox";
-import type { ChatType } from "./config.js";
+import type { ChatType } from "./session-chat-type.js";
 import { type EmotionalSalienceOptions, type EmotionalSalienceSignal } from "./emotional-salience.js";
 import { type ExpectationChatType } from "./expectations-store.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";

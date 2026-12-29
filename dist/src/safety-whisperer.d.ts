@@ -1,8 +1,17 @@
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
-import type { UnblockMemoryConfig } from "./config.js";
+import type { SafetyWhispererConfig } from "./safety-config.js";
+import { type DecisionModelPluginConfig } from "./decision-client.js";
+import type { MemoryWhispererConfig } from "./memory-whisperer.js";
+import { type SkillWhispererConfig } from "./skill-whisperer.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
 import { type WhispererPrompt } from "./whisperer-prompt.js";
-type SafetyPluginConfig = Pick<UnblockMemoryConfig, "safetyWhisperer" | "decisionModel" | "memoryWhisperer" | "skillWhisperer">;
+/** The Safety settings plus the sibling whisperer deadlines `safetyStatus` compares against the host hook timeout. */
+export type SafetyPluginConfig = {
+    safetyWhisperer: SafetyWhispererConfig;
+    decisionModel: DecisionModelPluginConfig;
+    memoryWhisperer: Pick<MemoryWhispererConfig, "enabled" | "timeoutMs">;
+    skillWhisperer: Pick<SkillWhispererConfig, "enabled" | "timeoutMs">;
+};
 /**
  * The complete current human message, the channel context that arrived with it, and whole recent
  * messages. OpenClaw's identity header is never sent; an oversized current message is not truncated.
@@ -29,4 +38,3 @@ export declare function safetyStatus(cfg: unknown, config: SafetyPluginConfig, h
     active: boolean;
 };
 export declare function registerSafetyWhisperer(api: Pick<OpenClawPluginApi, "config" | "on" | "logger">, plugin: SafetyPluginConfig, diagnostics?: WhispererDiagnostics, host?: "openclaw" | "ooda"): WhispererPrompt | undefined;
-export {};

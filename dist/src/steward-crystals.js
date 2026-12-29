@@ -7,29 +7,13 @@ import { DEFAULTS } from "./defaults.js";
 import { readPathSalience } from "./emotional-salience.js";
 import { redactSecrets, WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { ensureMemoryCrystalsSchema, getCrystal, listCrystals, reverifyCrystal, upsertCrystal } from "./memory-crystals.js";
+import { CRYSTALS_DEFAULTS } from "./steward-defaults.js";
 import { withStewardRun, classifyStewardFailure, createStewardBreaker, createSystemicInvalidGuard, mergeCompletionUsage, releaseScheduledAttempt, resolveStewardPassLimits, } from "./steward-pass.js";
 import { classifySyntheticInput, isSyntheticEvidence } from "./synthetic-input.js";
 import { sliceHeadSafe } from "./text-span.js";
 export const CRYSTALS_KIND = "memory_crystals";
-export const CRYSTALS_DEFAULTS = {
-    intervalMinutes: 360,
-    reclusterMinIntervalMinutes: 720,
-    autoRecluster: true,
-    minClusterSize: 3,
-    minDistinctSources: 2,
-    minClusterWorthiness: 0.65,
-    maxClustersPerRun: 0,
-    maxMembersPerCluster: 12,
-    /** Cluster members fetched per analysis read (`0` = the whole cluster in one read); independent of `maxMembersPerCluster`. */
-    readPageSize: 50,
-    stmStaleAfterMinutes: 20_160,
-    autoPromoteLtm: false,
-    ltmPromoteMinHelped: 0,
-    ltmPromoteMinHits: 5,
-    allowedCorpora: ["memory", "knowledge"],
-    timeoutMs: 0,
-    prioritizeEmotionalSalience: true,
-};
+/** @public Owned by `steward-defaults.ts`; kept on this module's published surface. */
+export { CRYSTALS_DEFAULTS };
 /** At most this share of a cluster's member slots may go to high-salience non-representative evidence (at least one). */
 const EMOTION_SLOT_SHARE = 1 / 4;
 const CRYSTAL_SYNTHESIS_SCHEMA = Type.Object({
