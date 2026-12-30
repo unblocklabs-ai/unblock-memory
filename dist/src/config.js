@@ -13,7 +13,7 @@ import { resolveSafetyWhisperer } from "./safety-config.js";
 import { resolveMyTurn } from "./my-turn.js";
 import { resolveStewardConfig } from "./steward-config.js";
 import { SYNTHETIC_INPUT_FAMILIES } from "./synthetic-input.js";
-import { EXPECTATIONS_WHISPERER_DEFAULTS } from "./expectations-whisperer.js";
+import { EXPECTATION_RELEVANCE_SCOPES, EXPECTATIONS_WHISPERER_DEFAULTS } from "./expectations-whisperer.js";
 import { DEFAULT_DERIVED_MATCH_MIN_SHARED_TOKENS, DEFAULT_DERIVED_MATCH_MIN_TOKEN_OVERLAP } from "./deep-thought-store.js";
 import { BRIGHTNESS_RECIPES, brightnessRecipeHash, DEFAULT_BRIGHTNESS_CONFIG, } from "./memory-brightness.js";
 import { DEFAULT_CRYSTAL_LTM_RANK_BOOST, DEFAULT_CRYSTAL_MATCH_MIN_SHARED_TOKENS, DEFAULT_CRYSTAL_MATCH_MIN_TOKEN_OVERLAP, } from "./memory-crystals.js";
@@ -353,13 +353,19 @@ function resolveExpectationsWhisperer(value) {
     if (value === undefined)
         return { ...EXPECTATIONS_WHISPERER_DEFAULTS };
     const { enabled, includeWorkspaceBlockers, includeForeignOverdueInDirect, ...limits } = EXPECTATIONS_WHISPERER_DEFAULTS;
-    const config = checkedConfig(value, Object.keys(EXPECTATIONS_WHISPERER_DEFAULTS), "expectationsWhisperer");
+    const config = checkedConfig(value, [...Object.keys(EXPECTATIONS_WHISPERER_DEFAULTS), "relevanceScope"], "expectationsWhisperer");
+    const relevanceScope = EXPECTATION_RELEVANCE_SCOPES.find(scope => scope === config.relevanceScope);
+    if (config.relevanceScope !== undefined && !relevanceScope) {
+        throw new Error(`unblock-memory expectationsWhisperer.relevanceScope must be one of ${EXPECTATION_RELEVANCE_SCOPES.join(", ")}`);
+    }
     // `0` is meaningful and preserved: unlimited hints/payload, no cooldown, overdue-only due window.
     return {
         enabled: boolean(config.enabled, enabled, "unblock-memory expectationsWhisperer.enabled"),
         includeWorkspaceBlockers: boolean(config.includeWorkspaceBlockers, includeWorkspaceBlockers, "unblock-memory expectationsWhisperer.includeWorkspaceBlockers"),
         includeForeignOverdueInDirect: boolean(config.includeForeignOverdueInDirect, includeForeignOverdueInDirect, "unblock-memory expectationsWhisperer.includeForeignOverdueInDirect"),
         ...resolveLimits(config, limits, "expectationsWhisperer"),
+        // Left out when unset: its default depends on whether the turn's host persists the wake context.
+        ...(relevanceScope ? { relevanceScope } : {}),
     };
 }
 function assertOnlyKeys(value, allowed, label) {

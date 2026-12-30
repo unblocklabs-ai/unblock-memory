@@ -18,6 +18,8 @@ import { registerMyTurn } from "./my-turn.js";
 import { registerMemoryWhisperer, warnIfMemoryWhispererCredentialMissing } from "./memory-whisperer.js";
 import { registerWhispererPrompt } from "./whisperer-prompt.js";
 import { createExpectationsWhisperer } from "./expectations-whisperer.js";
+import { agentTranscriptDatabase } from "./agent-paths.js";
+import { HOT_PATH_BUSY_TIMEOUT_MS, withReadOnlyMemoryDb } from "./memory-database.js";
 import { getContext, runtimeConfig } from "./tool-context.js";
 import { WhispererDiagnostics } from "./diagnostics.js";
 import { registerReviewTools } from "./review-tools.js";
@@ -274,7 +276,14 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
     }),
     // A disabled whisperer must not register the conversation-access prompt hook at all.
     expectations: config.expectationsWhisperer.enabled
-      ? createExpectationsWhisperer(api, memoryDatabasePath, config.expectationsWhisperer) : undefined,
+      ? createExpectationsWhisperer(api, memoryDatabasePath, { ...config.expectationsWhisperer,
+        resolveSessionConversations: (agentId, sessionIds) => withReadOnlyMemoryDb(agentTranscriptDatabase(api.config, agentId),
+          new Map<string, string>(), db => new Map(db.prepare(`SELECT session_id, primary_conversation_id FROM session_windows
+            WHERE session_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(sessionIds)).flatMap(row => {
+            const conversation = nonBlank(row.primary_conversation_id);
+            return conversation ? [[String(row.session_id), conversation] as const] : [];
+          })), { queryOnly: true, busyTimeoutMs: HOT_PATH_BUSY_TIMEOUT_MS }),
+      }) : undefined,
     safety: registerSafetyWhisperer(api, budgets.safetyConfig, diagnostics),
   }, config.whispererTriggers, observeTurn,
   // Every in-flight build pins its run so a late overlapping build stays ignored past turnContextTtlMs; the last release

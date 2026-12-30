@@ -781,6 +781,16 @@ test("expectationsWhisperer is on by default, preserves explicit 0 = unlimited, 
     assert.throws(() => resolveConfig({ expectationsWhisperer }), /expectationsWhisperer/u, JSON.stringify(expectationsWhisperer));
   }
   assert.throws(() => resolveConfig({ expectationsWhisperer: { maxHints: Number.MAX_SAFE_INTEGER + 1 } }), /expectationsWhisperer\.maxHints/u);
+  // An unset relevanceScope stays unset: its default depends on whether the turn's host persists the wake context.
+  for (const relevanceScope of ["session", "conversation", "audience"]) {
+    assert.equal(validate({ expectationsWhisperer: { relevanceScope } }).ok, true);
+    assert.deepEqual(resolveConfig(Object.freeze({ expectationsWhisperer: Object.freeze({ relevanceScope }) })).expectationsWhisperer,
+      { ...defaults, relevanceScope });
+  }
+  for (const relevanceScope of ["thread", "", null, true]) {
+    assert.equal(validate({ expectationsWhisperer: { relevanceScope } }).ok, false, JSON.stringify(relevanceScope));
+    assert.throws(() => resolveConfig({ expectationsWhisperer: { relevanceScope } }), /expectationsWhisperer\.relevanceScope/u);
+  }
   // The whisperer participates in trigger allowlists, ordered just before safety.
   const triggers = { cron: ["safety", "expectations"], heartbeat: ["expectations"] };
   assert.equal(validate({ whispererTriggers: triggers }).ok, true);

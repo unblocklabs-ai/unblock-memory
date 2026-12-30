@@ -10,7 +10,10 @@ import {
   type ExpectationsQuery,
   type ExpectationsWhispererConfig,
 } from "../src/expectations-whisperer.js";
-import { ensureExpectationsSchema } from "../src/expectations-store.js";
+import {
+  ensureExpectationsSchema, getExpectation, resolveExpectation, touchExpectationEvidence, upsertExpectation,
+  type ExpectationInput,
+} from "../src/expectations-store.js";
 import { openMemoryDatabase } from "../src/memory-database.js";
 import { createWhispererPrompt, type WhispererContribution } from "../src/whisperer-prompt.js";
 import { runPlainNode } from "./helpers/plain-node.js";
@@ -54,10 +57,11 @@ function seed(db: DatabaseSync, ...items: Seed[]): void {
   }
 }
 
-function fixture(t: TestContext, storage: "file" | "memory" = "memory") {
-  const dir = storage === "file" ? mkdtempDisposableSync(join(tmpdir(), "expectations-whisperer-")) : undefined;
+function fixture(t: TestContext, storage: "file" | "memory" | "durable" = "memory") {
+  const dir = storage !== "memory" ? mkdtempDisposableSync(join(tmpdir(), "expectations-whisperer-")) : undefined;
   const path = dir ? join(dir.path, "unblock-memory.sqlite") : ":memory:";
-  const db = new DatabaseSync(path);
+  // Delivery state is only stored in a database production itself would open.
+  const db = storage === "durable" ? openMemoryDatabase(path) : new DatabaseSync(path);
   t.after(() => { db.close(); dir?.remove(); });
   ensureExpectationsSchema(db); // The writer's own schema, so the reader is tested against what production creates.
   return { db, whisper: (config?: Partial<ExpectationsWhispererConfig>) =>
@@ -539,4 +543,160 @@ test("a persisted wake context shows an expectation once per state, across coold
   h.stop();
   h = open();
   assert.deepEqual(await turn(true), []);
+});
+
+test("a persisted hint repeats when something it shows changes or it is reopened, never for a still_open evidence refresh", async t => {
+  const { db, whisper } = fixture(t, "durable");
+  const input: ExpectationInput = {
+    agentId: AGENT, dedupKey: "quote", kind: "commitment", sourceKind: "session_steward", sourceRef: "session",
+    audienceKey: "channel:slack:team1:cops", chatType: "channel", channel: "#cops", subjectLabel: "Priya",
+    summary: "Priya sends the quote", expectedState: "Quote sent", triggerSpec: { channels: ["COPS"] },
+    evidence: { source: "session_steward", sessionRefs: ["session"] }, nowMs: NOW,
+  };
+  const { id } = upsertExpectation(db, input).expectation;
+  const row = () => getExpectation(db, id, AGENT)!;
+  t.mock.timers.enable({ apis: ["Date"], now: NOW });
+  const hook = whisper();
+  let run = 0;
+  const turn = async (prompt = event.prompt) => hints(await hook({ prompt, messages: [] },
+    { ...shared, runId: `semantic-${++run}`, wakeContextPersisted: true } as Context)).map(item => item.status);
+  const once = async (status = "open") => assert.deepEqual([await turn(), await turn()], [[status], []]);
+  await once();
+
+  for (const minutes of [1, 2, 3]) {
+    const before = row().updatedAtMs, at = NOW + minutes * 60_000;
+    assert.equal(touchExpectationEvidence(db, { id, agentId: AGENT, evidenceAtMs: at, nowMs: at }), true);
+    assert.ok(row().updatedAtMs > before, "positive control: the refresh really moves updated_at_ms");
+    assert.deepEqual(await turn(), []);
+  }
+  db.prepare("UPDATE expectations SET trigger_spec_json=? WHERE id=?").run(JSON.stringify({ channels: ["COPS"], keywords: ["quote"] }), id);
+  assert.deepEqual(await turn("Where is the quote?"), [], "matching for another reason is not new information");
+
+  for (const change of ["summary='Priya sends the final quote'", "expected_state='Quote signed'", "subject_label='Priya N'",
+    "channel='#sales'", `due_at_ms=${NOW + 48 * HOUR}`, `due_at_ms=${NOW + 72 * HOUR}`]) {
+    db.exec(`UPDATE expectations SET ${change}`);
+    await once();
+  }
+  t.mock.timers.setTime(NOW + 71 * HOUR);
+  await once("due_soon");
+  t.mock.timers.setTime(NOW + 73 * HOUR);
+  await once("overdue");
+
+  upsertExpectation(db, { ...input, nowMs: Date.now() });
+  await once();
+  resolveExpectation(db, { id, agentId: AGENT, status: "kept" });
+  upsertExpectation(db, { ...input, reopen: true, nowMs: Date.now() + 1 });
+  await once();
+});
+
+test("a delivery stored in the old status:timestamp format refreshes once", async t => {
+  const { db, whisper } = fixture(t, "durable");
+  seed(db, { id: "late", dueAtMs: 1 });
+  let run = 0;
+  const turn = async (hook: Prompt) => hints(await hook(event,
+    { ...shared, runId: `legacy-${++run}`, wakeContextPersisted: true } as Context)).map(item => item.id);
+  assert.deepEqual(await turn(whisper()), ["late"]);
+  assert.deepEqual(await turn(whisper()), [], "positive control: another process trusts the stored row");
+  assert.equal(db.prepare("UPDATE expectation_wake_deliveries SET state=?").run(`overdue:${NOW}`).changes, 1);
+  const upgraded = whisper();
+  assert.deepEqual([await turn(upgraded), await turn(upgraded)], [["late"], []]);
+  assert.deepEqual(await turn(whisper()), []);
+});
+
+test("relevanceScope narrows session-derived expectations to the session or conversation and never widens an audience", async t => {
+  const { db, whisper } = fixture(t, "durable");
+  const dm = { chatType: "direct" as const, audience: "direct:slack:team1:U_ALICE", trigger: { senderIds: ["U_ALICE"], keywords: ["invoice"] } };
+  const derived = ["here", "cited-here", "same-thread", "other-thread", "other-thread-overdue", "unreadable"];
+  seed(db, ...derived.map(id => ({ ...dm, id, ...(id === "other-thread-overdue" ? { dueAtMs: 1 } : {}) })),
+    { ...dm, id: "manual" }, { id: "workspace", kind: "blocker" },
+    { ...dm, id: "bob", audience: "direct:slack:team1:U_BOB" });
+  const cite = db.prepare("UPDATE expectations SET source_kind='session_steward', source_ref=?, evidence_json=? WHERE id=?");
+  for (const [id, ...refs] of [["here", "s-now"], ["cited-here", "s-other", "s-now"], ["same-thread", "s-before"], ["other-thread", "s-other"],
+    ["other-thread-overdue", "s-other"], ["unreadable", "s-broken"], ["bob", "s-now"]] as [string, string, ...string[]][]) {
+    cite.run(refs[0], JSON.stringify({ source: "session_steward", sessionRefs: refs }), id);
+  }
+  const threads: Record<string, string> = { "s-now": "thread-1", "s-before": "thread-1", "s-other": "thread-2" };
+  const known = (_agentId: string, ids: readonly string[]) => new Map(ids.flatMap(id => threads[id] ? [[id, threads[id]] as const] : []));
+  const broken = () => { throw new Error("unreadable transcripts"); };
+  let run = 0;
+  const ids = async (relevanceScope?: ExpectationsWhispererConfig["relevanceScope"], context: Record<string, unknown> = {},
+    resolveSessionConversations: typeof known | undefined = known) => {
+    const hook = whisper({ maxHints: 0, cooldownTurns: 0, ...(relevanceScope ? { relevanceScope } : {}),
+      resolveSessionConversations } as Partial<ExpectationsWhispererConfig>);
+    return hints(await hook({ prompt: "Did the invoice go out?", messages: [] }, { ...shared, sessionId: "s-now", chatId: "D_ALICE",
+      sessionKey: "agent:bill:slack:direct:U_ALICE", runId: `scope-${++run}`, ...context } as Context)).map(item => item.id).sort();
+  };
+  const session = ["cited-here", "here", "manual", "workspace"], conversation = [...session, "same-thread"].sort();
+  const audience = [...derived, "manual", "workspace"].sort();
+  assert.deepEqual(await ids("audience"), audience);
+  assert.deepEqual(await ids("session"), session, "neither a keyword nor a deadline bypasses the scope");
+  assert.deepEqual(await ids("conversation"), conversation);
+  assert.deepEqual(await ids("conversation", {}, () => new Map()), session, "without a lookup only the session itself is proven");
+  assert.deepEqual(await ids("conversation", {}, broken), session, "unreadable transcripts prove nothing else, and hide nothing proven");
+  assert.deepEqual(await ids("conversation", { sessionId: "s-unknown" }), ["manual", "workspace"], "two unknown conversations never match");
+  assert.deepEqual(await ids("session", { sessionId: "s-other" }),
+    ["cited-here", "manual", "other-thread", "other-thread-overdue", "workspace"]);
+  assert.deepEqual(await ids("session", { senderId: "U_BOB" }), ["bob", "workspace"], "the same session never exposes another person's rows");
+
+  assert.deepEqual(await ids(), audience, "a host that does not persist wake context keeps the audience scope");
+  // Each persisted turn starts from a reset context: a delivered hint would otherwise be deduplicated.
+  const persisted = (context = {}) => {
+    whisper().onWakeContextReset(AGENT, "s-now");
+    return { wakeContextPersisted: true, ...context };
+  };
+  assert.deepEqual(await ids(undefined, persisted()), session);
+  assert.deepEqual(await ids(undefined, persisted({ trigger: "cron" })), audience, "scheduled digests span conversations");
+  assert.deepEqual(await ids("session", persisted({ trigger: "cron" })), session, "an explicit scope applies to every turn");
+  assert.deepEqual(await ids("audience", persisted()), audience);
+});
+
+test("the implicit session scope keeps other audiences' rows a widened operator DM asked for; an explicit one filters them", async t => {
+  const { db, whisper } = fixture(t, "durable");
+  const client = { audience: "channel:slack:team1:c_client", chatType: "channel" as const };
+  const own = { audience: "direct:slack:team1:U_OWNER", chatType: "direct" as const, trigger: { senderIds: ["U_OWNER"] } };
+  seed(db, { ...client, id: "client-invoice", trigger: { keywords: ["invoice"] } }, { ...client, id: "client-overdue", dueAtMs: 1 },
+    { ...own, id: "own-here" }, { ...own, id: "own-elsewhere", dueAtMs: 1 });
+  db.exec(`UPDATE expectations SET source_kind='session_steward', source_ref=CASE id WHEN 'own-here' THEN 'session' ELSE 's-' || id END;
+    UPDATE expectations SET evidence_json=json_object('source', 'session_steward', 'sessionRefs', json_array(source_ref))`);
+  let run = 0;
+  const ids = async (config: Partial<ExpectationsWhispererConfig> = {}, prompt = "Did the invoice go out?", widen = true) => {
+    const hook = whisper({ maxHints: 0, allAudiences: () => widen, ...config } as Partial<ExpectationsWhispererConfig>);
+    hook.onWakeContextReset(AGENT, "session"); // Otherwise a delivered hint would be deduplicated.
+    return hints(await hook({ prompt, messages: [] }, { ...shared, ...OWN_DM, runId: `implicit-${++run}`, ooda: OPERATOR,
+      wakeContextPersisted: true } as Context)).map(item => item.id).sort();
+  };
+  assert.deepEqual(await ids(), ["client-invoice", "own-here"], "a topical match suffices; the DM's own other sessions stay out");
+  assert.deepEqual(await ids({}, "Hello"), ["own-here"], "another audience's row still needs a topical match");
+  assert.deepEqual(await ids({ includeForeignOverdueInDirect: true }, "Hello"), ["client-overdue", "own-here"]);
+  assert.deepEqual(await ids({}, undefined, false), ["own-here"], "without widening nothing foreign is even read");
+  for (const relevanceScope of ["session", "conversation"] as const) {
+    assert.deepEqual(await ids({ relevanceScope, includeForeignOverdueInDirect: true }), ["own-here"], relevanceScope);
+  }
+});
+
+test("conversation scope looks sessions up once per read, only for triggered rows, and rechecks them on finalize and replay", async t => {
+  const { db, whisper } = fixture(t, "file");
+  seed(db, ...["one", "two"].map(id => ({ id, trigger: { channels: ["COPS"] } })), { id: "quiet", trigger: { keywords: ["unrelated"] } });
+  db.exec(`UPDATE expectations SET source_kind='session_steward', source_ref='s-' || id,
+    evidence_json=json_object('source', 'session_steward', 'sessionRefs', json_array('s-' || id))`);
+  const calls: string[][] = [];
+  const threads = new Map([["session", "thread"], ["s-one", "thread"], ["s-two", "thread"], ["s-quiet", "thread"]]);
+  const hook = whisper({ relevanceScope: "conversation", cooldownTurns: 0, resolveSessionConversations: (_agentId: string, ids: readonly string[]) => {
+    calls.push([...ids].sort());
+    return new Map([...threads].filter(([id]) => ids.includes(id)));
+  } } as Partial<ExpectationsWhispererConfig>);
+  const build = async () => await hook(event, shared, "user") as WhispererContribution | undefined;
+  const ids = (result: WhispererContribution | undefined | void) => hints(result ?? undefined).map(item => item.id).sort();
+
+  const first = await build();
+  assert.deepEqual(ids(first), ["one", "two"]);
+  assert.deepEqual(calls, [["s-one", "s-two", "session"]], "one batch, without the row that did not trigger");
+  threads.set("s-two", "moved");
+  assert.deepEqual(ids(first?.finalize?.()), ["one"], "finalization rechecks membership");
+  assert.equal(calls.length, 2);
+  threads.set("s-one", "moved").set("s-two", "thread");
+  assert.deepEqual(ids(await build()), ["two"], "a replay rechecks it too");
+  assert.equal(calls.length, 3);
+  threads.set("s-two", "moved");
+  assert.equal(await build(), undefined);
 });

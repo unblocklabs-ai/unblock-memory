@@ -145,13 +145,18 @@ export declare function normalizeTriggerSpec(value: unknown): ExpectationTrigger
 export declare function ensureExpectationsSchema(db: DatabaseSync): void;
 /** Upsert by `(agent_id, dedup_key)`, creating the table on first use. */
 export declare function upsertExpectation(db: DatabaseSync, input: ExpectationInput): ExpectationUpsertResult;
-/** Refresh `last_evidence_at_ms` when fresh transcript evidence confirms an open item is still active (never regresses). */
+/**
+ * Refresh `last_evidence_at_ms` when fresh transcript evidence confirms an open item is still active (never regresses), and
+ * add the confirming `sessionRefs` to a Steward row's evidence. Other producers' rows cite no session, and must not start
+ * to: citing one makes a row subject to `expectationsWhisperer.relevanceScope`.
+ */
 export declare function touchExpectationEvidence(db: DatabaseSync, input: {
     id: string;
     agentId: string;
     evidenceAtMs?: number;
     nowMs?: number;
     expectedRevision?: number;
+    sessionRefs?: readonly string[];
 }): boolean;
 /** Resolve an `open` expectation once. Returns false when it is missing, belongs to another agent, or is already resolved. */
 export declare function resolveExpectation(db: DatabaseSync, input: ResolveExpectationInput): boolean;

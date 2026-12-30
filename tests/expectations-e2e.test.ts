@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import test from "node:test";
+import { dirname, join } from "node:path";
+import test, { type TestContext } from "node:test";
+import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
+import { agentStateDir } from "../src/agent-paths.js";
+import { ExpectationsStore } from "../src/expectations-store.js";
+import { MEMORY_DATABASE } from "../src/memory-database.js";
+import { registerUnblockMemory } from "../src/plugin.js";
 import { createExpectationsWhisperer } from "../src/expectations-whisperer.js";
 import { resolveStewardConfig } from "../src/steward-config.js";
 import { listCaptainsLogEntries, runCaptainsLogPass } from "../src/steward-captains-log.js";
@@ -78,4 +83,57 @@ test("producer output fires channel_match on a real OpenClaw host hook context",
   // The Steward commitment belongs to that one channel: a DM or another channel never sees it.
   assert.deepEqual(await hints({ ...context, runId: "run-4", sessionKey: "agent:main:slack:workspace:direct:u_human", chatId: "D1" }), []);
   assert.deepEqual(await hints({ ...context, runId: "run-5", sessionKey: "agent:main:slack:channel:c0other", chatId: "C0OTHER" }), []);
+});
+
+/** The registered plugin on relevanceScope `conversation`, with one Steward row per session; `prepare` shapes the host database. */
+async function openClawConversationScope(t: TestContext, prepare: (agentDatabase: string) => void): Promise<string[]> {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "expectations-openclaw-scope-"));
+  const previousStateDir = process.env.OPENCLAW_STATE_DIR;
+  process.env.OPENCLAW_STATE_DIR = root;
+  const hooks = new Map<string, ((...args: unknown[]) => unknown)[]>();
+  t.after(async () => {
+    for (const stop of hooks.get("gateway_stop") ?? []) await stop({}, {});
+    if (previousStateDir === undefined) delete process.env.OPENCLAW_STATE_DIR;
+    else process.env.OPENCLAW_STATE_DIR = previousStateDir;
+    rmSync(root, { recursive: true, force: true });
+  });
+  prepare(join(root, "openclaw-agent.sqlite"));
+  registerUnblockMemory({
+    config: { agents: { entries: { main: { agentDir: root } } } },
+    pluginConfig: { steward: { enabled: false }, expectationsWhisperer: { relevanceScope: "conversation" } },
+    on(name: string, handler: (...args: unknown[]) => unknown) { hooks.set(name, [...hooks.get(name) ?? [], handler]); },
+    registerCli() {}, registerService() {}, registerGatewayMethod() {}, registerMemoryCapability() {}, registerTool() {},
+    logger: { warn() {}, info() {}, debug() {}, error() {} },
+  } as unknown as OpenClawPluginApi);
+  const memoryPath = join(agentStateDir("main"), MEMORY_DATABASE);
+  mkdirSync(dirname(memoryPath), { recursive: true });
+  const store = new ExpectationsStore(memoryPath);
+  for (const sessionId of ["now", "before", "other"]) {
+    store.upsertExpectation({ agentId: "main", kind: "commitment", dedupKey: sessionId, sourceKind: "session_steward", sourceRef: sessionId,
+      audienceKey: "direct:slack:workspace:U1", chatType: "direct", summary: sessionId, expectedState: "Done",
+      triggerSpec: { senderIds: ["U1"] }, evidence: { source: "session_steward", sessionRefs: [sessionId] } });
+  }
+  store.close();
+  const result = await hooks.get("before_prompt_build")![0]!({ prompt: "Any update?", messages: [] }, {
+    trigger: "user", agentId: "main", sessionId: "now", sessionKey: "agent:main:slack:direct:U1", runId: "run-1",
+    messageProvider: "slack", accountId: "workspace", chatId: "D1", senderId: "U1",
+  }) as { appendContext?: string } | undefined;
+  return [...(result?.appendContext ?? "").matchAll(/"summary":"([^"]+)"/gu)].map(match => match[1]!).sort();
+}
+
+test("OpenClaw resolves relevanceScope conversation through the host's session windows", async t => {
+  const host = (change: string) => (path: string) => {
+    const agent = createAgentDatabase(path);
+    for (const sessionId of ["now", "before", "other"]) insertSession(agent, { sessionId, chatType: "direct" });
+    agent.exec("UPDATE session_windows SET primary_conversation_id='conversation-now' WHERE session_id='before'");
+    agent.exec(change);
+    agent.close();
+  };
+  for (const [name, prepare, expected] of [
+    ["readable", host(""), ["before", "now"]],
+    ["missing database", () => {}, ["now"]],
+    ["missing session_windows", host("DROP TABLE session_windows"), ["now"]],
+    ["blank conversations never match each other", host("UPDATE session_windows SET primary_conversation_id='  '"), ["now"]],
+    ["null conversations never match each other", host("UPDATE session_windows SET primary_conversation_id=NULL"), ["now"]],
+  ] as const) await t.test(name, async t => { assert.deepEqual(await openClawConversationScope(t, prepare), expected); });
 });

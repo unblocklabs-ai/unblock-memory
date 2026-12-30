@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import {
   conversationAudienceKey, directAudienceKey, EXPECTATIONS_COMPONENT, ExpectationsStore, getExpectation, isAdministrativePeopleTodo,
-  listExpectations, redactSecrets, redactStructured, summarizeExpectations, syncDeterministicExpectations,
+  listExpectations, redactSecrets, redactStructured, resolveExpectation, summarizeExpectations, syncDeterministicExpectations,
   touchExpectationEvidence, withReadOnlyExpectations, type ExpectationInput,
 } from "../src/expectations-store.js";
 import { listCaptainsLogEntries } from "../src/steward-captains-log.js";
@@ -445,4 +445,38 @@ test("redactStructured masks nested arrays/objects under credential-named keys a
   const out = redactSecrets(pathological);
   assert.equal(out, "token=[redacted]");
   assert.ok(performance.now() - start < 200, "redactSecrets stays linear on repeated unterminated brackets");
+});
+
+test("session evidence accumulates across re-extraction and still_open, converges, and never appears on other producers' rows", t => {
+  const { store, db } = fixture(t);
+  const extract = (sessionRefs: string[], minutes: number, overrides: Partial<ExpectationInput> = {}) => store.upsertExpectation(base({
+    dedupKey: "steward", sourceKind: "session_steward", sourceRef: sessionRefs[0]!, nowMs: NOW + minutes * MINUTE,
+    evidence: { source: "session_steward", sessionRefs, extractedAtMs: NOW + minutes * MINUTE }, ...overrides }));
+  const { id } = extract(["a"], 0).expectation;
+  const row = () => getExpectation(db, id, "main")!;
+  const refs = () => (row().evidence as { sessionRefs: string[] }).sessionRefs;
+  extract(["b", "a"], 1);
+  assert.deepEqual(refs(), ["a", "b"]);
+  extract(["b"], 2);
+  const before = row();
+  assert.equal(extract(["b"], 3).action, "unchanged", "a repeated extraction writes nothing");
+  assert.deepEqual(row(), before);
+  assert.deepEqual(refs(), ["a", "b"]);
+
+  const touch = (target: string, sessionRefs: string[], evidenceAtMs: number, expectedRevision?: number) =>
+    touchExpectationEvidence(db, { id: target, agentId: "main", evidenceAtMs, nowMs: NOW + 60 * MINUTE, sessionRefs, expectedRevision });
+  assert.equal(touch(id, ["c"], NOW + 50 * MINUTE, row().revision - 1), false, "a stale judgment adds nothing");
+  assert.equal(touch(id, ["c", "a", "c"], NOW + 50 * MINUTE), true);
+  assert.deepEqual(refs(), ["a", "b", "c"]);
+  assert.equal(touch(id, ["d"], NOW), true, "a new session counts even when its evidence is older");
+  assert.deepEqual([refs(), row().lastEvidenceAtMs], [["a", "b", "c", "d"], NOW + 50 * MINUTE]);
+  const { revision } = row();
+  assert.equal(touch(id, ["d"], NOW), false);
+  assert.equal(row().revision, revision);
+  resolveExpectation(db, { id, agentId: "main", status: "kept" });
+  assert.equal(touch(id, ["e"], NOW + 90 * MINUTE), false, "a resolved row is left alone");
+
+  const manual = store.upsertExpectation(base()).expectation;
+  assert.equal(touch(manual.id, ["a"], NOW + 50 * MINUTE), true, "positive control: the refresh applies");
+  assert.deepEqual(getExpectation(db, manual.id, "main")!.evidence, {}, "a manual row must stay outside relevanceScope");
 });

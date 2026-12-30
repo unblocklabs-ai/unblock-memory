@@ -110,12 +110,16 @@ test("still_open judgment refreshes last_evidence_at_ms only with a grounded evi
   const old = START - 2 * 24 * 60 * MINUTE;
   const e1 = f.expect({ dedupKey: "k1", summary: "One", audienceKey: aud, chatType: "channel", nowMs: old });
   const e2 = f.expect({ dedupKey: "k2", summary: "Two", audienceKey: aud, chatType: "channel", nowMs: old });
+  // Same row, now as the Steward extracted it from an earlier session.
+  f.workStore.db.prepare("UPDATE expectations SET source_kind='session_steward', evidence_json=? WHERE id=?")
+    .run(JSON.stringify({ source: "session_steward", sessionRefs: ["earlier"] }), e1.id);
   f.seed("ops", "Still waiting on vendor.", "channel", START - MINUTE);
   const res = await f.run();
   assert.equal(res.swept, 1);
   assert.equal(res.resolved, 0);
   const byId = new Map(f.rows().map(r => [r.id, r]));
   assert.equal(byId.get(e1.id)?.lastEvidenceAtMs, START - MINUTE);
+  assert.deepEqual(byId.get(e1.id)?.evidence, { source: "session_steward", sessionRefs: ["earlier", "ops"] });
   assert.equal(byId.get(e2.id)?.lastEvidenceAtMs, old);
 });
 

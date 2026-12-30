@@ -555,3 +555,29 @@ test("OODA persisted wakes emit only what is new, across restarts, until the hos
   assert.ok((await tags()).includes("<skills>"), "hosts without the field keep full re-injection");
   assert.ok((await tags()).includes("<skills>"));
 });
+
+test("OODA persisted wakes keep other DM threads' session-derived expectations out unless relevanceScope widens them", async t => {
+  for (const [relevanceScope, expected] of [
+    [undefined, ["here", "manual"]], ["conversation", ["here", "manual", "same-thread"]],
+    ["audience", ["here", "manual", "other-thread", "same-thread"]],
+  ] as const) {
+    const h = await oodaMemory(t, { expectationsWhisperer: { maxHints: 0, ...(relevanceScope ? { relevanceScope } : {}) } });
+    const { principal } = h.main.context;
+    const sibling = h.commit("slack:direct:mira:later", principal, "Same thread, another session.").context;
+    const other = h.commit("slack:direct:mira:thread-2", { ...principal, threadId: "9876.54" }, "Another thread.").context;
+    assert.equal(sibling.conversationId, h.main.context.conversationId);
+    assert.notEqual(other.conversationId, h.main.context.conversationId);
+    await h.service.start();
+    using db = openMemoryDatabase(join(h.state, MEMORY_DATABASE));
+    for (const [summary, sessionId] of [["here", h.main.context.sessionId], ["same-thread", sibling.sessionId],
+      ["other-thread", other.sessionId], ["manual", undefined]] as const) {
+      upsertExpectation(db, { agentId: "bill", kind: "commitment", dedupKey: summary, summary, expectedState: "Done",
+        sourceKind: sessionId ? "session_steward" : "manual", sourceRef: sessionId ?? "manual:1",
+        audienceKey: directAudienceKey("slack", "work", "U_MIRA")!, chatType: "direct", triggerSpec: { senderIds: ["U_MIRA"] },
+        evidence: sessionId ? { source: "session_steward", sessionRefs: [sessionId] } : {} });
+    }
+    const wake = await h.wake("Any update?", { runId: "scoped", wakeContextPersisted: true } as Parameters<typeof h.wake>[1]);
+    const block = wake?.contextBlocks?.join("\n") ?? "";
+    assert.deepEqual([...block.matchAll(/"summary":"([^"]+)"/gu)].map(match => match[1]).sort(), expected, String(relevanceScope));
+  }
+});

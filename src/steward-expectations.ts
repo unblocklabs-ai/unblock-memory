@@ -561,7 +561,7 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
           if (judgment.status === "still_open") {
             if (touchExpectationEvidence(db, {
               id: judgment.item.id, agentId, evidenceAtMs: judgment.evidenceAtMs, nowMs: at,
-              expectedRevision: judgment.item.revision,
+              expectedRevision: judgment.item.revision, sessionRefs: judgment.sessionRefs,
             })) counts.swept++;
             continue;
           }

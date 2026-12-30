@@ -351,6 +351,19 @@ function hasTable(db) {
         return false;
     }
 }
+const sessionRefsOf = (evidenceJson) => {
+    const evidence = parseJson(evidenceJson, null);
+    // Verbatim: these are host session ids, not text to normalize.
+    return isRecord(evidence) && Array.isArray(evidence.sessionRefs)
+        ? evidence.sessionRefs.filter((ref) => typeof ref === "string") : [];
+};
+/** `evidenceJson` citing `earlier` then `later` sessions, once each. */
+function withSessionRefs(evidenceJson, earlier, later) {
+    const evidence = parseJson(evidenceJson, null), refs = [...new Set([...earlier, ...later])];
+    if (!isRecord(evidence) || !refs.length)
+        return evidenceJson;
+    return JSON.stringify({ ...evidence, sessionRefs: refs });
+}
 /** Upsert by `(agent_id, dedup_key)`, creating the table on first use. */
 export function upsertExpectation(db, input) {
     ensureExpectationsSchema(db);
@@ -390,7 +403,8 @@ export function upsertExpectation(db, input) {
             existing.audience_key === audienceKey && existing.status !== "dismissed" &&
             typeof existing.resolved_at_ms === "number" && occurrence > existing.resolved_at_ms;
         const reopen = existing.status !== "open" && (input.reopen === true || recurring);
-        let evidence = evidenceJson;
+        let evidence = !reopen && sourceKind === "session_steward" && existing.source_kind === sourceKind
+            ? withSessionRefs(evidenceJson, sessionRefsOf(existing.evidence_json), sessionRefsOf(evidenceJson)) : evidenceJson;
         if (!reopen && sourceKind === "session_steward" && existing.source_kind === sourceKind && evidence !== existing.evidence_json) {
             const before = parseJson(existing.evidence_json, null), after = parseJson(evidence, null);
             if (isRecord(before) && isRecord(after)) {
@@ -425,17 +439,29 @@ export function upsertExpectation(db, input) {
         return { action: reopen ? "reopened" : changed ? "updated" : "unchanged", expectation: row };
     });
 }
-/** Refresh `last_evidence_at_ms` when fresh transcript evidence confirms an open item is still active (never regresses). */
+/**
+ * Refresh `last_evidence_at_ms` when fresh transcript evidence confirms an open item is still active (never regresses), and
+ * add the confirming `sessionRefs` to a Steward row's evidence. Other producers' rows cite no session, and must not start
+ * to: citing one makes a row subject to `expectationsWhisperer.relevanceScope`.
+ */
 export function touchExpectationEvidence(db, input) {
     if (!hasTable(db))
         return false;
     ensureExpectationsSchema(db);
     const now = optionalTime(input.nowMs, "nowMs") ?? Date.now();
     const evidenceAt = optionalTime(input.evidenceAtMs, "evidenceAtMs") ?? now;
-    return Number(db.prepare(`UPDATE expectations SET last_evidence_at_ms=MAX(COALESCE(last_evidence_at_ms, created_at_ms), ?),
-      updated_at_ms=?, revision=revision+1 WHERE id=? AND agent_id=? AND status='open'
-      AND (? IS NULL OR revision=?) AND (last_evidence_at_ms IS NULL OR last_evidence_at_ms < ?)`)
-        .run(evidenceAt, now, input.id, input.agentId, input.expectedRevision ?? null, input.expectedRevision ?? null, evidenceAt).changes) > 0;
+    return inTransaction(db, () => {
+        const row = db.prepare("SELECT source_kind, evidence_json FROM expectations WHERE id=? AND agent_id=?").get(input.id, input.agentId);
+        if (!row)
+            return false;
+        const before = String(row.evidence_json), cited = sessionRefsOf(before);
+        const added = row.source_kind === "session_steward" ? (input.sessionRefs ?? []).filter(ref => !cited.includes(ref)) : [];
+        const evidence = added.length ? withSessionRefs(before, cited, added) : before;
+        return Number(db.prepare(`UPDATE expectations SET last_evidence_at_ms=MAX(COALESCE(last_evidence_at_ms, created_at_ms), ?),
+        evidence_json=?, updated_at_ms=?, revision=revision+1 WHERE id=? AND agent_id=? AND status='open'
+        AND (? IS NULL OR revision=?) AND (last_evidence_at_ms IS NULL OR last_evidence_at_ms < ? OR evidence_json IS NOT ?)`)
+            .run(evidenceAt, evidence, now, input.id, input.agentId, input.expectedRevision ?? null, input.expectedRevision ?? null, evidenceAt, evidence).changes) > 0;
+    });
 }
 /** Resolve an `open` expectation once. Returns false when it is missing, belongs to another agent, or is already resolved. */
 export function resolveExpectation(db, input) {

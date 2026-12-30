@@ -402,7 +402,12 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     people: config.people.enabled && config.people.whisperer.enabled ? createOodaPeopleWhisperer(stores, config.people) : undefined,
     myTurn: registerMyTurn(hooks, config.myTurn, config.decisionModel, diagnostics, { agentName }),
     expectations: config.expectationsWhisperer.enabled ? createExpectationsWhisperer(hooks, dbPathForAgent,
-      { ...config.expectationsWhisperer, allAudiences: id => !settings.scopeFor(id) }) : undefined,
+      { ...config.expectationsWhisperer, allAudiences: id => !settings.scopeFor(id),
+        // The host owns this connection and has no batch read; the first error ends the whole lookup.
+        resolveSessionConversations: (_agentId, sessionIds) => new Map(sessionIds.flatMap(id => {
+          const conversation = nonBlank(host.transcripts.getSession(id)?.conversationId);
+          return conversation ? [[id, conversation] as const] : [];
+        })) }) : undefined,
     safety: registerSafetyWhisperer(hooks, budgets.safetyConfig, diagnostics, "ooda"),
   };
   const credentialForBuild = () => promptDecisionCredential(config.decisionModel, hostCredential);

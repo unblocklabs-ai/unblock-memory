@@ -1897,6 +1897,15 @@
           "includeForeignOverdueInDirect": {
             "type": "boolean",
             "description": "OODA only: when session recall widens the operator's direct chat to every audience, also surface other conversations' expectations merely because they are due or overdue. Off, they need a channel, person or keyword match; cron and heartbeat turns still see them. Default false."
+          },
+          "relevanceScope": {
+            "type": "string",
+            "enum": [
+              "session",
+              "conversation",
+              "audience"
+            ],
+            "description": "Which session-derived expectations a turn may show, within its authorized audience: those grounded in the current session, in the current conversation or thread, or any in the audience. Expectations that cite no session (manual items, people todos) are never filtered. Unset: session when OODA persists the wake context (audience on cron and heartbeat turns), audience on every other host; the unset default does not filter other conversations' expectations that session recall brings into the operator's direct chat. An explicit value applies to every turn and row."
           }
         },
         "default": {
