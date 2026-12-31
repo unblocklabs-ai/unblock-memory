@@ -170,13 +170,8 @@ export function tryAcquireBackgroundSlot(maxActive, options) {
             wakeSlotWaiters(state);
     });
     release.renew = (renewNowMs = now()) => {
-        if (holder.released)
+        if (holder.released || !state.holders?.has(holder))
             return false;
-        if (holder.expiresAt <= renewNowMs) {
-            if (releaseSlotHolder(state, holder))
-                wakeSlotWaiters(state);
-            return false;
-        }
         if (holder.leaseMs > 0) {
             holder.expiresAt = renewNowMs + holder.leaseMs;
             if (holder.useWallClockTimer) {

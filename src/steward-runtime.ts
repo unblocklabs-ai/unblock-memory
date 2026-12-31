@@ -83,7 +83,7 @@ export type BackgroundSlotOptions = {
   now?: () => number;
 };
 export type BackgroundSlotRelease = (() => void) & {
-  /** Extends a live lease by its configured `leaseMs` from `nowMs`; returns `false` if already released or expired. */
+  /** Extends a live lease by its configured `leaseMs` from `nowMs`; returns `false` if already released or reaped. */
   renew(nowMs?: number): boolean;
 };
 
@@ -164,11 +164,7 @@ export function tryAcquireBackgroundSlot(maxActive: number, options?: Background
     if (releaseSlotHolder(state, holder)) wakeSlotWaiters(state);
   }) as BackgroundSlotRelease;
   release.renew = (renewNowMs = now()) => {
-    if (holder.released) return false;
-    if (holder.expiresAt <= renewNowMs) {
-      if (releaseSlotHolder(state, holder)) wakeSlotWaiters(state);
-      return false;
-    }
+    if (holder.released || !state.holders?.has(holder)) return false;
     if (holder.leaseMs > 0) {
       holder.expiresAt = renewNowMs + holder.leaseMs;
       if (holder.useWallClockTimer) {

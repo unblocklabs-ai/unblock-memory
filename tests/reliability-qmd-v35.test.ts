@@ -15,7 +15,7 @@ type VectorDegradedInfo = Parameters<NonNullable<LaneCandidateOptions["onDegrade
 import { MEMORY_PASSAGE_CHARS } from "../src/memory-passage.js";
 import { searchMemory } from "../src/memory-search.js";
 import { prepareOodaCollections } from "../src/qmd-legacy-import.js";
-import { syncProjectedOwingPurge } from "../src/qmd-purge-debt.js";
+import { purgeWithDebt, syncProjectedOwingPurge } from "../src/qmd-purge-debt.js";
 import { hasPendingPurgeRows, purgeQmdStore } from "../src/qmd-purge-worker.js";
 import { RetrievalTelemetry } from "../src/retrieval-telemetry.js";
 import type { RetrievalTimings } from "../src/retrieval-timing.js";
@@ -1055,4 +1055,60 @@ test("C2 edge cases: stopReason=deadline stays non-degraded, AbortError never de
   await rename(missingDir, join(runtimeRoot, "gone"));
   await rtManager.sync();
   assert.equal(runtimeWarnings.some(w => w.includes("root_missing")), true, runtimeWarnings.join("\n"));
+});
+
+test("P1.3c: real QMD v3.5.1 createStore + embed + retract + purgeWithDebt leaves completed:true and 0 rows across all 5 v2 ledger/input tables", async t => {
+  const root = await tempDir(t, "unblock-memory-p13c-real-qmd-v351-");
+  const dbPath = join(root, "real-v351.sqlite");
+  const marker = "realqmd351retractedsecret908";
+  const store = await createStore({
+    dbPath,
+    config: { collections: { projected: { projected: true } } },
+  });
+  t.after(() => store.close());
+  const { db } = store.internal;
+  db.exec("PRAGMA secure_delete = ON");
+
+  // Lightweight deterministic embedder stub so real QMD v3.5.1 `store.embed()` populates all 5 v2 ledger/input tables.
+  const llm = store.internal.llm!;
+  const stubEmbed = async () => ({ embedding: [1, 0, 0, 0], model: llm.embedModelName });
+  const stubEmbedBatch = async (texts: readonly string[]) => texts.map(() => ({ embedding: [1, 0, 0, 0], model: llm.embedModelName }));
+  t.mock.method(llm, "tokenize", async (text: string) => Array.from(text, (_, i) => i + 1));
+  t.mock.method(llm, "detokenize", async (tokens: readonly number[]) => "x".repeat(tokens.length));
+  t.mock.method(llm, "embed", stubEmbed);
+  t.mock.method(llm, "embedBatch", stubEmbedBatch);
+  t.mock.method(llm, "embedStrict", stubEmbed);
+
+  await store.upsertDocument("projected", "retracted.md", `# Secret\n\n${marker}\n`);
+  const embedResult = await store.embed();
+  assert.equal(embedResult.complete, true);
+  assert.equal(embedResult.docsEmbedded, 1);
+
+  const v2Tables = [
+    "doc_manifests",
+    "manifest_chunks",
+    "chunk_vectors",
+    "document_embedding_inputs",
+    "embedding_inputs",
+  ] as const;
+  const rowCount = (table: string) => Number((db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number | bigint }).n);
+  for (const table of v2Tables) {
+    assert.ok(rowCount(table) >= 1, `expected real QMD v3.5.1 embed() to populate ${table}`);
+  }
+
+  // Retract the document so it becomes inactive and all 5 v2 ledger/input tables hold orphaned rows.
+  const retracted = await store.retractDocument("projected", "retracted.md");
+  assert.equal(retracted.deactivated, true);
+  assert.equal(hasPendingPurgeRows(db), true);
+
+  // Run real `purgeWithDebt` (which certifies `completed: true` via the real purge worker + QMD GC + `hasOrphanVectors`).
+  const cleaned = await purgeWithDebt(store, "removed", 1, true);
+  assert.ok(cleaned > 0, "purgeWithDebt must clean retracted document and v2 ledger/input rows");
+  assert.equal(readPurgeDebt(db), undefined, "purge debt cleared only after completed: true certification");
+  assert.equal(hasPendingPurgeRows(db), false, "hasOrphanVectors and pending-purge probe report 0 leftovers");
+  for (const table of v2Tables) {
+    assert.equal(rowCount(table), 0, `expected 0 rows remaining in ${table} after real QMD v3.5.1 purge`);
+  }
+  assert.deepEqual(await purgeQmdStore(store, "removed"), { cleaned: 0, completed: true });
+  assert.equal(await markerIn(dbPath, marker), false, "retracted plaintext erased from index and WAL");
 });

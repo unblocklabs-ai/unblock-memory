@@ -27,7 +27,7 @@ export type BackgroundSlotOptions = {
     now?: () => number;
 };
 export type BackgroundSlotRelease = (() => void) & {
-    /** Extends a live lease by its configured `leaseMs` from `nowMs`; returns `false` if already released or expired. */
+    /** Extends a live lease by its configured `leaseMs` from `nowMs`; returns `false` if already released or reaped. */
     renew(nowMs?: number): boolean;
 };
 /** Process-wide (all agents, all plugin instances) background Steward slot; returns a one-shot release with `.renew()`, or undefined at capacity. */

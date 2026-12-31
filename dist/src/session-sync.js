@@ -379,7 +379,7 @@ function snapshotUnchanged(params, window, documentPath, sourceFingerprint) {
         (window.cold
             ? cold === sourceFingerprint
             : cold === undefined && (quarantined !== undefined
-                ? manifest.projectionKey === params.currentProjectionKey && quarantined === sourceFingerprint
+                ? !params.quarantineDisabled && manifest.projectionKey === params.currentProjectionKey && quarantined === sourceFingerprint
                 : (previous
                     ? (previous.projectionKey ?? manifest.projectionKey) === params.currentProjectionKey &&
                         previous.sourceFingerprint === sourceFingerprint && previous.projectorVersion === PROJECTOR_VERSION &&
@@ -630,6 +630,7 @@ async function streamSnapshot(prepare, consume, signal, workers) {
  */
 export async function unchangedSessionSync(params, indexPath) {
     const currentProjectionKey = projectionKey(params);
+    const quarantineDisabled = Math.max(0, Math.floor(params.maxFailuresBeforeQuarantine ?? DEFAULT_MAX_FAILURES_BEFORE_QUARANTINE)) === 0;
     let signatureBefore, revisionBefore;
     const result = await streamSnapshot(() => {
         const { manifestSource } = params.state;
@@ -661,6 +662,7 @@ export async function unchangedSessionSync(params, indexPath) {
             indexSignature: signatureBefore,
             ...input,
             currentProjectionKey,
+            ...(quarantineDisabled ? { quarantineDisabled: true } : {}),
             force: false,
         };
     }, () => { throw new Error("Unexpected window from quiet worker"); }, params.signal, params.workers ?? defaultSessionSyncWorkers);
@@ -717,16 +719,16 @@ function syncWindow(params) {
     const metadata = windowMetadata(window);
     const documentPath = assertDocumentPath(params.window.documentPath);
     const sameProjectionKey = params.previousManifestProjectionKey === params.currentProjectionKey;
-    const quarantinedSameFingerprint = params.quarantinedFingerprint === sourceFingerprint;
+    const alreadyQuarantined = params.maxFailuresBeforeQuarantine > 0 && params.quarantinedFingerprint === sourceFingerprint;
     const fail = (deterministic) => {
         const retained = retainPreviousSession(previous, params.previousManifestProjectionKey);
         const priorAttempts = params.previousFailedFingerprint === sourceFingerprint ? (params.previousFailedAttempts ?? 0) : 0;
-        // Transient errors (stale, unreadable, I/O) stay retriable and never increment or trip quarantine.
+        // Transient errors (stale, I/O) stay retriable and never increment or trip quarantine.
         if (!deterministic)
             return { kind: "failed", attempts: priorAttempts, session: retained };
         // Even if `projectionKey` changed (which forced one re-read via `snapshotUnchanged`), a deterministic repeat failure
         // on the exact same fingerprint returns straight to quarantine so out-of-phase sessions never oscillate forever.
-        if (quarantinedSameFingerprint && params.maxFailuresBeforeQuarantine > 0) {
+        if (alreadyQuarantined) {
             return { kind: "quarantined", session: retained };
         }
         const attempts = priorAttempts + 1;
@@ -743,10 +745,12 @@ function syncWindow(params) {
     if (transcript.state === "unavailable") {
         const unavailable = params.diagnostics.unavailable ??= {};
         unavailable[transcript.reason] = (unavailable[transcript.reason] ?? 0) + 1;
-        return fail(transcript.reason === "oversized");
+        // `oversized` (exceeds read limits) and `unreadable` (stored-payload integrity/parse failure) are deterministic
+        // for an unchanged source fingerprint; `stale` and `error` remain transient/retriable.
+        return fail(transcript.reason === "oversized" || transcript.reason === "unreadable");
     }
     if (transcript.state !== "ready") {
-        if (sameProjectionKey && quarantinedSameFingerprint) {
+        if (sameProjectionKey && alreadyQuarantined) {
             return { kind: "quarantined", session: retainPreviousSession(previous, params.previousManifestProjectionKey) };
         }
         return previous
@@ -1106,6 +1110,7 @@ async function syncSessionSnapshot(params) {
             ...(manifestSource && revisionBefore ? { manifestSource } : { previousManifest: snapshotManifest(previousManifest) }),
             currentProjectionKey,
             ...(params.limits ? { limits: params.limits } : {}),
+            ...(maxFailuresBeforeQuarantine === 0 ? { quarantineDisabled: true } : {}),
             projection: {
                 agentName: params.agentName,
                 timezone: params.timezone,

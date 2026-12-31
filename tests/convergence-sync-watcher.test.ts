@@ -21,7 +21,7 @@ import { registerSkillWhisperer, type SkillWhispererConfig } from "../src/skill-
 import { SkillSessionStore } from "../src/skill-session-store.js";
 import { createWhispererPrompt } from "../src/whisperer-prompt.js";
 import { eventually, oodaMemory } from "./fixtures/ooda-memory.js";
-import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
+import { compressAgentTranscripts, createAgentDatabase, insertSession } from "./helpers/session-database.js";
 import { fakeSessionIndex, sqliteSessionState } from "./helpers/session-index.js";
 import { tempDir } from "./helpers/temp-dir.js";
 
@@ -767,4 +767,77 @@ test("OODA extraction page excludes internalWake events while preserving normal 
   assert.ok(texts.some(text => text.includes("emeraldharbor88")), "assistant message preserved");
   assert.ok(texts.some(text => text.includes("sapphireport22")), "human message preserved");
   assert.ok(!texts.some(text => text.includes("cobaltphantom44")), "internalWake event excluded from extraction page");
+});
+
+test("H7: unreadable corrupt transcript quarantines, converges with 0 re-reads, and releases immediately when maxFailuresBeforeQuarantine = 0", async t => {
+  const root = await tempDir(t, "unblock-memory-h7-unreadable-");
+  const indexPath = join(root, "index.sqlite");
+  const sqlite = sqliteSessionState(join(root, MEMORY_DATABASE), "main");
+  t.after(sqlite.close);
+  const fake = fakeSessionIndex({ path: indexPath });
+  const databasePath = join(root, "agent.sqlite");
+  const db = createAgentDatabase(databasePath);
+  t.after(() => db.close());
+
+  insertSession(db, {
+    sessionId: "healthy",
+    chatType: "channel",
+    message: { type: "message", message: { role: "user", content: "Healthy compressed transcript" } },
+  });
+  insertSession(db, {
+    sessionId: "corrupt-zstd",
+    chatType: "channel",
+    message: { type: "message", message: { role: "user", content: "Will be corrupted after zstd compression" } },
+  });
+  compressAgentTranscripts(db);
+  // Corrupt the stored zstd frame so `decodeStoredTranscriptRow` returns `{ kind: "unreadable" }`.
+  db.prepare("UPDATE transcript_events SET event_zstd = X'DEADBEEF' WHERE session_id = 'corrupt-zstd'").run();
+
+  const params = {
+    databasePath,
+    state: sqlite.store,
+    index: fake.index,
+    agentId: "main",
+    agentName: "Bill",
+    timezone: "UTC",
+    chatTypes: ["channel"] as const,
+    maxFailuresBeforeQuarantine: 2,
+  };
+
+  // Pass 1: healthy indexes, corrupt-zstd fails deterministically as `unreadable` (strike 1).
+  const pass1 = await syncSessionProjections(params);
+  assert.deepEqual({ updated: pass1.result.updated, failed: pass1.result.failed }, { updated: 1, failed: 1 });
+  assert.equal(pass1.result.diagnostics?.unavailable?.unreadable, 1);
+  assert.equal(pass1.manifest.failedSessionAttempts?.["corrupt-zstd"], 1);
+  assert.equal(pass1.manifest.quarantinedSessions, undefined);
+
+  // Pass 2: hits quarantine threshold (2) -> quarantines, converges (`failed: 0`), and certifies index.
+  const pass2 = await syncSessionProjections(params);
+  assert.deepEqual({ unchanged: pass2.result.unchanged, skipped: pass2.result.skipped, failed: pass2.result.failed },
+    { unchanged: 1, skipped: 1, failed: 0 });
+  assert.equal(pass2.result.diagnostics?.unavailable?.unreadable, 1);
+  assert.equal(pass2.result.diagnostics?.quarantined, 1);
+  assert.deepEqual(pass2.result.diagnostics?.quarantinedSessionIds, ["corrupt-zstd"]);
+  assert.ok(pass2.manifest.indexSignature);
+  assert.equal(typeof pass2.manifest.quarantinedSessions?.["corrupt-zstd"], "string");
+
+  // Pass 3: unchanged fingerprint -> 0 transcript re-reads (`unavailable` omitted), `failed: 0`, quiet check converges.
+  const pass3 = await syncSessionProjections(params);
+  assert.equal(pass3.result.failed, 0);
+  assert.equal(pass3.result.diagnostics?.unavailable, undefined, "quarantined unreadable session must not be re-read");
+  assert.equal(pass3.result.diagnostics?.quarantined, 1);
+  const quiet = await unchangedSessionSync(params, indexPath);
+  assert.equal(quiet?.skipReason, "no_changes");
+  assert.deepEqual(quiet?.diagnostics?.quarantinedSessionIds, ["corrupt-zstd"]);
+
+  // Disabling quarantine (`maxFailuresBeforeQuarantine: 0`) invalidates quiet check and immediately releases/retries it!
+  const unlimitedParams = { ...params, maxFailuresBeforeQuarantine: 0 };
+  assert.equal(await unchangedSessionSync(unlimitedParams, indexPath), undefined,
+    "disabling quarantine must invalidate quiet check while quarantined sessions exist");
+  const retried = await syncSessionProjections(unlimitedParams);
+  assert.equal(retried.result.failed, 1);
+  assert.equal(retried.result.diagnostics?.unavailable?.unreadable, 1);
+  assert.equal(retried.result.diagnostics?.quarantined, undefined);
+  assert.equal(retried.manifest.quarantinedSessions, undefined);
+  assert.equal(typeof retried.manifest.failedSessions?.["corrupt-zstd"], "string");
 });

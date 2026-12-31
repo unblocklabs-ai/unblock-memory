@@ -1,8 +1,6 @@
 import type { ActiveBranchSnapshot, CanonicalEvent, PublicOodaTranscriptReader } from "@unblocklabs/ooda-sdk";
 import type { OodaTranscriptSourceDescriptor } from "./transcript-source.js";
 export type OodaBranch = Omit<ActiveBranchSnapshot, "events">;
-export declare const OODA_EVENT_ROW_SQL = "SELECT event_id, session_id, seq, parent_event_id, run_id, kind, role, sender_id,\n  sender_name, trust_tier, visibility_json, payload_json, occurred_at, observed_at, idempotency_key FROM events WHERE event_id=?";
-export declare function decodeOodaEventRow(row: Record<string, unknown>): CanonicalEvent;
 export declare class OodaTranscriptSource {
     #private;
     readonly reader: PublicOodaTranscriptReader;

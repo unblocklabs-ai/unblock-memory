@@ -1,17 +1,13 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { openOodaTranscriptReader } from "@unblocklabs/ooda-core/transcript-reader";
-import type { CanonicalEvent, IngestCommitReceipt, IngestMessageInput, Principal, SessionRecord } from "@unblocklabs/ooda-sdk";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import manifest from "../openclaw.plugin.json" with { type: "json" };
 import { resolveConfig } from "../src/config.js";
 import { deepThoughtAudienceKey, DeepThoughtStore } from "../src/deep-thought-store.js";
-import { searchOodaEventTranscripts } from "../src/events-reader.js";
 import { resolveOodaConfig } from "../src/ooda-config.js";
 import { registerStewardRuntime } from "../src/openclaw-steward-runtime.js";
 import { openRecallLedger } from "../src/recall-ledger.js";
@@ -31,17 +27,6 @@ const START = Date.parse("2026-11-25T06:00:00Z");
 const AGENT = "main";
 const CHANNEL_SESSION = "agent:main:slack:channel:c0ffee";
 const AUDIENCE = deepThoughtAudienceKey({ agentId: AGENT, sessionKey: CHANNEL_SESSION, provider: "slack", accountId: "default" })!;
-
-type EventInput = Pick<CanonicalEvent, "kind" | "role" | "payload"> & Partial<Omit<CanonicalEvent, "sessionId" | "eventId" | "seq">>;
-const { StateDb } = await import(new URL("./store/db.js", import.meta.resolve("@unblocklabs/ooda-core")).href) as {
-  StateDb: new (path: string) => {
-    commitIngress(input: IngestMessageInput): IngestCommitReceipt;
-    appendEvent(sessionId: string, input: EventInput): CanonicalEvent;
-    setActiveLeaf(sessionId: string, eventId: string): void;
-    getSessionById(id: string): SessionRecord;
-    close(): void;
-  };
-};
 
 function makeRunner(respond: (req: StewardCompleteRequest<unknown>) => StewardCompleteResult<unknown>): Pick<StewardRunner, "complete"> {
   return {
@@ -244,6 +229,119 @@ test("Overnight retains 200+ attempted entries by default (0 = unlimited), prune
 
   // Negative maxAttemptedEntries is rejected.
   await assert.rejects(() => run(-1), /maxAttemptedEntries/u);
+});
+
+test("Overnight preserves attempted history across transient readGenerations failures with 0 repeated investigations after recovery", async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "conv-overnight-gen-fail-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dbPath = join(root, "memory.sqlite");
+  const workStore = new WorkStore(dbPath);
+  const deepThought = new DeepThoughtStore(workStore.db);
+  t.after(() => workStore.close());
+
+  for (let i = 1; i <= 5; i++) {
+    deepThought.saveDerivedObservation({
+      agentId: AGENT, question: `Transient gen question ${i}?`, audienceKey: AUDIENCE, corpora: ["notes"],
+      collectionGenerations: { notes: 1 }, answer: `Prior ${i}.`, confidence: "high",
+      citations: [{ source: `notes:tg-${i}.md`, quote: `Prior ${i}.` }], nowMs: START - 10 * DAY,
+    });
+  }
+
+  let time = START;
+  let generationsUnavailable = false;
+  const calls: string[] = [];
+  const investigate = async (params: OvernightInvestigateParams): Promise<OvernightInvestigateResult> => {
+    calls.push(params.question);
+    return { status: "incomplete", answer: "", citations: [] };
+  };
+  const runner = makeRunner(() => ({ ok: false, code: "provider_error", error: "unused", retryable: false, usage: { requests: 1 } }));
+  const run = () => runOvernightThinkingPass({
+    agentId: AGENT, owner: "owner-gen-fail", workStore, runner, investigate,
+    postmortemsEnabled: false, preAnswerEnabled: false, maxVoltairePerRun: 10,
+    getCollectionGenerations: () => {
+      if (generationsUnavailable) throw new Error("transient QMD generation read error");
+      return { notes: 2 };
+    },
+    timezone: "UTC", now: () => time, heartbeatMs: 60_000,
+  });
+
+  // Pass 1: investigates all 5 failing observations and records them in `attempted`.
+  await run();
+  assert.equal(calls.length, 5);
+  const afterPass1 = JSON.parse(workStore.get(OVERNIGHT_KIND, AGENT)!.artifactJson!).attempted as Record<string, unknown>;
+  assert.equal(Object.keys(afterPass1).length, 5);
+
+  // Pass 2: transient `getCollectionGenerations` failure -> discovery is incomplete so `attempted` MUST NOT be pruned!
+  generationsUnavailable = true;
+  time += 721 * MINUTE;
+  calls.length = 0;
+  await run();
+  assert.deepEqual(calls, []);
+  const afterOutage = JSON.parse(workStore.get(OVERNIGHT_KIND, AGENT)!.artifactJson!).attempted as Record<string, unknown>;
+  assert.equal(Object.keys(afterOutage).length, 5, "transient readGenerations failure must not wipe settled attempted history");
+
+  // Pass 3: `getCollectionGenerations` recovers -> 0 repeated investigations occur!
+  generationsUnavailable = false;
+  time += 721 * MINUTE;
+  calls.length = 0;
+  await run();
+  assert.deepEqual(calls, [], "0 repeated investigations after readGenerations recovers");
+});
+
+test("Overnight positive maxAttemptedEntries cap rotates via attemptCursor so tail candidates are never starved", async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "conv-overnight-pos-cap-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dbPath = join(root, "memory.sqlite");
+  const workStore = new WorkStore(dbPath);
+  const deepThought = new DeepThoughtStore(workStore.db);
+  t.after(() => workStore.close());
+
+  for (let i = 1; i <= 12; i++) {
+    const q = `Capped question ${String(i).padStart(2, "0")}?`;
+    deepThought.saveDerivedObservation({
+      agentId: AGENT, question: q, audienceKey: AUDIENCE, corpora: ["notes"],
+      collectionGenerations: { notes: 1 }, answer: `Prior ${i}.`, confidence: "high",
+      citations: [{ source: `notes:cap-${i}.md`, quote: `Prior ${i}.` }], nowMs: START - 10 * DAY,
+    });
+    workStore.db.prepare("UPDATE derived_observations SET hit_count = ? WHERE question = ?").run((20 - i) * 10, q);
+  }
+
+  let time = START;
+  const batches: string[][] = [];
+  let currentBatch: string[] = [];
+  const investigate = async (params: OvernightInvestigateParams): Promise<OvernightInvestigateResult> => {
+    currentBatch.push(params.question);
+    return { status: "incomplete", answer: "", citations: [] };
+  };
+  const runner = makeRunner(() => ({ ok: false, code: "provider_error", error: "unused", retryable: false, usage: { requests: 1 } }));
+  const run = () => runOvernightThinkingPass({
+    agentId: AGENT, owner: "owner-pos-cap", workStore, runner, investigate,
+    postmortemsEnabled: false, preAnswerEnabled: false,
+    maxVoltairePerRun: 5,
+    maxAttemptedEntries: 5,
+    getCollectionGenerations: () => ({ notes: 2 }),
+    timezone: "UTC", now: () => time, heartbeatMs: 60_000,
+  });
+
+  // Run 3 consecutive capped passes (5 per pass across 12 candidates).
+  for (let pass = 1; pass <= 3; pass++) {
+    currentBatch = [];
+    await run();
+    batches.push(currentBatch);
+    time += 721 * MINUTE;
+  }
+
+  const allSeen = new Set(batches.flat());
+  assert.equal(allSeen.size, 12, `expected all 12 candidates to be investigated without starving 11-12; batches=${JSON.stringify(batches)}`);
+  assert.ok(allSeen.has("Capped question 11?"), "tail candidate 11 must not be starved");
+  assert.ok(allSeen.has("Capped question 12?"), "tail candidate 12 must not be starved");
+  assert.deepEqual(batches[0], [1, 2, 3, 4, 5].map(i => `Capped question ${String(i).padStart(2, "0")}?`));
+  assert.deepEqual(batches[1], [6, 7, 8, 9, 10].map(i => `Capped question ${String(i).padStart(2, "0")}?`));
+  assert.deepEqual(batches[2]?.slice(0, 2), ["Capped question 11?", "Capped question 12?"]);
+
+  const artifact = JSON.parse(workStore.get(OVERNIGHT_KIND, AGENT)!.artifactJson!) as { attempted: Record<string, unknown>; attemptCursor?: string };
+  assert.equal(Object.keys(artifact.attempted).length, 5, "positive cap on persisted attempted entries is still respected");
+  assert.equal(typeof artifact.attemptCursor, "string", "continuation cursor is persisted when positive cap evicts entries");
 });
 
 test("Overnight retry strikes do not reset on latestRecallAt bumps and converge cleanly at MAX_RETRYABLE_ATTEMPTS", async t => {
@@ -542,16 +640,24 @@ test("background Steward slot renews live leases, never overlaps active long-run
   assert.equal(tryAcquireBackgroundSlot(1, { leaseMs: 1_000, now: () => clock + 999 }), undefined,
     "renewed slot stays held past original deadline");
 
-  // Letting the renewed lease expire without renewing allows a successor to reclaim it.
+  // Suspend/sleep past `expiresAt`: calling `renew(laterMs)` before any external reaper runs extends the live holder
+  // instead of dropping its own slot, preventing a second contender from overlapping under `maxActiveBackground: 1`.
+  clock += 2_500;
+  assert.equal(leaseRelease.renew(clock), true, "late heartbeat after suspend/sleep extends live un-reaped slot");
+  assert.equal(activeBackgroundStewards(clock), 1, "slot remains held after post-sleep renew");
+  assert.equal(tryAcquireBackgroundSlot(1, { leaseMs: 1_000, now: () => clock + 999 }), undefined,
+    "post-sleep renewed slot prevents second contender from acquiring");
+
+  // Letting the renewed lease expire WITHOUT renewing allows an external contender/reaper to reclaim it.
   clock += 1_000;
-  assert.equal(leaseRelease.renew(clock), false, "renewing an expired lease returns false");
   const successorRelease = tryAcquireBackgroundSlot(1, { leaseMs: 5_000, now: () => clock });
   assert.ok(successorRelease, "expired lease is reaped and granted to successor");
   assert.equal(activeBackgroundStewards(clock), 1);
+  assert.equal(leaseRelease.renew(clock), false, "renewing an already-reaped lease returns false");
 
-  // Late release from the expired holder must NOT steal the successor's slot or underflow.
+  // Late release from the reaped holder must NOT steal the successor's slot or underflow.
   leaseRelease();
-  assert.equal(activeBackgroundStewards(clock), 1, "late release of expired holder never decrements successor slot");
+  assert.equal(activeBackgroundStewards(clock), 1, "late release of reaped holder never decrements successor slot");
   successorRelease();
   assert.equal(successorRelease.renew(clock), false, "renewing a released lease returns false");
   assert.equal(activeBackgroundStewards(clock), 0);
@@ -645,228 +751,4 @@ test("background Steward slot renews live leases, never overlaps active long-run
   orphanedRelease();
   await hOrphan.runtime.stop();
   assert.equal(activeBackgroundStewards(), 0, "all slots cleanly released after orphan recovery");
-});
-
-/* ═══════════════ 4. B9: OODA events-reader.ts events_fts prefilter ═══════════════ */
-
-function rebuildOodaEventsFts(dbPath: string, tokenizer: string) {
-  using raw = new DatabaseSync(dbPath);
-  raw.exec(`
-    DROP TRIGGER IF EXISTS events_fts_insert;
-    DROP TRIGGER IF EXISTS events_fts_update;
-    DROP TRIGGER IF EXISTS events_fts_delete;
-    DROP TABLE IF EXISTS events_fts;
-    CREATE VIRTUAL TABLE events_fts USING fts5(
-      searchable_text, session_id UNINDEXED, event_id UNINDEXED, seq UNINDEXED,
-      tokenize='${tokenizer}'
-    );
-    INSERT INTO events_fts(searchable_text, session_id, event_id, seq)
-      SELECT searchable_text, session_id, event_id, seq FROM events WHERE searchable_text <> '';
-  `);
-}
-
-test("OODA searchOodaEventTranscripts prefilters via events_fts, preserves active-branch/diacritics/literal parity, and supports paged cancellation", async t => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "conv-ooda-fts-")));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const dbPath = join(root, "ooda.db");
-  const writer = new StateDb(dbPath);
-  const readerModuleUrl = new URL("./fixtures/ooda-transcript-reader.mjs", import.meta.url).href;
-  t.after(() => writer.close());
-
-  const makePrincipal = (userId: string): Principal => ({
-    medium: "slack", accountId: "work", userId, userName: userId,
-    channelId: `C_${userId}`, threadId: "1.0", chatType: "channel", isBot: false,
-  });
-
-  // 15 non-matching active distractor sessions.
-  for (let i = 1; i <= 15; i++) {
-    writer.commitIngress({
-      eventKey: `distractor:${i}`, sessionKey: `slack:channel:d${i}`,
-      principal: makePrincipal(`U_D${i}`), prompt: `Routine standup note number ${i}.`, displayText: `Routine standup note number ${i}.`,
-    });
-  }
-
-  // 1 archived non-matching session (must still increment skipped.cold!).
-  const archived = writer.commitIngress({
-    eventKey: "archived:1", sessionKey: "slack:channel:archived",
-    principal: makePrincipal("U_ARCH"), prompt: "Old archived discussion.", displayText: "Old archived discussion.",
-  });
-  {
-    using raw = new DatabaseSync(dbPath);
-    raw.prepare("UPDATE sessions SET status='archived' WHERE session_id=?").run(archived.sessionId);
-  }
-
-  // 1 active target session with: active hit, abandoned-branch hit, hidden hit, Pi blank-searchable_text hit,
-  // Vietnamese diacritics (`Việt`), and punctuated tokens (`ABC-123`, `my_variable`, `api.example.com`).
-  const target = writer.commitIngress({
-    eventKey: "target:root", sessionKey: "slack:channel:target",
-    principal: makePrincipal("U_TARGET"), prompt: "Root message: running café check ???", displayText: "Root message: running café check ???",
-  });
-  const abandoned = writer.appendEvent(target.sessionId, {
-    kind: "assistant", role: "assistant", payload: { text: "ABANDONED cerulean batteries branch" },
-  });
-  assert.ok(abandoned.eventId);
-  // Rewrite active leaf back to root, abandoning `abandoned`.
-  writer.setActiveLeaf(target.sessionId, target.eventId!);
-  const activeHit = writer.appendEvent(target.sessionId, {
-    kind: "assistant", role: "assistant", payload: { text: "Active cerulean batteries verified." },
-  });
-  writer.appendEvent(target.sessionId, {
-    kind: "assistant", role: "assistant", visibility: { isHidden: true },
-    payload: { text: "Hidden cerulean batteries secret." },
-  });
-  // Pi message with empty `searchable_text` (no payload.text or visibility.display).
-  const piBlank = writer.appendEvent(target.sessionId, {
-    kind: "assistant", role: "assistant",
-    payload: { message: { role: "assistant", content: [{ type: "text", text: "Pi cobalt widget verified." }] } },
-  });
-  writer.appendEvent(target.sessionId, {
-    kind: "assistant", role: "assistant", payload: { text: "Active cerulean quartz excluded by NOT." },
-  });
-  const diacriticHit = writer.appendEvent(target.sessionId, {
-    kind: "assistant", role: "assistant", payload: { text: "Xin chào Việt Nam team." },
-  });
-  const literalHit = writer.appendEvent(target.sessionId, {
-    kind: "assistant", role: "assistant", payload: { text: "Ticket ABC-123 uses my_variable on api.example.com." },
-  });
-
-  // Checkpoint WAL before cloning DB variants so every copy has all committed rows.
-  {
-    const reader = openOodaTranscriptReader({ dbPath });
-    reader.close();
-    using ckpt = new DatabaseSync(dbPath);
-    ckpt.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-    assert.ok(ckpt.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events_fts'").get());
-    assert.equal(ckpt.prepare("SELECT searchable_text FROM events WHERE event_id=?").get(piBlank.eventId)?.searchable_text, "");
-  }
-
-  // Variant 2: host `events_fts` with `porter unicode61 remove_diacritics 2` (activates fast prefilter path).
-  const rd2Path = join(root, "ooda-rd2.db");
-  copyFileSync(dbPath, rd2Path);
-  rebuildOodaEventsFts(rd2Path, "porter unicode61 remove_diacritics 2");
-
-  // Variant 3: absent `events_fts` table (pure visible_scan ground truth).
-  const noFtsPath = join(root, "ooda-no-fts.db");
-  copyFileSync(dbPath, noFtsPath);
-  {
-    using raw = new DatabaseSync(noFtsPath);
-    raw.exec("DROP TRIGGER IF EXISTS events_fts_insert; DROP TRIGGER IF EXISTS events_fts_update; DROP TRIGGER IF EXISTS events_fts_delete; DROP TABLE IF EXISTS events_fts;");
-  }
-
-  const baseInput = (path: string) => ({
-    agentId: "bill",
-    allowedChatTypes: ["channel"] as const,
-    transcriptSource: { kind: "ooda" as const, agentId: "bill", dbPath: path, moduleUrl: readerModuleUrl },
-  });
-
-  // 1) Default OODA `porter unicode61` (no `remove_diacritics 2`) falls back cleanly for ALL queries,
-  //    preserving ASCII `viet` -> `Việt` diacritics parity!
-  const defaultViet = await searchOodaEventTranscripts({ ...baseInput(dbPath), query: "viet" }, { diagnostics: true });
-  assert.equal(defaultViet.status, "ok");
-  assert.equal(defaultViet.diagnostics?.planKind, "visible_scan",
-    "host events_fts without remove_diacritics 2 must fall back to visible_scan even for ASCII queries");
-  assert.deepEqual(defaultViet.hits.map(h => h.messageId), [diacriticHit.eventId]);
-
-  // 2) Host `events_fts` WITH `porter unicode61 remove_diacritics 2`:
-  //    - Uses fast path for exact phrase, Pi blank searchable_text, AND ASCII `viet` -> `Việt`!
-  const ftsRes = await searchOodaEventTranscripts({ ...baseInput(rd2Path), query: '"cerulean batteries"' }, { diagnostics: true });
-  assert.equal(ftsRes.status, "ok");
-  assert.equal(ftsRes.diagnostics?.planKind, "events_fts_prefilter");
-  assert.equal(ftsRes.diagnostics?.scannedSessions, 1, "all 15 non-matching active sessions were skipped by events_fts");
-  assert.equal(ftsRes.skipped.cold, 1, "archived authorized session is still counted in skipped.cold");
-  assert.deepEqual(ftsRes.hits.map(h => h.messageId), [activeHit.eventId],
-    "abandoned branch and hidden events must never leak through events_fts");
-
-  const piRes = await searchOodaEventTranscripts({ ...baseInput(rd2Path), query: '"cobalt widget"' }, { diagnostics: true });
-  assert.equal(piRes.status, "ok");
-  assert.equal(piRes.diagnostics?.planKind, "events_fts_prefilter");
-  assert.deepEqual(piRes.hits.map(h => h.messageId), [piBlank.eventId]);
-
-  const rd2Viet = await searchOodaEventTranscripts({ ...baseInput(rd2Path), query: "viet" }, { diagnostics: true });
-  assert.equal(rd2Viet.status, "ok");
-  assert.equal(rd2Viet.diagnostics?.planKind, "events_fts_prefilter",
-    "host events_fts with remove_diacritics 2 activates fast path for ASCII viet -> Việt");
-  assert.deepEqual(rd2Viet.hits.map(h => h.messageId), [diacriticHit.eventId]);
-
-  // 3) Lossless fallback cases on `rd2Path` (WITH `remove_diacritics 2` events_fts) + exact parity against `noFtsPath`:
-  //    - Partial punctuated literal matches: `ABC-12` -> `ABC-123`, `my_var` -> `my_variable`, `api.exam` -> `api.example.com`
-  for (const [query, expectedIds] of [
-    ["ABC-12", [literalHit.eventId]],
-    ["my_var", [literalHit.eventId]],
-    ["api.exam", [literalHit.eventId]],
-    ["???", [target.eventId]],
-    ["cerulean NOT quartz", [activeHit.eventId]],
-    ["runn*", [target.eventId]],
-  ] as const) {
-    const withFts = await searchOodaEventTranscripts({ ...baseInput(rd2Path), query }, { diagnostics: true });
-    const withoutFts = await searchOodaEventTranscripts({ ...baseInput(noFtsPath), query }, { diagnostics: true });
-    assert.equal(withFts.status, "ok", query);
-    assert.equal(withoutFts.status, "ok", query);
-    assert.equal(withFts.diagnostics?.planKind, "visible_scan", `${query} must fall back cleanly`);
-    assert.deepEqual(withFts.hits.map(h => h.messageId), expectedIds, `withFts hits for ${query}`);
-    assert.deepEqual(withFts.hits, withoutFts.hits, `parity mismatch between events_fts and visible_scan for ${query}`);
-  }
-
-  // Exact parity for FTS fast-path queries against `noFtsPath`.
-  for (const query of ['"cerulean batteries"', '"cobalt widget"', "viet", "café"]) {
-    const withFts = await searchOodaEventTranscripts({ ...baseInput(rd2Path), query }, { diagnostics: true });
-    const withoutFts = await searchOodaEventTranscripts({ ...baseInput(noFtsPath), query }, { diagnostics: true });
-    assert.equal(withFts.status, "ok", query);
-    assert.equal(withoutFts.status, "ok", query);
-    assert.equal(withFts.diagnostics?.planKind, "events_fts_prefilter", query);
-    assert.equal(withoutFts.diagnostics?.planKind, "visible_scan", query);
-    assert.equal(withFts.skipped.cold, withoutFts.skipped.cold);
-    assert.deepEqual(withFts.hits, withoutFts.hits, `parity mismatch for ${query}`);
-  }
-
-  // 4) Paged hydration + mid-branch AbortSignal cancellation on a large matching branch.
-  const largePath = join(root, "ooda-large.db");
-  const largeWriter = new StateDb(largePath);
-  t.after(() => largeWriter.close());
-  const largeSession = largeWriter.commitIngress({
-    eventKey: "large:0", sessionKey: "slack:channel:large",
-    principal: makePrincipal("U_LARGE"), prompt: "Paged cobalt beacon 0", displayText: "Paged cobalt beacon 0",
-  });
-  for (let i = 1; i < 120; i++) {
-    largeWriter.appendEvent(largeSession.sessionId, {
-      kind: "assistant", role: "assistant", payload: { text: `Paged cobalt beacon ${i}` },
-    });
-  }
-  {
-    const reader = openOodaTranscriptReader({ dbPath: largePath });
-    reader.close();
-    using ckpt = new DatabaseSync(largePath);
-    ckpt.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-  }
-  rebuildOodaEventsFts(largePath, "porter unicode61 remove_diacritics 2");
-
-  const fullPaged = await searchOodaEventTranscripts(
-    { ...baseInput(largePath), query: '"cobalt beacon"', limit: 0 },
-    { diagnostics: true, matchBatchRows: 16, yieldEveryRows: 16 },
-  );
-  assert.equal(fullPaged.status, "ok");
-  assert.equal(fullPaged.diagnostics?.planKind, "events_fts_prefilter");
-  assert.equal(fullPaged.totalMatched, 120);
-  assert.equal(fullPaged.diagnostics?.hydratedEvents, 120);
-
-  // Cooperative abort fires right after page 1 yields (proving hydration is genuinely paged and cancellable).
-  const ac = new AbortController();
-  await assert.rejects(
-    () => searchOodaEventTranscripts(
-      {
-        ...baseInput(largePath),
-        query: '"cobalt beacon"',
-        signal: ac.signal,
-        windowVisible: () => {
-          setImmediate(() => ac.abort(new Error("cancelled-mid-branch")));
-          return true;
-        },
-      },
-      { diagnostics: true, matchBatchRows: 8, yieldEveryRows: 8 },
-    ),
-    (error: unknown) => error instanceof Error && (
-      /cancelled-mid-branch/u.test(error.message) ||
-      (error.name === "AbortError" && /cancelled-mid-branch/u.test(String((error as { cause?: unknown }).cause)))
-    ),
-  );
 });

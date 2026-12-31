@@ -151,6 +151,8 @@ type SnapshotOptions = {
     currentProjectionKey: string;
     /** Per-session read limits (`0` = unlimited, the default). */
     limits?: TranscriptReadLimits;
+    /** True when `maxFailuresBeforeQuarantine === 0` (quarantine disabled): forces re-read of previously quarantined sessions. */
+    quarantineDisabled?: boolean;
     /** Streams changed windows through the projector; omitted = metadata-only (changed windows are `needs-read`). */
     projection?: Pick<ProjectionOptions, "agentName" | "timezone" | "syntheticInput">;
 };
@@ -204,6 +206,7 @@ export declare function runWorkerSnapshot(request: SnapshotRequest, consume: (wi
 export declare function unchangedSessionSync(params: ProjectionOptions & {
     state: Omit<SessionManifestStore, "write">;
     signal?: AbortSignal;
+    maxFailuresBeforeQuarantine?: number;
     workers?: SessionSyncWorkerTracker;
 }, indexPath: string): Promise<SessionSyncResult | undefined>;
 export declare function projectionHash(content: string): string;
