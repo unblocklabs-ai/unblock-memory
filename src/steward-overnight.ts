@@ -701,7 +701,7 @@ type OvernightPhaseContext = {
   provenFresh: (prior: PriorObservation | undefined, corpora: readonly string[]) => Promise<boolean>;
   complete: <T>(schema: typeof VOLTAIRE_DIFF_SCHEMA | typeof POSTMORTEM_SCHEMA, purpose: string, systemPrompt: string,
     payload: unknown, opts?: { ignoreDeadline?: boolean }) => Promise<{ ok: true; data: T } | { ok: false; kind: "stopped" | "provider" | "item" | "invalid" }>;
-  investigate: (candidate: Candidate, label: string) => Promise<{ result?: OvernightInvestigateResult; failureKind?: "terminal" | "retryable" | "stopped" }>;
+  investigate: (candidate: Candidate, label: "voltaire" | "pre_answer") => Promise<{ result?: OvernightInvestigateResult; failureKind?: "terminal" | "retryable" | "stopped" }>;
   /** Drops the pending replacement observation `investigate` queued for this result (e.g. its comparison failed). */
   discardSave: (fresh: OvernightInvestigateResult) => void;
   investigated: Set<string>;
@@ -711,14 +711,14 @@ type OvernightPhaseContext = {
   isInvestigatorUnavailable: () => boolean;
   /** Whether a candidate was already attempted without publishing at its current per-candidate inputs. */
   wasAttempted: (candidate: Candidate, minConfidence: OvernightConfidence) => boolean;
-  recordAttempted: (candidate: Candidate, minConfidence: OvernightConfidence) => void;
-  recordRetryableAttempt: (candidate: Candidate, minConfidence: OvernightConfidence) => void;
+  recordAttempted: (candidate: Candidate, minConfidence: OvernightConfidence, phase: "voltaire" | "pre_answer") => void;
+  recordRetryableAttempt: (candidate: Candidate, minConfidence: OvernightConfidence, phase: "voltaire" | "pre_answer") => void;
   clearAttempted: (key: string) => void;
   /** Live candidate keys observed during this pass, used to prune retired keys from persisted `attempted`. */
   activeCandidateKeys: Set<string>;
   markCandidateDiscoveryIncomplete: () => void;
-  /** Rotates ordered candidates past the persisted cursor when positive `maxAttemptedEntries` capping is active. */
-  rotateForCap: (ordered: Candidate[]) => Candidate[];
+  /** Rotates ordered candidates past that phase's persisted cursor when positive `maxAttemptedEntries` capping is active. */
+  rotateForCap: (ordered: Candidate[], phase: "voltaire" | "pre_answer") => Candidate[];
 };
 
 /** Phase A: re-investigate moved or recurring questions and diff the old conclusion against the new one. */
@@ -755,10 +755,7 @@ async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
       const prior = priorFromRow(row);
       if (!prior) continue;
       const current = await currentGenerations(corpora);
-      if (!current) {
-        ctx.markCandidateDiscoveryIncomplete();
-        continue;
-      }
+      if (!current) continue;
       if (derivedObservationGenerationsFresh(prior.generations, current)) continue;
       candidates.set(key, { question: String(row.question), questionHash, audienceKey, corpora, key, prior,
         shared: workspaceVisible(audienceKey, corpora), origin: "generation_moved",
@@ -786,7 +783,7 @@ async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
       weight: group.rows.length });
   }
   for (const key of candidates.keys()) ctx.activeCandidateKeys.add(key);
-  const ordered = ctx.rotateForCap([...candidates.values()].sort((a, b) => b.weight - a.weight || a.key.localeCompare(b.key)));
+  const ordered = ctx.rotateForCap([...candidates.values()].sort((a, b) => b.weight - a.weight || a.key.localeCompare(b.key)), "voltaire");
   result.voltaire.candidates = ordered.length;
   let used = 0;
   for (const candidate of ordered) {
@@ -811,13 +808,13 @@ async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
     used++;
     const { result: fresh, failureKind } = await investigate(candidate, "voltaire");
     if (!fresh) {
-      if (failureKind === "terminal") recordAttempted(candidate, minConfidence);
-      else if (failureKind === "retryable") recordRetryableAttempt(candidate, minConfidence);
+      if (failureKind === "terminal") recordAttempted(candidate, minConfidence, "voltaire");
+      else if (failureKind === "retryable") recordRetryableAttempt(candidate, minConfidence, "voltaire");
       continue;
     }
     const settleCandidate = () => {
       if (fresh.derivedObservationId) clearAttempted(candidate.key);
-      else recordAttempted(candidate, minConfidence);
+      else recordAttempted(candidate, minConfidence, "voltaire");
     };
     result.voltaire.investigated++;
     const prior = candidate.prior;
@@ -836,7 +833,7 @@ async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
     // A failed comparison must not replace the prior conclusion, or the drift it would have caught is lost for good.
     if (!diffRes.ok) {
       discardSave(fresh);
-      if (diffRes.kind === "item") recordRetryableAttempt(candidate, minConfidence);
+      if (diffRes.kind === "item") recordRetryableAttempt(candidate, minConfidence, "voltaire");
       if (diffRes.kind === "provider") break;
       continue;
     }
@@ -847,7 +844,7 @@ async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
     if (!confidence || RANK[confidence] < RANK[minConfidence]) {
       result.voltaire.lowConfidence++;
       discardSave(fresh);
-      recordAttempted(candidate, minConfidence);
+      recordAttempted(candidate, minConfidence, "voltaire");
       continue;
     }
     settleCandidate();
@@ -1048,7 +1045,7 @@ async function preAnswerPhase(ctx: OvernightPhaseContext, limits: {
   }
   for (const key of candidates.keys()) ctx.activeCandidateKeys.add(key);
   const ordered = ctx.rotateForCap([...candidates.values()].filter(candidate => !investigated.has(candidate.key))
-    .sort((a, b) => b.weight - a.weight || a.key.localeCompare(b.key)));
+    .sort((a, b) => b.weight - a.weight || a.key.localeCompare(b.key)), "pre_answer");
   result.preAnswers.candidates = ordered.length;
   let used = 0;
   for (const candidate of ordered) {
@@ -1072,12 +1069,12 @@ async function preAnswerPhase(ctx: OvernightPhaseContext, limits: {
     result.preAnswers.investigated++;
     const outcome = await investigate(candidateWithPrior, "pre_answer");
     if (outcome.failureKind === "terminal") {
-      recordAttempted(candidateWithPrior, minConfidence);
+      recordAttempted(candidateWithPrior, minConfidence, "pre_answer");
     } else if (outcome.failureKind === "retryable") {
-      recordRetryableAttempt(candidateWithPrior, minConfidence);
+      recordRetryableAttempt(candidateWithPrior, minConfidence, "pre_answer");
     } else if (outcome.result) {
       if (outcome.result.derivedObservationId) clearAttempted(candidate.key);
-      else recordAttempted(candidateWithPrior, minConfidence);
+      else recordAttempted(candidateWithPrior, minConfidence, "pre_answer");
       result.preAnswers.answered++;
     }
   }
@@ -1167,22 +1164,40 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
 
     /* ── shared plumbing ── */
     let discoveryComplete = true;
-    const readGenerations = async (corpora: readonly string[]): Promise<Record<string, number> | undefined> => {
-      if (!options.getCollectionGenerations) return undefined;
+    type GenerationRead =
+      | { status: "ok"; generations: Record<string, number> }
+      | { status: "retired" }
+      | { status: "unavailable" };
+    const isUnknownCorpusError = (error: unknown): boolean => {
+      const message = error instanceof Error ? error.message : String(error);
+      return /unknown corpus:/iu.test(message);
+    };
+    const readGenerations = async (corpora: readonly string[]): Promise<GenerationRead> => {
+      if (!options.getCollectionGenerations) return { status: "unavailable" };
       try {
         const snapshot = await abortable(Promise.resolve(options.getCollectionGenerations(corpora)), signal);
         if (snapshot && Object.keys(snapshot).length &&
-            Object.values(snapshot).every(value => Number.isSafeInteger(value) && value >= 0)) return { ...snapshot };
-      } catch (error) { if (signal.aborted) throw error; }
+            Object.values(snapshot).every(value => Number.isSafeInteger(value) && value >= 0)) {
+          return { status: "ok", generations: { ...snapshot } };
+        }
+        return { status: "unavailable" };
+      } catch (error) {
+        if (signal.aborted) throw error;
+        // An observation referencing a disabled/removed corpus (e.g. `extracted` or `fleet` turned off) is retired,
+        // not a transient lookup outage, so it must not permanently block pruning of stale attempted keys.
+        return isUnknownCorpusError(error) ? { status: "retired" } : { status: "unavailable" };
+      }
     };
-    const generationCache = new Map<string, Promise<Record<string, number> | undefined>>();
-    const currentGenerations = async (corpora: readonly string[]) => {
+    const generationCache = new Map<string, Promise<GenerationRead>>();
+    const currentGenerations = async (corpora: readonly string[]): Promise<Record<string, number> | undefined> => {
+      if (!options.getCollectionGenerations) return undefined;
       const key = JSON.stringify(corpora);
       let snapshot = generationCache.get(key);
       if (!snapshot) generationCache.set(key, snapshot = readGenerations(corpora));
       const resolved = await snapshot;
-      if (options.getCollectionGenerations && !resolved) discoveryComplete = false;
-      return resolved;
+      if (resolved.status === "ok") return resolved.generations;
+      if (resolved.status === "unavailable") discoveryComplete = false;
+      return undefined;
     };
     /** Proven fresh: recorded at exactly the current generations (or, with no generation source, still marked fresh). */
     const provenFresh = async (prior: PriorObservation | undefined, corpora: readonly string[]) => {
@@ -1233,11 +1248,17 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
       conf,
     ]);
     const attemptedMap = new Map<string, AttemptedEntry>();
-    let priorAttemptCursor: string | undefined;
-    let lastAttemptCursor: string | undefined;
+    let priorVoltaireCursor: string | undefined;
+    let priorPreAnswerCursor: string | undefined;
+    let lastVoltaireCursor: string | undefined;
+    let lastPreAnswerCursor: string | undefined;
     if (held.artifactJson) {
       try {
-        const parsed = JSON.parse(held.artifactJson) as { attempted?: Record<string, AttemptedEntry>; attemptCursor?: unknown };
+        const parsed = JSON.parse(held.artifactJson) as {
+          attempted?: Record<string, AttemptedEntry>;
+          voltaireCursor?: unknown;
+          preAnswerCursor?: unknown;
+        };
         if (parsed && typeof parsed.attempted === "object" && parsed.attempted) {
           for (const [k, v] of Object.entries(parsed.attempted)) {
             if (v && typeof v.fingerprint === "string" && v.fingerprint.length > 0) {
@@ -1246,14 +1267,22 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
             }
           }
         }
-        if (parsed && typeof parsed.attemptCursor === "string" && parsed.attemptCursor.length > 0) {
-          priorAttemptCursor = parsed.attemptCursor;
+        if (parsed && typeof parsed.voltaireCursor === "string" && parsed.voltaireCursor.length > 0) {
+          priorVoltaireCursor = parsed.voltaireCursor;
+        }
+        if (parsed && typeof parsed.preAnswerCursor === "string" && parsed.preAnswerCursor.length > 0) {
+          priorPreAnswerCursor = parsed.preAnswerCursor;
         }
       } catch { /* ignore malformed legacy artifact */ }
     }
-    const rotateForCap = (ordered: Candidate[]): Candidate[] => {
-      if (!(maxAttemptedEntries > 0) || !priorAttemptCursor || ordered.length <= 1) return ordered;
-      let idx = ordered.findIndex(candidate => candidate.key === priorAttemptCursor);
+    const setPhaseCursor = (phase: "voltaire" | "pre_answer", key: string) => {
+      if (phase === "voltaire") lastVoltaireCursor = key;
+      else lastPreAnswerCursor = key;
+    };
+    const rotateForCap = (ordered: Candidate[], phase: "voltaire" | "pre_answer"): Candidate[] => {
+      const priorCursor = phase === "voltaire" ? priorVoltaireCursor : priorPreAnswerCursor;
+      if (!(maxAttemptedEntries > 0) || !priorCursor || ordered.length <= 1) return ordered;
+      let idx = ordered.findIndex(candidate => candidate.key === priorCursor);
       if (idx < 0 && attemptedMap.size > 0) {
         const present = new Map(ordered.map((candidate, index) => [candidate.key, index]));
         const keys = [...attemptedMap.keys()];
@@ -1271,20 +1300,20 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
       if (!entry || entry.fingerprint !== candidateFingerprint(candidate, conf)) return false;
       return entry.strikes === undefined || entry.strikes >= MAX_RETRYABLE_ATTEMPTS;
     };
-    const recordAttempted = (candidate: Candidate, conf: OvernightConfidence) => {
+    const recordAttempted = (candidate: Candidate, conf: OvernightConfidence, phase: "voltaire" | "pre_answer") => {
       const fingerprint = candidateFingerprint(candidate, conf);
       attemptedMap.delete(candidate.key);
       attemptedMap.set(candidate.key, { fingerprint });
-      lastAttemptCursor = candidate.key;
+      setPhaseCursor(phase, candidate.key);
     };
-    const recordRetryableAttempt = (candidate: Candidate, conf: OvernightConfidence) => {
+    const recordRetryableAttempt = (candidate: Candidate, conf: OvernightConfidence, phase: "voltaire" | "pre_answer") => {
       const fingerprint = candidateFingerprint(candidate, conf);
       const prev = attemptedMap.get(candidate.key);
       const sameInput = prev && prev.fingerprint === fingerprint;
       const strikes = sameInput ? (prev.strikes ?? MAX_RETRYABLE_ATTEMPTS) + 1 : 1;
       attemptedMap.delete(candidate.key);
       attemptedMap.set(candidate.key, { fingerprint, strikes });
-      lastAttemptCursor = candidate.key;
+      setPhaseCursor(phase, candidate.key);
     };
     const clearAttempted = (key: string) => { attemptedMap.delete(key); };
     const complete = async <T>(schema: typeof VOLTAIRE_DIFF_SCHEMA | typeof POSTMORTEM_SCHEMA, purpose: string, systemPrompt: string,
@@ -1315,10 +1344,10 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
     };
     const investigated = new Set<string>();
     const pendingSaves: PendingSave[] = [];
-    const investigate = async (candidate: Candidate, label: string): Promise<{ result?: OvernightInvestigateResult; failureKind?: "terminal" | "retryable" | "stopped" }> => {
+    const investigate = async (candidate: Candidate, label: "voltaire" | "pre_answer"): Promise<{ result?: OvernightInvestigateResult; failureKind?: "terminal" | "retryable" | "stopped" }> => {
       if (isInvestigatorUnavailable()) return { failureKind: "stopped" };
       investigated.add(candidate.key);
-      lastAttemptCursor = candidate.key;
+      setPhaseCursor(label, candidate.key);
       modelActions++;
       const before = await currentGenerations(candidate.corpora);
       const call = callSignal();
@@ -1416,8 +1445,10 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
       [JSON.stringify(candidate.corpora), candidate.corpora]));
     // The pass cache is for candidate selection. Read live again after the last investigation and comparison.
     const readAtPublication = options.getPublicationGenerations;
-    const sampled = readAtPublication ? undefined : new Map(await Promise.all([...dependencies].map(async ([key, corpora]) =>
-      [key, await readGenerations(corpora)] as const)));
+    const sampled = readAtPublication ? undefined : new Map(await Promise.all([...dependencies].map(async ([key, corpora]) => {
+      const read = await readGenerations(corpora);
+      return [key, read.status === "ok" ? read.generations : undefined] as const;
+    })));
     signal.throwIfAborted();
     const freshAttempts: Attempt[] = [];
     for (const attempt of pendingPostmortems) {
@@ -1437,11 +1468,14 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
     const evictedActive = maxAttemptedEntries > 0 && attemptedEntries.length > maxAttemptedEntries;
     const cappedEntries = evictedActive ? attemptedEntries.slice(-maxAttemptedEntries) : attemptedEntries;
     const attemptedObj = Object.fromEntries(cappedEntries);
-    const nextAttemptCursor = maxAttemptedEntries > 0 &&
-      (evictedActive || (priorAttemptCursor !== undefined && cappedEntries.length >= maxAttemptedEntries))
-      ? (lastAttemptCursor ?? priorAttemptCursor ?? cappedEntries[cappedEntries.length - 1]?.[0])
+    const keepCursors = maxAttemptedEntries > 0 && (evictedActive || cappedEntries.length >= maxAttemptedEntries);
+    const nextVoltaireCursor = keepCursors && (evictedActive || priorVoltaireCursor !== undefined)
+      ? (lastVoltaireCursor ?? priorVoltaireCursor)
       : undefined;
-    const hasAttempted = Object.keys(attemptedObj).length > 0 || nextAttemptCursor !== undefined;
+    const nextPreAnswerCursor = keepCursors && (evictedActive || priorPreAnswerCursor !== undefined)
+      ? (lastPreAnswerCursor ?? priorPreAnswerCursor)
+      : undefined;
+    const hasAttempted = Object.keys(attemptedObj).length > 0 || nextVoltaireCursor !== undefined || nextPreAnswerCursor !== undefined;
     // Publish completed postmortems without resetting backoff for a still-broken index.
     const dueAt = options.indexUnavailable ? scheduledRetryDueAt(now(), retryMs, priorStrikes, maxRetryMs) : targetDueAt;
     workStore.commitWithDomain(held, { nextDueAt: dueAt, strikes: options.indexUnavailable ? priorStrikes + 1 : 0,
@@ -1451,7 +1485,8 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
           stage: "attempted",
           artifactJson: JSON.stringify({
             attempted: attemptedObj,
-            ...(nextAttemptCursor !== undefined ? { attemptCursor: nextAttemptCursor } : {}),
+            ...(nextVoltaireCursor !== undefined ? { voltaireCursor: nextVoltaireCursor } : {}),
+            ...(nextPreAnswerCursor !== undefined ? { preAnswerCursor: nextPreAnswerCursor } : {}),
           }),
           preserveStrikes: true,
           now: now(),

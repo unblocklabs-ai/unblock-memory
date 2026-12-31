@@ -757,7 +757,7 @@ export function sessionMetadataByPath(manifest: SessionManifest): Map<string, Se
 type WindowSyncOutcome =
   | { kind: "failed"; attempts: number; session?: IndexedSession }
   /** Repeatedly failing on an unchanged source fingerprint: preserves prior document and converges until source changes. */
-  | { kind: "quarantined"; session?: IndexedSession }
+  | { kind: "quarantined"; session?: IndexedSession; reason?: string }
   /** Host-archived: a projected window keeps its document and entry; one never projected stays skipped. */
   | { kind: "cold"; session?: IndexedSession }
   | { kind: "unchanged"; session?: IndexedSession; ignoredFingerprint?: string; document?: SessionDocument }
@@ -799,7 +799,7 @@ function syncWindow(params: {
   const documentPath = assertDocumentPath(params.window.documentPath);
   const sameProjectionKey = params.previousManifestProjectionKey === params.currentProjectionKey;
   const alreadyQuarantined = params.maxFailuresBeforeQuarantine > 0 && params.quarantinedFingerprint === sourceFingerprint;
-  const fail = (deterministic: boolean): WindowSyncOutcome => {
+  const fail = (deterministic: boolean, reason?: string): WindowSyncOutcome => {
     const retained = retainPreviousSession(previous, params.previousManifestProjectionKey);
     const priorAttempts = params.previousFailedFingerprint === sourceFingerprint ? (params.previousFailedAttempts ?? 0) : 0;
     // Transient errors (stale, I/O) stay retriable and never increment or trip quarantine.
@@ -807,11 +807,11 @@ function syncWindow(params: {
     // Even if `projectionKey` changed (which forced one re-read via `snapshotUnchanged`), a deterministic repeat failure
     // on the exact same fingerprint returns straight to quarantine so out-of-phase sessions never oscillate forever.
     if (alreadyQuarantined) {
-      return { kind: "quarantined", session: retained };
+      return { kind: "quarantined", session: retained, ...(reason ? { reason } : {}) };
     }
     const attempts = priorAttempts + 1;
     if (params.maxFailuresBeforeQuarantine > 0 && attempts >= params.maxFailuresBeforeQuarantine) {
-      return { kind: "quarantined", session: retained };
+      return { kind: "quarantined", session: retained, ...(reason ? { reason } : {}) };
     }
     return { kind: "failed", attempts, session: retained };
   };
@@ -824,9 +824,10 @@ function syncWindow(params: {
   if (transcript.state === "unavailable") {
     const unavailable = params.diagnostics.unavailable ??= {};
     unavailable[transcript.reason] = (unavailable[transcript.reason] ?? 0) + 1;
-    // `oversized` (exceeds read limits) and `unreadable` (stored-payload integrity/parse failure) are deterministic
-    // for an unchanged source fingerprint; `stale` and `error` remain transient/retriable.
-    return fail(transcript.reason === "oversized" || transcript.reason === "unreadable");
+    // `oversized` (exceeds read limits) and `unreadable` (host `agent-transcript.ts` zstd/JSON integrity failure or
+    // OODA `ooda-transcript-reader.ts` confirmed corrupt payload / missing row on a current branch) are deterministic
+    // for an unchanged source fingerprint; `stale` and `error` (including OODA snapshot/DB/unavailable errors) remain transient/retriable.
+    return fail(transcript.reason === "oversized" || transcript.reason === "unreadable", transcript.reason);
   }
   if (transcript.state !== "ready") {
     if (sameProjectionKey && alreadyQuarantined) {
@@ -837,10 +838,10 @@ function syncWindow(params: {
       : { kind: "unchanged", ignoredFingerprint: sourceFingerprint };
   }
   if (transcript.events > 0 && (!window.sourceGeneration || window.maxSeq === null)) {
-    return fail(true);
+    return fail(true, "missing_generation");
   }
   const { projection } = transcript;
-  if (projection === "error") return fail(true);
+  if (projection === "error") return fail(true, "projection_error");
   params.diagnostics.internalMessagesCleaned += transcript.diagnostics.internalMessagesCleaned;
   params.diagnostics.attachmentsCleaned += transcript.diagnostics.attachmentsCleaned;
   params.diagnostics.attachmentBudgetSkipped += transcript.diagnostics.attachmentBudgetSkipped;
@@ -904,6 +905,8 @@ type SessionSyncParams = ProjectionOptions & {
   signal?: AbortSignal;
   beforeWrite?: () => void;
   onIndexing?: () => void;
+  /** Emitted once when a session transitions into quarantine (never repeated on subsequent quiet/sync passes). */
+  onWarning?: (message: string) => void;
   /** Per-session transcript read limits (`0` = unlimited, the default): over-limit windows fail as `oversized`. */
   limits?: TranscriptReadLimits;
   /** Consecutive failures on an unchanged source fingerprint before quarantine (`0` = unlimited; default: 3). */
@@ -943,6 +946,8 @@ type SyncPlan = {
   preservedPaths: Set<string>;
   /** Cold, failed or quarantined windows the previous manifest records no path for, with the filenames their document may carry. */
   unrecorded: { sessionId: string; documentPath: string; filenames: Set<string> }[];
+  /** Sessions transitioning into quarantine on this pass (used to emit one-time warnings once persisted). */
+  newlyQuarantined: { sessionId: string; reason: string }[];
 };
 
 function createSyncPlan(): SyncPlan {
@@ -962,6 +967,7 @@ function createSyncPlan(): SyncPlan {
     retractions: new Set(),
     preservedPaths: new Set(),
     unrecorded: [],
+    newlyQuarantined: [],
   };
 }
 
@@ -993,6 +999,9 @@ function addWindowOutcome(plan: SyncPlan, entry: SnapshotWindow, outcome: Window
       plan.preservedPaths.add(outcome.session?.documentPath ?? entry.documentPath);
       plan.diagnostics.quarantined = (plan.diagnostics.quarantined ?? 0) + 1;
       (plan.diagnostics.quarantinedSessionIds ??= []).push(sessionId);
+      if (previousManifest.quarantinedSessions?.[sessionId] !== entry.sourceFingerprint) {
+        plan.newlyQuarantined.push({ sessionId, reason: outcome.reason ?? "deterministic_failure" });
+      }
       if (outcome.session) {
         plan.counts.unchanged += 1;
         plan.sessions[sessionId] = outcome.session;
@@ -1163,6 +1172,13 @@ async function applySyncBatch(batch: SyncBatch) {
     };
     guardWrite();
     if (current) params.state.write(manifest);
+    if (current || needsIndex) {
+      for (const { sessionId, reason } of batch.plan.newlyQuarantined) {
+        params.onWarning?.(
+          `unblock-memory quarantined session ${sessionId} (${reason}) after repeated deterministic failures on an unchanged transcript`,
+        );
+      }
+    }
     return {
       result: {
         scanned: liveIds.size,

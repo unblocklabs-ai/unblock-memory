@@ -2724,7 +2724,7 @@
               "maxAttemptedEntries": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Maximum persisted attempted-candidate fingerprints for Overnight Thinking. Default 0 = unlimited (stale keys outside the current candidate set are still pruned)."
+                "description": "Maximum persisted attempted-candidate fingerprints for Overnight Thinking. Default 0 = unlimited (guarantees convergence while still pruning stale keys outside the current candidate set); positive caps smaller than the live candidate count rotate round-robin."
               },
               "minConfidence": {
                 "type": "string",

@@ -84,6 +84,7 @@ import { afterStartupJitter } from "./startup-jitter.js";
 /* ═════════════════════════ Background semaphore ═════════════════════════ */
 const BACKGROUND_SLOTS = Symbol.for("unblock-memory.steward.backgroundSlots");
 const MAX_SLOT_TIMER_MS = 2_147_483_647;
+const monotonicNowMs = () => Math.floor(performance.now());
 function slots() {
     const global = globalThis;
     global[BACKGROUND_SLOTS] ??= { active: 0 };
@@ -107,12 +108,12 @@ function releaseSlotHolder(state, holder) {
     state.active = Math.max(0, state.active - 1);
     return true;
 }
-function reapExpiredBackgroundSlots(state, nowMs) {
+function reapExpiredBackgroundSlots(state, nowMs, clock) {
     if (!state.holders?.size)
         return false;
     let reaped = false;
     for (const holder of [...state.holders]) {
-        if (holder.expiresAt <= nowMs && releaseSlotHolder(state, holder))
+        if (holder.clock === clock && holder.expiresAt <= nowMs && releaseSlotHolder(state, holder))
             reaped = true;
     }
     if (reaped)
@@ -120,9 +121,9 @@ function reapExpiredBackgroundSlots(state, nowMs) {
     return reaped;
 }
 function armSlotExpiryTimer(state, holder) {
-    if (holder.released || !Number.isFinite(holder.expiresAt))
+    if (holder.released || holder.clock !== "monotonic" || !Number.isFinite(holder.expiresAt))
         return;
-    const remaining = holder.expiresAt - Date.now();
+    const remaining = holder.expiresAt - monotonicNowMs();
     if (remaining <= 0) {
         if (releaseSlotHolder(state, holder))
             wakeSlotWaiters(state);
@@ -132,7 +133,7 @@ function armSlotExpiryTimer(state, holder) {
         holder.releaseTimer = undefined;
         if (holder.released)
             return;
-        if (Date.now() >= holder.expiresAt) {
+        if (monotonicNowMs() >= holder.expiresAt) {
             if (releaseSlotHolder(state, holder))
                 wakeSlotWaiters(state);
         }
@@ -147,23 +148,25 @@ export function tryAcquireBackgroundSlot(maxActive, options) {
     const leaseMs = options?.leaseMs ?? DEFAULTS.steward.backgroundSlotLeaseMs;
     if (!Number.isSafeInteger(leaseMs) || leaseMs < 0)
         throw new RangeError("leaseMs must be an integer >= 0");
-    const now = options?.now ?? Date.now;
+    const clock = options?.now === undefined ? "monotonic" : "virtual";
+    const now = options?.now ?? monotonicNowMs;
     const nowMs = now();
     const state = slots();
-    reapExpiredBackgroundSlots(state, nowMs);
+    reapExpiredBackgroundSlots(state, monotonicNowMs(), "monotonic");
+    if (clock === "virtual")
+        reapExpiredBackgroundSlots(state, nowMs, "virtual");
     if (maxActive > 0 && state.active >= maxActive)
         return undefined;
-    const useWallClockTimer = options?.now === undefined;
     const holder = {
         acquiredAt: nowMs,
         leaseMs,
         expiresAt: leaseMs > 0 ? nowMs + leaseMs : Infinity,
-        useWallClockTimer,
+        clock,
         released: false,
     };
     (state.holders ??= new Set()).add(holder);
     state.active += 1;
-    if (leaseMs > 0 && useWallClockTimer)
+    if (leaseMs > 0 && clock === "monotonic")
         armSlotExpiryTimer(state, holder);
     const release = (() => {
         if (releaseSlotHolder(state, holder))
@@ -174,7 +177,7 @@ export function tryAcquireBackgroundSlot(maxActive, options) {
             return false;
         if (holder.leaseMs > 0) {
             holder.expiresAt = renewNowMs + holder.leaseMs;
-            if (holder.useWallClockTimer) {
+            if (holder.clock === "monotonic") {
                 if (holder.releaseTimer) {
                     clearTimeout(holder.releaseTimer);
                     holder.releaseTimer = undefined;
@@ -186,9 +189,11 @@ export function tryAcquireBackgroundSlot(maxActive, options) {
     };
     return release;
 }
-export function activeBackgroundStewards(nowMs = Date.now()) {
+export function activeBackgroundStewards(nowMs) {
     const state = slots();
-    reapExpiredBackgroundSlots(state, nowMs);
+    reapExpiredBackgroundSlots(state, monotonicNowMs(), "monotonic");
+    if (nowMs !== undefined)
+        reapExpiredBackgroundSlots(state, nowMs, "virtual");
     return state.active;
 }
 /** One Expectations pass, shared by the background tick and `memory-steward expectations --run`. */
@@ -738,8 +743,12 @@ export function createStewardRuntime(api, options) {
                     renewTimer = undefined;
                     if (settled || lifetime.signal.aborted)
                         return;
-                    if (release.renew())
+                    if (release.renew()) {
                         scheduleRenew();
+                    }
+                    else {
+                        api.logger.warn(`unblock-memory steward slot lease lost before task settled (${task.key}); stopping lease renewal`);
+                    }
                 }, renewEveryMs);
                 renewTimer.unref?.();
             };

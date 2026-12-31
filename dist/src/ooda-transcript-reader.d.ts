@@ -44,7 +44,7 @@ export declare class OodaTranscriptSource {
         maxBytes?: number;
         maxEvents?: number;
         signal?: AbortSignal;
-    }): Promise<"oversized" | "unreadable" | "stale" | "ready">;
+    }): Promise<"ready" | "stale" | "unreadable" | "oversized" | "error">;
     [Symbol.dispose](): void;
 }
 export declare function visibleOodaEvent(event: CanonicalEvent): boolean;

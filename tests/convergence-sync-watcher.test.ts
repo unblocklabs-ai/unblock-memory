@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
-import { mkdir, realpath, writeFile } from "node:fs/promises";
+import { mkdir, realpath, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
@@ -259,6 +261,7 @@ test("OODA internalWake events are excluded by visibleOodaEvent, scanVisible, an
   assert.equal(visibleOodaEvent({ ...base, payload: { text: "done", internalWake: "child_completion" } }), false);
   assert.equal(visibleOodaEvent({ ...base, payload: { text: "remind", internalWake: "orchestrator_reminder" } }), false);
   assert.equal(visibleOodaEvent({ ...base, payload: { text: "blank", internalWake: "" } }), true);
+  assert.equal(visibleOodaEvent({ ...base, payload: { text: "whitespace", internalWake: " \t\r\n " } }), true);
   assert.equal(visibleOodaEvent({ ...base, payload: { text: "false", internalWake: false } }), true);
 
   const h = await oodaMemory(t);
@@ -840,4 +843,172 @@ test("H7: unreadable corrupt transcript quarantines, converges with 0 re-reads, 
   assert.equal(retried.result.diagnostics?.quarantined, undefined);
   assert.equal(retried.manifest.quarantinedSessions, undefined);
   assert.equal(typeof retried.manifest.failedSessions?.["corrupt-zstd"], "string");
+});
+
+test("H7 (OODA): transient snapshot/unavailable errors never quarantine; corrupt payload_json quarantines with one-time warning", async t => {
+  const root = await tempDir(t, "unblock-memory-h7-ooda-");
+  const h = await oodaMemory(t);
+  const { sessionId: healthySessionId } = h.main.context;
+
+  // Add a whitespace-only internalWake event on the healthy session to verify SQL trim matches JS `.trim()`.
+  h.writer.appendEvent(healthySessionId, {
+    kind: "user",
+    role: "user",
+    senderId: "U_MIRA",
+    senderName: "Mira",
+    visibility: { display: "Whitespace wake visible sapphireanchor42", isBot: false },
+    payload: { text: "Whitespace wake visible sapphireanchor42", internalWake: "\t \r\n" },
+  });
+
+  // Part 1: Transient OODA preview/snapshot failure (`!snap.ok` + `status === "unavailable"`) across 3+ consecutive passes
+  // must NEVER quarantine the session, and once the DB recovers the unchanged session indexes cleanly.
+  const transientDir = join(root, "transient-preview-dir");
+  await mkdir(transientDir, { recursive: true });
+  const unavailableFlag = join(root, "ooda-unavailable.flag");
+  await writeFile(unavailableFlag, "1");
+  const readerModulePath = join(root, "transient-ooda-reader.mjs");
+  const coreReaderUrl = import.meta.resolve("@unblocklabs/ooda-core/transcript-reader");
+  await writeFile(readerModulePath, `
+import { existsSync } from "node:fs";
+import { openOodaTranscriptReader as open } from ${JSON.stringify(coreReaderUrl)};
+export function openOodaTranscriptReader() {
+  const real = open({ dbPath: ${JSON.stringify(h.dbPath)} });
+  return {
+    ...real,
+    listSessions: opts => real.listSessions(opts),
+    readBranch: (id, opts) => real.readBranch(id, opts),
+    getSessionMeta: id => real.getSessionMeta(id),
+    readVisibleDelta: opts => existsSync(${JSON.stringify(unavailableFlag)})
+      ? { status: "unavailable", events: [], hasMore: false, cursor: null, rewriteGeneration: "" }
+      : real.readVisibleDelta(opts),
+    close: () => real.close(),
+  };
+}
+`);
+
+  const transientIndexPath = join(root, "transient-index.sqlite");
+  const transientState = sqliteSessionState(join(root, "transient-memory.sqlite"), "bill");
+  t.after(transientState.close);
+  const transientFake = fakeSessionIndex({ path: transientIndexPath });
+  const transientWarnings: string[] = [];
+  const transientParams = {
+    databasePath: h.dbPath,
+    transcriptSource: {
+      kind: "ooda" as const,
+      agentId: "bill",
+      // Point `dbPath` at a directory so `#withPreviewSnapshot` fails (`!snap.ok`) and falls back to `readVisibleDelta` -> `"unavailable"`.
+      dbPath: transientDir,
+      moduleUrl: pathToFileURL(readerModulePath).href,
+    },
+    state: transientState.store,
+    index: transientFake.index,
+    agentId: "bill",
+    agentName: "Bill",
+    timezone: "UTC",
+    chatTypes: ["direct"] as const,
+    maxFailuresBeforeQuarantine: 2,
+    onWarning: (message: string) => transientWarnings.push(message),
+  };
+
+  for (let pass = 1; pass <= 4; pass++) {
+    const res = await syncSessionProjections(transientParams);
+    assert.equal(res.result.failed, 1, `pass ${pass}: transient OODA failure must remain failed`);
+    assert.equal(res.result.diagnostics?.unavailable?.error, 1, `pass ${pass}: transient OODA failure classified as error, not unreadable`);
+    assert.equal(res.result.diagnostics?.unavailable?.unreadable, undefined);
+    assert.equal(res.result.diagnostics?.quarantined, undefined);
+    assert.equal(res.manifest.quarantinedSessions, undefined, `pass ${pass}: must never quarantine on transient OODA error`);
+    assert.equal(res.manifest.failedSessionAttempts?.[healthySessionId], undefined, "transient errors must not increment quarantine strikes");
+  }
+  assert.deepEqual(transientWarnings, [], "transient OODA errors must not emit quarantine warnings");
+
+  // Once the transient outage clears (with NO change to the session), the session indexes cleanly!
+  await unlink(unavailableFlag);
+  const recovered = await syncSessionProjections(transientParams);
+  assert.deepEqual({ updated: recovered.result.updated, failed: recovered.result.failed }, { updated: 1, failed: 0 });
+  assert.equal(recovered.manifest.quarantinedSessions, undefined);
+  assert.equal(recovered.manifest.failedSessions, undefined);
+  const recoveredDoc = transientFake.content(recovered.manifest.sessions[healthySessionId]!.documentPath) ?? "";
+  assert.match(recoveredDoc, /Remember the cobalt lantern/u);
+  assert.match(recoveredDoc, /sapphireanchor42/u, "whitespace-only internalWake event stays visible");
+
+  // Part 2: Confirmed corrupt `payload_json` row on OODA DOES return `unreadable`, quarantines after
+  // `maxFailuresBeforeQuarantine` strikes, converges to `failed: 0` with 0 re-reads, and warns ONCE on transition.
+  const corruptReceipt = h.commit("slack:direct:corrupt", h.main.context.principal, "Soon to be corrupted OODA event.");
+  const corruptSessionId = corruptReceipt.context.sessionId;
+  const rawDb = new DatabaseSync(h.dbPath);
+  try {
+    rawDb.prepare("UPDATE events SET payload_json = '{not valid json' WHERE session_id = ?").run(corruptSessionId);
+  } finally {
+    rawDb.close();
+  }
+
+  // Verify `scanVisible` directly classifies confirmed corrupt payload_json as `"unreadable"`.
+  {
+    using directSource = await OodaTranscriptSource.open({
+      kind: "ooda",
+      agentId: "bill",
+      dbPath: h.dbPath,
+      moduleUrl: h.host.transcripts.readerModuleUrl,
+    });
+    const corruptBranch = directSource.branchMetadata(corruptSessionId)!;
+    assert.equal(await directSource.scanVisible(corruptBranch, () => {}), "unreadable");
+    const healthyBranch = directSource.branchMetadata(healthySessionId)!;
+    const healthyTexts: string[] = [];
+    assert.equal(await directSource.scanVisible(healthyBranch, event => { healthyTexts.push(String(event.payload.text ?? "")); }), "ready");
+    assert.ok(healthyTexts.some(text => text.includes("sapphireanchor42")), "SQL trim handles tab/CR/LF whitespace internalWake");
+  }
+
+  const corruptIndexPath = join(root, "corrupt-index.sqlite");
+  const corruptState = sqliteSessionState(join(root, "corrupt-memory.sqlite"), "bill");
+  t.after(corruptState.close);
+  const corruptFake = fakeSessionIndex({ path: corruptIndexPath });
+  const quarantineWarnings: string[] = [];
+  const corruptParams = {
+    databasePath: h.dbPath,
+    transcriptSource: {
+      kind: "ooda" as const,
+      agentId: "bill",
+      dbPath: h.dbPath,
+      moduleUrl: h.host.transcripts.readerModuleUrl,
+    },
+    state: corruptState.store,
+    index: corruptFake.index,
+    agentId: "bill",
+    agentName: "Bill",
+    timezone: "UTC",
+    chatTypes: ["direct"] as const,
+    maxFailuresBeforeQuarantine: 2,
+    onWarning: (message: string) => quarantineWarnings.push(message),
+  };
+
+  // Pass 1: healthy indexes, corrupt fails deterministically as `unreadable` (strike 1, no warning yet).
+  const cPass1 = await syncSessionProjections(corruptParams);
+  assert.deepEqual({ updated: cPass1.result.updated, failed: cPass1.result.failed }, { updated: 1, failed: 1 });
+  assert.equal(cPass1.result.diagnostics?.unavailable?.unreadable, 1);
+  assert.equal(cPass1.manifest.failedSessionAttempts?.[corruptSessionId], 1);
+  assert.equal(cPass1.manifest.quarantinedSessions, undefined);
+  assert.deepEqual(quarantineWarnings, []);
+
+  // Pass 2: reaches threshold (2) -> quarantines, converges (`failed: 0`), emits ONE transition warning.
+  const cPass2 = await syncSessionProjections(corruptParams);
+  assert.deepEqual({ unchanged: cPass2.result.unchanged, skipped: cPass2.result.skipped, failed: cPass2.result.failed },
+    { unchanged: 1, skipped: 1, failed: 0 });
+  assert.equal(cPass2.result.diagnostics?.unavailable?.unreadable, 1);
+  assert.equal(cPass2.result.diagnostics?.quarantined, 1);
+  assert.deepEqual(cPass2.result.diagnostics?.quarantinedSessionIds, [corruptSessionId]);
+  assert.ok(cPass2.manifest.indexSignature);
+  assert.equal(quarantineWarnings.length, 1, `expected one-time quarantine warning, got: ${JSON.stringify(quarantineWarnings)}`);
+  assert.match(quarantineWarnings[0]!, new RegExp(corruptSessionId, "u"));
+  assert.match(quarantineWarnings[0]!, /unreadable/u);
+
+  // Pass 3: unchanged fingerprint -> 0 re-reads (`unavailable` omitted), `failed: 0`, NO duplicate warning, quiet check converges.
+  const cPass3 = await syncSessionProjections(corruptParams);
+  assert.equal(cPass3.result.failed, 0);
+  assert.equal(cPass3.result.diagnostics?.unavailable, undefined, "quarantined OODA session must not be re-read");
+  assert.equal(cPass3.result.diagnostics?.quarantined, 1);
+  assert.equal(quarantineWarnings.length, 1, "quarantine warning must NOT repeat on subsequent passes");
+  const cQuiet = await unchangedSessionSync(corruptParams, corruptIndexPath);
+  assert.equal(cQuiet?.skipReason, "no_changes");
+  assert.equal(cQuiet?.failed, 0);
+  assert.deepEqual(cQuiet?.diagnostics?.quarantinedSessionIds, [corruptSessionId]);
 });

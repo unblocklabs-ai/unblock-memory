@@ -235,6 +235,8 @@ type SessionSyncParams = ProjectionOptions & {
     signal?: AbortSignal;
     beforeWrite?: () => void;
     onIndexing?: () => void;
+    /** Emitted once when a session transitions into quarantine (never repeated on subsequent quiet/sync passes). */
+    onWarning?: (message: string) => void;
     /** Per-session transcript read limits (`0` = unlimited, the default): over-limit windows fail as `oversized`. */
     limits?: TranscriptReadLimits;
     /** Consecutive failures on an unchanged source fingerprint before quarantine (`0` = unlimited; default: 3). */

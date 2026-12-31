@@ -19,13 +19,17 @@ const activeMetadata = `WITH RECURSIVE branch(event_id, parent_event_id, seq, oc
 const EVENT_ROW_SQL = `SELECT event_id, session_id, seq, parent_event_id, run_id, kind, role, sender_id,
   sender_name, trust_tier, visibility_json, payload_json, occurred_at, observed_at, idempotency_key FROM events WHERE event_id=?`;
 function decodeOodaEventRow(row) {
+    const visibility = JSON.parse(String(row.visibility_json));
+    const payload = JSON.parse(String(row.payload_json));
+    if (!record(visibility) || !record(payload))
+        throw new SyntaxError("OODA event JSON must be an object");
     return {
         eventId: String(row.event_id), sessionId: String(row.session_id), seq: Number(row.seq),
         parentEventId: row.parent_event_id == null ? null : String(row.parent_event_id),
         runId: row.run_id == null ? null : String(row.run_id), kind: row.kind,
         role: row.role, senderId: row.sender_id == null ? null : String(row.sender_id),
         senderName: row.sender_name == null ? null : String(row.sender_name), trustTier: row.trust_tier,
-        visibility: JSON.parse(String(row.visibility_json)), payload: JSON.parse(String(row.payload_json)),
+        visibility: visibility, payload,
         occurredAt: Number(row.occurred_at), observedAt: Number(row.observed_at),
         idempotencyKey: row.idempotency_key == null ? null : String(row.idempotency_key),
     };
@@ -298,22 +302,32 @@ export class OodaTranscriptSource {
                     return { status: "stale" };
                 }
                 const rows = db.prepare(`${activeMetadata}
-          SELECT b.event_id FROM branch b JOIN events e ON e.event_id=b.event_id
+          SELECT b.event_id,
+            CASE WHEN coalesce(json_valid(e.visibility_json), 0) = 1 AND coalesce(json_valid(e.payload_json), 0) = 1 THEN 1 ELSE 0 END AS valid_json
+          FROM branch b JOIN events e ON e.event_id=b.event_id
           WHERE b.seq <= ? AND e.kind IN ('user', 'assistant')
-            AND coalesce(json_extract(e.visibility_json, '$.isHidden'), 0) = 0
-            AND coalesce(json_extract(e.visibility_json, '$.isSynthetic'), 0) = 0
-            AND coalesce(json_extract(e.visibility_json, '$.deliveryMirror'), 0) = 0
-            AND (json_extract(e.payload_json, '$.internalWake') IS NULL
-              OR json_extract(e.payload_json, '$.internalWake') = 0
-              OR (typeof(json_extract(e.payload_json, '$.internalWake')) = 'text'
-                AND trim(json_extract(e.payload_json, '$.internalWake')) = ''))
+            AND CASE
+              WHEN coalesce(json_valid(e.visibility_json), 0) = 0 THEN 1
+              WHEN coalesce(json_extract(e.visibility_json, '$.isHidden'), 0) != 0
+                OR coalesce(json_extract(e.visibility_json, '$.isSynthetic'), 0) != 0
+                OR coalesce(json_extract(e.visibility_json, '$.deliveryMirror'), 0) != 0 THEN 0
+              WHEN coalesce(json_valid(e.payload_json), 0) = 0 THEN 1
+              ELSE (json_extract(e.payload_json, '$.internalWake') IS NULL
+                OR json_extract(e.payload_json, '$.internalWake') = 0
+                OR (typeof(json_extract(e.payload_json, '$.internalWake')) = 'text'
+                  AND trim(json_extract(e.payload_json, '$.internalWake'), ' ' || char(9) || char(10) || char(13)) = ''))
+            END
           ORDER BY b.seq`)
                     .all(sessionId, branch.session.activeLeafEventId, 0, branch.maxSeq);
+                if (rows.some(row => row.valid_json === 0))
+                    return { status: "corrupt" };
                 return { status: "ok", ids: rows.map(row => String(row.event_id)) };
-            });
+            }, signal);
             if (idsSnap.ok) {
                 if (idsSnap.value.status === "stale")
                     return "stale";
+                if (idsSnap.value.status === "corrupt")
+                    return this.isCurrent(branch) ? "unreadable" : "stale";
                 let events = 0, bytes = 0;
                 const chunkSize = Math.max(1, pages.oodaPageEvents);
                 for (let offset = 0; offset < idsSnap.value.ids.length; offset += chunkSize) {
@@ -326,7 +340,13 @@ export class OodaTranscriptSource {
                             const row = payload.get(id);
                             if (!row)
                                 return "missing";
-                            const event = decodeOodaEventRow(row);
+                            let event;
+                            try {
+                                event = decodeOodaEventRow(row);
+                            }
+                            catch {
+                                return "corrupt";
+                            }
                             if ((maxEvents && events >= maxEvents) || (maxBytes && (bytes += Buffer.byteLength(JSON.stringify(event))) > maxBytes)) {
                                 return "oversized";
                             }
@@ -336,8 +356,8 @@ export class OodaTranscriptSource {
                         return "ok";
                     }, signal);
                     if (!chunkSnap.ok)
-                        return "unreadable";
-                    if (chunkSnap.value === "missing")
+                        return "error";
+                    if (chunkSnap.value === "missing" || chunkSnap.value === "corrupt")
                         return this.isCurrent(branch) ? "unreadable" : "stale";
                     if (chunkSnap.value !== "ok")
                         return chunkSnap.value;
@@ -356,14 +376,14 @@ export class OodaTranscriptSource {
             const page = this.reader.readVisibleDelta({ sessionId, cursor, skipOversized: true, maxBytes: maxPageBytes,
                 maxMessages: maxEvents ? Math.min(pages.oodaPageEvents, maxEvents - events + 1) : pages.oodaPageEvents });
             if (page.status === "unavailable")
-                return "unreadable";
+                return "error";
             if (page.status !== "ok" || page.rewriteGeneration !== branch.rewriteGeneration)
                 return "stale";
             let batch = page.events;
             if (page.truncated) {
                 const seq = page.truncatedSeq;
                 if (seq === undefined)
-                    return "unreadable";
+                    return "error";
                 if (seq > branch.maxSeq)
                     break;
                 if (remaining <= maxPageBytes || (maxEvents && events >= maxEvents))
@@ -390,7 +410,7 @@ export class OodaTranscriptSource {
             if (!page.hasMore || batch.some(event => event.seq >= branch.maxSeq))
                 break;
             if (!page.cursor || page.cursor === cursor)
-                return "unreadable";
+                return "error";
             cursor = page.cursor;
             await nextTurn(undefined, { signal });
         }

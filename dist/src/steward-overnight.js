@@ -512,10 +512,8 @@ async function voltaireDriftPhase(ctx, limits) {
             if (!prior)
                 continue;
             const current = await currentGenerations(corpora);
-            if (!current) {
-                ctx.markCandidateDiscoveryIncomplete();
+            if (!current)
                 continue;
-            }
             if (derivedObservationGenerationsFresh(prior.generations, current))
                 continue;
             candidates.set(key, { question: String(row.question), questionHash, audienceKey, corpora, key, prior,
@@ -546,7 +544,7 @@ async function voltaireDriftPhase(ctx, limits) {
     }
     for (const key of candidates.keys())
         ctx.activeCandidateKeys.add(key);
-    const ordered = ctx.rotateForCap([...candidates.values()].sort((a, b) => b.weight - a.weight || a.key.localeCompare(b.key)));
+    const ordered = ctx.rotateForCap([...candidates.values()].sort((a, b) => b.weight - a.weight || a.key.localeCompare(b.key)), "voltaire");
     result.voltaire.candidates = ordered.length;
     let used = 0;
     for (const candidate of ordered) {
@@ -574,16 +572,16 @@ async function voltaireDriftPhase(ctx, limits) {
         const { result: fresh, failureKind } = await investigate(candidate, "voltaire");
         if (!fresh) {
             if (failureKind === "terminal")
-                recordAttempted(candidate, minConfidence);
+                recordAttempted(candidate, minConfidence, "voltaire");
             else if (failureKind === "retryable")
-                recordRetryableAttempt(candidate, minConfidence);
+                recordRetryableAttempt(candidate, minConfidence, "voltaire");
             continue;
         }
         const settleCandidate = () => {
             if (fresh.derivedObservationId)
                 clearAttempted(candidate.key);
             else
-                recordAttempted(candidate, minConfidence);
+                recordAttempted(candidate, minConfidence, "voltaire");
         };
         result.voltaire.investigated++;
         const prior = candidate.prior;
@@ -609,7 +607,7 @@ async function voltaireDriftPhase(ctx, limits) {
         if (!diffRes.ok) {
             discardSave(fresh);
             if (diffRes.kind === "item")
-                recordRetryableAttempt(candidate, minConfidence);
+                recordRetryableAttempt(candidate, minConfidence, "voltaire");
             if (diffRes.kind === "provider")
                 break;
             continue;
@@ -624,7 +622,7 @@ async function voltaireDriftPhase(ctx, limits) {
         if (!confidence || RANK[confidence] < RANK[minConfidence]) {
             result.voltaire.lowConfidence++;
             discardSave(fresh);
-            recordAttempted(candidate, minConfidence);
+            recordAttempted(candidate, minConfidence, "voltaire");
             continue;
         }
         settleCandidate();
@@ -839,7 +837,7 @@ async function preAnswerPhase(ctx, limits) {
     for (const key of candidates.keys())
         ctx.activeCandidateKeys.add(key);
     const ordered = ctx.rotateForCap([...candidates.values()].filter(candidate => !investigated.has(candidate.key))
-        .sort((a, b) => b.weight - a.weight || a.key.localeCompare(b.key)));
+        .sort((a, b) => b.weight - a.weight || a.key.localeCompare(b.key)), "pre_answer");
     result.preAnswers.candidates = ordered.length;
     let used = 0;
     for (const candidate of ordered) {
@@ -867,16 +865,16 @@ async function preAnswerPhase(ctx, limits) {
         result.preAnswers.investigated++;
         const outcome = await investigate(candidateWithPrior, "pre_answer");
         if (outcome.failureKind === "terminal") {
-            recordAttempted(candidateWithPrior, minConfidence);
+            recordAttempted(candidateWithPrior, minConfidence, "pre_answer");
         }
         else if (outcome.failureKind === "retryable") {
-            recordRetryableAttempt(candidateWithPrior, minConfidence);
+            recordRetryableAttempt(candidateWithPrior, minConfidence, "pre_answer");
         }
         else if (outcome.result) {
             if (outcome.result.derivedObservationId)
                 clearAttempted(candidate.key);
             else
-                recordAttempted(candidateWithPrior, minConfidence);
+                recordAttempted(candidateWithPrior, minConfidence, "pre_answer");
             result.preAnswers.answered++;
         }
     }
@@ -971,30 +969,43 @@ export async function runOvernightThinkingPass(options) {
         };
         /* ── shared plumbing ── */
         let discoveryComplete = true;
+        const isUnknownCorpusError = (error) => {
+            const message = error instanceof Error ? error.message : String(error);
+            return /unknown corpus:/iu.test(message);
+        };
         const readGenerations = async (corpora) => {
             if (!options.getCollectionGenerations)
-                return undefined;
+                return { status: "unavailable" };
             try {
                 const snapshot = await abortable(Promise.resolve(options.getCollectionGenerations(corpora)), signal);
                 if (snapshot && Object.keys(snapshot).length &&
-                    Object.values(snapshot).every(value => Number.isSafeInteger(value) && value >= 0))
-                    return { ...snapshot };
+                    Object.values(snapshot).every(value => Number.isSafeInteger(value) && value >= 0)) {
+                    return { status: "ok", generations: { ...snapshot } };
+                }
+                return { status: "unavailable" };
             }
             catch (error) {
                 if (signal.aborted)
                     throw error;
+                // An observation referencing a disabled/removed corpus (e.g. `extracted` or `fleet` turned off) is retired,
+                // not a transient lookup outage, so it must not permanently block pruning of stale attempted keys.
+                return isUnknownCorpusError(error) ? { status: "retired" } : { status: "unavailable" };
             }
         };
         const generationCache = new Map();
         const currentGenerations = async (corpora) => {
+            if (!options.getCollectionGenerations)
+                return undefined;
             const key = JSON.stringify(corpora);
             let snapshot = generationCache.get(key);
             if (!snapshot)
                 generationCache.set(key, snapshot = readGenerations(corpora));
             const resolved = await snapshot;
-            if (options.getCollectionGenerations && !resolved)
+            if (resolved.status === "ok")
+                return resolved.generations;
+            if (resolved.status === "unavailable")
                 discoveryComplete = false;
-            return resolved;
+            return undefined;
         };
         /** Proven fresh: recorded at exactly the current generations (or, with no generation source, still marked fresh). */
         const provenFresh = async (prior, corpora) => {
@@ -1045,8 +1056,10 @@ export async function runOvernightThinkingPass(options) {
             conf,
         ]);
         const attemptedMap = new Map();
-        let priorAttemptCursor;
-        let lastAttemptCursor;
+        let priorVoltaireCursor;
+        let priorPreAnswerCursor;
+        let lastVoltaireCursor;
+        let lastPreAnswerCursor;
         if (held.artifactJson) {
             try {
                 const parsed = JSON.parse(held.artifactJson);
@@ -1058,16 +1071,26 @@ export async function runOvernightThinkingPass(options) {
                         }
                     }
                 }
-                if (parsed && typeof parsed.attemptCursor === "string" && parsed.attemptCursor.length > 0) {
-                    priorAttemptCursor = parsed.attemptCursor;
+                if (parsed && typeof parsed.voltaireCursor === "string" && parsed.voltaireCursor.length > 0) {
+                    priorVoltaireCursor = parsed.voltaireCursor;
+                }
+                if (parsed && typeof parsed.preAnswerCursor === "string" && parsed.preAnswerCursor.length > 0) {
+                    priorPreAnswerCursor = parsed.preAnswerCursor;
                 }
             }
             catch { /* ignore malformed legacy artifact */ }
         }
-        const rotateForCap = (ordered) => {
-            if (!(maxAttemptedEntries > 0) || !priorAttemptCursor || ordered.length <= 1)
+        const setPhaseCursor = (phase, key) => {
+            if (phase === "voltaire")
+                lastVoltaireCursor = key;
+            else
+                lastPreAnswerCursor = key;
+        };
+        const rotateForCap = (ordered, phase) => {
+            const priorCursor = phase === "voltaire" ? priorVoltaireCursor : priorPreAnswerCursor;
+            if (!(maxAttemptedEntries > 0) || !priorCursor || ordered.length <= 1)
                 return ordered;
-            let idx = ordered.findIndex(candidate => candidate.key === priorAttemptCursor);
+            let idx = ordered.findIndex(candidate => candidate.key === priorCursor);
             if (idx < 0 && attemptedMap.size > 0) {
                 const present = new Map(ordered.map((candidate, index) => [candidate.key, index]));
                 const keys = [...attemptedMap.keys()];
@@ -1089,20 +1112,20 @@ export async function runOvernightThinkingPass(options) {
                 return false;
             return entry.strikes === undefined || entry.strikes >= MAX_RETRYABLE_ATTEMPTS;
         };
-        const recordAttempted = (candidate, conf) => {
+        const recordAttempted = (candidate, conf, phase) => {
             const fingerprint = candidateFingerprint(candidate, conf);
             attemptedMap.delete(candidate.key);
             attemptedMap.set(candidate.key, { fingerprint });
-            lastAttemptCursor = candidate.key;
+            setPhaseCursor(phase, candidate.key);
         };
-        const recordRetryableAttempt = (candidate, conf) => {
+        const recordRetryableAttempt = (candidate, conf, phase) => {
             const fingerprint = candidateFingerprint(candidate, conf);
             const prev = attemptedMap.get(candidate.key);
             const sameInput = prev && prev.fingerprint === fingerprint;
             const strikes = sameInput ? (prev.strikes ?? MAX_RETRYABLE_ATTEMPTS) + 1 : 1;
             attemptedMap.delete(candidate.key);
             attemptedMap.set(candidate.key, { fingerprint, strikes });
-            lastAttemptCursor = candidate.key;
+            setPhaseCursor(phase, candidate.key);
         };
         const clearAttempted = (key) => { attemptedMap.delete(key); };
         const complete = async (schema, purpose, systemPrompt, payload, opts) => {
@@ -1143,7 +1166,7 @@ export async function runOvernightThinkingPass(options) {
             if (isInvestigatorUnavailable())
                 return { failureKind: "stopped" };
             investigated.add(candidate.key);
-            lastAttemptCursor = candidate.key;
+            setPhaseCursor(label, candidate.key);
             modelActions++;
             const before = await currentGenerations(candidate.corpora);
             const call = callSignal();
@@ -1250,7 +1273,10 @@ export async function runOvernightThinkingPass(options) {
         const dependencies = new Map([...pendingShifts, ...pendingSaves].map(({ candidate }) => [JSON.stringify(candidate.corpora), candidate.corpora]));
         // The pass cache is for candidate selection. Read live again after the last investigation and comparison.
         const readAtPublication = options.getPublicationGenerations;
-        const sampled = readAtPublication ? undefined : new Map(await Promise.all([...dependencies].map(async ([key, corpora]) => [key, await readGenerations(corpora)])));
+        const sampled = readAtPublication ? undefined : new Map(await Promise.all([...dependencies].map(async ([key, corpora]) => {
+            const read = await readGenerations(corpora);
+            return [key, read.status === "ok" ? read.generations : undefined];
+        })));
         signal.throwIfAborted();
         const freshAttempts = [];
         for (const attempt of pendingPostmortems) {
@@ -1271,11 +1297,14 @@ export async function runOvernightThinkingPass(options) {
         const evictedActive = maxAttemptedEntries > 0 && attemptedEntries.length > maxAttemptedEntries;
         const cappedEntries = evictedActive ? attemptedEntries.slice(-maxAttemptedEntries) : attemptedEntries;
         const attemptedObj = Object.fromEntries(cappedEntries);
-        const nextAttemptCursor = maxAttemptedEntries > 0 &&
-            (evictedActive || (priorAttemptCursor !== undefined && cappedEntries.length >= maxAttemptedEntries))
-            ? (lastAttemptCursor ?? priorAttemptCursor ?? cappedEntries[cappedEntries.length - 1]?.[0])
+        const keepCursors = maxAttemptedEntries > 0 && (evictedActive || cappedEntries.length >= maxAttemptedEntries);
+        const nextVoltaireCursor = keepCursors && (evictedActive || priorVoltaireCursor !== undefined)
+            ? (lastVoltaireCursor ?? priorVoltaireCursor)
             : undefined;
-        const hasAttempted = Object.keys(attemptedObj).length > 0 || nextAttemptCursor !== undefined;
+        const nextPreAnswerCursor = keepCursors && (evictedActive || priorPreAnswerCursor !== undefined)
+            ? (lastPreAnswerCursor ?? priorPreAnswerCursor)
+            : undefined;
+        const hasAttempted = Object.keys(attemptedObj).length > 0 || nextVoltaireCursor !== undefined || nextPreAnswerCursor !== undefined;
         // Publish completed postmortems without resetting backoff for a still-broken index.
         const dueAt = options.indexUnavailable ? scheduledRetryDueAt(now(), retryMs, priorStrikes, maxRetryMs) : targetDueAt;
         workStore.commitWithDomain(held, { nextDueAt: dueAt, strikes: options.indexUnavailable ? priorStrikes + 1 : 0,
@@ -1285,7 +1314,8 @@ export async function runOvernightThinkingPass(options) {
                     stage: "attempted",
                     artifactJson: JSON.stringify({
                         attempted: attemptedObj,
-                        ...(nextAttemptCursor !== undefined ? { attemptCursor: nextAttemptCursor } : {}),
+                        ...(nextVoltaireCursor !== undefined ? { voltaireCursor: nextVoltaireCursor } : {}),
+                        ...(nextPreAnswerCursor !== undefined ? { preAnswerCursor: nextPreAnswerCursor } : {}),
                     }),
                     preserveStrikes: true,
                     now: now(),

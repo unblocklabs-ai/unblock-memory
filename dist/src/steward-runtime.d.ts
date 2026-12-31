@@ -23,7 +23,7 @@ import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 export type BackgroundSlotOptions = {
     /** Stale-slot lease timeout in ms (`0` = unlimited; defaults to `DEFAULTS.steward.backgroundSlotLeaseMs`). */
     leaseMs?: number;
-    /** Clock seam for deterministic lease tests (defaults to `Date.now`). */
+    /** Clock seam for deterministic virtual-clock lease tests (defaults to monotonic `Math.floor(performance.now())`). */
     now?: () => number;
 };
 export type BackgroundSlotRelease = (() => void) & {

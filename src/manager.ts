@@ -1719,6 +1719,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         } },
         index,
         onIndexing: () => onPhase?.("indexing"),
+        onWarning: message => this.#warn(message),
       });
       return synced.result;
     });

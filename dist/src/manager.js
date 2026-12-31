@@ -1503,6 +1503,7 @@ export class QmdMemoryManager {
                     } },
                 index,
                 onIndexing: () => onPhase?.("indexing"),
+                onWarning: message => this.#warn(message),
             });
             return synced.result;
         });

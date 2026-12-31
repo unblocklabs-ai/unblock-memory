@@ -288,7 +288,7 @@ test("Overnight preserves attempted history across transient readGenerations fai
   assert.deepEqual(calls, [], "0 repeated investigations after readGenerations recovers");
 });
 
-test("Overnight positive maxAttemptedEntries cap rotates via attemptCursor so tail candidates are never starved", async t => {
+test("Overnight positive maxAttemptedEntries cap rotates via voltaireCursor so tail candidates are never starved", async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "conv-overnight-pos-cap-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dbPath = join(root, "memory.sqlite");
@@ -339,9 +339,147 @@ test("Overnight positive maxAttemptedEntries cap rotates via attemptCursor so ta
   assert.deepEqual(batches[1], [6, 7, 8, 9, 10].map(i => `Capped question ${String(i).padStart(2, "0")}?`));
   assert.deepEqual(batches[2]?.slice(0, 2), ["Capped question 11?", "Capped question 12?"]);
 
-  const artifact = JSON.parse(workStore.get(OVERNIGHT_KIND, AGENT)!.artifactJson!) as { attempted: Record<string, unknown>; attemptCursor?: string };
+  const artifact = JSON.parse(workStore.get(OVERNIGHT_KIND, AGENT)!.artifactJson!) as {
+    attempted: Record<string, unknown>;
+    voltaireCursor?: string;
+    preAnswerCursor?: string;
+  };
   assert.equal(Object.keys(artifact.attempted).length, 5, "positive cap on persisted attempted entries is still respected");
-  assert.equal(typeof artifact.attemptCursor, "string", "continuation cursor is persisted when positive cap evicts entries");
+  assert.equal(typeof artifact.voltaireCursor, "string", "Voltaire continuation cursor is persisted when positive cap evicts entries");
+  assert.equal(artifact.preAnswerCursor, undefined, "Pre-Answering cursor stays unset when Pre-Answering is disabled");
+});
+
+test("Overnight separates voltaireCursor and preAnswerCursor so Pre-Answering never starves Voltaire tail candidates under positive cap", async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "conv-overnight-dual-cursor-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dbPath = join(root, "memory.sqlite");
+  const workStore = new WorkStore(dbPath);
+  const recallDb = openRecallLedger(dbPath);
+  const deepThought = new DeepThoughtStore(workStore.db);
+  t.after(() => { recallDb.close(); workStore.close(); });
+
+  // 15 Voltaire observations (descending hit_count -> deterministic priority order V01..V15).
+  for (let i = 1; i <= 15; i++) {
+    const q = `Voltaire obs ${String(i).padStart(2, "0")}?`;
+    deepThought.saveDerivedObservation({
+      agentId: AGENT, question: q, audienceKey: AUDIENCE, corpora: ["notes"],
+      collectionGenerations: { notes: 1 }, answer: `Prior ${i}.`, confidence: "high",
+      citations: [{ source: `notes:v-${i}.md`, quote: `Prior ${i}.` }], nowMs: START - 10 * DAY,
+    });
+    workStore.db.prepare("UPDATE derived_observations SET hit_count = ? WHERE question = ?").run((30 - i) * 10, q);
+  }
+
+  // 3 recurring Pre-Answering questions in an upcoming weekday/hour rhythm (same weekday + hour + 1h on 2 prior weeks).
+  for (let p = 1; p <= 3; p++) {
+    const q = `Recurring rhythm ${p}?`;
+    for (const weeksAgo of [1, 2]) {
+      recallDb.prepare(`INSERT INTO recall_queries (event_key, created_at_ms, agent_id, source, session_key, provider, account_id, sender_id,
+        chat_type, vec_query, corpora_json, ranking_mode, outcome) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(`evt-pre-${p}-w${weeksAgo}`, START - weeksAgo * 7 * DAY + 60 * MINUTE, AGENT, "whisperer", CHANNEL_SESSION, "slack", "default", "U1", "channel",
+          q, JSON.stringify(["notes"]), "decision", "emitted");
+    }
+  }
+
+  let time = START;
+  const voltaireBatches: string[][] = [];
+  const preAnswerSeen = new Set<string>();
+  let currentVoltaire: string[] = [];
+  const investigate = async (params: OvernightInvestigateParams): Promise<OvernightInvestigateResult> => {
+    if (params.question.startsWith("Voltaire obs ")) currentVoltaire.push(params.question);
+    else preAnswerSeen.add(params.question);
+    return { status: "incomplete", answer: "", citations: [] };
+  };
+  const runner = makeRunner(() => ({ ok: false, code: "provider_error", error: "unused", retryable: false, usage: { requests: 1 } }));
+  const run = () => runOvernightThinkingPass({
+    agentId: AGENT, owner: "owner-dual-cursor", workStore, runner, investigate,
+    postmortemsEnabled: false,
+    // Both Voltaire and Pre-Answering enabled with default phase budgets (5 and 3) and tight cap 5.
+    voltaireEnabled: true,
+    preAnswerEnabled: true,
+    maxAttemptedEntries: 5,
+    getCollectionGenerations: () => ({ notes: 2 }),
+    timezone: "UTC", now: () => time, heartbeatMs: 60_000,
+  });
+
+  // 3 consecutive passes (step by 7 days so the upcoming weekday/hour rhythm stays active on every pass).
+  for (let pass = 1; pass <= 3; pass++) {
+    currentVoltaire = [];
+    await run();
+    voltaireBatches.push(currentVoltaire);
+    time += 7 * DAY;
+  }
+
+  const allVoltaire = new Set(voltaireBatches.flat());
+  assert.equal(allVoltaire.size, 15, `expected all 15 Voltaire observations to be covered without starving 13-15; batches=${JSON.stringify(voltaireBatches)}`);
+  assert.deepEqual(voltaireBatches[0], [1, 2, 3, 4, 5].map(i => `Voltaire obs ${String(i).padStart(2, "0")}?`));
+  assert.deepEqual(voltaireBatches[1], [6, 7, 8, 9, 10].map(i => `Voltaire obs ${String(i).padStart(2, "0")}?`));
+  assert.deepEqual(voltaireBatches[2], [11, 12, 13, 14, 15].map(i => `Voltaire obs ${String(i).padStart(2, "0")}?`));
+  assert.equal(preAnswerSeen.size, 3, "Pre-Answering also investigated all 3 recurring rhythm questions");
+
+  const artifact = JSON.parse(workStore.get(OVERNIGHT_KIND, AGENT)!.artifactJson!) as {
+    attempted: Record<string, unknown>;
+    voltaireCursor?: string;
+    preAnswerCursor?: string;
+  };
+  assert.equal(Object.keys(artifact.attempted).length, 5);
+  assert.equal(typeof artifact.voltaireCursor, "string");
+  assert.equal(typeof artifact.preAnswerCursor, "string");
+  assert.notEqual(artifact.voltaireCursor, artifact.preAnswerCursor, "Voltaire and Pre-Answering cursors stay independent");
+});
+
+test("Overnight treats unknown/unconfigured corpus errors as retired observations without blocking stale attempted pruning", async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "conv-overnight-unknown-corpus-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dbPath = join(root, "memory.sqlite");
+  const workStore = new WorkStore(dbPath);
+  const deepThought = new DeepThoughtStore(workStore.db);
+  t.after(() => workStore.close());
+
+  for (let i = 1; i <= 3; i++) {
+    deepThought.saveDerivedObservation({
+      agentId: AGENT, question: `Active notes question ${i}?`, audienceKey: AUDIENCE, corpora: ["notes"],
+      collectionGenerations: { notes: 1 }, answer: `Prior ${i}.`, confidence: "high",
+      citations: [{ source: `notes:a-${i}.md`, quote: `Prior ${i}.` }], nowMs: START - 10 * DAY,
+    });
+  }
+  deepThought.saveDerivedObservation({
+    agentId: AGENT, question: "Disabled extracted corpus observation?", audienceKey: AUDIENCE, corpora: ["extracted"],
+    collectionGenerations: { extracted: 1 }, answer: "Prior extracted.", confidence: "high",
+    citations: [{ source: "extracted:e-1.md", quote: "Prior extracted." }], nowMs: START - 10 * DAY,
+  });
+
+  let time = START;
+  const calls: string[] = [];
+  const investigate = async (params: OvernightInvestigateParams): Promise<OvernightInvestigateResult> => {
+    calls.push(params.question);
+    return { status: "incomplete", answer: "", citations: [] };
+  };
+  const runner = makeRunner(() => ({ ok: false, code: "provider_error", error: "unused", retryable: false, usage: { requests: 1 } }));
+  const run = () => runOvernightThinkingPass({
+    agentId: AGENT, owner: "owner-unknown-corpus", workStore, runner, investigate,
+    postmortemsEnabled: false, preAnswerEnabled: false, maxVoltairePerRun: 10,
+    getCollectionGenerations: corpora => {
+      if (corpora.includes("extracted")) throw new Error("memory_search unknown corpus: extracted");
+      return { notes: 2 };
+    },
+    timezone: "UTC", now: () => time, heartbeatMs: 60_000,
+  });
+
+  // Pass 1: investigates the 3 active `notes` observations and skips the retired `extracted` observation.
+  await run();
+  assert.equal(calls.length, 3);
+  const afterPass1 = JSON.parse(workStore.get(OVERNIGHT_KIND, AGENT)!.artifactJson!).attempted as Record<string, unknown>;
+  assert.equal(Object.keys(afterPass1).length, 3);
+
+  // Delete 1 `notes` observation; Pass 2 MUST still prune its stale attempted key despite the `extracted` unknown-corpus row!
+  workStore.db.prepare("DELETE FROM derived_observations WHERE question = ?").run("Active notes question 1?");
+  time += 721 * MINUTE;
+  calls.length = 0;
+  await run();
+  assert.deepEqual(calls, [], "remaining 2 active notes observations stay converged");
+  const afterPass2 = JSON.parse(workStore.get(OVERNIGHT_KIND, AGENT)!.artifactJson!).attempted as Record<string, unknown>;
+  assert.equal(Object.keys(afterPass2).length, 2,
+    "unknown-corpus observation must be treated as retired so stale attempted keys are still pruned");
 });
 
 test("Overnight retry strikes do not reset on latestRecallAt bumps and converge cleanly at MAX_RETRYABLE_ATTEMPTS", async t => {
@@ -751,4 +889,60 @@ test("background Steward slot renews live leases, never overlaps active long-run
   orphanedRelease();
   await hOrphan.runtime.stop();
   assert.equal(activeBackgroundStewards(), 0, "all slots cleanly released after orphan recovery");
+
+  // 5) Default monotonic clock: wall-clock Date.now() jumps (NTP / host sleep) must NOT prematurely reap a live slot.
+  const monotonicRelease = tryAcquireBackgroundSlot(1, { leaseMs: 2_000 });
+  assert.ok(monotonicRelease);
+  const realDateNow = Date.now;
+  const dateMock = t.mock.method(Date, "now", () => realDateNow() + 2 * 60 * 60_000);
+  try {
+    assert.equal(activeBackgroundStewards(), 1, "wall-clock Date.now() jump must not reap monotonic slot lease");
+    assert.equal(tryAcquireBackgroundSlot(1, { leaseMs: 2_000 }), undefined, "slot remains held across wall-clock jump");
+    assert.equal(monotonicRelease.renew(), true, "monotonic lease renewal still succeeds across wall-clock jump");
+  } finally {
+    dateMock.mock.restore();
+    monotonicRelease();
+  }
+  assert.equal(activeBackgroundStewards(), 0);
+
+  // 6) StewardRuntime.pump() logs a warning if release.renew() ever returns false while a task is still unsettled.
+  const realPerfNow = performance.now.bind(performance);
+  let perfOffsetMs = 0;
+  const perfMock = t.mock.method(performance, "now", () => realPerfNow() + perfOffsetMs);
+  try {
+    const hLeaseLoss = createRuntimeHarness(t, disableAllStewards({
+      maxActiveBackground: 1,
+      backgroundSlotLeaseMs: 90,
+      crystals: { enabled: true },
+    }), () => ({
+      listAgents: () => ["lease-lost-agent"],
+      memory: () => ({
+        async getMemorySearchManager() {
+          // Advance monotonic clock past the 90ms lease and trigger an external reap before the 30ms renew timer fires.
+          perfOffsetMs = 500;
+          assert.equal(activeBackgroundStewards(), 0, "external reaper reclaimed expired slot");
+          // Keep the task unsettled long enough for pump()'s renew timer (30ms) to fire and observe renew() === false.
+          await delay(80);
+          return {
+            manager: {
+              async listClusters() { return { status: "ok" as const, clusters: [], noise: null, stale: false, staleSince: null, analyzedAt: null }; },
+              async fetchCluster() { throw new Error("unused"); },
+              async recluster() { throw new Error("unused"); },
+              async getCollectionGenerations() { return {}; },
+              corpusForCollection: () => undefined,
+            },
+          };
+        },
+      }),
+    }));
+    await hLeaseLoss.runtime.tick();
+    assert.ok(
+      hLeaseLoss.warnings.some(w => w.includes("slot lease lost") && w.includes("lease-lost-agent")),
+      `expected lease-loss warning when renew() returns false while unsettled, got: ${JSON.stringify(hLeaseLoss.warnings)}`,
+    );
+    await hLeaseLoss.runtime.stop();
+  } finally {
+    perfMock.mock.restore();
+  }
+  assert.equal(activeBackgroundStewards(), 0);
 });
