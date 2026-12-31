@@ -264,7 +264,13 @@ export function createSearchTool(runtime, ctx, decisionModel, retrieval, diagnos
                 measurement.results = search.results.length;
                 resultPaths = search.results.map(hit => hit.path);
                 measurement.contextChars = search.results.reduce((sum, hit) => sum + hit.snippet.length, 0);
-                measurement.outcome = search.rankingMode === "retrieval" ? "degraded" : search.requestsFailed ? "partial" : search.results.length ? "ok" : "empty";
+                measurement.outcome = search.rankingMode === "retrieval" || (measurement.vectorDegraded ?? 0) > 0
+                    ? "degraded"
+                    : search.requestsFailed
+                        ? "partial"
+                        : search.results.length
+                            ? "ok"
+                            : "empty";
                 if (recallLedger && !signal?.aborted) {
                     const ledgerOutcome = measurement.outcome === "ok"
                         ? "tool_ok"

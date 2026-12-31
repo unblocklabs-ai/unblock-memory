@@ -20,20 +20,16 @@ function laneDepth(candidatesPerLane = DEFAULT_CANDIDATES_PER_LANE) {
         throw new RangeError("candidatesPerLane must be a non-negative integer");
     return Math.min(candidatesPerLane, MAX_CANDIDATES_PER_LANE);
 }
-/** Embeds a vec-lane query; `undefined` for a cold index (no vectors, so no model load) or a failed embed. */
+/** Embeds a vec-lane query using QMD v3.5.1's discriminated outcome (`ready` | `index_empty` | `failed`). */
 async function embedQueryVector(store, query, { signal, trace } = {}) {
     signal?.throwIfAborted();
-    // Match QMD's cold-index fast path: don't load an embedding model for an index with no vectors.
-    if (!store.internal.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vectors_vec'").get())
-        return undefined;
-    const { formatQueryForEmbedding } = await import("@unblocklabs/qmd");
-    const llm = store.internal.llm;
-    signal?.throwIfAborted();
     const start = performance.now();
-    const result = await llm.embed(formatQueryForEmbedding(query, llm.embedModelName), { isQuery: true });
-    trace?.({ stage: "embedding", durationMs: performance.now() - start });
+    const result = await store.embedQuery(query, { signal });
     signal?.throwIfAborted();
-    return result ? { embedding: result.embedding, model: llm.embedModelName } : undefined;
+    if (result.kind !== "index_empty") {
+        trace?.({ stage: "embedding", durationMs: performance.now() - start });
+    }
+    return result;
 }
 /**
  * Starts the worker-path vec embedding ahead of the lex lane, after the same validation {@link discoverLaneCandidates}
@@ -51,10 +47,26 @@ export function startQueryEmbedding(store, query, options = {}) {
     pending.catch(() => { });
     return pending;
 }
-export async function scanQueryVector(store, dbPath, query, limit, collections, { signal, allowedPaths, trace, queryEmbedding }) {
+export async function scanQueryVector(store, dbPath, query, limit, collections, { signal, allowedPaths, trace, onDegraded, queryEmbedding }) {
     const embedded = await (queryEmbedding ?? embedQueryVector(store, query, { signal, trace }));
     signal?.throwIfAborted();
-    return embedded ? scanVectorInWorker(dbPath, { ...embedded, limit, collections, allowedPaths, signal, trace }) : [];
+    if (embedded.kind === "index_empty")
+        return [];
+    if (embedded.kind === "failed") {
+        if (embedded.error.code === "aborted" || embedded.error.code === "model_mismatch")
+            throw embedded.error;
+        onDegraded?.({ lane: "vec", error: embedded.error });
+        return [];
+    }
+    return scanVectorInWorker(dbPath, {
+        embedding: embedded.embedding,
+        model: embedded.model,
+        limit,
+        collections,
+        allowedPaths,
+        signal,
+        trace,
+    });
 }
 async function discoverWorkerCandidates(store, dbPath, query, limit, collections, options) {
     if (!query.trim())
@@ -82,7 +94,7 @@ export async function discoverLaneCandidates(qmd, query, collection, lane, optio
         : await qmd.discoverCandidates({ query, lane, collection, limit,
             signal: options.signal,
             // Preserve keyword chunk tie-breaking against this lane's own query.
-            intent: query, allowedPaths: options.allowedPaths, trace: options.trace });
+            intent: query, allowedPaths: options.allowedPaths, trace: options.trace, onDegraded: options.onDegraded });
     return hits.map(({ method, rank, score, file, body, bestChunk, bestChunkPos, ref, modifiedAt }) => {
         const retrieval = {
             [method]: { score, rank: rank + 1 },

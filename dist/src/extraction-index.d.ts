@@ -26,12 +26,6 @@ export declare function extractedHit(record: ExtractedRecord, score: number): Co
  * only when the connection lacks `secure_delete`), an upsert-only publish settles to the `superseded` purge (FTS
  * optimize, no VACUUM), and either is securely purged before this resolves.
  */
-export declare function syncExtractedIndex(store: Parameters<typeof syncProjectedOwingPurge>[0], records: ExtractedRecord[], signal?: AbortSignal, embed?: boolean, maintenance?: QmdMaintenanceOptions): Promise<{
-    upserted: number;
-    unchanged: number;
-    retracted: number;
-    embedded: number;
-    generation: number;
-}>;
+export declare function syncExtractedIndex(store: Parameters<typeof syncProjectedOwingPurge>[0], records: ExtractedRecord[], signal?: AbortSignal, embed?: boolean, maintenance?: QmdMaintenanceOptions): Promise<import("@unblocklabs/qmd").ProjectedSyncResult>;
 /** Project and purge first; the caller writes the returned receipt only after embedding succeeds. */
 export declare function prepareExtractedPublication(store: Parameters<typeof syncProjectedOwingPurge>[0] & Pick<QMDStore, "getCollectionGeneration">, revision: string | undefined, records: () => ExtractedRecord[], signal?: AbortSignal, embed?: boolean, maintenance?: QmdMaintenanceOptions): Promise<(() => void) | undefined>;

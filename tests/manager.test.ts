@@ -75,6 +75,20 @@ function readSessionManifest(statePath: string): SessionManifest {
   try { return sqlite.state.readManifest(); } finally { sqlite.close(); }
 }
 
+const emptyEmbedResult = (overrides: Partial<Awaited<ReturnType<ManagerStore["embed"]>>> = {}): Awaited<ReturnType<ManagerStore["embed"]>> => ({
+  complete: true,
+  stopReason: "done",
+  docsProcessed: 0,
+  docsEmbedded: 0,
+  docsFailed: 0,
+  docsRemaining: 0,
+  chunksEmbedded: 0,
+  chunksReused: 0,
+  errors: 0,
+  durationMs: 0,
+  ...overrides,
+});
+
 function createManagerStore(
   overrides: ManagerStoreOverrides = {},
 ): ManagerStore & Partial<Pick<QMDStore, "internal">> {
@@ -83,7 +97,7 @@ function createManagerStore(
       return { collections: 0, indexed: 0, updated: 0, unchanged: 0, removed: 0, skipped: 0, needsEmbedding: 0 };
     },
     async embed() {
-      return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 };
+      return emptyEmbedResult();
     },
     async getStatus() {
       return { totalDocuments: 0, needsEmbedding: 0, hasVectorIndex: true, collections: [] };
@@ -366,11 +380,11 @@ test("fails sync when QMD reports embedding errors", async t => {
     sources: [source],
     storeFactory: async () => createManagerStore({
       async embed() {
-        return { docsProcessed: 1, chunksEmbedded: 0, errors: 1, durationMs: 0 };
+        return emptyEmbedResult({ complete: false, docsProcessed: 1, docsFailed: 1, docsRemaining: 1, errors: 1 });
       },
     }),
   });
-  await assert.rejects(manager.start(), /QMD failed to embed 1 chunk/);
+  await assert.rejects(manager.sync(), /QMD failed to embed 1 chunk/);
   await manager.close();
 });
 
@@ -436,7 +450,7 @@ test("watches modified and new Markdown, retries failed refreshes, and stops on 
     },
     async embed() {
       activeSyncs -= 1;
-      return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 };
+      return emptyEmbedResult();
     },
     async getStatus() {
       return { totalDocuments: 1, needsEmbedding: 0, hasVectorIndex: true, collections: [] };
@@ -1023,7 +1037,7 @@ test("keeps skills out of QMD while direct skill search watches frontmatter and 
     },
     async embed(options) {
       qmdEmbeds.push(options?.collection);
-      return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 };
+      return emptyEmbedResult();
     },
     async close() { await backing.close(); },
   });
@@ -1803,7 +1817,7 @@ test("keeps analysis fresh for a no-op manual session sync", async t => {
       },
       async embed() {
         embeddings++;
-        return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 };
+        return emptyEmbedResult();
       },
       async close() { await backing.close(); },
     }),
@@ -1860,7 +1874,7 @@ test("the analysis worker waits for in-flight QMD writes before it starts", asyn
     async embed() {
       await delay(50);
       leave("sync");
-      return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 50 };
+      return emptyEmbedResult({ durationMs: 50 });
     },
     async close() { await backing.close(); },
   });
@@ -2299,7 +2313,7 @@ test("listClusters forwards offset so callers can page past the first cluster pa
     async update() {
       return { collections: 0, indexed: 0, updated: 0, unchanged: 1, removed: 0, skipped: 0, needsEmbedding: 0 };
     },
-    async embed() { return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 }; },
+    async embed() { return emptyEmbedResult(); },
     async close() { await backing.close(); },
   });
   const manager = new QmdMemoryManager({ dbPath: backing.dbPath, workspaceDir: root, sources: [], storeFactory: async () => store });
@@ -2350,7 +2364,7 @@ test("keeps analysis fresh for a no-op sync and marks it stale before embedding 
     },
     async embed() {
       if (inputsChanged) throw new Error("embedding failed");
-      return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 };
+      return emptyEmbedResult();
     },
     async close() { await backing.close(); },
   });
@@ -2416,7 +2430,7 @@ test("marks retained analysis stale for add, edit, delete, embedding, and forced
   const store = createManagerStore({
     internal: backing.internal,
     async update() { return update; },
-    async embed() { return { docsProcessed: 0, chunksEmbedded, errors: 0, durationMs: 0 }; },
+    async embed() { return emptyEmbedResult({ chunksEmbedded }); },
     async close() { await backing.close(); },
   });
   const manager = new QmdMemoryManager({
@@ -3096,12 +3110,15 @@ test("overlapping the vec query embedding with BM25 fuses exactly like sequentia
   let embedTimings: import("../src/retrieval-timing.js").RetrievalTimings | undefined;
   let fail = false;
   const llm = internal.llm!;
-  t.mock.method(Object.getPrototypeOf(llm) as typeof llm, "embed", async () => {
+  const proto = Object.getPrototypeOf(llm) as typeof llm;
+  const mockEmbed = async () => {
     embedStarts.push(embedTimings?.bm25Ms === undefined);
     await hold?.();
     if (fail) throw new Error("embedding model crashed");
     return { embedding: [1, 0], model };
-  });
+  };
+  t.mock.method(proto, "embed", mockEmbed);
+  t.mock.method(proto, "embedStrict", mockEmbed);
   // Without a file-backed vector path the factory store runs the lanes strictly one after the other in-process.
   const sequential = new QmdMemoryManager({ dbPath, workspaceDir: root, sources: [source], storeFactory: async () => seed });
   const overlapped = new QmdMemoryManager({ dbPath, workspaceDir: root, sources: [source] });

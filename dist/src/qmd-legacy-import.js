@@ -75,10 +75,14 @@ export async function prepareOodaCollections(store, indexPath, agentId, sources,
                     }
                     for (const name of pending) {
                         signal.throwIfAborted();
+                        const docs = byCollection.get(name) ?? [];
+                        // Never stamp a permanent receipt for an empty source collection: let a later start import once populated.
+                        if (docs.length === 0)
+                            continue;
                         const target = `legacy-${name}`;
                         await store.addCollection(target, { projected: true, includeByDefault: false });
                         await store.syncProjectedCollection(target, (function* () {
-                            for (const { path, title, modifiedAt } of byCollection.get(name) ?? []) {
+                            for (const { path, title, modifiedAt } of docs) {
                                 const content = snapshot.getDocumentBody(name, path);
                                 if (content === null)
                                     throw new Error(`Legacy document disappeared: ${name}/${path}`);

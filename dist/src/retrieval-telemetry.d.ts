@@ -1,7 +1,7 @@
 import { type RetrievalTimings } from "./retrieval-timing.js";
 type RetrievalOperation = "vector" | "memoryWhisperer" | "memorySearch";
 type RetrievalOutcome = "ok" | "partial" | "empty" | "failed" | "cancelled" | "timed_out" | "skipped" | "degraded";
-declare const fields: readonly ["elapsedMs", "retrievalMs", "judgeMs", "generationMs", "setupMs", "queueWaitMs", "metadataMs", "storeSetupMs", "bm25Ms", "vectorMs", "vectorIndexCheckMs", "vectorScopeMs", "embeddingMs", "vectorScanMs", "hydrationMs", "vectorMappingMs", "vectorOtherMs", "passageMs", "candidatePrepMs", "retrievalOtherMs", "brightnessMs", "activeCheckMs", "redundancyMs", "renderMs", "derivedWaitMs", "otherMs", "metadataReloads", "vectorScanAttempts", "topicsPlanned", "topicsCompleted", "candidates", "eligible", "results", "contextChars", "requestsSucceeded", "requestsFailed", "skippedBeforeDispatch", "abortedInFlight", "providerTimeout", "judgmentsDeadline", "remainingJudgeBudgetMs", "fallbackKeyUnavailable", "fallbackAllJudgmentsFailed"];
+declare const fields: readonly ["elapsedMs", "retrievalMs", "judgeMs", "generationMs", "setupMs", "queueWaitMs", "metadataMs", "storeSetupMs", "bm25Ms", "vectorMs", "vectorIndexCheckMs", "vectorScopeMs", "embeddingMs", "vectorScanMs", "hydrationMs", "vectorMappingMs", "vectorOtherMs", "passageMs", "candidatePrepMs", "retrievalOtherMs", "brightnessMs", "activeCheckMs", "redundancyMs", "renderMs", "derivedWaitMs", "otherMs", "metadataReloads", "vectorScanAttempts", "vectorDegraded", "omittedOversizePassages", "topicsPlanned", "topicsCompleted", "candidates", "eligible", "results", "contextChars", "requestsSucceeded", "requestsFailed", "skippedBeforeDispatch", "abortedInFlight", "providerTimeout", "judgmentsDeadline", "remainingJudgeBudgetMs", "fallbackKeyUnavailable", "fallbackAllJudgmentsFailed"];
 type Field = typeof fields[number];
 export type RetrievalObservation = {
     outcome: RetrievalOutcome;
@@ -55,6 +55,8 @@ export declare class RetrievalTelemetry {
                     generationMs?: number | undefined;
                     metadataReloads?: number | undefined;
                     vectorScanAttempts?: number | undefined;
+                    vectorDegraded?: number | undefined;
+                    omittedOversizePassages?: number | undefined;
                     elapsedMs?: number | undefined;
                     topicsPlanned?: number | undefined;
                     topicsCompleted?: number | undefined;

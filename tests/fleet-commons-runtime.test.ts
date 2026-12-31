@@ -45,7 +45,12 @@ function fakeStore(hits: () => VectorHit[]): ManagerStore {
   let active = 0;
   return {
     async update() { return { collections: 0, indexed: 0, updated: 0, unchanged: 0, removed: 0, skipped: 0, needsEmbedding: 0 }; },
-    async embed() { return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 }; },
+    async embed() {
+      return {
+        complete: true, stopReason: "done" as const, docsProcessed: 0, docsEmbedded: 0, docsFailed: 0, docsRemaining: 0,
+        chunksEmbedded: 0, chunksReused: 0, errors: 0, durationMs: 0,
+      };
+    },
     async getStatus() { return { totalDocuments: 0, needsEmbedding: 0, hasVectorIndex: true, collections: [] }; },
     async listCollections() {
       return [{ name: FLEET_COMMONS_COLLECTION, pwd: "", glob_pattern: "", doc_count: active, active_count: active,

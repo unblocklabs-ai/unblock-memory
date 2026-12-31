@@ -28,6 +28,25 @@ export const IMMEDIATE_MAINTENANCE = Object.freeze({
 const TASK_KIND = "unblock-memory:qmd-purge";
 const ORPHAN_VECTORS_SQL = `SELECT 1 FROM content_vectors cv
   WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = cv.hash AND d.active = 1) LIMIT 1`;
+const ORPHAN_DOC_MANIFESTS_SQL = `SELECT 1 FROM doc_manifests m
+  WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = m.doc_hash AND d.active = 1) LIMIT 1`;
+const ORPHAN_MANIFEST_CHUNKS_SQL = `SELECT 1 FROM manifest_chunks mc
+  WHERE NOT EXISTS (
+    SELECT 1 FROM doc_manifests m
+    JOIN documents d ON d.hash = m.doc_hash AND d.active = 1
+    WHERE m.id = mc.manifest_id
+  ) LIMIT 1`;
+const ORPHAN_CHUNK_VECTORS_SQL = `SELECT 1 FROM chunk_vectors cv
+  WHERE NOT EXISTS (
+    SELECT 1 FROM manifest_chunks mc
+    JOIN doc_manifests m ON m.id = mc.manifest_id
+    JOIN documents d ON d.hash = m.doc_hash AND d.active = 1
+    WHERE mc.vector_id = cv.id
+  ) LIMIT 1`;
+const ORPHAN_DOC_EMBEDDING_INPUTS_SQL = `SELECT 1 FROM document_embedding_inputs dei
+  WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = dei.document_hash AND d.active = 1) LIMIT 1`;
+const ORPHAN_EMBEDDING_INPUTS_SQL = `SELECT 1 FROM embedding_inputs ei
+  WHERE NOT EXISTS (SELECT 1 FROM document_embedding_inputs dei WHERE dei.input_key = ei.input_key) LIMIT 1`;
 function exists(db, sql) {
     try {
         return db.prepare(sql).get() !== undefined;
@@ -38,15 +57,43 @@ function exists(db, sql) {
         throw error;
     }
 }
+function tableExists(db, name) {
+    return exists(db, `SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '${name}'`);
+}
+/**
+ * Checks legacy `content_vectors` plus QMD v3.5.1's v2 ledger (`doc_manifests`, `manifest_chunks`, `chunk_vectors`)
+ * and embedding-input cache (`document_embedding_inputs`, `embedding_inputs`) whenever present in `sqlite_schema`.
+ */
+function hasOrphanVectors(db) {
+    if (exists(db, ORPHAN_VECTORS_SQL))
+        return true;
+    const hasDocManifests = tableExists(db, "doc_manifests");
+    const hasManifestChunks = tableExists(db, "manifest_chunks");
+    if (hasDocManifests && exists(db, ORPHAN_DOC_MANIFESTS_SQL))
+        return true;
+    if (hasManifestChunks && exists(db, hasDocManifests ? ORPHAN_MANIFEST_CHUNKS_SQL : "SELECT 1 FROM manifest_chunks LIMIT 1")) {
+        return true;
+    }
+    if (tableExists(db, "chunk_vectors") && exists(db, hasManifestChunks && hasDocManifests ? ORPHAN_CHUNK_VECTORS_SQL : "SELECT 1 FROM chunk_vectors LIMIT 1")) {
+        return true;
+    }
+    const hasDocEmbedInputs = tableExists(db, "document_embedding_inputs");
+    if (hasDocEmbedInputs && exists(db, ORPHAN_DOC_EMBEDDING_INPUTS_SQL))
+        return true;
+    if (tableExists(db, "embedding_inputs") && exists(db, hasDocEmbedInputs ? ORPHAN_EMBEDDING_INPUTS_SQL : "SELECT 1 FROM embedding_inputs LIMIT 1")) {
+        return true;
+    }
+    return false;
+}
 /** Inactive (retracted) document tombstones: removed-document residue that only the `removed` purge erases. */
 export function hasInactiveDocuments(db) {
     return exists(db, "SELECT 1 FROM documents WHERE active = 0 LIMIT 1");
 }
-/** Cheap existence probe for leftover purge work (inactive tombstones, unreferenced content, orphan vectors). */
+/** Cheap existence probe for leftover purge work (inactive tombstones, unreferenced content, orphan vectors/ledger). */
 export function hasPendingPurgeRows(db) {
     return hasInactiveDocuments(db) ||
         exists(db, "SELECT 1 FROM content c WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = c.hash) LIMIT 1") ||
-        exists(db, ORPHAN_VECTORS_SQL);
+        hasOrphanVectors(db);
 }
 const pragmaNumber = (db, pragma) => Number(Object.values((db.prepare(`PRAGMA ${pragma}`).get() ?? {}))[0] ?? 0);
 /** Whether `db` zeroes freed pages (`secure_delete` = 1). `FAST` (2) and `OFF` leave freelist pages, plaintext included. */
@@ -160,36 +207,58 @@ export function readFtsFingerprint(dbPath) {
 export function openRewroteFts(before, db) {
     return before !== undefined && (before === null || before !== ftsFingerprintOf(db));
 }
+const finiteNumeric = (value) => {
+    if (typeof value === "number")
+        return Number.isFinite(value) ? value : undefined;
+    if (typeof value === "bigint") {
+        const numeric = Number(value);
+        return Number.isFinite(numeric) ? numeric : undefined;
+    }
+    return undefined;
+};
 /**
  * `PRAGMA wal_checkpoint(TRUNCATE)` reports `busy` when a reader or writer blocked it and `checkpointed < log` when
  * frames are still un-checkpointed. A non-WAL database reports `log = -1`, which needs no truncation.
+ * Fails closed if SQLite returns no row or omits/corrupts any numeric checkpoint field.
  */
 function truncateWal(db) {
     const row = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
-    const busy = Number(row?.busy ?? 0), log = Number(row?.log ?? -1), checkpointed = Number(row?.checkpointed ?? -1);
+    if (!row)
+        return false;
+    const busy = finiteNumeric(row.busy);
+    const log = finiteNumeric(row.log);
+    const checkpointed = finiteNumeric(row.checkpointed);
+    if (busy === undefined || log === undefined || checkpointed === undefined)
+        return false;
     return busy === 0 && (log < 0 || checkpointed >= log);
 }
 const VECTOR_TABLE_SQL = "SELECT 1 FROM sqlite_schema WHERE name = 'vectors_vec'";
 /**
  * QMD's `cleanupOrphanedVectors` returns 0 whenever `vectors_vec` is unusable, while verification probes the
- * `content_vectors` rows directly. With no `vectors_vec` table at all, no embedding payload exists: orphan rows are bare
- * chunk metadata, so erase them here instead of failing verification forever. With a `vectors_vec` table this connection
- * cannot open (sqlite-vec not loadable), the embedding payload is unreachable: the rows stay and the purge fails closed
- * until sqlite-vec is available again, its debt marked compacted so those retries never rewrite the database.
+ * `content_vectors` and v2 ledger/input-cache rows directly. With no `vectors_vec` table at all, no legacy embedding
+ * payload exists: orphan `content_vectors` rows are bare chunk metadata, so erase them here instead of failing
+ * verification forever. With a `vectors_vec` table this connection cannot open (sqlite-vec not loadable), the embedding
+ * payload is unreachable: the rows stay and the purge fails closed until sqlite-vec is available again, its debt marked
+ * compacted so those retries never rewrite the database.
  */
 function cleanupVectors(internal) {
-    const cleaned = internal.cleanupOrphanedVectors();
-    if (cleaned > 0 || !exists(internal.db, ORPHAN_VECTORS_SQL) || exists(internal.db, VECTOR_TABLE_SQL))
-        return cleaned;
-    return Number(internal.db.prepare(`DELETE FROM content_vectors
-    WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = content_vectors.hash AND d.active = 1)`).run().changes);
+    const hadOrphans = hasOrphanVectors(internal.db);
+    let cleaned = internal.cleanupOrphanedVectors();
+    if (cleaned === 0 && exists(internal.db, ORPHAN_VECTORS_SQL) && !exists(internal.db, VECTOR_TABLE_SQL)) {
+        cleaned += Number(internal.db.prepare(`DELETE FROM content_vectors
+      WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = content_vectors.hash AND d.active = 1)`).run().changes);
+    }
+    // QMD's v2 ledger cleanup reports vector count only; erasing orphan manifests or input-cache rows still counts as cleaned.
+    if (cleaned === 0 && hadOrphans && !hasOrphanVectors(internal.db))
+        return 1;
+    return cleaned;
 }
 /** `truncate: false` only when the purge's whole obligation is deferred `appended` compaction (no plaintext to erase). */
 function verify(db, cleaned, truncate = true) {
     if (hasInactiveDocuments(db))
         return { cleaned, completed: false, reason: "inactive_documents_remain" };
-    // Probe the backing rows directly: cleanup may be unavailable on a connection without sqlite-vec.
-    if (exists(db, ORPHAN_VECTORS_SQL))
+    // Probe legacy and v2 ledger/input-cache backing rows directly: cleanup may be unavailable without sqlite-vec.
+    if (hasOrphanVectors(db))
         return { cleaned, completed: false, reason: "orphan_vectors_remain" };
     if (truncate && !truncateWal(db))
         return { cleaned, completed: false, reason: "wal_checkpoint_busy" };

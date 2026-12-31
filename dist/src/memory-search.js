@@ -167,7 +167,7 @@ function fuseTopicHits(lists) {
         .sort((a, b) => b.rrf - a.rrf || a.order - b.order)
         .map(({ hit, rrf, topicRanks }) => ({ hit: { ...hit, score: rrf }, topicRanks }));
 }
-const timingCounters = ["metadataReloads", "vectorScanAttempts"];
+const timingCounters = ["metadataReloads", "vectorScanAttempts", "vectorDegraded", "omittedOversizePassages"];
 /**
  * Parallel topic searches must not share one mutable timing sink: `startTiming` writes `previous + elapsed`, so
  * overlapping stages overwrite each other. Each topic records into its own bucket; overlapping durations add
@@ -324,13 +324,18 @@ function prepareSearchCandidates(hits, options) {
     const traces = [];
     const traceByCandidate = new Map();
     let retrievalRank = 0;
+    let omittedOversizePassages = 0;
     for (const { hit, topicRanks } of hits) {
         // Defense in depth before disclosing passages to the external judge.
         if (options.corpora && !options.corpora.includes("all") && !options.corpora.includes(hit.corpus))
             continue;
         const excerpt = hit.snippet.trim();
-        if (!excerpt || excerpt.length > MEMORY_PASSAGE_CHARS)
+        if (!excerpt)
             continue;
+        if (excerpt.length > MEMORY_PASSAGE_CHARS) {
+            omittedOversizePassages += 1;
+            continue;
+        }
         const normalized = normalizePassage(excerpt);
         const passageId = hashPassage(normalized);
         if (options.excludedPassages?.has(passageId)) {
@@ -365,7 +370,7 @@ function prepareSearchCandidates(hits, options) {
             traceByCandidate.set(candidate, trace);
         }
     }
-    return { candidates, traces, traceByCandidate };
+    return { candidates, traces, traceByCandidate, omittedOversizePassages };
 }
 function finalizeTraces(onTrace, traces, entries = [], disposition, traceOf) {
     if (!onTrace)
@@ -452,16 +457,24 @@ export async function searchMemory(manager, queries, options) {
     let traceByCandidate;
     const endCandidatePrep = startTiming("candidatePrepMs", timings, signal);
     try {
-        ({ candidates, traces, traceByCandidate } = prepareSearchCandidates(hits, {
+        const prepared = prepareSearchCandidates(hits, {
             corpora: options.corpora,
             excludedPassages: options.excludedPassages,
             trackTrace,
-        }));
+        });
+        ({ candidates, traces, traceByCandidate } = prepared);
+        if (prepared.omittedOversizePassages > 0 && !signal?.aborted) {
+            timings.omittedOversizePassages = (timings.omittedOversizePassages ?? 0) + prepared.omittedOversizePassages;
+        }
     }
     finally {
         endCandidatePrep();
     }
     observation.eligible = candidates.length;
+    if (timings.omittedOversizePassages !== undefined)
+        observation.omittedOversizePassages = timings.omittedOversizePassages;
+    if (timings.vectorDegraded !== undefined)
+        observation.vectorDegraded = timings.vectorDegraded;
     options.onCandidates?.(observation);
     /**
      * Final delivery boundary: judging is async, so a Fleet Commons hit retired, superseded or expired since retrieval is

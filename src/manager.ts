@@ -14,7 +14,7 @@ import {
   fleetCommonsPath, fleetCommonsUri, syncFleetCommons, type FleetCommonsConfig, type FleetCommonsEntry,
   type FleetCommonsSyncResult,
 } from "./fleet-commons.js";
-import type { AllowedDocumentPaths, QMDStore, VectorSearchResult } from "@unblocklabs/qmd";
+import type { AllowedDocumentPaths, QMDStore, SourceUnavailable, VectorSearchResult } from "@unblocklabs/qmd";
 import picomatch from "picomatch";
 import { parseSkillFrontmatter, skillFrontmatterValue } from "./skill-frontmatter.js";
 import {
@@ -80,7 +80,8 @@ import { abortable } from "./abortable.js";
 import { RetrievalTelemetry } from "./retrieval-telemetry.js";
 import { discoverLaneCandidates, scanQueryVector, startQueryEmbedding, validateLaneQuery, type LaneCandidateOptions } from "./memory-candidates.js";
 import { closeVectorReadWorker } from "./vector-read-worker.js";
-import { expandSessionSearchHit, indexPassageLines, renderMemoryPassage } from "./memory-passage.js";
+import { expandSessionSearchHit, indexPassageLines, MEMORY_PASSAGE_CHARS, renderMemoryPassage } from "./memory-passage.js";
+import { MAX_TIMEOUT_MS } from "./long-timer.js";
 import { indexMeetingPassages } from "./loggie-projection.js";
 import type { QueryPair } from "./query-contract.js";
 import { startTiming, timeStage, vectorTrace, vectorParts, unaccounted, type RetrievalTimings } from "./retrieval-timing.js";
@@ -99,8 +100,10 @@ export { expandSessionSearchHit } from "./memory-passage.js";
 
 const WATCH_DEBOUNCE_MS = DEFAULTS.sqlite.watchDebounceMs;
 const WATCH_RETRY_MS = DEFAULTS.sqlite.watchRetryMs;
-/** Default `watchRetries`: retries of a failed watch-triggered sync (`manager.watchRetries`, bundled `1`; `0` = none). */
+/** Default `watchRetries`: retries of a failed watch/reconcile sync (`manager.watchRetries`, bundled `0` = unlimited). */
 const DEFAULT_WATCH_RETRIES = DEFAULTS.manager.watchRetries;
+/** Default backoff cap for failed watch/reconcile syncs (`manager.watchRetryMaxDelayMs`, bundled 60s; `0` = uncapped). */
+const DEFAULT_WATCH_RETRY_MAX_DELAY_MS = DEFAULTS.manager.watchRetryMaxDelayMs;
 /** Default exact-duplicate review groups per cluster page (`manager.maxDuplicateGroups`, bundled `10`; `0` = unlimited). */
 const DEFAULT_MAX_DUPLICATE_GROUPS = DEFAULTS.manager.maxDuplicateGroups;
 /** Resolved `retrieval` settings. */
@@ -312,6 +315,11 @@ function completedEmbeddingCount(
   if (result.errors > 0) {
     throw new Error(`QMD failed to embed ${result.errors} chunk${result.errors === 1 ? "" : "s"}`);
   }
+  if ("complete" in result && result.complete === false) {
+    throw new Error(
+      `QMD embedding incomplete (${result.stopReason}, ${result.docsRemaining} doc${result.docsRemaining === 1 ? "" : "s"} remaining)`,
+    );
+  }
   return result.chunksEmbedded;
 }
 
@@ -369,10 +377,16 @@ async function pruneStaleCollections(
   const deleteDocuments = db.prepare(
     "DELETE FROM documents WHERE collection = ?",
   );
+  const deleteCatalog = db.prepare(
+    "DELETE FROM store_collections WHERE name = ?",
+  );
   ensureMaintenanceTable(db);
   const removed = db.transaction(() => {
     let count = 0;
-    for (const collection of staleCollections) count += deleteDocuments.run(collection).changes;
+    for (const collection of staleCollections) {
+      count += deleteDocuments.run(collection).changes;
+      deleteCatalog.run(collection);
+    }
     if (staleCollections.includes(EXTRACTED_COLLECTION)) clearExtractedPublication(db);
     // Debt commits atomically with the hard delete, so a crash before the purge still retries it.
     if (count > 0) recordPurgeDebt(db, owedPurgeMode(db, "removed"));
@@ -581,8 +595,15 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   /** Native QMD stores only: verified secure purge with durable debt (see {@link purgeWithDebt}). */
   #cleanupRemovedDocuments?: (changedDocuments: number, mode?: QmdPurgeMode, pending?: boolean) => Promise<void>;
   readonly #watchRetries: number;
+  readonly #watchRetryMs: number;
+  readonly #watchRetryMaxDelayMs: number;
   readonly #maxDuplicateGroups: number;
   readonly #maintenance: QmdMaintenanceConfig;
+  readonly #warn: (message: string) => void;
+  #unavailableSources = new Map<string, SourceUnavailable>();
+  #embedDegradedError?: string;
+  #purgeDegradedError?: string;
+  #reconcilePending = false;
   #operationChain?: Promise<void>;
   #queueHolder?: string;
   #queueTail?: string;
@@ -605,6 +626,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   #watchTimer?: NodeJS.Timeout;
   readonly #watchCollections = new Set<string>();
   #watchError?: string;
+  #tolerateNextSyncDegraded = false;
   #closed = false;
   #files = 0;
   #dirty = true;
@@ -637,21 +659,32 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     }
   }
 
+  #degradedState(): { embedError?: string; purgeError?: string } | undefined {
+    if (!this.#embedDegradedError && !this.#purgeDegradedError) return undefined;
+    return {
+      ...(this.#embedDegradedError ? { embedError: this.#embedDegradedError } : {}),
+      ...(this.#purgeDegradedError ? { purgeError: this.#purgeDegradedError } : {}),
+    };
+  }
+
   async diagnostics() {
     return this.#runFenced(async () => {
       await this.#operationChain;
       const store = await this.#getStore();
       const status = await store.getStatus();
       const manifest = this.#sessions ? this.#getSessionState().readManifest() : undefined;
+      const degraded = this.#degradedState();
       return {
         projectorVersion: PROJECTOR_VERSION,
         semanticChunkingVersion: "semanticChunkingVersion" in status ? status.semanticChunkingVersion : null,
         sessionsNeedingProjection: manifest ? Object.values(manifest.sessions).filter(session => session.projectorVersion !== PROJECTOR_VERSION).length : 0,
         needsEmbedding: status.needsEmbedding,
-        embeddingReady: this.#embeddings && status.needsEmbedding === 0 && status.hasVectorIndex,
+        embeddingReady: this.#embeddings && status.needsEmbedding === 0 && status.hasVectorIndex && !this.#embedDegradedError,
         structuralChunksOmitted: this.#structuralDiagnosticsAvailable ? this.#structuralChunksOmitted : null,
         retrieval: this.#retrievalTelemetry.snapshot(),
         lastSyncPhases: this.#lastSyncPhases && { ...this.#lastSyncPhases },
+        ...(degraded ? { degraded } : {}),
+        ...(this.#unavailableSources.size ? { unavailableSources: [...this.#unavailableSources.values()] } : {}),
         scope: "Projection count covers previously indexed sessions; omissions count this manager lifetime; null means dependency has not reported counts.",
       };
     });
@@ -676,12 +709,18 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     trackRecallLocators?: boolean;
     /** `retrieval.candidatesPerLane`: passages per lane before fusion (default 10; `0` = backend maximum). */
     candidatesPerLane?: number;
-    /** Retries of a failed watch-triggered sync before waiting for the next change (default 1; `0` = none). */
+    /** Retries of a failed watch/reconcile sync before waiting for the next change (`0` = unlimited bounded-backoff retries). */
     watchRetries?: number;
+    /** Base retry delay in ms after a failed watch/reconcile sync (default `DEFAULTS.sqlite.watchRetryMs`). */
+    watchRetryMs?: number;
+    /** Ceiling on exponential retry backoff in ms (`0` = uncapped up to Node's timer ceiling; default 60s). */
+    watchRetryMaxDelayMs?: number;
     /** Exact-duplicate groups turned into review tasks per cluster page (default 10; `0` = unlimited). */
     maxDuplicateGroups?: number;
     /** QMD purge maintenance policy (`qmdMaintenance`); unset fields take {@link DEFAULT_QMD_MAINTENANCE}. */
     maintenance?: Partial<QmdMaintenanceConfig>;
+    /** Warning sink for degraded embed/purge/unavailable-root notices (default `console.warn`). */
+    onWarning?: (message: string) => void;
   }) {
     this.#dbPath = params.dbPath;
     this.#curationPath = params.curationPath ?? `${params.dbPath}.curation.sqlite`;
@@ -703,9 +742,13 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     this.#sessions = params.sessions;
     this.#trackRecallLocators = params.trackRecallLocators ?? false;
     this.#candidatesPerLane = params.candidatesPerLane;
-    this.#watchRetries = params.watchRetries ?? DEFAULT_WATCH_RETRIES;
+    this.#watchRetries = Math.max(0, Math.floor(params.watchRetries ?? DEFAULT_WATCH_RETRIES));
+    this.#watchRetryMs = Math.max(1, Math.min(MAX_TIMEOUT_MS, Math.floor(params.watchRetryMs ?? WATCH_RETRY_MS)));
+    const configuredMaxDelay = params.watchRetryMaxDelayMs ?? DEFAULT_WATCH_RETRY_MAX_DELAY_MS;
+    this.#watchRetryMaxDelayMs = configuredMaxDelay > 0 ? Math.min(MAX_TIMEOUT_MS, Math.floor(configuredMaxDelay)) : 0;
     this.#maxDuplicateGroups = params.maxDuplicateGroups ?? DEFAULT_MAX_DUPLICATE_GROUPS;
     this.#maintenance = { ...DEFAULT_QMD_MAINTENANCE };
+    this.#warn = params.onWarning ?? ((message: string) => console.warn(message));
     for (const [key, value] of Object.entries(params.maintenance ?? {}) as [keyof QmdMaintenanceConfig, number | undefined][]) {
       if (value !== undefined) this.#maintenance[key] = value;
     }
@@ -726,7 +769,16 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       this.#assertOpen();
       if (this.#watcher === starting) this.#watcher = { status: "ready", watcher: starting.watcher };
     }
-    await this.sync({ reason: "first-use" });
+    // Decouple startup availability from non-fatal embed or purge failures so FTS and memory_get stay live while
+    // bounded-backoff reconcile recovers in the background (strict receipts & recluster remain strict).
+    this.#tolerateNextSyncDegraded = true;
+    let initialSync: Promise<void>;
+    try {
+      initialSync = this.sync();
+    } finally {
+      this.#tolerateNextSyncDegraded = false;
+    }
+    await initialSync;
     this.#assertOpen();
   }
 
@@ -813,13 +865,23 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
 
   #scheduleWatchSync(attempt = 0): void {
     if (this.#watchTimer) clearTimeout(this.#watchTimer);
+    const maxDelay = this.#watchRetryMaxDelayMs > 0
+      ? Math.min(MAX_TIMEOUT_MS, this.#watchRetryMaxDelayMs)
+      : MAX_TIMEOUT_MS;
+    const delayMs = attempt > 0
+      ? Math.min(maxDelay, this.#watchRetryMs * 2 ** Math.min(attempt - 1, 30))
+      : WATCH_DEBOUNCE_MS;
     this.#watchTimer = setTimeout(() => {
       this.#watchTimer = undefined;
       if (this.#closed) return;
-      void this.#sync({ watchOnly: true }).catch(() => {
-        if (attempt < this.#watchRetries && !this.#closed && !this.#watchTimer) this.#scheduleWatchSync(attempt + 1);
+      const watchOnly = !this.#reconcilePending;
+      void this.#sync({ watchOnly }).then(() => {
+        if (!this.#embedDegradedError && !this.#purgeDegradedError) this.#reconcilePending = false;
+      }, () => {
+        const canRetry = this.#watchRetries === 0 || attempt < this.#watchRetries;
+        if (canRetry && !this.#closed && !this.#watchTimer) this.#scheduleWatchSync(attempt + 1);
       });
-    }, attempt > 0 ? WATCH_RETRY_MS : WATCH_DEBOUNCE_MS);
+    }, delayMs);
   }
 
   #assertOpen(): void {
@@ -912,6 +974,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
             ...(this.#fleetCommons ? [FLEET_COMMONS_COLLECTION] : [])];
           await prepareOodaCollections(opened.store, this.#dbPath, this.#oodaAgentId,
             this.#indexSources, projected, this.#legacyImport, this.#lifetime.signal);
+          await this.#pruneUnconfiguredCollections(opened.store, { ooda: true });
         } else {
           await this.#pruneUnconfiguredCollections(opened.store);
         }
@@ -939,14 +1002,30 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     return store;
   }
 
-  /** Drops collections no longer configured, marking analysis stale only when pruned documents fed the latest run. */
-  async #pruneUnconfiguredCollections(store: QMDStore): Promise<void> {
+  /**
+   * Drops collections no longer configured, marking analysis stale only when pruned documents fed the latest run.
+   * On OODA (`ooda: true`), prunes only unconfigured filesystem collections while explicitly preserving `legacy-*`
+   * import collections and all projected collections (`sessions`, `unblock-extracted`, `unblock-fleet`, user-owned).
+   */
+  async #pruneUnconfiguredCollections(store: QMDStore, { ooda = false }: { ooda?: boolean } = {}): Promise<void> {
     const configuredCollections = new Set(this.#collectionNames());
-    const staleCollections = (await store.getStatus()).collections
-      .map((collection) => collection.name)
-      .filter((collection) => !configuredCollections.has(collection));
-    // An empty collection may still have a receipt. Use the deletion transaction when it is actually pruned.
-    if (!this.#publishedExtraction && !staleCollections.includes(EXTRACTED_COLLECTION)) clearExtractedPublication(store.internal.db);
+    let staleCollections: string[];
+    if (ooda) {
+      const listed = new Map((await store.listCollections()).map((collection) => [collection.name, collection]));
+      const statusNames = (await store.getStatus()).collections.map((collection) => collection.name);
+      const candidates = new Set([...listed.keys(), ...statusNames]);
+      staleCollections = [...candidates].filter((collection) =>
+        !configuredCollections.has(collection) &&
+        !collection.startsWith("legacy-") &&
+        !listed.get(collection)?.projected,
+      );
+    } else {
+      staleCollections = (await store.getStatus()).collections
+        .map((collection) => collection.name)
+        .filter((collection) => !configuredCollections.has(collection));
+      // An empty collection may still have a receipt. Use the deletion transaction when it is actually pruned.
+      if (!this.#publishedExtraction && !staleCollections.includes(EXTRACTED_COLLECTION)) clearExtractedPublication(store.internal.db);
+    }
     if (staleCollections.length === 0) return;
     const latestRunId = latestAnalysisRunId(store.internal.db);
     let prunedAnalysisInput = false;
@@ -1274,10 +1353,17 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   async #updateOwingPurge(store: ManagerStore, phases: SyncPhases, collections?: readonly string[], force?: boolean) {
     // Sessions and extracted facts are QMD projected collections: `update()` never globs them.
     const analysisStore = store as Partial<AnalysisStore>;
+    const targetCollections = [...(collections ?? this.#indexCollections)];
     const updateStart = performance.now();
     try {
       const update = await updateOwingPurge(this.#cleanupRemovedDocuments ? analysisStore.internal?.db : undefined,
-        () => store.update({ collections: [...(collections ?? this.#indexCollections)] }));
+        () => store.update({ collections: targetCollections }));
+      for (const collection of targetCollections) this.#unavailableSources.delete(collection);
+      if (update.unavailable?.length) {
+        for (const item of update.unavailable) this.#unavailableSources.set(item.collection, item);
+        const summary = update.unavailable.map(item => `${item.collection} (${item.reason}: ${item.detail})`).join("; ");
+        this.#warn(`unblock-memory skipped unavailable collection root(s) with 0 deletions: ${summary}`);
+      }
       const changedDocuments = update.updated + update.removed;
       if ((update.indexed + changedDocuments > 0 || update.needsEmbedding > 0 || force) && analysisStore.internal) {
         this.#markAnalysisStale(analysisStore.internal.db);
@@ -1342,14 +1428,17 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     const status = await store.getStatus();
     const collections = await store.listCollections();
     this.#files = collections.reduce((total, collection) => total + collection.active_count, 0);
-    this.#dirty = (this.#embeddings && status.needsEmbedding > 0) || this.#watchCollections.size > 0;
+    this.#dirty = (this.#embeddings && status.needsEmbedding > 0) || this.#watchCollections.size > 0 ||
+      Boolean(this.#embedDegradedError || this.#purgeDegradedError);
   }
 
   sync(params?: MemorySyncParams): Promise<void> {
-    return this.#sync({ force: params?.force });
+    const tolerateDegraded = this.#tolerateNextSyncDegraded;
+    this.#tolerateNextSyncDegraded = false;
+    return this.#sync({ force: params?.force, tolerateDegraded });
   }
 
-  #sync({ force, watchOnly }: { force?: boolean; watchOnly?: boolean }): Promise<void> {
+  #sync({ force, watchOnly, tolerateDegraded }: { force?: boolean; watchOnly?: boolean; tolerateDegraded?: boolean }): Promise<void> {
     return this.#serializeIndexWrites(async () => {
       let watched: string[] = [];
       try {
@@ -1357,6 +1446,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         let attempted = false;
         let removedDocuments = 0;
         let updated: { store: ManagerStore; collections: string[] | undefined } | undefined;
+        let updateFailed = false;
         try {
           updated = await this.#enqueue(async () => {
             watched = [...this.#watchCollections];
@@ -1370,24 +1460,53 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
             removedDocuments = await this.#updateOwingPurge(store, phases, collections, force);
             return { store, collections };
           }, "sync");
+        } catch (error) {
+          updateFailed = true;
+          throw error;
         } finally {
-          // Even a failed update may have committed a prefix that owes this purge; sync resolves only once it certifies.
-          if (attempted) await this.#purgeRemoved(removedDocuments, phases);
+          // Even a failed update may have committed a prefix that owes this purge; keep durable debt on failure.
+          if (attempted) {
+            try {
+              await this.#purgeRemoved(removedDocuments, phases);
+              this.#purgeDegradedError = undefined;
+            } catch (purgeError) {
+              const message = purgeError instanceof Error ? purgeError.message : String(purgeError);
+              this.#purgeDegradedError = message;
+              this.#reconcilePending = true;
+              this.#warn(`unblock-memory purge degraded (debt retained for retry): ${message}`);
+              if (!tolerateDegraded && !updateFailed) throw purgeError;
+            }
+          }
         }
         if (!updated) return;
         const { store, collections } = updated;
         if (this.#embeddings) {
           const start = performance.now();
-          await this.#ensureSemanticChunking(store);
-          for (const collection of collections ?? [undefined]) {
-            await this.#embed(store, { collection, force, chunkStrategy: "semantic" });
+          try {
+            await this.#ensureSemanticChunking(store);
+            for (const collection of collections ?? [undefined]) {
+              await this.#embed(store, { collection, force, chunkStrategy: "semantic" });
+            }
+            this.#embedDegradedError = undefined;
+          } catch (embedError) {
+            const message = embedError instanceof Error ? embedError.message : String(embedError);
+            this.#embedDegradedError = message;
+            this.#reconcilePending = true;
+            this.#warn(`unblock-memory embedding degraded (serving FTS/memory_get; retry scheduled): ${message}`);
+            if (!tolerateDegraded) throw embedError;
+          } finally {
+            phases.embedMs = performance.now() - start;
           }
-          phases.embedMs = performance.now() - start;
         }
         await this.#enqueue(async () => {
           await this.#refreshIndexStatus(store);
           this.#lastSyncPhases = phases;
         }, "sync");
+        if (!this.#embedDegradedError && !this.#purgeDegradedError) {
+          this.#reconcilePending = false;
+        } else if (this.#watchMemory && !this.#closed && !this.#watchTimer) {
+          this.#scheduleWatchSync(1);
+        }
       } catch (error) {
         if (!this.#closed) for (const collection of watched) this.#watchCollections.add(collection);
         throw error;
@@ -1592,10 +1711,13 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         signal.throwIfAborted();
         const store = await this.#getAnalysisStore();
         const status = await store.getStatus();
-        if (status.needsEmbedding > 0) {
+        if (status.needsEmbedding > 0 || this.#embedDegradedError) {
           throw new Error(
-            `Memory analysis requires an up-to-date QMD vector index: ${status.needsEmbedding} chunks need embedding. ` +
-            "Run memory sync and retry memory_recluster after embedding finishes.",
+            status.needsEmbedding > 0
+              ? `Memory analysis requires an up-to-date QMD vector index: ${status.needsEmbedding} chunks need embedding. ` +
+                "Run memory sync and retry memory_recluster after embedding finishes."
+              : `Memory analysis requires an up-to-date QMD vector index: last embedding failed (${this.#embedDegradedError}). ` +
+                "Run memory sync and retry memory_recluster after embedding finishes.",
           );
         }
         return {
@@ -1962,21 +2084,29 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   ): Promise<CorpusMemorySearchResult[]> {
     const started = performance.now();
     const operation = "vector";
+    const telemetry = { vectorDegraded: 0, omittedOversizePassages: 0 };
     let results: CorpusMemorySearchResult[];
     try {
-      results = this.#freshFleetHits(await this.#search(query, opts));
+      results = this.#freshFleetHits(await this.#search(query, opts, telemetry));
     } catch (error) {
       this.#retrievalTelemetry.record(operation, { elapsedMs: performance.now() - started,
         outcome: opts?.signal?.aborted ? "cancelled" : "failed" });
       throw error;
     }
     this.#retrievalTelemetry.record(operation, { elapsedMs: performance.now() - started,
-      outcome: results.length ? "ok" : "empty", results: results.length,
-      contextChars: results.reduce((sum, hit) => sum + hit.snippet.length, 0) });
+      outcome: telemetry.vectorDegraded > 0 ? "degraded" : results.length ? "ok" : "empty",
+      results: results.length,
+      contextChars: results.reduce((sum, hit) => sum + hit.snippet.length, 0),
+      ...(telemetry.vectorDegraded > 0 ? { vectorDegraded: telemetry.vectorDegraded } : {}),
+      ...(telemetry.omittedOversizePassages > 0 ? { omittedOversizePassages: telemetry.omittedOversizePassages } : {}) });
     return results;
   }
 
-  async #search(query: string, opts?: CorpusSearchOptions): Promise<CorpusMemorySearchResult[]> {
+  async #search(
+    query: string,
+    opts: CorpusSearchOptions | undefined,
+    telemetry: { vectorDegraded: number; omittedOversizePassages: number },
+  ): Promise<CorpusMemorySearchResult[]> {
     return this.#runFenced(async () => {
       if (opts?.sources && !opts.sources.includes("memory")) return [];
       if (this.#sources.size === 0) return [];
@@ -1992,24 +2122,37 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       const store = await this.#getStore();
       opts?.signal?.throwIfAborted();
       const allowedPaths = this.#allowedPaths(collections, opts?.sessionFilter, opts?.requestContext);
+      const onOmitOversize = () => {
+        telemetry.omittedOversizePassages += 1;
+        if (opts?.timings && !opts.signal?.aborted) {
+          opts.timings.omittedOversizePassages = (opts.timings.omittedOversizePassages ?? 0) + 1;
+        }
+      };
       if (!this.#embeddings) {
         const native = store as QMDStore;
         const hits = await discoverLaneCandidates(native, query, collections, "lex", { signal: opts?.signal,
           allowedPaths, candidatesPerLane: opts?.maxResults ?? 5 });
         return this.#renderSearchHits(hits.map(hit => ({
           ...hit, chunkPos: hit.bestChunkPos, chunkLen: hit.bestChunk.length, displayPath: hit.file, score: hit.bm25?.score ?? 0,
-        })), store, opts);
+        })), store, opts, false, undefined, onOmitOversize);
       }
+      const onDegraded: LaneCandidateOptions["onDegraded"] = ({ lane, error }) => {
+        telemetry.vectorDegraded += 1;
+        if (opts?.timings && !opts.signal?.aborted) {
+          opts.timings.vectorDegraded = (opts.timings.vectorDegraded ?? 0) + 1;
+        }
+        this.#warn(`unblock-memory ${lane} retrieval degraded: ${error.message}`);
+      };
       const limit = opts?.maxResults ?? 5, minScore = opts?.minScore ?? 0.3;
       const hits = this.#vectorDbPath
         ? (await scanQueryVector(store as QMDStore, this.#vectorDbPath, query, limit, collections,
-          { allowedPaths, signal: opts?.signal })).filter(hit => hit.score >= minScore)
+          { allowedPaths, signal: opts?.signal, onDegraded })).filter(hit => hit.score >= minScore)
           .map(({ filepath: file, displayPath, body = "", chunkPos = 0, chunkLen = 0, score, ref, modifiedAt }) =>
             ({ file, displayPath, body, bestChunk: body.slice(chunkPos, chunkPos + chunkLen), chunkPos, chunkLen, score, ref,
               ...(modifiedAt ? { modifiedAt } : {}) }))
-        : await store.vsearch(query, { collection: collections, limit, minScore, allowedPaths, expand: false });
+        : await store.vsearch(query, { collection: collections, limit, minScore, allowedPaths, expand: false, onDegraded });
       opts?.signal?.throwIfAborted();
-      return this.#renderSearchHits(hits, store, opts);
+      return this.#renderSearchHits(hits, store, opts, false, undefined, onOmitOversize);
     });
   }
 
@@ -2092,9 +2235,20 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     const { timings, signal } = opts;
     const RRF_K = 60;
     const hits = new Map<string, { hit: PassageHit; rrfScore: number; topRank: number }>();
-    const laneOptions = { signal, allowedPaths,
+    const laneOptions: LaneCandidateOptions = { signal, allowedPaths,
       ...(this.#candidatesPerLane !== undefined ? { candidatesPerLane: this.#candidatesPerLane } : {}) };
     const trace = vectorTrace(timings, signal);
+    const onDegraded: LaneCandidateOptions["onDegraded"] = ({ lane, error }) => {
+      if (timings && !signal?.aborted) {
+        timings.vectorDegraded = (timings.vectorDegraded ?? 0) + 1;
+      }
+      this.#warn(`unblock-memory ${lane} retrieval degraded (serving BM25/FTS): ${error.message}`);
+    };
+    const onOmitOversize = () => {
+      if (timings && !signal?.aborted) {
+        timings.omittedOversizePassages = (timings.omittedOversizePassages ?? 0) + 1;
+      }
+    };
     // File-backed worker path: start the vec query embedding (model threads) before the synchronous BM25 scan so the two
     // overlap. Lanes still merge lex-then-vec, so RRF scores and tie-breaking match the sequential order. `vectorMs`
     // spans from the embedding's start, so its stage parts (embedding + worker scan) never exceed it.
@@ -2118,7 +2272,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         let candidates;
         if (timings) timings.activeLane = lane;
         const discover = () => discoverLaneCandidates(store, queries[lane], collections, lane, { ...laneOptions,
-          ...(lane === "vec" ? { vectorDbPath: this.#vectorDbPath, trace, queryEmbedding } : {}) });
+          ...(lane === "vec" ? { vectorDbPath: this.#vectorDbPath, trace, queryEmbedding, onDegraded } : {}) });
         try {
           candidates = lane === "vec" && endVector ? await discover().finally(endVector)
             : await timeStage(lane === "lex" ? "bm25Ms" : "vectorMs", timings, signal, discover);
@@ -2165,13 +2319,14 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       score: entry.rrfScore + (entry.topRank === 1 ? 0.05 : entry.topRank <= 3 ? 0.02 : 0),
     })).sort((a, b) => b.score - a.score);
     opts.signal?.throwIfAborted();
-    return timeStage("passageMs", timings, signal, () => this.#renderSearchHits(fused, store, opts, true, documents));
+    return timeStage("passageMs", timings, signal, () => this.#renderSearchHits(fused, store, opts, true, documents, onOmitOversize));
   }
 
   async #renderSearchHits(
     hits: readonly PassageHit[],
     store: ManagerStore, opts?: Pick<CorpusSearchOptions, "maxSnippetChars" | "signal" | "sessionFilter" | "requestContext">, whisperer = false,
     documents = new Map<string, PassageDocument>(),
+    onOmitOversize?: () => void,
   ): Promise<CorpusMemorySearchResult[]> {
     const tokenizer = this.#embeddings ? (store as Partial<AnalysisStore>).internal?.llm : undefined;
     const results: SessionHashHit[] = [];
@@ -2189,7 +2344,10 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       // turn/message context exceeds their budget. Ordinary search is unchanged.
       // Fleet Commons passages are bounded to the budget by renderFleetHit instead.
       const uri = parseQmdUri(hit.file);
-      if (uri?.collection !== FLEET_COMMONS_COLLECTION && hit.bestChunk.length > (opts?.maxSnippetChars ?? Infinity)) continue;
+      if (uri?.collection !== FLEET_COMMONS_COLLECTION && hit.bestChunk.length > (opts?.maxSnippetChars ?? Infinity)) {
+        onOmitOversize?.();
+        continue;
+      }
       const { ref } = hit;
       const locator: RecallLocatorBase | undefined = this.#trackRecallLocators ? {
         docHash: ref?.docHash,
@@ -2198,7 +2356,12 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         chunkLen: ref?.chunkLen ?? hit.chunkLen,
       } : undefined;
       if (uri?.collection === EXTRACTED_COLLECTION) {
-        const item = renderExtractedHit(hit, current.get(hit.file), locator, opts?.maxSnippetChars);
+        const record = current.get(hit.file);
+        if (record !== undefined && record.text.length > (opts?.maxSnippetChars ?? Infinity)) {
+          onOmitOversize?.();
+          continue;
+        }
+        const item = renderExtractedHit(hit, record, locator, opts?.maxSnippetChars);
         if (item) results.push(item);
         continue;
       }
@@ -2231,6 +2394,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         tokenizer, maxSnippetChars: opts?.maxSnippetChars, whisperer,
       });
       if (item) results.push(item);
+      else if (whisperer && hit.bestChunk.trim() && hit.bestChunk.length > MEMORY_PASSAGE_CHARS) onOmitOversize?.();
     }
     // Expansion above can yield; do not hand off a transcript revoked during token counting.
     if (checkSessions) this.#refreshSessionMetadata();
@@ -2574,6 +2738,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       sources.push(source);
       corpora.set(source.corpus, sources);
     }
+    const degraded = this.#degradedState();
     return {
       backend: "builtin",
       provider: "unblock-memory",
@@ -2582,7 +2747,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       workspaceDir: this.#workspaceDir,
       dbPath: this.#dbPath,
       sources: ["memory"],
-      vector: { enabled: this.#embeddings, available: this.#embeddings && !this.#dirty },
+      vector: { enabled: this.#embeddings, available: this.#embeddings && !this.#dirty && !this.#embedDegradedError },
       custom: {
         corpora: [...corpora].map(([name, sources]) => sources[0]?.kind === "sessions"
           ? { name, kind: "sessions", chatTypes: sources[0].chatTypes }
@@ -2592,6 +2757,8 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
               paths: sources.map((source) => source.configuredPath),
             }),
         ...(this.#watchError ? { watchError: this.#watchError } : {}),
+        ...(this.#unavailableSources.size ? { unavailableSources: [...this.#unavailableSources.values()] } : {}),
+        ...(degraded ? { degraded } : {}),
       },
     };
   }

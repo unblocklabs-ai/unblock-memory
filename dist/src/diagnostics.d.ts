@@ -178,6 +178,8 @@ export declare class WhispererDiagnostics {
                         generationMs?: number | undefined;
                         metadataReloads?: number | undefined;
                         vectorScanAttempts?: number | undefined;
+                        vectorDegraded?: number | undefined;
+                        omittedOversizePassages?: number | undefined;
                         elapsedMs?: number | undefined;
                         topicsPlanned?: number | undefined;
                         topicsCompleted?: number | undefined;

@@ -226,7 +226,8 @@
     "readerCacheMaxEntries": 64
   },
   "manager": {
-    "watchRetries": 1,
+    "watchRetries": 0,
+    "watchRetryMaxDelayMs": 60000,
     "maxDuplicateGroups": 10
   },
   "qmdMaintenance": {

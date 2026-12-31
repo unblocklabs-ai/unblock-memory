@@ -307,8 +307,17 @@ export async function syncProjectedOwingPurge(store, collection, documents, opti
     }
     const before = projectionFootprint(db);
     let settled = false;
-    const result = await mutateOwingPurge(db, "removed", () => store.syncProjectedCollection(collection, documents, options), result => (settled = projectionPurgeMode({ written: result.upserted, withdrawn: result.retracted }, { before, after: projectionFootprint(db) })));
+    // Use QMD v3.5.1's `onEmbedFailure: "report"` when embedding inline so a document-local embed error never skips
+    // the post-sync verified purge of already-committed retractions; strict callers still reject after the purge settles.
+    const syncOptions = options?.embed ? { ...options, onEmbedFailure: "report" } : options;
+    const result = await mutateOwingPurge(db, "removed", () => store.syncProjectedCollection(collection, documents, syncOptions), result => (settled = projectionPurgeMode({ written: result.upserted, withdrawn: result.retracted }, { before, after: projectionFootprint(db) })));
     // The settled token is already durable debt; the purge certifies it (or the leftovers a clean sync still finds).
     await purgeWithDebt(store, settled || "superseded", result.retracted, false, maintenance);
+    if (options?.onEmbedFailure !== "report" && result.embedResult && (!result.embedResult.complete || result.embedResult.errors > 0)) {
+        if (result.embedResult.errors > 0) {
+            throw new Error(`Projected collection '${collection}' has ${result.embedResult.errors} failed embedding chunks`);
+        }
+        throw new Error(`Projected collection '${collection}' embedding did not complete (${result.embedResult.stopReason}, ${result.embedResult.docsRemaining} remaining)`);
+    }
     return result;
 }

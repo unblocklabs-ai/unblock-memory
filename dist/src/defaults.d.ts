@@ -237,6 +237,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
     };
     manager: {
         watchRetries: number;
+        watchRetryMaxDelayMs: number;
         maxDuplicateGroups: number;
     };
     qmdMaintenance: {

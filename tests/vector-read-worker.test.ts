@@ -111,11 +111,14 @@ test("native manager uses the reader for both search paths and joins it on close
   const { root, dbPath, store, source, scan, workers } = await fixture(t);
   const llm = store.internal.llm!;
   const query = "semantic match";
-  t.mock.method(Object.getPrototypeOf(llm) as typeof llm, "embed", async (text: string, opts: { isQuery: boolean }) => {
+  const proto = Object.getPrototypeOf(llm) as typeof llm;
+  const mockEmbed = async (text: string, opts?: { isQuery?: boolean }) => {
     assert.equal(text, formatQueryForEmbedding(query, scan.model));
-    assert.equal(opts.isQuery, true);
+    assert.equal(opts?.isQuery, true);
     return { embedding: scan.embedding, model: scan.model };
-  });
+  };
+  t.mock.method(proto, "embed", mockEmbed);
+  t.mock.method(proto, "embedStrict", mockEmbed);
   const manager = new QmdMemoryManager({ dbPath, workspaceDir: root, sources: [source] });
   t.after(() => manager.close());
   const direct = await manager.search(query, { minScore: 0.9 });

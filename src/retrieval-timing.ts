@@ -5,7 +5,10 @@ export const timingFields = ["setupMs", "queueWaitMs", "metadataMs", "storeSetup
   "vectorOtherMs", "passageMs", "candidatePrepMs", "retrievalOtherMs", "brightnessMs", "activeCheckMs",
   "redundancyMs", "renderMs", "derivedWaitMs", "otherMs"] as const;
 type TimingField = typeof timingFields[number] | "retrievalMs" | "judgeMs" | "generationMs";
-export type RetrievalTimings = Partial<Record<TimingField | "metadataReloads" | "vectorScanAttempts", number>> & {
+export type RetrievalTimings = Partial<Record<
+  TimingField | "metadataReloads" | "vectorScanAttempts" | "vectorDegraded" | "omittedOversizePassages",
+  number
+>> & {
   /** Active queue holder at arrival, or the queued predecessor if dispatch hasn't started. */
   queueHolder?: string;
   activeLane?: "lex" | "vec";

@@ -31,9 +31,8 @@ export async function reviewFixture(t?: AfterContext): Promise<{
   const insert = async (text: string, collection = source.collection) => {
     const hash = `hash-${++count}`, path = `note-${count}.md`;
     await writeFile(join(source.root, path), text);
-    db.prepare("INSERT INTO content(hash, doc, created_at) VALUES (?, ?, 'now')").run(hash, text);
-    db.prepare(`INSERT INTO documents(collection, path, title, hash, created_at, modified_at, active)
-      VALUES (?, ?, 'Note', ?, 'now', 'now', 1)`).run(collection, path, hash);
+    store.internal.insertContent(hash, text, "now");
+    store.internal.insertDocument(collection, path, "Note", hash, "now", "now");
     db.prepare(`INSERT INTO content_vectors(hash, seq, pos, chunk_len, model, embedded_at)
       VALUES (?, 0, 0, ?, 'model', 'now')`).run(hash, text.length);
     return { hash, path, uri: `qmd://${collection}/${path}`, text };

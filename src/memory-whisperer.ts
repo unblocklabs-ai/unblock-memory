@@ -651,6 +651,8 @@ function finalizeTurnDiagnostics(params: {
     measurement.outcome = timedOut ? "timed_out" : "cancelled";
     turn.reason = timedOut ? "deadline" : "cancelled";
     params.onAborted(timedOut ? "timed_out" : "cancelled");
+  } else if ((measurement.vectorDegraded ?? 0) > 0 && measurement.outcome === "empty") {
+    measurement.outcome = "degraded";
   }
   const { requestsSucceeded = 0, requestsFailed = 0, skippedBeforeDispatch = 0, abortedInFlight = 0,
     providerTimeout = 0, judgmentsDeadline = 0, remainingJudgeBudgetMs } = turn.search ?? {};

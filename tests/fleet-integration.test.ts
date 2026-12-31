@@ -33,7 +33,12 @@ function fleetStore(hits: readonly VectorHit[]) {
   const searches: Array<{ collections: string[]; allowed?: readonly string[] }> = [];
   const store: ManagerStore = {
     async update() { return { collections: 0, indexed: 0, updated: 0, unchanged: 0, removed: 0, skipped: 0, needsEmbedding: 0 }; },
-    async embed() { return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 }; },
+    async embed() {
+      return {
+        complete: true, stopReason: "done" as const, docsProcessed: 0, docsEmbedded: 0, docsFailed: 0, docsRemaining: 0,
+        chunksEmbedded: 0, chunksReused: 0, errors: 0, durationMs: 0,
+      };
+    },
     async getStatus() { return { totalDocuments: 0, needsEmbedding: 0, hasVectorIndex: true, collections: [] }; },
     async listCollections() {
       return [...active].map(([name, active_count]) => ({ name, pwd: "", glob_pattern: "", doc_count: active_count, active_count,
@@ -129,7 +134,10 @@ test("Fleet hits selected by an early topic are revalidated when the whole searc
     dbPath, curationPath: join(dir.path, "cache.sqlite"), workspaceDir: dir.path, sources: [],
     storeFactory: async () => ({
       ...qmd,
-      embed: async () => ({ docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 }),
+      embed: async () => ({
+        complete: true, stopReason: "done" as const, docsProcessed: 0, docsEmbedded: 0, docsFailed: 0, docsRemaining: 0,
+        chunksEmbedded: 0, chunksReused: 0, errors: 0, durationMs: 0,
+      }),
       syncProjectedCollection: (collection, docs, options) => qmd.syncProjectedCollection(collection, docs, { ...options, embed: false }),
       async discoverCandidates(options: Parameters<typeof qmd.discoverCandidates>[0]) {
         if (options.query === "advance clock") { clock = expiring.expiresAt!; return []; }

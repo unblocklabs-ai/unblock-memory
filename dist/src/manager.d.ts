@@ -1,7 +1,7 @@
 import { DEFAULTS } from "./defaults.js";
 import type { ExtractionConfig } from "./extraction-config.js";
 import { type FleetCommonsConfig, type FleetCommonsSyncResult } from "./fleet-commons.js";
-import type { QMDStore } from "@unblocklabs/qmd";
+import type { QMDStore, SourceUnavailable } from "@unblocklabs/qmd";
 import { type AnalysisRunner, type MemoryAnalysisSummary, type MemoryClusterDetail, type MemoryClusterList, type MemoryClusterSort, type MemoryReclusterOptions } from "./analysis.js";
 import type { CorpusMemorySearchResult, CorpusSearchOptions, MemoryEmbeddingProbeResult, MemoryProviderStatus, MemoryReadCursor, MemoryReadResult, MemoryRequestContext, MemorySearchManagerContract, MemorySyncParams } from "./contracts.js";
 import type { ChatType } from "./session-chat-type.js";
@@ -106,6 +106,12 @@ export declare function buildReadResult({ content, path, from: start, lines, cur
 export declare class QmdMemoryManager implements MemorySearchManagerContract {
     #private;
     diagnostics(): Promise<{
+        scope: string;
+        unavailableSources?: SourceUnavailable[] | undefined;
+        degraded?: {
+            embedError?: string;
+            purgeError?: string;
+        } | undefined;
         projectorVersion: number;
         semanticChunkingVersion: number | null | undefined;
         sessionsNeedingProjection: number;
@@ -156,6 +162,8 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
                         generationMs?: number | undefined;
                         metadataReloads?: number | undefined;
                         vectorScanAttempts?: number | undefined;
+                        vectorDegraded?: number | undefined;
+                        omittedOversizePassages?: number | undefined;
                         elapsedMs?: number | undefined;
                         topicsPlanned?: number | undefined;
                         topicsCompleted?: number | undefined;
@@ -190,7 +198,6 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
             purgeMs: number;
             embedMs: number;
         } | undefined;
-        scope: string;
     }>;
     constructor(params: {
         dbPath: string;
@@ -211,12 +218,18 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
         trackRecallLocators?: boolean;
         /** `retrieval.candidatesPerLane`: passages per lane before fusion (default 10; `0` = backend maximum). */
         candidatesPerLane?: number;
-        /** Retries of a failed watch-triggered sync before waiting for the next change (default 1; `0` = none). */
+        /** Retries of a failed watch/reconcile sync before waiting for the next change (`0` = unlimited bounded-backoff retries). */
         watchRetries?: number;
+        /** Base retry delay in ms after a failed watch/reconcile sync (default `DEFAULTS.sqlite.watchRetryMs`). */
+        watchRetryMs?: number;
+        /** Ceiling on exponential retry backoff in ms (`0` = uncapped up to Node's timer ceiling; default 60s). */
+        watchRetryMaxDelayMs?: number;
         /** Exact-duplicate groups turned into review tasks per cluster page (default 10; `0` = unlimited). */
         maxDuplicateGroups?: number;
         /** QMD purge maintenance policy (`qmdMaintenance`); unset fields take {@link DEFAULT_QMD_MAINTENANCE}. */
         maintenance?: Partial<QmdMaintenanceConfig>;
+        /** Warning sink for degraded embed/purge/unavailable-root notices (default `console.warn`). */
+        onWarning?: (message: string) => void;
     });
     start(): Promise<void>;
     /**

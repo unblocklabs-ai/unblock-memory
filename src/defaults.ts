@@ -116,6 +116,7 @@ const ranges: Record<string, readonly [number, number]> = {
   // `0` = an owed commit sync waits for every overlapping retrieval wake to settle (unbounded deferral).
   "sessionSync.maxWakeDeferralMs": [0, TIMER],
   "startup.jitterMaxMs": [0, TIMER],
+  "manager.watchRetryMaxDelayMs": [0, TIMER],
   "sqlite.hotPathBusyTimeoutMs": [0, TIMER],
   // Compared against wall-clock deltas (never armed as timers): `0` = immediate / no cooldown.
   "qmdMaintenance.supersededOptimizeIntervalMs": [0, COUNT],

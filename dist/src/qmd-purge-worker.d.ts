@@ -71,7 +71,7 @@ export type PurgeRunOptions = {
 };
 /** Inactive (retracted) document tombstones: removed-document residue that only the `removed` purge erases. */
 export declare function hasInactiveDocuments(db: MaintenanceDb): boolean;
-/** Cheap existence probe for leftover purge work (inactive tombstones, unreferenced content, orphan vectors). */
+/** Cheap existence probe for leftover purge work (inactive tombstones, unreferenced content, orphan vectors/ledger). */
 export declare function hasPendingPurgeRows(db: MaintenanceDb): boolean;
 /** Whether `db` zeroes freed pages (`secure_delete` = 1). `FAST` (2) and `OFF` leave freelist pages, plaintext included. */
 export declare function secureDeleteEnabled(db: MaintenanceDb): boolean;
