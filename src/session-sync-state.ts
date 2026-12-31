@@ -63,11 +63,16 @@ export type SessionManifest = {
   generation?: number;
   ignoredSessions?: Record<string, string>;
   failedSessions?: Record<string, string>;
+  /** Consecutive failure counts for each entry in `failedSessions` on its recorded fingerprint. */
+  failedSessionAttempts?: Record<string, number>;
+  /** Repeatedly failing windows quarantined by source fingerprint; automatically retried once the fingerprint changes. */
+  quarantinedSessions?: Record<string, string>;
   /** Host-archived windows by archive fingerprint: never failures, re-read once their archive changes or is restored. */
   coldSessions?: Record<string, string>;
   /**
-   * Document paths QMD may hold for cold or failed windows with no `sessions` entry (QMD accepted a projection but the
-   * manifest write was interrupted): reserved for their owner and retracted when it is deleted or restored empty.
+   * Document paths QMD may hold for cold, failed or quarantined windows with no `sessions` entry (QMD accepted a
+   * projection but the manifest write was interrupted): reserved for their owner and retracted when it is deleted or
+   * restored empty.
    */
   preservedSessionPaths?: Record<string, string>;
   sessions: Record<string, IndexedSession>;
@@ -76,7 +81,7 @@ export type SessionManifest = {
 export type SessionSyncReceipt =
   | { status: "running"; phase: "queued" | "projecting" | "indexing"; startedAt: string; attempt: number }
   | ({ status: "completed"; startedAt: string; completedAt: string } & SessionSyncResult)
-  | { status: "failed"; startedAt: string; completedAt: string; error: string };
+  | ({ status: "failed"; startedAt: string; completedAt: string; error: string } & Partial<SessionSyncResult>);
 
 function emptySessionManifest(): SessionManifest {
   return { version: MANIFEST_VERSION, sessions: {} };
@@ -90,6 +95,16 @@ function sanitizeStringMap(value: unknown): Record<string, string> | undefined {
   return Object.keys(valid).length ? valid : undefined;
 }
 
+function sanitizePositiveIntMap(value: unknown, allowedKeys?: Readonly<Record<string, string>>): Record<string, number> | undefined {
+  if (!isRecord(value)) return undefined;
+  const valid = Object.fromEntries(
+    Object.entries(value).filter(([id, entry]) =>
+      id.length > 0 && (!allowedKeys || Object.hasOwn(allowedKeys, id)) &&
+      typeof entry === "number" && Number.isSafeInteger(entry) && entry > 0),
+  ) as Record<string, number>;
+  return Object.keys(valid).length ? valid : undefined;
+}
+
 function parseSessionManifest(value: unknown, label: string): SessionManifest {
   if (!isRecord(value) || value.version !== MANIFEST_VERSION || !isRecord(value.sessions)) {
     throw new Error(`unsupported unblock-memory session manifest: ${label}`);
@@ -99,6 +114,16 @@ function parseSessionManifest(value: unknown, label: string): SessionManifest {
     const valid = sanitizeStringMap(value.failedSessions);
     if (valid) parsed.failedSessions = valid;
     else delete parsed.failedSessions;
+  }
+  if (value.failedSessionAttempts !== undefined) {
+    const valid = parsed.failedSessions ? sanitizePositiveIntMap(value.failedSessionAttempts, parsed.failedSessions) : undefined;
+    if (valid) parsed.failedSessionAttempts = valid;
+    else delete parsed.failedSessionAttempts;
+  }
+  if (value.quarantinedSessions !== undefined) {
+    const valid = sanitizeStringMap(value.quarantinedSessions);
+    if (valid) parsed.quarantinedSessions = valid;
+    else delete parsed.quarantinedSessions;
   }
   if (value.preservedSessionPaths !== undefined) {
     const valid = sanitizeStringMap(value.preservedSessionPaths);
@@ -255,7 +280,8 @@ export function legacySessionArtifactsRetirable(stateDir: string, read: () => Se
   if (![...LEGACY_ARTIFACTS, LEGACY_PROJECTION_DIR].some(name => lstatSync(join(stateDir, name), { throwIfNoEntry: false }))) return false;
   const manifest = read();
   if (manifest.generation === undefined) return false;
-  return [...Object.keys(manifest.failedSessions ?? {}), ...Object.keys(manifest.coldSessions ?? {})].every(sessionId => {
+  return [...Object.keys(manifest.failedSessions ?? {}), ...Object.keys(manifest.quarantinedSessions ?? {}),
+    ...Object.keys(manifest.coldSessions ?? {})].every(sessionId => {
     const documentPath = manifest.sessions[sessionId]?.documentPath ?? manifest.preservedSessionPaths?.[sessionId];
     return !documentPath ||
       !lstatSync(join(stateDir, LEGACY_PROJECTION_DIR, ...documentPath.split("/")), { throwIfNoEntry: false })?.isFile();

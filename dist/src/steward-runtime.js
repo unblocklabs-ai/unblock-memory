@@ -83,31 +83,95 @@ import { autoApplySkillProposals, runStewardSkillsPass, SKILLS_WORK_KIND, } from
 import { afterStartupJitter } from "./startup-jitter.js";
 /* ═════════════════════════ Background semaphore ═════════════════════════ */
 const BACKGROUND_SLOTS = Symbol.for("unblock-memory.steward.backgroundSlots");
+const DEFAULT_BACKGROUND_SLOT_LEASE_MS = 30 * 60_000;
+const MAX_SLOT_TIMER_MS = 2_147_483_647;
 function slots() {
     const global = globalThis;
     global[BACKGROUND_SLOTS] ??= { active: 0 };
     return global[BACKGROUND_SLOTS];
 }
+function wakeSlotWaiters(state) {
+    const waiting = [...state.waiters ?? []];
+    state.waiters?.clear();
+    for (const wake of waiting)
+        queueMicrotask(wake);
+}
+function releaseSlotHolder(state, holder) {
+    if (holder.released)
+        return false;
+    holder.released = true;
+    if (holder.releaseTimer) {
+        clearTimeout(holder.releaseTimer);
+        holder.releaseTimer = undefined;
+    }
+    state.holders?.delete(holder);
+    state.active = Math.max(0, state.active - 1);
+    return true;
+}
+function reapExpiredBackgroundSlots(state, nowMs) {
+    if (!state.holders?.size)
+        return false;
+    let reaped = false;
+    for (const holder of [...state.holders]) {
+        if (holder.expiresAt <= nowMs && releaseSlotHolder(state, holder))
+            reaped = true;
+    }
+    if (reaped)
+        wakeSlotWaiters(state);
+    return reaped;
+}
+function armSlotExpiryTimer(state, holder) {
+    if (holder.released || !Number.isFinite(holder.expiresAt))
+        return;
+    const remaining = holder.expiresAt - Date.now();
+    if (remaining <= 0) {
+        if (releaseSlotHolder(state, holder))
+            wakeSlotWaiters(state);
+        return;
+    }
+    holder.releaseTimer = setTimeout(() => {
+        holder.releaseTimer = undefined;
+        if (holder.released)
+            return;
+        if (Date.now() >= holder.expiresAt) {
+            if (releaseSlotHolder(state, holder))
+                wakeSlotWaiters(state);
+        }
+        else {
+            armSlotExpiryTimer(state, holder);
+        }
+    }, Math.min(remaining, MAX_SLOT_TIMER_MS));
+    holder.releaseTimer.unref?.();
+}
 /** Process-wide (all agents, all plugin instances) background Steward slot; returns a one-shot release or undefined at capacity. */
-export function tryAcquireBackgroundSlot(maxActive) {
+export function tryAcquireBackgroundSlot(maxActive, options) {
+    const leaseMs = options?.leaseMs ?? DEFAULT_BACKGROUND_SLOT_LEASE_MS;
+    if (!Number.isSafeInteger(leaseMs) || leaseMs < 0)
+        throw new RangeError("leaseMs must be an integer >= 0");
+    const now = options?.now ?? Date.now;
+    const nowMs = now();
     const state = slots();
+    reapExpiredBackgroundSlots(state, nowMs);
     if (maxActive > 0 && state.active >= maxActive)
         return undefined;
+    const holder = {
+        acquiredAt: nowMs,
+        expiresAt: leaseMs > 0 ? nowMs + leaseMs : Infinity,
+        released: false,
+    };
+    (state.holders ??= new Set()).add(holder);
     state.active += 1;
-    let released = false;
+    if (leaseMs > 0 && options?.now === undefined)
+        armSlotExpiryTimer(state, holder);
     return () => {
-        if (released)
-            return;
-        released = true;
-        state.active = Math.max(0, state.active - 1);
-        const waiting = [...state.waiters ?? []];
-        state.waiters?.clear();
-        for (const wake of waiting)
-            queueMicrotask(wake);
+        if (releaseSlotHolder(state, holder))
+            wakeSlotWaiters(state);
     };
 }
-export function activeBackgroundStewards() {
-    return slots().active;
+export function activeBackgroundStewards(nowMs = Date.now()) {
+    const state = slots();
+    reapExpiredBackgroundSlots(state, nowMs);
+    return state.active;
 }
 /** One Expectations pass, shared by the background tick and `memory-steward expectations --run`. */
 function expectationsPassOptions(stewardConfig, base, runner, databasePath) {
@@ -357,8 +421,47 @@ class StewardShutdownError extends Error {
     constructor() { super("gateway stopping"); }
 }
 const cleanedRetiredWork = new Set();
+function rotateOrder(items, startOffset) {
+    if (items.length <= 1)
+        return [...items];
+    const offset = ((startOffset % items.length) + items.length) % items.length;
+    return offset === 0 ? [...items] : [...items.slice(offset), ...items.slice(0, offset)];
+}
+/** Extracts a concise failure summary from a returned pass result so returned failures are logged and trigger rotation. */
+function describePassFailure(result) {
+    if (!result || typeof result !== "object")
+        return undefined;
+    const record = result;
+    if (record.status === "failed") {
+        if (typeof record.reason === "string" && record.reason.trim())
+            return record.reason.trim();
+        if (Array.isArray(record.errors)) {
+            const joined = record.errors.filter((e) => typeof e === "string" && e.trim().length > 0).join("; ");
+            if (joined)
+                return joined;
+        }
+        return "failed";
+    }
+    if (typeof record.distillationError === "string" && record.distillationError.trim()) {
+        return record.distillationError.trim();
+    }
+    if (typeof record.failed === "number" && record.failed > 0) {
+        const items = Array.isArray(record.items) ? record.items : [];
+        const detail = items.find(item => item?.outcome === "failed" && typeof item.detail === "string" && item.detail.trim())?.detail;
+        return typeof detail === "string" ? `${record.failed} item(s) failed (${detail.trim()})` : `${record.failed} item(s) failed`;
+    }
+    return undefined;
+}
 export function createStewardRuntime(api, options) {
     const { dbPathForAgent, transcriptDbForAgent, workspaceDirForAgent, listAgents, openWorkStore } = options;
+    if (options.backgroundSlotLeaseMs !== undefined && (!Number.isSafeInteger(options.backgroundSlotLeaseMs) || options.backgroundSlotLeaseMs < 0)) {
+        throw new RangeError("backgroundSlotLeaseMs must be an integer >= 0");
+    }
+    const slotLeaseMs = options.backgroundSlotLeaseMs !== undefined
+        ? options.backgroundSlotLeaseMs
+        : options.config.maxPassMinutes > 0
+            ? Math.max(DEFAULT_BACKGROUND_SLOT_LEASE_MS, options.config.maxPassMinutes * 60_000 + 5 * 60_000)
+            : DEFAULT_BACKGROUND_SLOT_LEASE_MS;
     const owner = `steward:${process.pid}:${randomUUID()}`;
     const openStores = new Set();
     let lifetime = new AbortController();
@@ -398,8 +501,14 @@ export function createStewardRuntime(api, options) {
             timezone: resolveTimezone(options.timezone ?? api.config?.agents?.defaults?.userTimezone?.trim()),
         }, options.pluginConfig));
         lastCaptainsLogResults.set(agentId, result);
-        if (result.distillationError)
-            api.logger.warn(`unblock-memory steward captains_log (${agentId}): ${result.distillationError}`);
+        if (!signal.aborted) {
+            if (result.distillationError) {
+                api.logger.warn(`unblock-memory steward captains_log (${agentId}): ${result.distillationError}`);
+            }
+            else if (result.status === "failed") {
+                api.logger.warn(`unblock-memory steward captains_log (${agentId}): ${result.reason}`);
+            }
+        }
         return result;
     };
     const runPass = async (name, agentId, store, dbPath, runner, signal, manual = false, getMemory = options.memory) => {
@@ -557,11 +666,14 @@ export function createStewardRuntime(api, options) {
     // Independent clocks; a busy lane never owns the scheduler. The semaphore controls only executing work.
     const dueTimes = new Map();
     const durableClocks = new Map();
+    const passRotationOffsets = new Map();
+    const recentlyFailedTasks = new Set();
     const workClocks = (db, agentId) => db.prepare(`SELECT kind, attempt, status,
     CASE WHEN status='running' THEN lease_until ELSE due_at END AS due FROM work_items WHERE scope=?`).all(agentId);
     const clockVersion = (row) => row ? `${row.attempt}:${row.status}:${row.due}` : "";
     const queued = new Map();
     const active = new Map();
+    let enqueueSeq = 0;
     let dueTimer;
     const armDueTimer = () => {
         clearTimeout(dueTimer);
@@ -579,18 +691,35 @@ export function createStewardRuntime(api, options) {
     };
     const pump = () => {
         slots().waiters?.delete(pump);
-        const pending = [...queued.values()].sort((a, b) => a.due - b.due);
+        const nowMs = Date.now();
+        const pending = [...queued.values()].sort((a, b) => {
+            const aFailed = Number(recentlyFailedTasks.has(a.key));
+            const bFailed = Number(recentlyFailedTasks.has(b.key));
+            if (aFailed !== bFailed)
+                return aFailed - bFailed;
+            // Once both tasks are due now, preserve the rotated enqueue order so earlier-started failing tasks cannot defeat rotation.
+            if (a.due <= nowMs && b.due <= nowMs)
+                return a.order - b.order;
+            return (a.order - b.order) || (a.due - b.due);
+        });
         for (const task of pending) {
             if (lifetime.signal.aborted)
                 break;
-            const release = tryAcquireBackgroundSlot(options.config.maxActiveBackground);
+            const release = tryAcquireBackgroundSlot(options.config.maxActiveBackground, { leaseMs: slotLeaseMs });
             if (!release) {
                 (slots().waiters ??= new Set()).add(pump);
                 break;
             }
             queued.delete(task.key);
             active.set(task.key, task);
-            void task.run().finally(() => {
+            let runPromise;
+            try {
+                runPromise = task.run();
+            }
+            catch (error) {
+                runPromise = Promise.reject(error);
+            }
+            void runPromise.finally(() => {
                 active.delete(task.key);
                 release();
                 task.done();
@@ -674,7 +803,8 @@ export function createStewardRuntime(api, options) {
         for (const pass of passes) {
             if (!pass.enabled)
                 continue;
-            for (const agentId of agents) {
+            const orderedAgents = rotateOrder(agents, passRotationOffsets.get(pass.name) ?? 0);
+            for (const agentId of orderedAgents) {
                 const key = JSON.stringify([pass.name, agentId]);
                 live.add(key);
                 const existing = active.get(key) ?? queued.get(key);
@@ -695,11 +825,13 @@ export function createStewardRuntime(api, options) {
                     continue;
                 let done;
                 const promise = new Promise(resolve => { done = resolve; });
-                queued.set(key, { key, due, done, promise, async run() {
+                const order = ++enqueueSeq;
+                queued.set(key, { key, due, order, done, promise, async run() {
                         const startedAt = Date.now();
                         const interval = pass.interval * 60_000;
                         let next = startedAt + Math.min(interval, MAX_WAKE_INTERVAL_MS);
                         let store;
+                        let failed = false;
                         try {
                             const dbPath = dbPathForAgent(agentId);
                             const peopleCfg = options.pluginConfig?.people;
@@ -715,7 +847,15 @@ export function createStewardRuntime(api, options) {
                                 return;
                             store = openWorkStore(dbPath);
                             openStores.add(store);
-                            await runPass(pass.name, agentId, store, dbPath, runner, signal);
+                            const passResult = await runPass(pass.name, agentId, store, dbPath, runner, signal);
+                            const failure = describePassFailure(passResult);
+                            if (failure) {
+                                failed = true;
+                                // `captureLog` already logs Captain's Log partial and total failures; avoid double-logging.
+                                if (!signal.aborted && pass.name !== CAPTAINS_LOG_KIND) {
+                                    api.logger.warn(`unblock-memory steward ${pass.name} (${agentId}): ${failure}`);
+                                }
+                            }
                             if (!pass.durable)
                                 next = startedAt + interval;
                             else {
@@ -727,10 +867,23 @@ export function createStewardRuntime(api, options) {
                             }
                         }
                         catch (error) {
+                            failed = true;
                             if (!signal.aborted)
                                 api.logger.warn(`unblock-memory steward ${pass.name} (${agentId}): ${String(error)}`);
                         }
                         finally {
+                            if (!signal.aborted) {
+                                if (failed) {
+                                    recentlyFailedTasks.add(key);
+                                    const failedIdx = agents.indexOf(agentId);
+                                    if (failedIdx >= 0 && agents.length > 1) {
+                                        passRotationOffsets.set(pass.name, (failedIdx + 1) % agents.length);
+                                    }
+                                }
+                                else {
+                                    recentlyFailedTasks.delete(key);
+                                }
+                            }
                             if (store) {
                                 openStores.delete(store);
                                 try {
@@ -751,6 +904,7 @@ export function createStewardRuntime(api, options) {
             if (!live.has(key)) {
                 dueTimes.delete(key);
                 durableClocks.delete(key);
+                recentlyFailedTasks.delete(key);
             }
         pump();
         armDueTimer();
@@ -853,7 +1007,12 @@ export function createStewardRuntime(api, options) {
                 signal.throwIfAborted();
                 const dbPath = dbPathForAgent(agentId), store = openWorkStore(dbPath);
                 try {
-                    results[pass.name] = await runPass(pass.name, agentId, store, dbPath, runner, signal, true, getMemory);
+                    const passResult = await runPass(pass.name, agentId, store, dbPath, runner, signal, true, getMemory);
+                    const failure = describePassFailure(passResult);
+                    if (failure && !signal.aborted && pass.name !== CAPTAINS_LOG_KIND) {
+                        api.logger.warn(`unblock-memory steward ${pass.name} (${agentId}): ${failure}`);
+                    }
+                    results[pass.name] = passResult;
                 }
                 finally {
                     store.close();

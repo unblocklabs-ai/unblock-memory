@@ -193,9 +193,16 @@ export declare function listOodaEventSessions(input: OodaAccess & Filters & Page
     hasMore: boolean;
 }>;
 export declare function searchOodaEventTranscripts(input: OodaSearch, options?: {
+    diagnostics?: boolean;
     /** Candidate texts matched per scratch FTS5 query (`eventsTools.matchBatchRows`; `0` = all at the end of each session). */
     matchBatchRows?: number;
 }): Promise<Unavailable | {
+    diagnostics?: {
+        planKind: "events_fts_prefilter" | "visible_scan";
+        scannedSessions: number;
+        hydratedEvents: number;
+        visibleCount: number;
+    } | undefined;
     status: "ok";
     hits: (Omit<{
         sessionId: string;

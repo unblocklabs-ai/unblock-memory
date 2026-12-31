@@ -16,12 +16,12 @@ export type SessionSyncStatus = {
     status: "completed";
     startedAt: string;
     completedAt: string;
-} & SessionSyncResult) | {
+} & SessionSyncResult) | ({
     status: "failed";
     startedAt: string;
     completedAt: string;
     error: string;
-};
+} & Partial<SessionSyncResult>);
 export type SessionSyncStartResult = {
     status: "started";
     startedAt: string;

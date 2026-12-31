@@ -493,9 +493,13 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
                     reused.push([next, flush ? now : savedUse]);
                 }
             }
+            const renderedAdditions = additions.filter(entry => renderedSet.has(entry.canonicalPath));
+            // In non-persisted mode, overflowed additions were never rendered and cannot drain later, so never pin or count
+            // them against the active-skill cap. Persisted wakes retain them as unrendered so subsequent wakes drain them.
+            const persistedAdditions = persisted ? additions : renderedAdditions;
             const persist = () => {
                 store?.touch(state.scope, touches, now);
-                save(state, [...updated, ...additions].map(entry => ({ ...entry, rendered: persisted && renderedSet.has(entry.canonicalPath) })), store);
+                save(state, [...updated, ...persistedAdditions].map(entry => ({ ...entry, rendered: persisted && renderedSet.has(entry.canonicalPath) })), store);
                 for (const [entry, savedUse] of reused) {
                     // A reset may have landed since this turn was built.
                     entry.rendered = state.skills?.get(entry.canonicalPath)?.rendered;
@@ -503,7 +507,7 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
                     state.skills?.set(entry.canonicalPath, entry);
                 }
             };
-            return emit(pending, additions, rendered, persist);
+            return emit(pending, renderedAdditions, rendered, persist);
         };
         const run = async () => {
             try {

@@ -28,11 +28,16 @@ export type SessionManifest = {
     generation?: number;
     ignoredSessions?: Record<string, string>;
     failedSessions?: Record<string, string>;
+    /** Consecutive failure counts for each entry in `failedSessions` on its recorded fingerprint. */
+    failedSessionAttempts?: Record<string, number>;
+    /** Repeatedly failing windows quarantined by source fingerprint; automatically retried once the fingerprint changes. */
+    quarantinedSessions?: Record<string, string>;
     /** Host-archived windows by archive fingerprint: never failures, re-read once their archive changes or is restored. */
     coldSessions?: Record<string, string>;
     /**
-     * Document paths QMD may hold for cold or failed windows with no `sessions` entry (QMD accepted a projection but the
-     * manifest write was interrupted): reserved for their owner and retracted when it is deleted or restored empty.
+     * Document paths QMD may hold for cold, failed or quarantined windows with no `sessions` entry (QMD accepted a
+     * projection but the manifest write was interrupted): reserved for their owner and retracted when it is deleted or
+     * restored empty.
      */
     preservedSessionPaths?: Record<string, string>;
     sessions: Record<string, IndexedSession>;
@@ -46,12 +51,12 @@ export type SessionSyncReceipt = {
     status: "completed";
     startedAt: string;
     completedAt: string;
-} & SessionSyncResult) | {
+} & SessionSyncResult) | ({
     status: "failed";
     startedAt: string;
     completedAt: string;
     error: string;
-};
+} & Partial<SessionSyncResult>);
 /**
  * Per-agent session manifest and sync receipt on a caller-owned `unblock-memory.sqlite` connection.
  * Writes are single statements, so callers may wrap them in a WorkStore fence (`withFence`/`commitWithDomain`).

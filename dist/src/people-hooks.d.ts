@@ -13,7 +13,9 @@ export declare function renderPeopleWhisper(blurb: string, maxChars: number): st
 export declare function oodaCorePersonId(principal: Principal & {
     personId?: unknown;
 }): string | null | undefined;
-export declare function createOodaPeopleWhisperer(stores: PeopleStores, config: PeopleConfig): WhispererPrompt;
+export declare function createOodaPeopleWhisperer(stores: PeopleStores, config: PeopleConfig, options?: {
+    maxTrackedSessions?: number;
+}): WhispererPrompt;
 /** @param options Hot-path lock wait per message/turn and unchanged-sighting coalescing window (0 = always write). */
 export declare function registerPeopleHooks(api: OpenClawPluginApi, stores: PeopleStores, config: PeopleConfig, options?: {
     busyTimeoutMs?: number;

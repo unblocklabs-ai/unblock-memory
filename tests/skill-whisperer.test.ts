@@ -593,7 +593,7 @@ test("real runtime persists routed and directly read skills across compaction an
 test("XML escapes fields, truncates descriptions, and respects both per-turn and session caps without reordering", async t => {
   t.mock.method(Date, "now", () => 10_000_000);
   const entries = [hit('zz &"<>', 0.95, `A & B < C > D ${"word ".repeat(100)}`),
-    ...Array.from({ length: 16 }, (_, i) => hit(`a${i.toString().padStart(2, "0")}`, 0.9, "&".repeat(300)))];
+    ...Array.from({ length: 16 }, (_, i) => hit(`a${i.toString().padStart(2, "0")}`, 0.9, `Short & escaped skill ${i}.`))];
   const searches: number[] = [];
   const runtime = catalogRuntime(entries, async (_params, _query, minScore) => {
     searches.push(minScore);
@@ -610,8 +610,8 @@ test("XML escapes fields, truncates descriptions, and respects both per-turn and
   assert.ok(second.length <= DEFAULTS.skillWhisperer.maxInjectedChars);
   assert.ok(second.endsWith("</skill>\n</skills>"));
   await h.before(prompt(), ctx("3"));
-  await h.before(prompt(), ctx("4"));
-  assert.deepEqual(await h.before(prompt(), ctx("5")), { appendContext: second });
+  const fourth = (await h.before(prompt(), ctx("4")))?.appendContext ?? "";
+  assert.deepEqual(await h.before(prompt(), ctx("5")), { appendContext: fourth });
   assert.equal(searches.length, 4, "A full active list does not trigger discovery");
 });
 
@@ -666,13 +666,15 @@ test("wasWhispered is recorded only for whispered skills that were actually rend
   } finally { h.stop(); await writer.close(); }
   const store = new SkillSessionStore(dbPath);
   try {
-    assert.equal(store.list("thread").filter(row => row.source === "whisperer").length, entries.length, "all five were admitted");
+    // Non-persisted mode only pins rendered admissions; overflowed entries are never saved against the active cap.
+    assert.equal(store.list("thread").filter(row => row.source === "whisperer").length, rendered.length,
+      "only rendered admissions stay pinned as whisperer entries");
   } finally { store.close(); }
   const db = openRecallLedger(dbPath);
   try {
     const opens = db.prepare("SELECT skill_path, was_whispered, was_pinned FROM skill_open_events ORDER BY id").all();
     assert.deepEqual(opens.map(row => [row.skill_path, row.was_whispered, row.was_pinned]),
-      entries.map(entry => [entry.path, rendered.includes(entry.path) ? 1 : 0, 1]));
+      entries.map(entry => [entry.path, rendered.includes(entry.path) ? 1 : 0, rendered.includes(entry.path) ? 1 : 0]));
   } finally { db.close(); }
 });
 

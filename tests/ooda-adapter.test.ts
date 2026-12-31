@@ -232,7 +232,7 @@ test("a malformed Pi block preserves the previous session projection without blo
   h.writer.appendEvent(healthy.context.sessionId, { kind: "assistant", role: "assistant", payload: { text: "The marzipan shipment arrived." } });
   assert.equal((await h.call("memory_sync_sessions")).status, "started");
   const receipt = await eventually(() => h.call("memory_sync_status"), r => r.status !== "running");
-  assert.equal(receipt.status, "completed", JSON.stringify(receipt));
+  assert.equal(receipt.status, "failed", JSON.stringify(receipt));
   assert.equal(receipt.failed, 1);
   assert.equal(receipt.updated, 1);
   assert.match(String((await h.call("memory_get", { path: prior.path })).text), /cobalt lantern/);

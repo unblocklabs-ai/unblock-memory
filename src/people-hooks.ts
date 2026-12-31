@@ -2,6 +2,7 @@ import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { Principal } from "@unblocklabs/ooda-sdk";
 import type { PeopleConfig, Person, PeopleStore } from "./people-database.js";
 import type { PeopleStorePool as PeopleStores } from "./people-store-pool.js";
+import { DEFAULTS } from "./defaults.js";
 import { nonBlank } from "./guards.js";
 import { HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
 import { PEOPLE_PREFERENCES_HEADER, renderPeopleDossierSnapshot } from "./people-background.js";
@@ -178,8 +179,13 @@ function peopleContext(contribution: string): { appendContext: string } {
   return { appendContext: `<people>${text}</people>` };
 }
 
+type PersistedPeopleDedupe = {
+  isAlreadyDelivered(personId: string, snapshot: { dossierRevision: string | null; contribution: string }): boolean;
+  recordDelivered(personId: string, snapshot: { dossierRevision: string | null; contribution: string }): void;
+};
+
 function peopleReceipt(store: PeopleStore, find: () => Person | undefined, threadKey: string, runId: string,
-  maxChars: number, busyTimeoutMs: number): WhispererContribution | undefined {
+  maxChars: number, busyTimeoutMs: number, persisted?: PersistedPeopleDedupe): WhispererContribution | undefined {
   return store.withBusyTimeout(busyTimeoutMs, () => {
     const person = find();
     if (!person || person.status !== "active" || !person.injectionEnabled) return;
@@ -198,12 +204,16 @@ function peopleReceipt(store: PeopleStore, find: () => Person | undefined, threa
     const current = (snapshot: Parameters<PeopleStore["isWhisperReceiptCurrent"]>[1]) => snapshot.runId === runId &&
       (!maxChars || snapshot.contribution.length <= maxChars) && store.isWhisperReceiptCurrent(personId, snapshot);
     if (!selected || !current(selected)) return;
+    if (persisted?.isAlreadyDelivered(personId, selected)) return;
     const hint = peopleContext(selected.contribution);
     return Object.defineProperty(hint, "finalize", { value: () => store.withBusyTimeout(busyTimeoutMs, () => {
-      const canDeliver: typeof current = snapshot => find()?.id === personId && current(snapshot);
+      const canDeliver: typeof current = snapshot => find()?.id === personId && current(snapshot) &&
+        !persisted?.isAlreadyDelivered(personId, snapshot);
       const delivered = prepared ? store.deliverWhisperReceipt(prepared, canDeliver)
         : receipt && canDeliver(receipt) ? receipt : undefined;
-      return delivered && peopleContext(delivered.contribution);
+      if (!delivered) return undefined;
+      persisted?.recordDelivered(personId, delivered);
+      return peopleContext(delivered.contribution);
     }) });
   });
 }
@@ -213,12 +223,40 @@ export function oodaCorePersonId(principal: Principal & { personId?: unknown }):
   return principal.personId === null ? null : nonBlank(principal.personId);
 }
 
-export function createOodaPeopleWhisperer(stores: PeopleStores, config: PeopleConfig): WhispererPrompt {
-  return (_event, { ooda, agentId, runId }) => {
+export function createOodaPeopleWhisperer(
+  stores: PeopleStores,
+  config: PeopleConfig,
+  options: { maxTrackedSessions?: number } = {},
+): WhispererPrompt {
+  const maxTrackedSessions = (options.maxTrackedSessions ?? DEFAULTS.memoryWhisperer.maxTrackedSessions) || Infinity;
+  const persistedBySession = new Map<string, Map<string, { dossierRevision: string | null; contribution: string; runId: string }>>();
+  return (_event, { ooda, agentId, runId, sessionId, sessionKey, wakeContextPersisted }) => {
     const principal = ooda?.principal;
     const accountScope = nonBlank(principal?.accountId), externalId = nonBlank(principal?.userId);
     if (!config.whisperer.enabled || !agentId || !runId || !ooda || !principal ||
         principal.isBot !== false || !accountScope || !externalId) return;
+    const threadKey = JSON.stringify([ooda.conversationId, principal.threadId]);
+    const sessionScope = nonBlank(sessionId) ?? nonBlank(sessionKey) ?? threadKey;
+    const persistedKey = JSON.stringify([agentId, sessionScope]);
+    if (wakeContextPersisted !== true) {
+      // Compaction, reset, or non-persisting wake: clear prior persisted deliveries so the full block is re-injected.
+      persistedBySession.delete(persistedKey);
+    }
+    const persisted: PersistedPeopleDedupe | undefined = wakeContextPersisted === true ? {
+      isAlreadyDelivered(personId, snapshot) {
+        const prior = persistedBySession.get(persistedKey)?.get(personId);
+        return prior !== undefined && prior.runId !== runId &&
+          prior.dossierRevision === snapshot.dossierRevision &&
+          prior.contribution === snapshot.contribution;
+      },
+      recordDelivered(personId, snapshot) {
+        const existing = persistedBySession.get(persistedKey) ?? new Map();
+        persistedBySession.delete(persistedKey);
+        existing.set(personId, { dossierRevision: snapshot.dossierRevision, contribution: snapshot.contribution, runId });
+        persistedBySession.set(persistedKey, existing);
+        if (Number.isFinite(maxTrackedSessions)) evictOldestBeyondCap(persistedBySession, maxTrackedSessions);
+      },
+    } : undefined;
     const store = stores.get(agentId, { busyTimeoutMs: HOT_PATH_BUSY_TIMEOUT_MS });
     const liveCorePersonId = oodaCorePersonId(principal);
     const find = () => {
@@ -230,8 +268,8 @@ export function createOodaPeopleWhisperer(stores: PeopleStores, config: PeopleCo
         sibling.id !== exact.id && sibling.status === "active" && sibling.injectionEnabled &&
         store.isDossierVerified(sibling.id)) ?? exact;
     };
-    return peopleReceipt(store, find, JSON.stringify([ooda.conversationId, principal.threadId]), runId,
-      config.whisperer.maxChars, HOT_PATH_BUSY_TIMEOUT_MS);
+    return peopleReceipt(store, find, threadKey, runId,
+      config.whisperer.maxChars, HOT_PATH_BUSY_TIMEOUT_MS, persisted);
   };
 }
 

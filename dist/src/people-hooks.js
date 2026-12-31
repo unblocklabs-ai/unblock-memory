@@ -1,3 +1,4 @@
+import { DEFAULTS } from "./defaults.js";
 import { nonBlank } from "./guards.js";
 import { HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
 import { PEOPLE_PREFERENCES_HEADER, renderPeopleDossierSnapshot } from "./people-background.js";
@@ -125,7 +126,7 @@ function peopleContext(contribution) {
     const text = contribution.replace(/&/gu, "&amp;").replace(/</gu, "&lt;").replace(/>/gu, "&gt;");
     return { appendContext: `<people>${text}</people>` };
 }
-function peopleReceipt(store, find, threadKey, runId, maxChars, busyTimeoutMs) {
+function peopleReceipt(store, find, threadKey, runId, maxChars, busyTimeoutMs, persisted) {
     return store.withBusyTimeout(busyTimeoutMs, () => {
         const person = find();
         if (!person || person.status !== "active" || !person.injectionEnabled)
@@ -149,12 +150,18 @@ function peopleReceipt(store, find, threadKey, runId, maxChars, busyTimeoutMs) {
             (!maxChars || snapshot.contribution.length <= maxChars) && store.isWhisperReceiptCurrent(personId, snapshot);
         if (!selected || !current(selected))
             return;
+        if (persisted?.isAlreadyDelivered(personId, selected))
+            return;
         const hint = peopleContext(selected.contribution);
         return Object.defineProperty(hint, "finalize", { value: () => store.withBusyTimeout(busyTimeoutMs, () => {
-                const canDeliver = snapshot => find()?.id === personId && current(snapshot);
+                const canDeliver = snapshot => find()?.id === personId && current(snapshot) &&
+                    !persisted?.isAlreadyDelivered(personId, snapshot);
                 const delivered = prepared ? store.deliverWhisperReceipt(prepared, canDeliver)
                     : receipt && canDeliver(receipt) ? receipt : undefined;
-                return delivered && peopleContext(delivered.contribution);
+                if (!delivered)
+                    return undefined;
+                persisted?.recordDelivered(personId, delivered);
+                return peopleContext(delivered.contribution);
             }) });
     });
 }
@@ -162,13 +169,38 @@ function peopleReceipt(store, find, threadKey, runId, maxChars, busyTimeoutMs) {
 export function oodaCorePersonId(principal) {
     return principal.personId === null ? null : nonBlank(principal.personId);
 }
-export function createOodaPeopleWhisperer(stores, config) {
-    return (_event, { ooda, agentId, runId }) => {
+export function createOodaPeopleWhisperer(stores, config, options = {}) {
+    const maxTrackedSessions = (options.maxTrackedSessions ?? DEFAULTS.memoryWhisperer.maxTrackedSessions) || Infinity;
+    const persistedBySession = new Map();
+    return (_event, { ooda, agentId, runId, sessionId, sessionKey, wakeContextPersisted }) => {
         const principal = ooda?.principal;
         const accountScope = nonBlank(principal?.accountId), externalId = nonBlank(principal?.userId);
         if (!config.whisperer.enabled || !agentId || !runId || !ooda || !principal ||
             principal.isBot !== false || !accountScope || !externalId)
             return;
+        const threadKey = JSON.stringify([ooda.conversationId, principal.threadId]);
+        const sessionScope = nonBlank(sessionId) ?? nonBlank(sessionKey) ?? threadKey;
+        const persistedKey = JSON.stringify([agentId, sessionScope]);
+        if (wakeContextPersisted !== true) {
+            // Compaction, reset, or non-persisting wake: clear prior persisted deliveries so the full block is re-injected.
+            persistedBySession.delete(persistedKey);
+        }
+        const persisted = wakeContextPersisted === true ? {
+            isAlreadyDelivered(personId, snapshot) {
+                const prior = persistedBySession.get(persistedKey)?.get(personId);
+                return prior !== undefined && prior.runId !== runId &&
+                    prior.dossierRevision === snapshot.dossierRevision &&
+                    prior.contribution === snapshot.contribution;
+            },
+            recordDelivered(personId, snapshot) {
+                const existing = persistedBySession.get(persistedKey) ?? new Map();
+                persistedBySession.delete(persistedKey);
+                existing.set(personId, { dossierRevision: snapshot.dossierRevision, contribution: snapshot.contribution, runId });
+                persistedBySession.set(persistedKey, existing);
+                if (Number.isFinite(maxTrackedSessions))
+                    evictOldestBeyondCap(persistedBySession, maxTrackedSessions);
+            },
+        } : undefined;
         const store = stores.get(agentId, { busyTimeoutMs: HOT_PATH_BUSY_TIMEOUT_MS });
         const liveCorePersonId = oodaCorePersonId(principal);
         const find = () => {
@@ -180,7 +212,7 @@ export function createOodaPeopleWhisperer(stores, config) {
             return store.findPeopleByCorePersonId(liveCorePersonId, { provider: principal.medium, accountScope }).find(sibling => sibling.id !== exact.id && sibling.status === "active" && sibling.injectionEnabled &&
                 store.isDossierVerified(sibling.id)) ?? exact;
         };
-        return peopleReceipt(store, find, JSON.stringify([ooda.conversationId, principal.threadId]), runId, config.whisperer.maxChars, HOT_PATH_BUSY_TIMEOUT_MS);
+        return peopleReceipt(store, find, threadKey, runId, config.whisperer.maxChars, HOT_PATH_BUSY_TIMEOUT_MS, persisted);
     };
 }
 /** @param options Hot-path lock wait per message/turn and unchanged-sighting coalescing window (0 = always write). */

@@ -20,14 +20,12 @@ export type SessionSyncResult = {
     skipReason?: "no_changes" | "no_indexable_changes";
     diagnostics?: SessionSyncDiagnostics;
 };
-/**
- * Why a window could not be read this run (`error` = the read threw). `cold` counts every host-archived window in the
- * snapshot: archival is normal lifecycle, so those windows keep their documents (or stay skipped) without failing.
- */
 type TranscriptUnavailableReason = "cold" | "oversized" | "unreadable" | "stale" | "error";
 type SessionSyncDiagnostics = NonNullable<SessionProjectionInput["diagnostics"]> & {
     /** Unreadable windows by exact reason (all but `cold` failed); omitted when every window was readable. */
     unavailable?: Partial<Record<TranscriptUnavailableReason, number>>;
+    /** Windows currently quarantined on an unchanged failing source fingerprint; omitted when zero. */
+    quarantined?: number;
 };
 type WindowRow = {
     sessionId: string;
@@ -134,7 +132,7 @@ export type SessionManifestStore = {
     write(manifest: SessionManifest): void;
 };
 /** Only stores without a persisted manifest send this slice across the worker boundary. */
-type SnapshotManifest = Pick<SessionManifest, "projectionKey" | "ignoredSessions" | "failedSessions" | "coldSessions" | "preservedSessionPaths" | "generation" | "indexSignature" | "lastSuccessfulSyncAt" | "lastIndexedAt"> & {
+type SnapshotManifest = Pick<SessionManifest, "projectionKey" | "ignoredSessions" | "failedSessions" | "quarantinedSessions" | "coldSessions" | "preservedSessionPaths" | "generation" | "indexSignature" | "lastSuccessfulSyncAt" | "lastIndexedAt"> & {
     sessions: Record<string, Pick<IndexedSession, "documentPath" | "projectionKey" | "sourceFingerprint" | "projectorVersion">>;
 };
 type SnapshotOptions = {
@@ -231,6 +229,8 @@ type SessionSyncParams = ProjectionOptions & {
     onIndexing?: () => void;
     /** Per-session transcript read limits (`0` = unlimited, the default): over-limit windows fail as `oversized`. */
     limits?: TranscriptReadLimits;
+    /** Consecutive failures on an unchanged source fingerprint before quarantine (`0` = unlimited; default: 3). */
+    maxFailuresBeforeQuarantine?: number;
     /** The owning runtime's worker tracker (default: {@link defaultSessionSyncWorkers}). */
     workers?: SessionSyncWorkerTracker;
 };

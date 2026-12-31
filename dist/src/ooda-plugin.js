@@ -430,7 +430,7 @@ function instance(host, settings, diagnostics) {
                 return;
             if (config.people.enabled && kind === "user")
                 coalescer.enqueuePeopleSighting(principal);
-            coalescer.queue(kind === "user" || kind === "assistant" || kind === "compaction" || kind === "tool_result");
+            coalescer.queue(kind === "user" || kind === "assistant" || kind === "compaction");
         }));
         const unsubscribe = host.onEphemeralSessionEnded?.(event => {
             if (!signal.aborted)

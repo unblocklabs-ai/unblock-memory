@@ -4,14 +4,24 @@ import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, relative, sep } from "node:path";
 import chokidar, { type FSWatcher } from "chokidar";
 import { DEFAULTS } from "./defaults.js";
+import { MAX_TIMEOUT_MS } from "./long-timer.js";
 
 /** Delay of the rescan that follows opening a native watch: FSEvents streams start shortly after `fs.watch` returns. */
 const SETTLE_MS = 1_000;
 const RETRY_MS = DEFAULTS.sqlite.watchRetryMs;
-/** Consecutive failures of one directory watch that still schedule another attempt. */
-const MAX_WATCH_RETRIES = 5;
+/** Default ceiling on exponential recovery backoff between directory-watch retries (`0` = uncapped up to Node's timer max). */
+const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
 /** A watch that delivered an event or stayed open this long had recovered; its next failure starts a new retry count. */
 const STABLE_MS = 60_000;
+
+export type NativeMarkdownWatcherOptions = {
+  /** Base retry delay in ms after a directory watch fails (default: `DEFAULTS.sqlite.watchRetryMs`). */
+  retryMs?: number;
+  /** Maximum backoff delay in ms between recovery retries (default: `60_000`; `0` = uncapped up to Node's timer ceiling). */
+  maxRetryDelayMs?: number;
+  /** Maximum consecutive retry attempts before giving up (`0` = unlimited / keep recovering indefinitely, the default). */
+  maxRetries?: number;
+};
 
 /** `path` relocated from `from` to `to`, or undefined when it is neither `from` nor below it. */
 function relocate(path: string, from: string, to: string): string | undefined {
@@ -64,6 +74,9 @@ export class NativeMarkdownWatcher extends EventEmitter<{
   closed = false;
   readonly #roots: readonly string[];
   readonly #workspace?: string;
+  readonly #retryMs: number;
+  readonly #maxRetryDelayMs: number;
+  readonly #maxRetries: number;
   readonly #watches = new Map<string, Watch>();
   readonly #failures = new Map<string, Failure>();
   /** Watched Markdown by alias path, with the stat signature last seen. */
@@ -75,10 +88,14 @@ export class NativeMarkdownWatcher extends EventEmitter<{
   #settleTimer?: NodeJS.Timeout;
   #ready = false;
 
-  constructor(roots: readonly string[], workspace?: string) {
+  constructor(roots: readonly string[], workspace?: string, options: NativeMarkdownWatcherOptions = {}) {
     super();
     this.#roots = roots;
     this.#workspace = workspace;
+    this.#retryMs = Math.max(1, Math.min(MAX_TIMEOUT_MS, Math.floor(options.retryMs ?? RETRY_MS)));
+    const configuredMaxDelay = options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
+    this.#maxRetryDelayMs = configuredMaxDelay > 0 ? Math.min(MAX_TIMEOUT_MS, Math.floor(configuredMaxDelay)) : MAX_TIMEOUT_MS;
+    this.#maxRetries = Math.max(0, Math.floor(options.maxRetries ?? 0));
     this.#rescan(roots);
   }
 
@@ -149,17 +166,21 @@ export class NativeMarkdownWatcher extends EventEmitter<{
     this.#failures.delete(path);
   }
 
-  /** Blocks reopening `path` until its backoff passes, or for good once its retries are spent. */
+  /** Blocks reopening `path` until its capped backoff passes, retrying and rescanning until the watch recovers. */
   #recordFailure(path: string): void {
-    const count = (this.#failures.get(path)?.count ?? 0) + 1;
+    const previous = this.#failures.get(path);
+    clearTimeout(previous?.timer);
+    const count = (previous?.count ?? 0) + 1;
     const failure: Failure = { count, blocked: true };
     this.#failures.set(path, failure);
-    if (count > MAX_WATCH_RETRIES) return;
+    if (this.#maxRetries > 0 && count > this.#maxRetries) return;
+    const delayMs = Math.min(this.#maxRetryDelayMs, this.#retryMs * 2 ** Math.min(count - 1, 31));
     failure.timer = setTimeout(() => {
       failure.blocked = false;
+      failure.timer = undefined;
       // Reopens the watch and recovers whatever was missed without it.
       this.#rescan(this.#roots);
-    }, RETRY_MS * 2 ** (count - 1));
+    }, delayMs);
     failure.timer.unref();
   }
 
@@ -328,8 +349,13 @@ export type MarkdownWatcher = NativeMarkdownWatcher | FSWatcher;
 
 /** Watches the Markdown below `paths` (directories, files, or paths that do not exist yet). */
 export const markdownWatcher = {
-  watch(paths: readonly string[], workspace?: string, platform: NodeJS.Platform = process.platform): MarkdownWatcher {
-    if (platform === "darwin") return new NativeMarkdownWatcher(paths, workspace);
+  watch(
+    paths: readonly string[],
+    workspace?: string,
+    platform: NodeJS.Platform = process.platform,
+    options?: NativeMarkdownWatcherOptions,
+  ): MarkdownWatcher {
+    if (platform === "darwin") return new NativeMarkdownWatcher(paths, workspace, options);
     return chokidar.watch([...paths], {
       ignoreInitial: true,
       persistent: false,

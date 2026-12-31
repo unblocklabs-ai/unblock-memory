@@ -239,7 +239,7 @@ test("becomes ready while events never stop, then reports live changes", async t
   await waitFor(() => events.includes(`change ${file}`), "live change");
 });
 
-test("healthy sibling events never reopen a failing watch early or past its retry cap", async t => {
+test("healthy sibling events never reopen a failing watch early and recovery retries continue at capped backoff", async t => {
   const root = await realpath(await tempDir(t, "unblock-memory-watch-bounded-"));
   const bad = join(root, "bad"), good = join(root, "good");
   await write(join(bad, "a.md"));
@@ -267,18 +267,15 @@ test("healthy sibling events never reopen a failing watch early or past its retr
     while (performance.now() < quiet) await new Promise(resolve => setImmediate(resolve));
   };
   assert.equal(attempts, 1);
-  for (let retry = 1; retry <= 5; retry++) {
-    const backoff = DEFAULTS.sqlite.watchRetryMs * 2 ** (retry - 1);
+  for (let retry = 1; retry <= 8; retry++) {
+    const backoff = Math.min(60_000, DEFAULTS.sqlite.watchRetryMs * 2 ** (retry - 1));
     t.mock.timers.tick(backoff - 1);
     await siblingActivity();
     assert.equal(attempts, retry, `no attempt before backoff ${retry} elapses`);
     t.mock.timers.tick(1);
     await siblingActivity();
-    assert.equal(attempts, retry + 1, `exactly one attempt after backoff ${retry}`);
+    assert.equal(attempts, retry + 1, `exactly one attempt after capped backoff ${retry}`);
   }
-  t.mock.timers.tick(10 * 60_000);
-  await siblingActivity();
-  assert.equal(attempts, 6, "the cap is final");
   assert.equal(errors.length, attempts);
   assert.equal(healthy.closed, false);
   await watcher.close();

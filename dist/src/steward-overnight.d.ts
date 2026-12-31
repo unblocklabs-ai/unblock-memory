@@ -163,6 +163,8 @@ export type OvernightThinkingPassOptions = {
     maxVoltairePerRun?: number;
     maxPostmortemsPerRun?: number;
     maxPreAnswersPerRun?: number;
+    /** Maximum persisted attempted-candidate fingerprints (`0` = unlimited, default). */
+    maxAttemptedEntries?: number;
     /** Per model call and per investigation; `0` (default) = unlimited. */
     timeoutMs?: number;
     /** Minimum minutes before re-investigating a previously saved observation when generations advance (`0` = unlimited). */

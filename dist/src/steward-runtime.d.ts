@@ -20,9 +20,15 @@ import { type MaintenanceMemoryManager, type StewardMaintenancePassResult } from
 import { type StewardSkillsPassResult } from "./steward-skills.js";
 import { WorkStore } from "./work-store.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
+export type BackgroundSlotOptions = {
+    /** Stale-slot lease timeout in ms (`0` = unlimited; default 30 minutes). */
+    leaseMs?: number;
+    /** Clock seam for deterministic lease tests (defaults to `Date.now`). */
+    now?: () => number;
+};
 /** Process-wide (all agents, all plugin instances) background Steward slot; returns a one-shot release or undefined at capacity. */
-export declare function tryAcquireBackgroundSlot(maxActive: number): (() => void) | undefined;
-export declare function activeBackgroundStewards(): number;
+export declare function tryAcquireBackgroundSlot(maxActive: number, options?: BackgroundSlotOptions): (() => void) | undefined;
+export declare function activeBackgroundStewards(nowMs?: number): number;
 /** Structural subset of `QmdMemoryManager` the Crystals and Overnight passes use. */
 type StewardMemoryManager = {
     listClusters(limit?: number, offset?: number): Promise<MemoryClusterList>;
@@ -100,6 +106,8 @@ export type StewardRuntimeOptions = {
     /** Optional Slack directory reader used to refresh stale/`is_bot IS NULL` identities before People Learning. */
     slackDirectory?(cfg: OpenClawConfig | undefined, agentId: string): SlackDirectoryReader | undefined;
     shutdownGraceMs?: number;
+    /** Stale-slot lease timeout in ms for the process-wide background Steward slot (`0` = unlimited; default 30 minutes). */
+    backgroundSlotLeaseMs?: number;
     /** The owning host closes (rather than replacing) its service only after all admitted work settles. */
     drainOnStop?: boolean;
     /** Window for the staggered first tick after `gateway_start` (default `startup.jitterMaxMs`; `0` starts at once). */

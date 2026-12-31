@@ -4,11 +4,12 @@ import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, relative, sep } from "node:path";
 import chokidar from "chokidar";
 import { DEFAULTS } from "./defaults.js";
+import { MAX_TIMEOUT_MS } from "./long-timer.js";
 /** Delay of the rescan that follows opening a native watch: FSEvents streams start shortly after `fs.watch` returns. */
 const SETTLE_MS = 1_000;
 const RETRY_MS = DEFAULTS.sqlite.watchRetryMs;
-/** Consecutive failures of one directory watch that still schedule another attempt. */
-const MAX_WATCH_RETRIES = 5;
+/** Default ceiling on exponential recovery backoff between directory-watch retries (`0` = uncapped up to Node's timer max). */
+const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
 /** A watch that delivered an event or stayed open this long had recovered; its next failure starts a new retry count. */
 const STABLE_MS = 60_000;
 /** `path` relocated from `from` to `to`, or undefined when it is neither `from` nor below it. */
@@ -54,6 +55,9 @@ export class NativeMarkdownWatcher extends EventEmitter {
     closed = false;
     #roots;
     #workspace;
+    #retryMs;
+    #maxRetryDelayMs;
+    #maxRetries;
     #watches = new Map();
     #failures = new Map();
     /** Watched Markdown by alias path, with the stat signature last seen. */
@@ -64,10 +68,14 @@ export class NativeMarkdownWatcher extends EventEmitter {
     #draining;
     #settleTimer;
     #ready = false;
-    constructor(roots, workspace) {
+    constructor(roots, workspace, options = {}) {
         super();
         this.#roots = roots;
         this.#workspace = workspace;
+        this.#retryMs = Math.max(1, Math.min(MAX_TIMEOUT_MS, Math.floor(options.retryMs ?? RETRY_MS)));
+        const configuredMaxDelay = options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
+        this.#maxRetryDelayMs = configuredMaxDelay > 0 ? Math.min(MAX_TIMEOUT_MS, Math.floor(configuredMaxDelay)) : MAX_TIMEOUT_MS;
+        this.#maxRetries = Math.max(0, Math.floor(options.maxRetries ?? 0));
         this.#rescan(roots);
     }
     async close() {
@@ -144,18 +152,22 @@ export class NativeMarkdownWatcher extends EventEmitter {
         clearTimeout(this.#failures.get(path)?.timer);
         this.#failures.delete(path);
     }
-    /** Blocks reopening `path` until its backoff passes, or for good once its retries are spent. */
+    /** Blocks reopening `path` until its capped backoff passes, retrying and rescanning until the watch recovers. */
     #recordFailure(path) {
-        const count = (this.#failures.get(path)?.count ?? 0) + 1;
+        const previous = this.#failures.get(path);
+        clearTimeout(previous?.timer);
+        const count = (previous?.count ?? 0) + 1;
         const failure = { count, blocked: true };
         this.#failures.set(path, failure);
-        if (count > MAX_WATCH_RETRIES)
+        if (this.#maxRetries > 0 && count > this.#maxRetries)
             return;
+        const delayMs = Math.min(this.#maxRetryDelayMs, this.#retryMs * 2 ** Math.min(count - 1, 31));
         failure.timer = setTimeout(() => {
             failure.blocked = false;
+            failure.timer = undefined;
             // Reopens the watch and recovers whatever was missed without it.
             this.#rescan(this.#roots);
-        }, RETRY_MS * 2 ** (count - 1));
+        }, delayMs);
         failure.timer.unref();
     }
     #mounts() {
@@ -364,9 +376,9 @@ export class NativeMarkdownWatcher extends EventEmitter {
 }
 /** Watches the Markdown below `paths` (directories, files, or paths that do not exist yet). */
 export const markdownWatcher = {
-    watch(paths, workspace, platform = process.platform) {
+    watch(paths, workspace, platform = process.platform, options) {
         if (platform === "darwin")
-            return new NativeMarkdownWatcher(paths, workspace);
+            return new NativeMarkdownWatcher(paths, workspace, options);
         return chokidar.watch([...paths], {
             ignoreInitial: true,
             persistent: false,

@@ -303,6 +303,10 @@ export class OodaTranscriptSource {
             AND coalesce(json_extract(e.visibility_json, '$.isHidden'), 0) = 0
             AND coalesce(json_extract(e.visibility_json, '$.isSynthetic'), 0) = 0
             AND coalesce(json_extract(e.visibility_json, '$.deliveryMirror'), 0) = 0
+            AND (json_extract(e.payload_json, '$.internalWake') IS NULL
+              OR json_extract(e.payload_json, '$.internalWake') = 0
+              OR (typeof(json_extract(e.payload_json, '$.internalWake')) = 'text'
+                AND trim(json_extract(e.payload_json, '$.internalWake')) = ''))
           ORDER BY b.seq`)
                     .all(sessionId, branch.session.activeLeafEventId, 0, branch.maxSeq);
                 return { status: "ok", ids: rows.map(row => String(row.event_id)) };
@@ -419,7 +423,9 @@ function callVisit(visit, event) {
 }
 export function visibleOodaEvent(event) {
     const visibility = event.visibility;
-    return !visibility.isHidden && !visibility.isSynthetic && !visibility.deliveryMirror;
+    const internalWake = record(event.payload)?.internalWake;
+    const isInternalWake = typeof internalWake === "string" ? internalWake.trim().length > 0 : Boolean(internalWake);
+    return !visibility.isHidden && !visibility.isSynthetic && !visibility.deliveryMirror && !isInternalWake;
 }
 /** Normalize Pi and text-only runner messages; never let payload role/identity override the canonical envelope. */
 export function oodaMessage(event) {

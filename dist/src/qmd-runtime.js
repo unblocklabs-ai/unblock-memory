@@ -454,8 +454,17 @@ export class QmdMemoryRuntime {
                 });
             }
             abort.signal.throwIfAborted();
-            const completed = { status: "completed", startedAt, completedAt: new Date().toISOString(), ...result };
-            work.commitWithDomain(claim, { nextDueAt: 0 }, () => state.writeReceipt(completed));
+            const completedAt = new Date().toISOString();
+            if (result.failed === 0) {
+                const completed = { status: "completed", startedAt, completedAt, ...result };
+                work.commitWithDomain(claim, { nextDueAt: 0 }, () => state.writeReceipt(completed));
+            }
+            else {
+                const error = `${result.failed} session${result.failed === 1 ? "" : "s"} failed to sync`;
+                const failedReceipt = { status: "failed", startedAt, completedAt, error, ...result };
+                work.withFence(claim, () => state.writeReceipt(failedReceipt));
+                work.fail(claim, { error, retryAt: 0 });
+            }
             // SQLite now owns a certified manifest: retire the Markdown-transport sidecars and plaintext projections, unless
             // a still-failing (cold, unreadable) window still has a usable legacy disk projection.
             try {

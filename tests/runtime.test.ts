@@ -1047,7 +1047,7 @@ test("legacy sidecars retire after a certified partial sync unless a failing win
   });
   const sync = async (generation: number) => {
     assert.equal((await runtime.startSessionSync(active, true)).status, "started");
-    await waitFor(async () => (await runtime.sessionSyncStatus(active.agentId)).status === "completed" &&
+    await waitFor(async () => (await runtime.sessionSyncStatus(active.agentId)).status === "failed" &&
       withWork(stateDir, (_work, state) => state.readManifest().generation === generation), `sync ${generation}`);
   };
   await sync(3);

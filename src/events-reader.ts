@@ -8,6 +8,7 @@ import type { CanonicalEvent } from "@unblocklabs/ooda-sdk";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets, redactStructured } from "./expectations-store.js";
 import { detachString, nonBlank, record } from "./guards.js";
+import { openMemoryPreview } from "./memory-database.js";
 import { chatTypeFromSessionKey, isStandaloneAutomationSession, type ChatType } from "./session-chat-type.js";
 import { OodaTranscriptSource, oodaMessageEvent, visibleOodaEvent, type OodaBranch } from "./ooda-transcript-reader.js";
 import type { OodaTranscriptSourceDescriptor } from "./transcript-source.js";
@@ -867,7 +868,167 @@ export function listOodaEventSessions(input: OodaAccess & Filters & Page & { nam
   });
 }
 
+const OODA_ACTIVE_BRANCH_CTE = `WITH RECURSIVE branch(event_id, parent_event_id, seq) AS (
+  SELECT event_id, parent_event_id, seq FROM events WHERE session_id=? AND event_id=?
+  UNION ALL
+  SELECT e.event_id, e.parent_event_id, e.seq
+  FROM branch b JOIN events e ON e.event_id=b.parent_event_id
+  WHERE e.seq < b.seq AND e.seq > 0
+)`;
+
+const OODA_EVENT_COLUMNS = [
+  "event_id", "session_id", "seq", "parent_event_id", "run_id", "kind", "role",
+  "sender_id", "sender_name", "trust_tier", "visibility_json", "payload_json",
+  "searchable_text", "occurred_at", "observed_at", "idempotency_key",
+] as const;
+const OODA_SESSION_COLUMNS = ["session_id", "status", "rewrite_generation", "active_leaf_event_id"] as const;
+
+function withOodaPreviewSnapshot<T>(dbPath: string, fn: (db: DatabaseSync) => T): { ok: true; value: T } | { ok: false } {
+  let db: DatabaseSync | undefined;
+  try { db = openMemoryPreview(dbPath); } catch { return { ok: false }; }
+  if (!db) return { ok: false };
+  try {
+    db.exec("BEGIN");
+    try { return { ok: true, value: fn(db) }; }
+    finally { try { db.exec("ROLLBACK"); } catch {} }
+  } catch {
+    return { ok: false };
+  } finally {
+    try { db.close(); } catch {}
+  }
+}
+
+function tableHasColumns(db: DatabaseSync, table: string, required: readonly string[]): boolean {
+  const present = new Set(
+    (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: unknown }>).map(row => String(row.name ?? "")),
+  );
+  return required.every(col => present.has(col));
+}
+
+function decodeOodaPreviewEvent(row: Record<string, unknown>): CanonicalEvent {
+  return {
+    eventId: String(row.event_id), sessionId: String(row.session_id), seq: Number(row.seq),
+    parentEventId: row.parent_event_id == null ? null : String(row.parent_event_id),
+    runId: row.run_id == null ? null : String(row.run_id), kind: row.kind as CanonicalEvent["kind"],
+    role: row.role as CanonicalEvent["role"], senderId: row.sender_id == null ? null : String(row.sender_id),
+    senderName: row.sender_name == null ? null : String(row.sender_name), trustTier: row.trust_tier as CanonicalEvent["trustTier"],
+    visibility: JSON.parse(String(row.visibility_json)), payload: JSON.parse(String(row.payload_json)),
+    occurredAt: Number(row.occurred_at), observedAt: Number(row.observed_at),
+    idempotencyKey: row.idempotency_key == null ? null : String(row.idempotency_key),
+  };
+}
+
+/**
+ * Returns a lossless `events_fts` MATCH query when `events_fts` is guaranteed to return a superset of
+ * `matcher`'s verified hits, or `undefined` to fall back to the full visible-branch scan.
+ */
+function oodaFtsPrefilterQuery(matcher: Matcher, ftsSql: string): string | undefined {
+  const raw = matcher.mode === "fts5" ? matcher.query : matcher.ftsPrefilter;
+  if (!raw) return undefined;
+  const unquoted = raw.replace(/"(?:[^"]|"")*"/gu, " ");
+  // Redaction or stemming can flip NOT exclusions.
+  if (/(?<![\p{L}\p{N}\p{Co}_])NOT(?![\p{L}\p{N}\p{Co}_])/u.test(unquoted)) return undefined;
+  // Porter stemming shortens indexed tokens (e.g. "running" -> "run"), so prefix wildcards like `runn*` can miss.
+  if (/\bporter\b/iu.test(ftsSql) && unquoted.includes("*")) return undefined;
+  // Scratch verification uses `unicode61 remove_diacritics 2`; fall back for non-ASCII unless `events_fts` matches.
+  if (!/\bremove_diacritics\s+2\b/iu.test(ftsSql) && /[^\x00-\x7f]/u.test(raw)) return undefined;
+  return raw;
+}
+
+/**
+ * Prefilters candidate `(session_id, event_id)` pairs via the host OODA DB's `events_fts` virtual table,
+ * unioned with any visible `user`/`assistant` events that stored an empty `searchable_text` (such as Pi
+ * payloads appended without `searchableText`). Returns `null` when `events_fts` is absent, incompatible,
+ * or unusable for this query so callers seamlessly fall back to `scanVisible`.
+ */
+function queryOodaFtsPrefilter(dbPath: string, matcher: Matcher, sessionId?: string): Map<string, string[]> | null {
+  const snap = withOodaPreviewSnapshot(dbPath, db => {
+    const fts = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='events_fts'")
+      .get() as { sql?: unknown } | undefined;
+    if (typeof fts?.sql !== "string" || !fts.sql) return null;
+    const ftsQuery = oodaFtsPrefilterQuery(matcher, fts.sql);
+    if (!ftsQuery) return null;
+    if (!tableHasColumns(db, "events", OODA_EVENT_COLUMNS) || !tableHasColumns(db, "sessions", OODA_SESSION_COLUMNS)) {
+      return null;
+    }
+    const bySession = new Map<string, Set<string>>();
+    const add = (sid: string, eid: string) => {
+      let set = bySession.get(sid);
+      if (!set) bySession.set(sid, set = new Set());
+      set.add(eid);
+    };
+    const ftsSql = sessionId
+      ? "SELECT DISTINCT session_id, event_id FROM events_fts WHERE events_fts MATCH ? AND session_id=?"
+      : "SELECT DISTINCT session_id, event_id FROM events_fts WHERE events_fts MATCH ?";
+    const ftsRows = (sessionId
+      ? db.prepare(ftsSql).all(ftsQuery, sessionId)
+      : db.prepare(ftsSql).all(ftsQuery)) as Array<{ session_id?: unknown; event_id?: unknown }>;
+    for (const row of ftsRows) {
+      if (typeof row.session_id === "string" && typeof row.event_id === "string") add(row.session_id, row.event_id);
+    }
+    // Preserve lossless recall for visible user/assistant rows whose host writer left `searchable_text` blank.
+    const blankSql = `SELECT session_id, event_id FROM events
+      WHERE kind IN ('user', 'assistant') AND searchable_text=''
+        AND coalesce(json_extract(visibility_json, '$.isHidden'), 0) = 0
+        AND coalesce(json_extract(visibility_json, '$.isSynthetic'), 0) = 0
+        AND coalesce(json_extract(visibility_json, '$.deliveryMirror'), 0) = 0`
+      + (sessionId ? " AND session_id=?" : "");
+    const blankRows = (sessionId
+      ? db.prepare(blankSql).all(sessionId)
+      : db.prepare(blankSql).all()) as Array<{ session_id?: unknown; event_id?: unknown }>;
+    for (const row of blankRows) {
+      if (typeof row.session_id === "string" && typeof row.event_id === "string") add(row.session_id, row.event_id);
+    }
+    return new Map([...bySession].map(([sid, ids]) => [sid, [...ids]]));
+  });
+  return snap.ok ? snap.value : null;
+}
+
+/**
+ * Hydrates ONLY prefiltered `event_id`s that lie on `branch`'s live active lineage (`b.seq <= branch.maxSeq`),
+ * verifying session status and rewrite generation in the same read snapshot and rechecking `isCurrent(branch)`.
+ */
+function scanOodaPrefilteredBranch(
+  dbPath: string,
+  source: OodaTranscriptSource,
+  branch: OodaBranch,
+  candidateEventIds: readonly string[],
+  visit: (event: CanonicalEvent) => void,
+  signal?: AbortSignal,
+): "ready" | "stale" | "fallback" {
+  if (branch.maxSeq <= 0 || !candidateEventIds.length) return source.isCurrent(branch) ? "ready" : "stale";
+  if (!branch.session.activeLeafEventId) return "fallback";
+  const snap = withOodaPreviewSnapshot<{ status: "ok"; events: CanonicalEvent[] } | { status: "stale" }>(dbPath, db => {
+    const live = db.prepare("SELECT status, rewrite_generation FROM sessions WHERE session_id=?")
+      .get(branch.session.sessionId) as { status?: unknown; rewrite_generation?: unknown } | undefined;
+    if (!live || live.status === "archived" || String(live.rewrite_generation) !== branch.rewriteGeneration) {
+      return { status: "stale" };
+    }
+    const rows = db.prepare(`${OODA_ACTIVE_BRANCH_CTE}
+      SELECT e.event_id, e.session_id, e.seq, e.parent_event_id, e.run_id, e.kind, e.role, e.sender_id,
+        e.sender_name, e.trust_tier, e.visibility_json, e.payload_json, e.occurred_at, e.observed_at, e.idempotency_key
+      FROM branch b JOIN events e ON e.event_id=b.event_id
+      WHERE b.seq <= ?
+        AND b.event_id IN (SELECT value FROM json_each(?))
+        AND e.kind IN ('user', 'assistant')
+        AND coalesce(json_extract(e.visibility_json, '$.isHidden'), 0) = 0
+        AND coalesce(json_extract(e.visibility_json, '$.isSynthetic'), 0) = 0
+        AND coalesce(json_extract(e.visibility_json, '$.deliveryMirror'), 0) = 0
+      ORDER BY b.seq`)
+      .all(branch.session.sessionId, branch.session.activeLeafEventId, branch.maxSeq, JSON.stringify(candidateEventIds)) as Record<string, unknown>[];
+    return { status: "ok", events: rows.map(decodeOodaPreviewEvent) };
+  });
+  if (!snap.ok) return "fallback";
+  if (snap.value.status === "stale") return "stale";
+  for (const event of snap.value.events) {
+    signal?.throwIfAborted();
+    visit(event);
+  }
+  return source.isCurrent(branch) ? "ready" : "stale";
+}
+
 export function searchOodaEventTranscripts(input: OodaSearch, options?: {
+  diagnostics?: boolean;
   /** Candidate texts matched per scratch FTS5 query (`eventsTools.matchBatchRows`; `0` = all at the end of each session). */
   matchBatchRows?: number;
 }) {
@@ -884,13 +1045,21 @@ export function searchOodaEventTranscripts(input: OodaSearch, options?: {
       senderId: string | null; displayName: string | null; text: string;
     };
     const candidates: (Omit<PendingOoda, "text"> & { score: number; snippet: string })[] = [];
-    const ids = input.sessionId ? [input.sessionId] : source.listSessions().map(row => row.sessionId);
-    let cold = 0, stale = 0;
-    for (const id of ids) {
+    const prefilter = queryOodaFtsPrefilter(input.transcriptSource.dbPath, matcher, input.sessionId);
+    const listedSessions = input.sessionId
+      ? [{ sessionId: input.sessionId, status: undefined as string | undefined }]
+      : source.listSessions();
+    let cold = 0, stale = 0, scannedSessions = 0, hydratedEvents = 0;
+    for (const listed of listedSessions) {
+      const id = listed.sessionId;
+      const prefilterIds = prefilter?.get(id);
+      if (prefilter !== null && !prefilterIds && listed.status !== "archived" && !input.sessionId) continue;
       await nextTurn(undefined, { signal: input.signal });
       const branch = source.branchMetadata(id);
       if (!branch || !oodaWindowAllowed(input, branch)) continue;
       if (branch.session.status === "archived") { cold++; continue; }
+      if (prefilter !== null && !prefilterIds) continue;
+      scannedSessions++;
       const view = oodaSessionView(branch);
       const checkpoint = candidates.length;
       let pending: PendingOoda[] = [];
@@ -906,7 +1075,8 @@ export function searchOodaEventTranscripts(input: OodaSearch, options?: {
         });
         pending = [];
       };
-      const result = await source.scanVisible(branch, event => {
+      const visit = (event: CanonicalEvent) => {
+        hydratedEvents++;
         if (!visibleOodaEvent(event) || (event.kind !== "user" && event.kind !== "assistant") ||
           (input.role && input.role !== event.role) || !inDates(event.occurredAt, dates)) return;
         const visible = visibleText(oodaMessageEvent(event));
@@ -918,14 +1088,26 @@ export function searchOodaEventTranscripts(input: OodaSearch, options?: {
           displayName: view.displayName, text: visible.text,
         });
         if (batchRows > 0 && pending.length >= batchRows) flush();
-      }, { signal: input.signal });
+      };
+      let result: "ready" | "stale" | "unreadable" | "oversized";
+      if (prefilterIds) {
+        const fast = scanOodaPrefilteredBranch(input.transcriptSource.dbPath, source, branch, prefilterIds, visit, input.signal);
+        result = fast === "fallback" ? await source.scanVisible(branch, visit, { signal: input.signal }) : fast;
+      } else {
+        result = await source.scanVisible(branch, visit, { signal: input.signal });
+      }
       if (result !== "ready") { candidates.length = checkpoint; stale++; }
       else flush();
     }
     // Relevance and occurredAt aren't monotonic in durable sequence order; exact counts and top results need every page.
     const { page: hits, totalMatched, hasMore } = scoreAndPageCandidates(candidates, input,
       (a, b) => b.sessionId.localeCompare(a.sessionId));
-    return { status: "ok" as const, hits, totalMatched, hasMore, queryMode: matcher.mode, skipped: { cold, stale } };
+    const diagnostics = options?.diagnostics ? {
+      planKind: prefilter !== null ? "events_fts_prefilter" as const : "visible_scan" as const,
+      scannedSessions, hydratedEvents, visibleCount: candidates.length,
+    } : undefined;
+    return { status: "ok" as const, hits, totalMatched, hasMore, queryMode: matcher.mode, skipped: { cold, stale },
+      ...(diagnostics ? { diagnostics } : {}) };
   });
 }
 

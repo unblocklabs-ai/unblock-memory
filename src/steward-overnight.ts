@@ -221,6 +221,8 @@ export type OvernightThinkingPassOptions = {
   maxVoltairePerRun?: number;
   maxPostmortemsPerRun?: number;
   maxPreAnswersPerRun?: number;
+  /** Maximum persisted attempted-candidate fingerprints (`0` = unlimited, default). */
+  maxAttemptedEntries?: number;
   /** Per model call and per investigation; `0` (default) = unlimited. */
   timeoutMs?: number;
   /** Minimum minutes before re-investigating a previously saved observation when generations advance (`0` = unlimited). */
@@ -707,10 +709,10 @@ type OvernightPhaseContext = {
   isModelUnavailable: () => boolean;
   /** True when Deep Thought investigation cannot accept more work (busy/cancelled or model unavailable). */
   isInvestigatorUnavailable: () => boolean;
-  /** Whether a candidate was already attempted without publishing at these exact generations + confidence threshold. */
-  wasAttemptedAt: (key: string, generations: Record<string, number> | undefined, minConfidence: OvernightConfidence) => boolean;
-  recordAttempted: (key: string, generations: Record<string, number> | undefined, minConfidence: OvernightConfidence) => void;
-  recordRetryableAttempt: (key: string, generations: Record<string, number> | undefined, minConfidence: OvernightConfidence) => void;
+  /** Whether a candidate was already attempted without publishing at its current per-candidate inputs. */
+  wasAttempted: (candidate: Candidate, minConfidence: OvernightConfidence) => boolean;
+  recordAttempted: (candidate: Candidate, minConfidence: OvernightConfidence) => void;
+  recordRetryableAttempt: (candidate: Candidate, minConfidence: OvernightConfidence) => void;
   clearAttempted: (key: string) => void;
 };
 
@@ -719,7 +721,7 @@ async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
   minRecurrence: number; maxVoltaire: number; minConfidence: OvernightConfidence; minReinvestigateMinutes: number;
 }): Promise<PendingShift[]> {
   const { options, db, agentId, startedAt, signal, now, result, recall, workspaceVisible, currentGenerations, provenFresh, complete, investigate,
-    discardSave, isInvestigatorUnavailable, wasAttemptedAt, recordAttempted, recordRetryableAttempt, clearAttempted } = ctx;
+    discardSave, isInvestigatorUnavailable, wasAttempted, recordAttempted, recordRetryableAttempt, clearAttempted } = ctx;
   const { minRecurrence, maxVoltaire, minConfidence, minReinvestigateMinutes } = limits;
   const shifts: PendingShift[] = [];
   const candidates = new Map<string, Candidate>();
@@ -791,8 +793,7 @@ async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
       result.voltaire.skippedUnchanged++;
       continue;
     }
-    const current = await currentGenerations(candidate.corpora);
-    if (!options.ignoreDueAt && wasAttemptedAt(candidate.key, current, minConfidence)) {
+    if (!options.ignoreDueAt && wasAttempted(candidate, minConfidence)) {
       ctx.investigated.add(candidate.key);
       result.voltaire.skippedUnchanged++;
       continue;
@@ -800,13 +801,13 @@ async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
     used++;
     const { result: fresh, failureKind } = await investigate(candidate, "voltaire");
     if (!fresh) {
-      if (failureKind === "terminal") recordAttempted(candidate.key, current, minConfidence);
-      else if (failureKind === "retryable") recordRetryableAttempt(candidate.key, current, minConfidence);
+      if (failureKind === "terminal") recordAttempted(candidate, minConfidence);
+      else if (failureKind === "retryable") recordRetryableAttempt(candidate, minConfidence);
       continue;
     }
     const settleCandidate = () => {
       if (fresh.derivedObservationId) clearAttempted(candidate.key);
-      else recordAttempted(candidate.key, fresh.collectionGenerations ?? current, minConfidence);
+      else recordAttempted(candidate, minConfidence);
     };
     result.voltaire.investigated++;
     const prior = candidate.prior;
@@ -825,7 +826,7 @@ async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
     // A failed comparison must not replace the prior conclusion, or the drift it would have caught is lost for good.
     if (!diffRes.ok) {
       discardSave(fresh);
-      if (diffRes.kind === "item") recordRetryableAttempt(candidate.key, current, minConfidence);
+      if (diffRes.kind === "item") recordRetryableAttempt(candidate, minConfidence);
       if (diffRes.kind === "provider") break;
       continue;
     }
@@ -836,7 +837,7 @@ async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
     if (!confidence || RANK[confidence] < RANK[minConfidence]) {
       result.voltaire.lowConfidence++;
       discardSave(fresh);
-      recordAttempted(candidate.key, fresh.collectionGenerations ?? current, minConfidence);
+      recordAttempted(candidate, minConfidence);
       continue;
     }
     settleCandidate();
@@ -984,8 +985,8 @@ async function postmortemPhase(ctx: OvernightPhaseContext, cohort: string, limit
 async function preAnswerPhase(ctx: OvernightPhaseContext, limits: {
   minRecurrence: number; lookahead: number; maxPreAnswers: number; voltaireOn: boolean; minConfidence: OvernightConfidence; minReinvestigateMinutes: number;
 }): Promise<void> {
-  const { options, db, agentId, startedAt, timezone, signal, result, recall, workspaceVisible, provenFresh, currentGenerations,
-    investigate, investigated, wasAttemptedAt, recordAttempted, recordRetryableAttempt, clearAttempted } = ctx;
+  const { options, db, agentId, startedAt, timezone, signal, result, recall, workspaceVisible, provenFresh,
+    investigate, investigated, wasAttempted, recordAttempted, recordRetryableAttempt, clearAttempted } = ctx;
   const { minRecurrence, lookahead, maxPreAnswers, voltaireOn, minConfidence, minReinvestigateMinutes } = limits;
   const candidates = new Map<string, Candidate>();
   const slots = upcomingSlots(startedAt, lookahead, timezone);
@@ -1042,24 +1043,24 @@ async function preAnswerPhase(ctx: OvernightPhaseContext, limits: {
     if (await provenFresh(prior, candidate.corpora)) { result.preAnswers.skippedFresh++; continue; }
     // When Voltaire is enabled, any existing observation belongs to Voltaire so drift comparison is never bypassed.
     if (voltaireOn && head) continue;
-    const current = await currentGenerations(candidate.corpora);
+    const candidateWithPrior = prior ? { ...candidate, prior } : candidate;
     if (!options.ignoreDueAt && (
       (minReinvestigateMinutes > 0 && prior && startedAt - prior.createdAt < minReinvestigateMinutes * 60_000) ||
-      wasAttemptedAt(candidate.key, current, minConfidence)
+      wasAttempted(candidateWithPrior, minConfidence)
     )) {
       result.preAnswers.skippedFresh++;
       continue;
     }
     used++;
     result.preAnswers.investigated++;
-    const outcome = await investigate({ ...candidate, prior }, "pre_answer");
+    const outcome = await investigate(candidateWithPrior, "pre_answer");
     if (outcome.failureKind === "terminal") {
-      recordAttempted(candidate.key, current, minConfidence);
+      recordAttempted(candidateWithPrior, minConfidence);
     } else if (outcome.failureKind === "retryable") {
-      recordRetryableAttempt(candidate.key, current, minConfidence);
+      recordRetryableAttempt(candidateWithPrior, minConfidence);
     } else if (outcome.result) {
       if (outcome.result.derivedObservationId) clearAttempted(candidate.key);
-      else recordAttempted(candidate.key, outcome.result.collectionGenerations ?? current, minConfidence);
+      else recordAttempted(candidateWithPrior, minConfidence);
       result.preAnswers.answered++;
     }
   }
@@ -1076,13 +1077,14 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
   const minRecurrence = options.minRecurrence ?? 2, lookahead = options.lookaheadMinutes ?? 720;
   const maxVoltaire = options.maxVoltairePerRun ?? 5, maxPostmortems = options.maxPostmortemsPerRun ?? 5;
   const maxPreAnswers = options.maxPreAnswersPerRun ?? 3, timeoutMs = options.timeoutMs ?? 0;
+  const maxAttemptedEntries = options.maxAttemptedEntries ?? 0;
   const dailyLogMaxSources = options.dailyLogMaxSources ?? DEFAULT_DAILY_LOG_MAX_SOURCES;
   const minReinvestigateMinutes = options.minReinvestigateMinutes ?? 0;
   for (const [name, value, min] of [["dailyLogMaxSources", dailyLogMaxSources, 0], ["minReinvestigateMinutes", minReinvestigateMinutes, 0],
     ["intervalMinutes", interval, 1], ["lookbackDays", lookbackDays, 0], ["minRecurrence", minRecurrence, 1],
     ["lookaheadMinutes", lookahead, 0], ["maxVoltairePerRun", maxVoltaire, 0], ["maxPostmortemsPerRun", maxPostmortems, 0],
     ["maxExcerptChars", options.maxExcerptChars ?? DEFAULTS.steward.overnightMaxExcerptChars, 0],
-    ["maxPreAnswersPerRun", maxPreAnswers, 0], ["timeoutMs", timeoutMs, 0]] as const) nonNegative(name, value, min);
+    ["maxPreAnswersPerRun", maxPreAnswers, 0], ["maxAttemptedEntries", maxAttemptedEntries, 0], ["timeoutMs", timeoutMs, 0]] as const) nonNegative(name, value, min);
   for (const [name, value] of [["quietHoursStartHour", options.quietHoursStartHour], ["quietHoursEndHour", options.quietHoursEndHour]] as const) {
     if (value !== undefined && (!Number.isSafeInteger(value) || value < 0 || value > 23)) throw new RangeError(`${name} must be an integer 0..23`);
   }
@@ -1193,39 +1195,60 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
     const isModelUnavailable = (ignoreDeadline = false) =>
       modelUnavailable || (!ignoreDeadline && maxPassMs > 0 && modelActions > 0 && now() - startedAt >= maxPassMs);
     const isInvestigatorUnavailable = () => investigatorUnavailable || isModelUnavailable();
-    type AttemptedEntry = { generations: Record<string, number>; minConfidence: string; strikes?: number };
+    type AttemptedEntry = { fingerprint: string; strikes?: number };
+    const latestRecallAtByKey = new Map<string, number>();
+    for (const row of recall) {
+      const key = candidateKey(row.questionHash, row.audienceKey, row.corpora);
+      const prev = latestRecallAtByKey.get(key);
+      if (prev === undefined || row.at > prev) latestRecallAtByKey.set(key, row.at);
+    }
+    const sortedGenerations = (generations: Record<string, number>) =>
+      Object.fromEntries(Object.keys(generations).sort().map(name => [name, generations[name]!]));
+    const candidateFingerprint = (candidate: Candidate, conf: OvernightConfidence) => sha([
+      candidate.questionHash,
+      candidate.audienceKey,
+      candidate.corpora,
+      candidate.prior ? {
+        id: candidate.prior.id,
+        createdAt: candidate.prior.createdAt,
+        status: candidate.prior.status,
+        generations: sortedGenerations(candidate.prior.generations),
+        answerHash: sha(candidate.prior.answer),
+      } : null,
+      latestRecallAtByKey.get(candidate.key) ?? null,
+      conf,
+    ]);
     const attemptedMap = new Map<string, AttemptedEntry>();
     if (held.artifactJson) {
       try {
         const parsed = JSON.parse(held.artifactJson) as { attempted?: Record<string, AttemptedEntry> };
         if (parsed && typeof parsed.attempted === "object" && parsed.attempted) {
           for (const [k, v] of Object.entries(parsed.attempted)) {
-            if (v && typeof v.minConfidence === "string" && v.generations && typeof v.generations === "object") {
+            if (v && typeof v.fingerprint === "string" && v.fingerprint.length > 0) {
               const strikes = typeof v.strikes === "number" && Number.isInteger(v.strikes) && v.strikes > 0 ? v.strikes : undefined;
-              attemptedMap.set(k, { generations: v.generations, minConfidence: v.minConfidence, ...(strikes !== undefined ? { strikes } : {}) });
+              attemptedMap.set(k, { fingerprint: v.fingerprint, ...(strikes !== undefined ? { strikes } : {}) });
             }
           }
         }
       } catch { /* ignore malformed legacy artifact */ }
     }
-    const wasAttemptedAt = (key: string, generations: Record<string, number> | undefined, conf: OvernightConfidence) => {
-      if (!generations) return false;
-      const entry = attemptedMap.get(key);
-      if (!entry || entry.minConfidence !== conf || !derivedObservationGenerationsFresh(entry.generations, generations)) return false;
+    const wasAttempted = (candidate: Candidate, conf: OvernightConfidence) => {
+      const entry = attemptedMap.get(candidate.key);
+      if (!entry || entry.fingerprint !== candidateFingerprint(candidate, conf)) return false;
       return entry.strikes === undefined || entry.strikes >= MAX_RETRYABLE_ATTEMPTS;
     };
-    const recordAttempted = (key: string, generations: Record<string, number> | undefined, conf: OvernightConfidence) => {
-      if (!generations) return;
-      attemptedMap.delete(key);
-      attemptedMap.set(key, { generations: { ...generations }, minConfidence: conf });
+    const recordAttempted = (candidate: Candidate, conf: OvernightConfidence) => {
+      const fingerprint = candidateFingerprint(candidate, conf);
+      attemptedMap.delete(candidate.key);
+      attemptedMap.set(candidate.key, { fingerprint });
     };
-    const recordRetryableAttempt = (key: string, generations: Record<string, number> | undefined, conf: OvernightConfidence) => {
-      if (!generations) return;
-      const prev = attemptedMap.get(key);
-      const sameInput = prev && prev.minConfidence === conf && derivedObservationGenerationsFresh(prev.generations, generations);
+    const recordRetryableAttempt = (candidate: Candidate, conf: OvernightConfidence) => {
+      const fingerprint = candidateFingerprint(candidate, conf);
+      const prev = attemptedMap.get(candidate.key);
+      const sameInput = prev && prev.fingerprint === fingerprint;
       const strikes = sameInput ? (prev.strikes ?? MAX_RETRYABLE_ATTEMPTS) + 1 : 1;
-      attemptedMap.delete(key);
-      attemptedMap.set(key, { generations: { ...generations }, minConfidence: conf, strikes });
+      attemptedMap.delete(candidate.key);
+      attemptedMap.set(candidate.key, { fingerprint, strikes });
     };
     const clearAttempted = (key: string) => { attemptedMap.delete(key); };
     const complete = async <T>(schema: typeof VOLTAIRE_DIFF_SCHEMA | typeof POSTMORTEM_SCHEMA, purpose: string, systemPrompt: string,
@@ -1333,7 +1356,7 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
     };
     const phase: OvernightPhaseContext = { options, db, agentId, startedAt, sinceMs, timezone, signal, now, result, recall,
       recallChatTypes: chatTypes, workspaceVisible, currentGenerations, provenFresh, complete, investigate, discardSave, investigated,
-      isModelUnavailable, isInvestigatorUnavailable, wasAttemptedAt, recordAttempted, recordRetryableAttempt, clearAttempted };
+      isModelUnavailable, isInvestigatorUnavailable, wasAttempted, recordAttempted, recordRetryableAttempt, clearAttempted };
     const pendingShifts = voltaireOn && options.investigate
       ? await voltaireDriftPhase(phase, { minRecurrence, maxVoltaire, minConfidence, minReinvestigateMinutes }) : [];
     const cohort = options.responseCohort;
@@ -1368,7 +1391,8 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
     signal.throwIfAborted();
     const anchor = options.recordCoreMemoryAnchor ?? defaultCoreMemoryAnchor;
     const committedShifts: PendingShift[] = [];
-    const attemptedObj = Object.fromEntries([...attemptedMap.entries()].slice(-200));
+    const attemptedEntries = [...attemptedMap.entries()];
+    const attemptedObj = Object.fromEntries(maxAttemptedEntries > 0 ? attemptedEntries.slice(-maxAttemptedEntries) : attemptedEntries);
     const hasAttempted = Object.keys(attemptedObj).length > 0;
     // Publish completed postmortems without resetting backoff for a still-broken index.
     const dueAt = options.indexUnavailable ? scheduledRetryDueAt(now(), retryMs, priorStrikes, maxRetryMs) : targetDueAt;

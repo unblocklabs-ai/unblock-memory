@@ -65,7 +65,22 @@ import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 /* ═════════════════════════ Background semaphore ═════════════════════════ */
 
 const BACKGROUND_SLOTS = Symbol.for("unblock-memory.steward.backgroundSlots");
-type SlotState = { active: number; waiters?: Set<() => void> };
+const DEFAULT_BACKGROUND_SLOT_LEASE_MS = 30 * 60_000;
+const MAX_SLOT_TIMER_MS = 2_147_483_647;
+type SlotHolder = {
+  acquiredAt: number;
+  /** Epoch ms when this lease becomes stale and reclaimable (`Infinity` = unlimited). */
+  expiresAt: number;
+  releaseTimer?: NodeJS.Timeout;
+  released: boolean;
+};
+type SlotState = { active: number; holders?: Set<SlotHolder>; waiters?: Set<() => void> };
+export type BackgroundSlotOptions = {
+  /** Stale-slot lease timeout in ms (`0` = unlimited; default 30 minutes). */
+  leaseMs?: number;
+  /** Clock seam for deterministic lease tests (defaults to `Date.now`). */
+  now?: () => number;
+};
 
 function slots(): SlotState {
   const global = globalThis as typeof globalThis & { [BACKGROUND_SLOTS]?: SlotState };
@@ -73,24 +88,79 @@ function slots(): SlotState {
   return global[BACKGROUND_SLOTS];
 }
 
+function wakeSlotWaiters(state: SlotState): void {
+  const waiting = [...state.waiters ?? []];
+  state.waiters?.clear();
+  for (const wake of waiting) queueMicrotask(wake);
+}
+
+function releaseSlotHolder(state: SlotState, holder: SlotHolder): boolean {
+  if (holder.released) return false;
+  holder.released = true;
+  if (holder.releaseTimer) {
+    clearTimeout(holder.releaseTimer);
+    holder.releaseTimer = undefined;
+  }
+  state.holders?.delete(holder);
+  state.active = Math.max(0, state.active - 1);
+  return true;
+}
+
+function reapExpiredBackgroundSlots(state: SlotState, nowMs: number): boolean {
+  if (!state.holders?.size) return false;
+  let reaped = false;
+  for (const holder of [...state.holders]) {
+    if (holder.expiresAt <= nowMs && releaseSlotHolder(state, holder)) reaped = true;
+  }
+  if (reaped) wakeSlotWaiters(state);
+  return reaped;
+}
+
+function armSlotExpiryTimer(state: SlotState, holder: SlotHolder): void {
+  if (holder.released || !Number.isFinite(holder.expiresAt)) return;
+  const remaining = holder.expiresAt - Date.now();
+  if (remaining <= 0) {
+    if (releaseSlotHolder(state, holder)) wakeSlotWaiters(state);
+    return;
+  }
+  holder.releaseTimer = setTimeout(() => {
+    holder.releaseTimer = undefined;
+    if (holder.released) return;
+    if (Date.now() >= holder.expiresAt) {
+      if (releaseSlotHolder(state, holder)) wakeSlotWaiters(state);
+    } else {
+      armSlotExpiryTimer(state, holder);
+    }
+  }, Math.min(remaining, MAX_SLOT_TIMER_MS));
+  holder.releaseTimer.unref?.();
+}
+
 /** Process-wide (all agents, all plugin instances) background Steward slot; returns a one-shot release or undefined at capacity. */
-export function tryAcquireBackgroundSlot(maxActive: number): (() => void) | undefined {
+export function tryAcquireBackgroundSlot(maxActive: number, options?: BackgroundSlotOptions): (() => void) | undefined {
+  const leaseMs = options?.leaseMs ?? DEFAULT_BACKGROUND_SLOT_LEASE_MS;
+  if (!Number.isSafeInteger(leaseMs) || leaseMs < 0) throw new RangeError("leaseMs must be an integer >= 0");
+  const now = options?.now ?? Date.now;
+  const nowMs = now();
   const state = slots();
+  reapExpiredBackgroundSlots(state, nowMs);
   if (maxActive > 0 && state.active >= maxActive) return undefined;
+  const holder: SlotHolder = {
+    acquiredAt: nowMs,
+    expiresAt: leaseMs > 0 ? nowMs + leaseMs : Infinity,
+    released: false,
+  };
+  (state.holders ??= new Set()).add(holder);
   state.active += 1;
-  let released = false;
+  if (leaseMs > 0 && options?.now === undefined) armSlotExpiryTimer(state, holder);
   return () => {
-    if (released) return;
-    released = true;
-    state.active = Math.max(0, state.active - 1);
-    const waiting = [...state.waiters ?? []];
-    state.waiters?.clear();
-    for (const wake of waiting) queueMicrotask(wake);
+    if (releaseSlotHolder(state, holder)) wakeSlotWaiters(state);
   };
 }
 
-export function activeBackgroundStewards(): number {
-  return slots().active;
+export function activeBackgroundStewards(nowMs = Date.now()): number {
+  const state = slots();
+  reapExpiredBackgroundSlots(state, nowMs);
+  return state.active;
 }
 
 /* ═════════════════════════ Gateway orchestrator ═════════════════════════ */
@@ -161,6 +231,8 @@ export type StewardRuntimeOptions = {
   /** Optional Slack directory reader used to refresh stale/`is_bot IS NULL` identities before People Learning. */
   slackDirectory?(cfg: OpenClawConfig | undefined, agentId: string): SlackDirectoryReader | undefined;
   shutdownGraceMs?: number;
+  /** Stale-slot lease timeout in ms for the process-wide background Steward slot (`0` = unlimited; default 30 minutes). */
+  backgroundSlotLeaseMs?: number;
   /** The owning host closes (rather than replacing) its service only after all admitted work settles. */
   drainOnStop?: boolean;
   /** Window for the staggered first tick after `gateway_start` (default `startup.jitterMaxMs`; `0` starts at once). */
@@ -480,9 +552,46 @@ class StewardShutdownError extends Error {
 type Paths = Required<Pick<StewardRuntimeOptions, "dbPathForAgent" | "transcriptDbForAgent" | "workspaceDirForAgent" | "listAgents" | "openWorkStore">>;
 const cleanedRetiredWork = new Set<string>();
 
+function rotateOrder<T>(items: readonly T[], startOffset: number): T[] {
+  if (items.length <= 1) return [...items];
+  const offset = ((startOffset % items.length) + items.length) % items.length;
+  return offset === 0 ? [...items] : [...items.slice(offset), ...items.slice(0, offset)];
+}
+
+/** Extracts a concise failure summary from a returned pass result so returned failures are logged and trigger rotation. */
+function describePassFailure(result: unknown): string | undefined {
+  if (!result || typeof result !== "object") return undefined;
+  const record = result as Record<string, unknown>;
+  if (record.status === "failed") {
+    if (typeof record.reason === "string" && record.reason.trim()) return record.reason.trim();
+    if (Array.isArray(record.errors)) {
+      const joined = record.errors.filter((e): e is string => typeof e === "string" && e.trim().length > 0).join("; ");
+      if (joined) return joined;
+    }
+    return "failed";
+  }
+  if (typeof record.distillationError === "string" && record.distillationError.trim()) {
+    return record.distillationError.trim();
+  }
+  if (typeof record.failed === "number" && record.failed > 0) {
+    const items = Array.isArray(record.items) ? record.items as Array<{ detail?: unknown; outcome?: unknown }> : [];
+    const detail = items.find(item => item?.outcome === "failed" && typeof item.detail === "string" && item.detail.trim())?.detail;
+    return typeof detail === "string" ? `${record.failed} item(s) failed (${detail.trim()})` : `${record.failed} item(s) failed`;
+  }
+  return undefined;
+}
+
 export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on" | "logger" | "registrationMode">,
   options: StewardRuntimeOptions & Paths) {
   const { dbPathForAgent, transcriptDbForAgent, workspaceDirForAgent, listAgents, openWorkStore } = options;
+  if (options.backgroundSlotLeaseMs !== undefined && (!Number.isSafeInteger(options.backgroundSlotLeaseMs) || options.backgroundSlotLeaseMs < 0)) {
+    throw new RangeError("backgroundSlotLeaseMs must be an integer >= 0");
+  }
+  const slotLeaseMs = options.backgroundSlotLeaseMs !== undefined
+    ? options.backgroundSlotLeaseMs
+    : options.config.maxPassMinutes > 0
+      ? Math.max(DEFAULT_BACKGROUND_SLOT_LEASE_MS, options.config.maxPassMinutes * 60_000 + 5 * 60_000)
+      : DEFAULT_BACKGROUND_SLOT_LEASE_MS;
 
   const owner = `steward:${process.pid}:${randomUUID()}`;
   const openStores = new Set<WorkStore>();
@@ -526,7 +635,13 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
       timezone: resolveTimezone(options.timezone ?? api.config?.agents?.defaults?.userTimezone?.trim()),
     }, options.pluginConfig));
     lastCaptainsLogResults.set(agentId, result);
-    if (result.distillationError) api.logger.warn(`unblock-memory steward captains_log (${agentId}): ${result.distillationError}`);
+    if (!signal.aborted) {
+      if (result.distillationError) {
+        api.logger.warn(`unblock-memory steward captains_log (${agentId}): ${result.distillationError}`);
+      } else if (result.status === "failed") {
+        api.logger.warn(`unblock-memory steward captains_log (${agentId}): ${result.reason}`);
+      }
+    }
     return result;
   };
   const runPass = async (name: typeof passes[number]["name"], agentId: string, store: WorkStore, dbPath: string,
@@ -679,13 +794,16 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
   // Independent clocks; a busy lane never owns the scheduler. The semaphore controls only executing work.
   const dueTimes = new Map<string, number>();
   const durableClocks = new Map<string, string>();
+  const passRotationOffsets = new Map<string, number>();
+  const recentlyFailedTasks = new Set<string>();
   const workClocks = (db: DatabaseSync, agentId: string) => db.prepare(`SELECT kind, attempt, status,
     CASE WHEN status='running' THEN lease_until ELSE due_at END AS due FROM work_items WHERE scope=?`).all(agentId);
   const clockVersion = (row: { attempt?: unknown; status?: unknown; due?: unknown } | undefined) =>
     row ? `${row.attempt}:${row.status}:${row.due}` : "";
-  type Task = { key: string; due: number; run(): Promise<void>; done(): void; promise: Promise<void> };
+  type Task = { key: string; due: number; order: number; run(): Promise<void>; done(): void; promise: Promise<void> };
   const queued = new Map<string, Task>();
   const active = new Map<string, Task>();
+  let enqueueSeq = 0;
   let dueTimer: NodeJS.Timeout | undefined;
   const armDueTimer = () => {
     clearTimeout(dueTimer);
@@ -700,17 +818,28 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
   };
   const pump = () => {
     slots().waiters?.delete(pump);
-    const pending = [...queued.values()].sort((a, b) => a.due - b.due);
+    const nowMs = Date.now();
+    const pending = [...queued.values()].sort((a, b) => {
+      const aFailed = Number(recentlyFailedTasks.has(a.key));
+      const bFailed = Number(recentlyFailedTasks.has(b.key));
+      if (aFailed !== bFailed) return aFailed - bFailed;
+      // Once both tasks are due now, preserve the rotated enqueue order so earlier-started failing tasks cannot defeat rotation.
+      if (a.due <= nowMs && b.due <= nowMs) return a.order - b.order;
+      return (a.order - b.order) || (a.due - b.due);
+    });
     for (const task of pending) {
       if (lifetime.signal.aborted) break;
-      const release = tryAcquireBackgroundSlot(options.config.maxActiveBackground);
+      const release = tryAcquireBackgroundSlot(options.config.maxActiveBackground, { leaseMs: slotLeaseMs });
       if (!release) {
         (slots().waiters ??= new Set()).add(pump);
         break;
       }
       queued.delete(task.key);
       active.set(task.key, task);
-      void task.run().finally(() => {
+      let runPromise: Promise<void>;
+      try { runPromise = task.run(); }
+      catch (error) { runPromise = Promise.reject(error); }
+      void runPromise.finally(() => {
         active.delete(task.key);
         release();
         task.done();
@@ -756,7 +885,8 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
     };
     for (const pass of passes) {
       if (!pass.enabled) continue;
-      for (const agentId of agents) {
+      const orderedAgents = rotateOrder(agents, passRotationOffsets.get(pass.name) ?? 0);
+      for (const agentId of orderedAgents) {
         const key = JSON.stringify([pass.name, agentId]);
         live.add(key);
         const existing = active.get(key) ?? queued.get(key);
@@ -773,11 +903,13 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
         if (due > now && (!manual || pass.name === PEOPLE_SHADOW_KIND)) continue;
         let done!: () => void;
         const promise = new Promise<void>(resolve => { done = resolve; });
-        queued.set(key, { key, due, done, promise, async run() {
+        const order = ++enqueueSeq;
+        queued.set(key, { key, due, order, done, promise, async run() {
           const startedAt = Date.now();
           const interval = pass.interval * 60_000;
           let next = startedAt + Math.min(interval, MAX_WAKE_INTERVAL_MS);
           let store: WorkStore | undefined;
+          let failed = false;
           try {
             const dbPath = dbPathForAgent(agentId);
             const peopleCfg = options.pluginConfig?.people;
@@ -792,7 +924,15 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
               !hasMemoryTable(dbPath, "captains_log_entries")) return;
             store = openWorkStore(dbPath);
             openStores.add(store);
-            await runPass(pass.name, agentId, store, dbPath, runner, signal);
+            const passResult = await runPass(pass.name, agentId, store, dbPath, runner, signal);
+            const failure = describePassFailure(passResult);
+            if (failure) {
+              failed = true;
+              // `captureLog` already logs Captain's Log partial and total failures; avoid double-logging.
+              if (!signal.aborted && pass.name !== CAPTAINS_LOG_KIND) {
+                api.logger.warn(`unblock-memory steward ${pass.name} (${agentId}): ${failure}`);
+              }
+            }
             if (!pass.durable) next = startedAt + interval;
             else {
               const row = store.get(pass.name, agentId);
@@ -801,8 +941,20 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
               if (due !== undefined && due > startedAt) next = due;
             }
           } catch (error) {
+            failed = true;
             if (!signal.aborted) api.logger.warn(`unblock-memory steward ${pass.name} (${agentId}): ${String(error)}`);
           } finally {
+            if (!signal.aborted) {
+              if (failed) {
+                recentlyFailedTasks.add(key);
+                const failedIdx = agents.indexOf(agentId);
+                if (failedIdx >= 0 && agents.length > 1) {
+                  passRotationOffsets.set(pass.name, (failedIdx + 1) % agents.length);
+                }
+              } else {
+                recentlyFailedTasks.delete(key);
+              }
+            }
             if (store) { openStores.delete(store); try { store.close(); } catch {} }
             if (!pass.durable) next = Math.max(next, Date.now() + Math.min(interval, 60_000));
             if (!signal.aborted) dueTimes.set(key, next);
@@ -811,7 +963,7 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
         requested.push(promise);
       }
     }
-    for (const key of dueTimes.keys()) if (!live.has(key)) { dueTimes.delete(key); durableClocks.delete(key); }
+    for (const key of dueTimes.keys()) if (!live.has(key)) { dueTimes.delete(key); durableClocks.delete(key); recentlyFailedTasks.delete(key); }
     pump();
     armDueTimer();
     return Promise.all(requested).then(() => undefined);
@@ -886,7 +1038,14 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
       for (const pass of selected) {
         signal.throwIfAborted();
         const dbPath = dbPathForAgent(agentId), store = openWorkStore(dbPath);
-        try { results[pass.name] = await runPass(pass.name, agentId, store, dbPath, runner, signal, true, getMemory); }
+        try {
+          const passResult = await runPass(pass.name, agentId, store, dbPath, runner, signal, true, getMemory);
+          const failure = describePassFailure(passResult);
+          if (failure && !signal.aborted && pass.name !== CAPTAINS_LOG_KIND) {
+            api.logger.warn(`unblock-memory steward ${pass.name} (${agentId}): ${failure}`);
+          }
+          results[pass.name] = passResult;
+        }
         finally { store.close(); }
       }
       return kind ? results[kind] : results;

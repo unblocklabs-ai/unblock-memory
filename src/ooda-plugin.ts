@@ -459,7 +459,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     disposers.push(host.transcripts.onCommitted(({ kind, principal }) => {
       if (signal.aborted) return;
       if (config.people.enabled && kind === "user") coalescer.enqueuePeopleSighting(principal);
-      coalescer.queue(kind === "user" || kind === "assistant" || kind === "compaction" || kind === "tool_result");
+      coalescer.queue(kind === "user" || kind === "assistant" || kind === "compaction");
     }));
     const unsubscribe = host.onEphemeralSessionEnded?.(event => {
       if (!signal.aborted) return emit("session_end", { ...event, messageCount: 0 }, { ...event, agentId: env.agentId });

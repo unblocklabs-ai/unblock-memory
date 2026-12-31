@@ -346,24 +346,26 @@ test("a throw at publication backs off paid investigations without saving an obs
   assert.equal(fEarly.workStore.get(OVERNIGHT_KIND, AGENT)?.strikes, 0, "unpaid early throw adds 0 strikes");
 });
 
-test("refreshing the oldest terminal or retryable attempt survives the 200-entry window", async t => {
+test("refreshing the oldest terminal or retryable attempt survives a configured maxAttemptedEntries window", async t => {
   for (const status of ["needs_decision", "timed_out"] as const) {
     const f = fixture(t);
     f.observe(QUESTION, "Adidas.", 3);
     const { runner } = fakeRunner({});
     const probe = investigator(() => ({ status, answer: "", citations: [] }));
-    let generation = 4;
+    let minConfidence: "medium" | "low" = "medium";
     const run = () => runOvernightThinkingPass(f.options({ runner, investigate: probe.investigate, postmortemsEnabled: false,
-      preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: generation }) }));
+      preAnswerEnabled: false, minConfidence, maxAttemptedEntries: 200, getCollectionGenerations: () => ({ notes: 4 }) }));
     const watermark = () => JSON.parse(f.workStore.get(OVERNIGHT_KIND, AGENT)!.artifactJson!).attempted;
     await run();
     const attempted = watermark();
     const [key] = Object.keys(attempted);
     assert.equal(probe.calls.length, 1);
+    const firstFingerprint = attempted[key].fingerprint;
     for (let i = 0; i < 200; i++) attempted[`other-${i}`] = attempted[key];
     f.workStore.db.prepare("UPDATE work_items SET artifact_json=? WHERE kind=? AND scope=?")
       .run(JSON.stringify({ attempted }), OVERNIGHT_KIND, AGENT);
-    if (status === "needs_decision") generation++;
+    // For terminal outcomes, a genuine candidate input change (minConfidence) triggers re-evaluation; retryable timed_out retries once on the same input.
+    if (status === "needs_decision") minConfidence = "low";
     f.advance(721 * MINUTE);
     await run();
     assert.equal(probe.calls.length, 2);
@@ -371,7 +373,9 @@ test("refreshing the oldest terminal or retryable attempt survives the 200-entry
     assert.equal(Object.keys(refreshed).length, 200);
     assert.equal(Object.keys(refreshed).at(-1), key);
     assert.equal(refreshed["other-0"], undefined);
-    assert.equal(refreshed[key].generations.notes, generation);
+    assert.equal(typeof refreshed[key].fingerprint, "string");
+    if (status === "needs_decision") assert.notEqual(refreshed[key].fingerprint, firstFingerprint);
+    else assert.equal(refreshed[key].fingerprint, firstFingerprint);
     assert.equal(refreshed[key].strikes, status === "timed_out" ? 2 : undefined);
     f.advance(721 * MINUTE);
     await run();
@@ -1057,7 +1061,8 @@ test("Overnight converges on all terminal outcomes, unsaved successes, and repea
     voltaire: () => ({ shifted: false, shiftType: "none", summary: "Same.", confidence: "high", priorTruth: "A", newTruth: "A" }),
   });
 
-  // 1) Non-transient terminal outcomes converge on Pass 2 with 0 investigate calls, and re-run once generations advance.
+  // 1) Non-transient terminal outcomes converge on Pass 2 AND across unrelated corpus generation bumps,
+  //    and re-evaluate when that candidate's own inputs genuinely change (e.g. new recall evidence for that question).
   const terminalCases: Array<[string, Partial<OvernightInvestigateResult> & { answer: string }]> = [
     ["needs_decision", { status: "needs_decision", answer: "", citations: [] }],
     ["invalid_request", { status: "invalid_request", answer: "", citations: [] }],
@@ -1077,7 +1082,12 @@ test("Overnight converges on all terminal outcomes, unsaved successes, and repea
     f.advance(721 * MINUTE);
     await runOvernightThinkingPass(f.options({ runner, investigate: probe.investigate, postmortemsEnabled: false,
       preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 5 }) }));
-    assert.equal(probe.calls.length, 2, `${label}: generation bump re-investigates`);
+    assert.equal(probe.calls.length, 1, `${label}: unrelated corpus generation bump makes 0 calls`);
+    f.advance(721 * MINUTE);
+    f.recallQuery(QUESTION, START + 2163 * MINUTE - 60_000);
+    await runOvernightThinkingPass(f.options({ runner, investigate: probe.investigate, postmortemsEnabled: false,
+      preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 5 }) }));
+    assert.equal(probe.calls.length, 2, `${label}: new candidate-specific recall input re-investigates`);
   }
 
   // 2) Unsaved complete investigation (saveDerivedObservations: false) records attempt instead of looping forever.
