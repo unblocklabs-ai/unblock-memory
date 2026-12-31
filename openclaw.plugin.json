@@ -1,7 +1,7 @@
 {
   "id": "unblock-memory",
   "name": "Unblock Memory",
-  "version": "0.33.8",
+  "version": "0.34.0",
   "description": "Indexes, retrieves, and analyzes configured workspace memory with existing QMD vectors.",
   "kind": "memory",
   "activation": {
@@ -1454,7 +1454,7 @@
                 "type": "number",
                 "minimum": 0,
                 "default": 3,
-                "description": "emotion_v1 multiplies the 30-day outcome time constant by (1 + salience \u00d7 emotionDecayStretch)."
+                "description": "emotion_v1 multiplies the 30-day outcome time constant by (1 + salience × emotionDecayStretch)."
               },
               "emotionMaxBonus": {
                 "type": "number",
@@ -2754,7 +2754,7 @@
               },
               "writeDailyLogNotes": {
                 "type": "boolean",
-                "description": "Append a \u2754 was / \u2705 now note to <workspace>/memory/YYYY-MM-DD.md for shifts allowed by dailyLogChatTypes and dailyLogCorpora. Default true."
+                "description": "Append a ❔ was / ✅ now note to <workspace>/memory/YYYY-MM-DD.md for shifts allowed by dailyLogChatTypes and dailyLogCorpora. Default true."
               },
               "dailyLogChatTypes": {
                 "type": "array",
