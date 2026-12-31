@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import { mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createStore, EmbedError, type QMDStore } from "@unblocklabs/qmd";
 import { QmdMemoryManager, readPurgeDebt, type ManagerStore } from "../src/manager.js";
+import { markdownWatcher, NativeMarkdownWatcher } from "../src/markdown-watcher.js";
 import { discoverLaneCandidates, type LaneCandidateOptions } from "../src/memory-candidates.js";
+import { QmdMemoryRuntime } from "../src/runtime.js";
 
 type VectorDegradedInfo = Parameters<NonNullable<LaneCandidateOptions["onDegraded"]>>[0];
 import { MEMORY_PASSAGE_CHARS } from "../src/memory-passage.js";
@@ -771,4 +775,284 @@ test("P1.3b: purge worker detects and verifies QMD v3.5.1 v2 ledger and embeddin
   }
   // Ensure tempDir is used cleanly even if scenarios ran in-memory.
   assert.ok(root);
+});
+
+test("C2 open-time pruning: stale unconfigured collection + pinned WAL keeps start() live, retains debt, and clears on release", async t => {
+  const root = await tempDir(t, "unblock-memory-c2-prune-wal-");
+  const keepDir = join(root, "keep");
+  const staleDir = join(root, "stale");
+  await mkdir(keepDir);
+  await mkdir(staleDir);
+  const staleMarker = "c2prunewalstalemarker613";
+  await writeFile(join(keepDir, "live.md"), "# Live\n\nThe obsidian beacon stays online.\n");
+  await writeFile(join(staleDir, "retired.md"), `# Retired\n\n${staleMarker}\n`);
+  const keepSource = resolveSource(keepDir, "**/*.md", "memory");
+  const staleSource = resolveSource(staleDir, "**/*.md", "retired");
+  const dbPath = join(root, "index.sqlite");
+
+  // Pre-seed index with both `keepSource` and `staleSource`.
+  const seed = await createStore({
+    dbPath,
+    config: {
+      collections: {
+        [keepSource.collection]: { path: keepSource.root, pattern: keepSource.pattern },
+        [staleSource.collection]: { path: staleSource.root, pattern: staleSource.pattern },
+      },
+    },
+  });
+  await seed.update();
+  await seed.close();
+
+  // Pin WAL with a concurrent reader BEFORE starting the manager configured without `staleSource`.
+  const peer = await createStore({ dbPath, config: { collections: {} } });
+  const probe = await createStore({ dbPath, config: { collections: {} } });
+  peer.internal.db.exec("BEGIN");
+  peer.internal.db.prepare("SELECT COUNT(*) FROM documents").get();
+  let readerHeld = true;
+  const releaseReader = () => {
+    if (!readerHeld) return;
+    readerHeld = false;
+    peer.internal.db.exec("COMMIT");
+  };
+  t.after(async () => { releaseReader(); await peer.close(); await probe.close(); });
+
+  const warnings: string[] = [];
+  const manager = new QmdMemoryManager({
+    dbPath,
+    workspaceDir: root,
+    sources: [keepSource],
+    embeddings: false,
+    watchRetries: 0,
+    watchRetryMs: 30,
+    watchRetryMaxDelayMs: 60,
+    onWarning: message => warnings.push(message),
+  });
+  t.after(() => manager.close());
+
+  // start() MUST succeed even though open-time pruning's post-commit purge hits wal_checkpoint_busy.
+  await manager.start();
+  assert.equal(manager.status().dirty, true);
+  const degraded = (manager.status().custom as { degraded?: { purgeError?: string } }).degraded;
+  assert.match(degraded?.purgeError ?? "", /wal_checkpoint_busy/);
+  assert.ok(readPurgeDebt(probe.internal.db), "durable purge debt must stay persisted while WAL is pinned");
+  assert.equal(
+    warnings.filter(w => w.includes("purge degraded")).length,
+    1,
+    `expected single transition warning for degraded purge, got: ${warnings.join(" | ")}`,
+  );
+
+  // FTS and memory_get remain immediately live while stale collection is already deleted from SQLite.
+  const read = await manager.readFile({ relPath: `qmd://${keepSource.collection}/live.md` });
+  assert.equal(read.status, "ok");
+  assert.match(read.text, /obsidian beacon/);
+  const hits = await manager.searchCandidates({ lex: "obsidian", vec: "obsidian" }, { corpora: ["memory"] });
+  assert.equal(hits.length, 1);
+  assert.deepEqual(await manager.searchCandidates({ lex: staleMarker, vec: staleMarker }, { corpora: ["memory"] }), []);
+
+  // Release the pinned WAL reader: background reconcile certifies and clears debt, and emits recovery warning.
+  releaseReader();
+  await waitFor(() => !manager.status().dirty && readPurgeDebt(probe.internal.db) === undefined, "open-time prune purge recovery");
+  assert.equal((manager.status().custom as { degraded?: unknown }).degraded, undefined);
+  assert.equal(warnings.some(w => w.includes("purge recovered")), true, warnings.join("\n"));
+  assert.equal(await markerIn(dbPath, staleMarker), false, "pruned plaintext erased once WAL unblocked");
+});
+
+test("C2 edge cases: stopReason=deadline stays non-degraded, AbortError never degrades, warning hygiene & backoff escalation work, watchError clears on recovery", async t => {
+  const root = await realpath(await tempDir(t, "unblock-memory-c2-edge-"));
+  const memoryFile = join(root, "MEMORY.md");
+  await writeFile(memoryFile, "# Memory\n\nEdge case verification.\n");
+  const source = resolveSource(root, "MEMORY.md", "memory");
+
+  // 1. stopReason: "deadline" with errors === 0 does NOT throw or degrade; stays dirty and schedules reconcile.
+  let deadlineCalls = 0;
+  const deadlineWarnings: string[] = [];
+  const deadlineManager = new QmdMemoryManager({
+    dbPath: join(root, "deadline.sqlite"),
+    workspaceDir: root,
+    sources: [source],
+    watchRetries: 0,
+    watchRetryMs: 20,
+    watchRetryMaxDelayMs: 40,
+    onWarning: message => deadlineWarnings.push(message),
+    storeFactory: async () => ({
+      async update() { return { collections: 1, indexed: 0, updated: 0, unchanged: 1, removed: 0, skipped: 0, needsEmbedding: 0 }; },
+      async embed() {
+        deadlineCalls += 1;
+        if (deadlineCalls <= 2) {
+          return emptyEmbed({ complete: false, stopReason: "deadline", docsProcessed: 1, docsEmbedded: 1, docsRemaining: 2, chunksEmbedded: 1, errors: 0 });
+        }
+        return emptyEmbed({ complete: true, stopReason: "done", docsProcessed: 2, docsEmbedded: 2, docsRemaining: 0, chunksEmbedded: 2, errors: 0 });
+      },
+      async getStatus() { return { totalDocuments: 3, needsEmbedding: deadlineCalls >= 3 ? 0 : 2, hasVectorIndex: true, collections: [] }; },
+      async listCollections() { return []; },
+      async vsearch() { return []; },
+      async get(query: string) { return { error: "not_found" as const, query, similarFiles: [] }; },
+      async close() {},
+      async upsertDocument() { return { changed: false, hash: "", docid: "", generation: 0 }; },
+      async retractDocument() { return { deactivated: false, generation: 0 }; },
+      async syncProjectedCollection() { return { upserted: 0, unchanged: 0, retracted: 0, embedded: 0, generation: 0 }; },
+      async getCollectionGeneration() { return 0; },
+    }),
+  });
+  t.after(() => deadlineManager.close());
+  await deadlineManager.start();
+  assert.equal((deadlineManager.status().custom as { degraded?: unknown }).degraded, undefined, "deadline partial progress is not a degraded error");
+  assert.equal(deadlineManager.status().dirty, true, "remains dirty while docs remain");
+  await waitFor(() => deadlineCalls >= 3 && !deadlineManager.status().dirty, "deadline partial embed finishes on reconcile");
+  assert.equal(
+    deadlineWarnings.filter(w => w.includes("reached deadline")).length,
+    1,
+    `deadline notice should emit once without spamming: ${deadlineWarnings.join(" | ")}`,
+  );
+
+  // 2. AbortError during embed is rethrown cleanly without recording degraded error or warning.
+  const abortWarnings: string[] = [];
+  const abortManager = new QmdMemoryManager({
+    dbPath: join(root, "abort.sqlite"),
+    workspaceDir: root,
+    sources: [source],
+    onWarning: message => abortWarnings.push(message),
+    storeFactory: async () => ({
+      async update() { return { collections: 1, indexed: 0, updated: 0, unchanged: 1, removed: 0, skipped: 0, needsEmbedding: 0 }; },
+      async embed() { throw new DOMException("Aborted", "AbortError"); },
+      async getStatus() { return { totalDocuments: 1, needsEmbedding: 1, hasVectorIndex: false, collections: [] }; },
+      async listCollections() { return []; },
+      async vsearch() { return []; },
+      async get(query: string) { return { error: "not_found" as const, query, similarFiles: [] }; },
+      async close() {},
+      async upsertDocument() { return { changed: false, hash: "", docid: "", generation: 0 }; },
+      async retractDocument() { return { deactivated: false, generation: 0 }; },
+      async syncProjectedCollection() { return { upserted: 0, unchanged: 0, retracted: 0, embedded: 0, generation: 0 }; },
+      async getCollectionGeneration() { return 0; },
+    }),
+  });
+  t.after(() => abortManager.close());
+  await assert.rejects(abortManager.start(), { name: "AbortError" });
+  assert.equal((abortManager.status().custom as { degraded?: unknown }).degraded, undefined, "AbortError must never set degraded state");
+  assert.deepEqual(abortWarnings, [], "AbortError must never emit degraded warnings");
+
+  // 3. Backoff escalation + warning transition hygiene on identical consecutive failures + onDegraded search dedupe.
+  let embedFails = 0;
+  const failTimestamps: number[] = [];
+  const hygieneWarnings: string[] = [];
+  const hygieneManager = new QmdMemoryManager({
+    dbPath: join(root, "hygiene.sqlite"),
+    workspaceDir: root,
+    sources: [source],
+    watchRetries: 0,
+    watchRetryMs: 20,
+    watchRetryMaxDelayMs: 40,
+    watchRetryEscalatedMaxDelayMs: 200,
+    watchRetryEscalationThreshold: 3,
+    onWarning: message => hygieneWarnings.push(message),
+    storeFactory: async () => ({
+      async update() { return { collections: 1, indexed: 0, updated: 0, unchanged: 1, removed: 0, skipped: 0, needsEmbedding: 0 }; },
+      async embed() {
+        embedFails += 1;
+        failTimestamps.push(performance.now());
+        if (embedFails <= 5) throw new Error("missing sqlite-vec extension");
+        return emptyEmbed({ docsProcessed: 1, docsEmbedded: 1, chunksEmbedded: 1 });
+      },
+      async getStatus() { return { totalDocuments: 1, needsEmbedding: embedFails > 5 ? 0 : 1, hasVectorIndex: embedFails > 5, collections: [] }; },
+      async listCollections() { return []; },
+      async vsearch(_q, opts) {
+        if (embedFails <= 5) {
+          opts?.onDegraded?.({ lane: "vec", error: new EmbedError("backend_unavailable", "query embed offline") });
+        }
+        return [];
+      },
+      async get(query: string) { return { error: "not_found" as const, query, similarFiles: [] }; },
+      async close() {},
+      async upsertDocument() { return { changed: false, hash: "", docid: "", generation: 0 }; },
+      async retractDocument() { return { deactivated: false, generation: 0 }; },
+      async syncProjectedCollection() { return { upserted: 0, unchanged: 0, retracted: 0, embedded: 0, generation: 0 }; },
+      async getCollectionGeneration() { return 0; },
+    }),
+  });
+  t.after(() => hygieneManager.close());
+  await hygieneManager.start();
+  // Multiple degraded searches with the identical error emit only ONE warning.
+  await hygieneManager.search("first");
+  await hygieneManager.search("second");
+  await hygieneManager.search("third");
+  assert.equal(hygieneWarnings.filter(w => w.includes("vec retrieval degraded")).length, 1);
+
+  await waitFor(() => embedFails >= 6 && !hygieneManager.status().dirty, "escalated backoff recovery");
+  // Warning emitted once for identical embed failures + once on recovery.
+  assert.equal(hygieneWarnings.filter(w => w.includes("embedding degraded")).length, 1);
+  assert.equal(hygieneWarnings.filter(w => w.includes("embedding recovered")).length, 1);
+  // Interval after failure 4 (when escalated ceiling of 200ms applies: 20*2^3=160ms) is significantly wider than 40ms base ceiling.
+  const preEscalationGap = failTimestamps[2]! - failTimestamps[1]!;
+  const escalatedGap = failTimestamps[4]! - failTimestamps[3]!;
+  assert.ok(escalatedGap > preEscalationGap && escalatedGap >= 100,
+    `expected escalated delay >= 100ms > pre-escalation ${Math.round(preEscalationGap)}ms, got ${Math.round(escalatedGap)}ms`);
+  // Successful search after recovery emits vec recovery warning once.
+  await hygieneManager.search("recovered");
+  assert.equal(hygieneWarnings.filter(w => w.includes("vec retrieval recovered")).length, 1);
+
+  // 4. watchError clears when NativeMarkdownWatcher recovers.
+  type WatchListener = (event: string, filename: string | null) => void;
+  class FakeDirWatch extends EventEmitter {
+    constructor(readonly listener: WatchListener) { super(); }
+    close() {}
+  }
+  let watchFailOnce = true;
+  t.mock.method(fs, "watch", ((_path: string, _opts: unknown, listener: WatchListener) => {
+    if (watchFailOnce) {
+      watchFailOnce = false;
+      throw Object.assign(new Error("transient EMFILE"), { code: "EMFILE" });
+    }
+    return new FakeDirWatch(listener);
+  }) as unknown as typeof fs.watch);
+  t.mock.method(markdownWatcher, "watch", (paths: readonly string[], workspace?: string) =>
+    new NativeMarkdownWatcher(paths, workspace, { retryMs: 25, maxRetryDelayMs: 50 }));
+
+  const watchMgr = new QmdMemoryManager({
+    dbPath: join(root, "watch-recover.sqlite"),
+    workspaceDir: root,
+    sources: [source],
+    embeddings: false,
+    storeFactory: async () => ({
+      async update() { return { collections: 1, indexed: 0, updated: 0, unchanged: 1, removed: 0, skipped: 0, needsEmbedding: 0 }; },
+      async embed() { return emptyEmbed(); },
+      async getStatus() { return { totalDocuments: 1, needsEmbedding: 0, hasVectorIndex: false, collections: [] }; },
+      async listCollections() { return []; },
+      async vsearch() { return []; },
+      async get(query: string) { return { error: "not_found" as const, query, similarFiles: [] }; },
+      async close() {},
+      async upsertDocument() { return { changed: false, hash: "", docid: "", generation: 0 }; },
+      async retractDocument() { return { deactivated: false, generation: 0 }; },
+      async syncProjectedCollection() { return { upserted: 0, unchanged: 0, retracted: 0, embedded: 0, generation: 0 }; },
+      async getCollectionGeneration() { return 0; },
+    }),
+  });
+  t.after(() => watchMgr.close());
+  await watchMgr.start();
+  assert.match(String((watchMgr.status().custom as { watchError?: string }).watchError ?? ""), /transient EMFILE/);
+  await waitFor(() => (watchMgr.status().custom as { watchError?: string }).watchError === undefined, "watchError clears on recovery");
+
+  // 5. QmdMemoryRuntime routes manager warnings to onWarning instead of raw console.warn.
+  const runtimeRoot = join(root, "runtime-warn");
+  await mkdir(runtimeRoot);
+  const missingDir = join(runtimeRoot, "vanishing");
+  await mkdir(missingDir);
+  await writeFile(join(missingDir, "doc.md"), "# Doc\n\nhello\n");
+  const runtimeWarnings: string[] = [];
+  const runtime = new QmdMemoryRuntime(
+    [{ name: "memory", kind: "files", paths: ["vanishing/**/*.md"] }],
+    {
+      stateRoot: join(root, "runtime-state"),
+      embeddings: false,
+      onWarning: message => runtimeWarnings.push(message),
+    },
+  );
+  t.after(() => runtime.close());
+  const { manager: rtManager } = await runtime.getMemorySearchManager({
+    cfg: { agents: { defaults: { workspace: runtimeRoot } } },
+    agentId: "main",
+  });
+  assert.ok(rtManager);
+  await rename(missingDir, join(runtimeRoot, "gone"));
+  await rtManager.sync();
+  assert.equal(runtimeWarnings.some(w => w.includes("root_missing")), true, runtimeWarnings.join("\n"));
 });

@@ -907,10 +907,13 @@ test("steward.crystals and steward.overnight are on by default; host manifest an
     enabled: true, intervalMinutes: 720, voltaireEnabled: true, postmortemsEnabled: true, preAnswerEnabled: true, lookbackDays: 30,
     includeResponseExcerpts: false, maxExcerptChars: 1200,
     minRecurrence: 2, lookaheadMinutes: 720, maxVoltairePerRun: 5, maxPostmortemsPerRun: 5, maxPreAnswersPerRun: 3,
+    maxAttemptedEntries: 0,
     minConfidence: "medium", recallChatTypes: ["channel", "group"], saveDerivedObservations: true, writeDailyLogNotes: true,
     dailyLogChatTypes: ["workspace", "channel"], dailyLogCorpora: ["memory", "knowledge"], dailyLogMaxSources: 3, minReinvestigateMinutes: 1440, timeoutMs: 0,
   });
+  assert.equal(steward.backgroundSlotLeaseMs, DEFAULTS.steward.backgroundSlotLeaseMs);
   const tuned = { steward: {
+    backgroundSlotLeaseMs: 0,
     crystals: { enabled: false, intervalMinutes: 30, reclusterMinIntervalMinutes: 0, autoRecluster: false, minClusterSize: 1,
       minDistinctSources: 0, minClusterWorthiness: 0, maxClustersPerRun: 4, maxMembersPerCluster: 0, readPageSize: 0, stmStaleAfterMinutes: 0,
       autoPromoteLtm: true, ltmPromoteMinHelped: 3, ltmPromoteMinHits: 0,
@@ -918,7 +921,7 @@ test("steward.crystals and steward.overnight are on by default; host manifest an
       prioritizeEmotionalSalience: false },
     overnight: { enabled: false, intervalMinutes: 60, quietHoursStartHour: 22, quietHoursEndHour: 6, voltaireEnabled: false,
       postmortemsEnabled: false, includeResponseExcerpts: true, maxExcerptChars: 0, preAnswerEnabled: false, lookbackDays: 0, minRecurrence: 1, lookaheadMinutes: 0, maxVoltairePerRun: 0,
-      maxPostmortemsPerRun: 0, maxPreAnswersPerRun: 0, minConfidence: "high", recallChatTypes: ["channel", "group", "direct"],
+      maxPostmortemsPerRun: 0, maxPreAnswersPerRun: 0, maxAttemptedEntries: 25, minConfidence: "high", recallChatTypes: ["channel", "group", "direct"],
       saveDerivedObservations: false, writeDailyLogNotes: false,
       dailyLogChatTypes: ["workspace", "channel", "group", "direct"], dailyLogCorpora: ["memory", "knowledge", "sessions", "extracted"],
       dailyLogMaxSources: 0, minReinvestigateMinutes: 0, timeoutMs: 1 },
@@ -926,9 +929,14 @@ test("steward.crystals and steward.overnight are on by default; host manifest an
   const hosted = validate(tuned);
   assert.equal(hosted.ok, true, JSON.stringify(hosted.errors));
   const resolved = resolveConfig(hosted.value).steward;
+  assert.equal(resolved.backgroundSlotLeaseMs, 0);
   assert.deepEqual(resolved.crystals, tuned.steward.crystals, "explicit 0 = unlimited/never values are preserved");
   assert.deepEqual(resolved.overnight, tuned.steward.overnight);
   for (const invalid of [
+    { steward: { backgroundSlotLeaseMs: -1 } },
+    { steward: { backgroundSlotLeaseMs: 2_147_483_648 } },
+    { steward: { overnight: { maxAttemptedEntries: -1 } } },
+    { steward: { overnight: { maxAttemptedEntries: 1.5 } } },
     { steward: { overnight: { includeResponseExcerpts: "true" } } },
     { steward: { overnight: { maxExcerptChars: -1 } } },
     { steward: { crystals: { extra: true } } },

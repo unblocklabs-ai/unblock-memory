@@ -229,6 +229,8 @@ type StewardOvernightConfig = {
   maxVoltairePerRun: number;
   maxPostmortemsPerRun: number;
   maxPreAnswersPerRun: number;
+  /** Maximum persisted attempted-candidate fingerprints (`0` = unlimited). */
+  maxAttemptedEntries: number;
   /** Lowest diff confidence that records a shift. */
   minConfidence: typeof confidences[number];
   /** `recall_queries.chat_type` values mined for recurring questions. */
@@ -273,6 +275,8 @@ export type StewardConfig = {
   apiKey?: string; apiKeyFile?: string; maxActiveBackground: number;
   /** Cooperative wall-clock budget per background pass in minutes (`0` = unlimited). Checked between audience calls. */
   maxPassMinutes: number;
+  /** Stale-slot lease timeout in ms for the process-wide background Steward slot (`0` = unlimited). */
+  backgroundSlotLeaseMs: number;
   shutdownGraceMs: number;
   work: { maxStrikes: number };
   provider: {
@@ -290,6 +294,7 @@ export const DEFAULT_STEWARD_CONFIG: StewardConfig = {
   enabled: true, model: "gpt-6.2-sol", reasoning: "medium", endpoint: "https://codex.unblocklabs.ai/v1/responses",
   maxActiveBackground: DEFAULTS.steward.maxActiveBackground,
   maxPassMinutes: DEFAULTS.steward.maxPassMinutes,
+  backgroundSlotLeaseMs: DEFAULTS.steward.backgroundSlotLeaseMs,
   shutdownGraceMs: DEFAULTS.steward.shutdownGraceMs,
   work: DEFAULTS.steward.work,
   provider: DEFAULTS.steward.provider,
@@ -385,6 +390,7 @@ export const DEFAULT_STEWARD_CONFIG: StewardConfig = {
     maxVoltairePerRun: 5,
     maxPostmortemsPerRun: 5,
     maxPreAnswersPerRun: 3,
+    maxAttemptedEntries: DEFAULTS.steward.overnightMaxAttemptedEntries,
     minConfidence: "medium",
     recallChatTypes: ["channel", "group"],
     saveDerivedObservations: true,
@@ -691,6 +697,7 @@ function resolveOvernight(value: unknown): StewardOvernightConfig {
     maxVoltairePerRun: f.int("maxVoltairePerRun"),
     maxPostmortemsPerRun: f.int("maxPostmortemsPerRun"),
     maxPreAnswersPerRun: f.int("maxPreAnswersPerRun"),
+    maxAttemptedEntries: f.int("maxAttemptedEntries"),
     minConfidence: f.oneOf("minConfidence", confidences),
     recallChatTypes: f.chatTypes("recallChatTypes"),
     saveDerivedObservations: f.bool("saveDerivedObservations"),
@@ -769,6 +776,7 @@ export function resolveStewardConfig(value: unknown): StewardConfig {
     ...(apiKey ? { apiKey } : {}), ...(c.apiKeyFile === undefined ? {} : { apiKeyFile: absolutePath(c.apiKeyFile) }),
     maxActiveBackground: integer(c.maxActiveBackground, 0, "maxActiveBackground"),
     maxPassMinutes: integer(c.maxPassMinutes, 0, "maxPassMinutes"),
+    backgroundSlotLeaseMs: integer(c.backgroundSlotLeaseMs, 0, "backgroundSlotLeaseMs", MAX_TIMEOUT_MS),
     shutdownGraceMs: integer(c.shutdownGraceMs, 0, "shutdownGraceMs", MAX_TIMEOUT_MS),
     work: { maxStrikes: integer(w.maxStrikes, 0, "work.maxStrikes") },
     provider: resolveProvider(c.provider),

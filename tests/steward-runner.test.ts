@@ -47,6 +47,7 @@ test("config defaults, nested overrides and strict boundaries", () => {
     enabled: true, model: "gpt-6.2-sol", reasoning: "medium", endpoint: "https://codex.unblocklabs.ai/v1/responses",
     maxActiveBackground: 1,
     maxPassMinutes: 0,
+    backgroundSlotLeaseMs: 1_800_000,
     shutdownGraceMs: 5000, work: { maxStrikes: 3 },
     provider: { stream: true, maxTransientRetries: 2, maxConsecutiveFailures: 2, retryBaseMs: 100, maxSchemaRetries: 1, maxResponseBytes: 16 * 1024 * 1024 },
     deepThought: {
@@ -85,6 +86,7 @@ test("config defaults, nested overrides and strict boundaries", () => {
       enabled: true, intervalMinutes: 720, voltaireEnabled: true, postmortemsEnabled: true, preAnswerEnabled: true, lookbackDays: 30,
       includeResponseExcerpts: false, maxExcerptChars: 1200,
       minRecurrence: 2, lookaheadMinutes: 720, maxVoltairePerRun: 5, maxPostmortemsPerRun: 5, maxPreAnswersPerRun: 3,
+      maxAttemptedEntries: 0,
       minConfidence: "medium", recallChatTypes: ["channel", "group"], saveDerivedObservations: true, writeDailyLogNotes: true,
       dailyLogChatTypes: ["workspace", "channel"], dailyLogCorpora: ["memory", "knowledge"], dailyLogMaxSources: 3, minReinvestigateMinutes: 1440, timeoutMs: 0,
     },
@@ -127,6 +129,7 @@ test("config defaults, nested overrides and strict boundaries", () => {
   for (const bad of [null, [], { extra: false }, { deepThought: { extra: 0 } }, { peopleShadow: { other: true } },
     { captainsLog: { extra: true } }, { enabled: null }, { peopleShadow: { enabled: 1 } }, { deepThought: [] }, { model: " " }, { reasoning: "adaptive" },
     { apiKey: "bad key" }, { apiKeyFile: 2 }, { apiKeyFile: "relative/secret.env" }, { apiKeyFile: "./secret.env" }, { maxActiveBackground: -1 },
+    { backgroundSlotLeaseMs: -1 }, { overnight: { maxAttemptedEntries: -1 } },
     { deepThought: { maxTurns: -1 } }, { deepThought: { maxToolCalls: -1 } }, { deepThought: { maxConcurrent: 1.5 } },
     { deepThought: { timeoutMs: -1 } }, { deepThought: { syncWaitMs: -1 } }, { deepThought: { jobRetentionMs: -1 } },
     { deepThought: { wrapUpReserveMs: -1 } }, { deepThought: { reasoning: "adaptive" } }, { deepThought: { maxToolResultChars: -1 } },

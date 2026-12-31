@@ -20,6 +20,7 @@ export declare function ignoredWatchPath(roots: readonly string[], path: string,
  */
 export declare class NativeMarkdownWatcher extends EventEmitter<{
     ready: [];
+    recovered: [];
     error: [unknown];
     all: [event: "change" | "unlink", path: string];
 }> {

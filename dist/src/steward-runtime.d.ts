@@ -21,13 +21,17 @@ import { type StewardSkillsPassResult } from "./steward-skills.js";
 import { WorkStore } from "./work-store.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 export type BackgroundSlotOptions = {
-    /** Stale-slot lease timeout in ms (`0` = unlimited; default 30 minutes). */
+    /** Stale-slot lease timeout in ms (`0` = unlimited; defaults to `DEFAULTS.steward.backgroundSlotLeaseMs`). */
     leaseMs?: number;
     /** Clock seam for deterministic lease tests (defaults to `Date.now`). */
     now?: () => number;
 };
-/** Process-wide (all agents, all plugin instances) background Steward slot; returns a one-shot release or undefined at capacity. */
-export declare function tryAcquireBackgroundSlot(maxActive: number, options?: BackgroundSlotOptions): (() => void) | undefined;
+export type BackgroundSlotRelease = (() => void) & {
+    /** Extends a live lease by its configured `leaseMs` from `nowMs`; returns `false` if already released or expired. */
+    renew(nowMs?: number): boolean;
+};
+/** Process-wide (all agents, all plugin instances) background Steward slot; returns a one-shot release with `.renew()`, or undefined at capacity. */
+export declare function tryAcquireBackgroundSlot(maxActive: number, options?: BackgroundSlotOptions): BackgroundSlotRelease | undefined;
 export declare function activeBackgroundStewards(nowMs?: number): number;
 /** Structural subset of `QmdMemoryManager` the Crystals and Overnight passes use. */
 type StewardMemoryManager = {

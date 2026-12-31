@@ -172,7 +172,7 @@ export function oodaCorePersonId(principal) {
 export function createOodaPeopleWhisperer(stores, config, options = {}) {
     const maxTrackedSessions = (options.maxTrackedSessions ?? DEFAULTS.memoryWhisperer.maxTrackedSessions) || Infinity;
     const persistedBySession = new Map();
-    return (_event, { ooda, agentId, runId, sessionId, sessionKey, wakeContextPersisted }) => {
+    const prompt = (_event, { ooda, agentId, runId, sessionId, sessionKey, wakeContextPersisted }) => {
         const principal = ooda?.principal;
         const accountScope = nonBlank(principal?.accountId), externalId = nonBlank(principal?.userId);
         if (!config.whisperer.enabled || !agentId || !runId || !ooda || !principal ||
@@ -214,6 +214,13 @@ export function createOodaPeopleWhisperer(stores, config, options = {}) {
         };
         return peopleReceipt(store, find, threadKey, runId, config.whisperer.maxChars, HOT_PATH_BUSY_TIMEOUT_MS, persisted);
     };
+    return Object.assign(prompt, {
+        onWakeContextReset(agentId, sessionId) {
+            const scope = nonBlank(sessionId);
+            if (scope)
+                persistedBySession.delete(JSON.stringify([agentId, scope]));
+        },
+    });
 }
 /** @param options Hot-path lock wait per message/turn and unchanged-sighting coalescing window (0 = always write). */
 export function registerPeopleHooks(api, stores, config, options = {}) {

@@ -64,9 +64,9 @@ const unlimited = new Set([
   "safetyWhisperer.maxTrackedSessions", "safetyWhisperer.maxRunsPerSession", "safetyWhisperer.defaultHistoryMessages",
   "review.maxCitations", "review.maxCitationPathChars",
   "steward.maxActiveBackground", "steward.maxPassMinutes", "steward.skillApply.lockWaitMs", "steward.skillApply.lockStaleMs",
-  "steward.overnightDailyLogMaxSources", "steward.overnightMaxExcerptChars", "steward.work.maxStrikes",
+  "steward.overnightDailyLogMaxSources", "steward.overnightMaxAttemptedEntries", "steward.overnightMaxExcerptChars", "steward.work.maxStrikes",
   "steward.provider.maxTransientRetries", "steward.provider.maxConsecutiveFailures", "steward.provider.maxSchemaRetries", "steward.provider.maxResponseBytes",
-  "manager.watchRetries", "manager.maxDuplicateGroups",
+  "manager.watchRetries", "manager.watchRetryEscalationThreshold", "manager.maxDuplicateGroups",
   "extraction.intervalMinutes", "extraction.historyMessages", "extraction.maxBatches",
   "extraction.maxProposals", "extraction.maxFactChars", "extraction.maxQuoteChars", "extraction.maxEvidencePerProposal",
   "extraction.validatorConcurrency",
@@ -84,7 +84,7 @@ const unlimited = new Set([
   "recallLedger.defaultFallbackPreviewMaxChars", "recallLedger.defaultTurnContextTtlMs", "recallLedger.defaultMaxTurnContexts",
   "transcripts.maxEvents", "transcripts.maxBytes", "transcripts.maxCompressedEventBytes",
   "syntheticInput.headerScanChars", "loggie.maxSpeakerLabelChars",
-  "sessionSync.maxAgeDays", "sessionSync.maxConcurrentWorkers", "sessionSync.unchangedBatchSize",
+  "sessionSync.maxAgeDays", "sessionSync.maxConcurrentWorkers", "sessionSync.unchangedBatchSize", "sessionSync.maxFailuresBeforeQuarantine",
   "sqlite.readerCacheMaxEntries",
   "fleetOrganism.maxAliasLength",
 ]);
@@ -110,6 +110,7 @@ const ranges: Record<string, readonly [number, number]> = {
   // `0` drains every accepted event before shutdown; 1..99 ms is raised to the writer's 100 ms floor.
   "recallLedger.shutdownTimeoutMs": [0, TIMER],
   "steward.leaseMs": [30_000, TIMER],
+  "steward.backgroundSlotLeaseMs": [0, TIMER],
   "steward.shutdownGraceMs": [0, TIMER],
   "steward.provider.retryBaseMs": [0, TIMER],
   "sessionSync.leaseMs": [30_000, TIMER],
@@ -117,6 +118,7 @@ const ranges: Record<string, readonly [number, number]> = {
   "sessionSync.maxWakeDeferralMs": [0, TIMER],
   "startup.jitterMaxMs": [0, TIMER],
   "manager.watchRetryMaxDelayMs": [0, TIMER],
+  "manager.watchRetryEscalatedMaxDelayMs": [0, TIMER],
   "sqlite.hotPathBusyTimeoutMs": [0, TIMER],
   // Compared against wall-clock deltas (never armed as timers): `0` = immediate / no cooldown.
   "qmdMaintenance.supersededOptimizeIntervalMs": [0, COUNT],

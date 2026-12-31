@@ -6,7 +6,7 @@ import { abortable } from "./abortable.js";
 import { record } from "./guards.js";
 import { hostSessionCatalog } from "./agent-transcript.js";
 import { projectDecodedMessage, projectMessage } from "./session-projector.js";
-import { oodaMessage } from "./ooda-transcript-reader.js";
+import { oodaMessage, visibleOodaEvent } from "./ooda-transcript-reader.js";
 export function extractionSessions(databasePath, agentId, chatTypes) {
     const db = new DatabaseSync(databasePath, { readOnly: true });
     try {
@@ -72,6 +72,8 @@ export function readOodaExtractionPage(source, agentName, session, cursor, synth
         events = [...events, event];
     }
     const messages = events.flatMap(event => {
+        if (!visibleOodaEvent(event))
+            return [];
         const projected = projectDecodedMessage(oodaMessage(event), { createdAt: event.occurredAt }, { ...session, agentName, syntheticInput });
         return projected?.text ? [{ id: event.eventId, speaker: projected.speaker, role: projected.role, text: projected.text, timestamp: projected.timestamp }] : [];
     });

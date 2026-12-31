@@ -4,8 +4,8 @@ import { createSessionProjector, type SessionMetadata, type SessionProjectionInp
 import { type IndexedSession, type ManifestSource, type SessionManifest } from "./session-sync-state.js";
 import { createWorkerTracker, type WorkerTracker } from "./worker-threads.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
-/** v11: Assistant analysis-channel messages and raw pre-override drafts are suppressed, so v10 documents must reproject on upgrade. */
-export declare const PROJECTOR_VERSION = 11;
+/** v12: OODA internalWake events are excluded from projected sessions, so v11 OODA documents must reproject on upgrade. */
+export declare const PROJECTOR_VERSION = 12;
 export type SessionSyncResult = {
     scanned: number;
     unchanged: number;
@@ -26,6 +26,8 @@ type SessionSyncDiagnostics = NonNullable<SessionProjectionInput["diagnostics"]>
     unavailable?: Partial<Record<TranscriptUnavailableReason, number>>;
     /** Windows currently quarantined on an unchanged failing source fingerprint; omitted when zero. */
     quarantined?: number;
+    /** Session IDs currently quarantined on an unchanged failing source fingerprint; omitted when empty. */
+    quarantinedSessionIds?: string[];
 };
 type WindowRow = {
     sessionId: string;
@@ -82,6 +84,8 @@ type ProjectionOptions = {
     includeAutomation?: boolean;
     maxAgeDays?: number;
     syntheticInput?: SessionProjectionInput["syntheticInput"];
+    /** Per-session transcript read limits (`0` = unlimited): folded into `projectionKey` so raising limits releases `oversized` quarantines. */
+    limits?: TranscriptReadLimits;
 };
 /** A projected session document: QMD stores it directly; nothing is written to disk. */
 type SessionDocument = {
@@ -188,6 +192,7 @@ export type SnapshotWorkerData = {
     control: SharedArrayBuffer;
 };
 export declare function runWorkerSnapshot(request: SnapshotRequest, consume: (window: SnapshotWindow) => boolean | void): Promise<{
+    quarantinedSessionIds?: string[] | undefined;
     scanned: number;
     lastSuccessfulSyncAt: number;
     lastIndexedAt: number | undefined;

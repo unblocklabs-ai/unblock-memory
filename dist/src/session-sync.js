@@ -62,8 +62,8 @@ import { createSessionProjector, sessionDocumentPath, } from "./session-projecto
 import { readSessionManifestSnapshot } from "./session-sync-state.js";
 import { createWorkerTracker, resolveWorkerSpec, spawnQuietWorker } from "./worker-threads.js";
 import { OodaTranscriptSource, oodaMessageEvent, visibleOodaEvent } from "./ooda-transcript-reader.js";
-/** v11: Assistant analysis-channel messages and raw pre-override drafts are suppressed, so v10 documents must reproject on upgrade. */
-export const PROJECTOR_VERSION = 11;
+/** v12: OODA internalWake events are excluded from projected sessions, so v11 OODA documents must reproject on upgrade. */
+export const PROJECTOR_VERSION = 12;
 // Source lives in src/, published code in dist/src/. Read our own pinned dependency
 // metadata, not QMD internals (which may also be substituted by runtime inspectors).
 const sourcePackage = new URL("../package.json", import.meta.url);
@@ -88,8 +88,8 @@ const REQUIRED_COLUMNS = {
  * Why a window could not be read this run (`error` = the read threw). `cold` counts every host-archived window in the
  * snapshot: archival is normal lifecycle, so those windows keep their documents (or stay skipped) without failing.
  */
-/** Default number of failures on an unchanged source fingerprint before a session is quarantined (`0` = unlimited). */
-const DEFAULT_MAX_FAILURES_BEFORE_QUARANTINE = 3;
+/** Default number of deterministic failures on an unchanged source fingerprint before quarantine (`0` = unlimited). */
+const DEFAULT_MAX_FAILURES_BEFORE_QUARANTINE = DEFAULTS.sessionSync.maxFailuresBeforeQuarantine;
 function windowMetadata(window) {
     return {
         sessionId: window.sessionId,
@@ -148,10 +148,22 @@ function ownedDocumentPaths(manifest) {
         ...Object.entries(manifest.preservedSessionPaths ?? {}).filter(([id]) => !manifest.sessions[id]),
     ];
 }
+function transcriptLimitPolicy(limits) {
+    const normalize = (value, fallback) => {
+        const resolved = value ?? fallback;
+        return resolved > 0 && Number.isFinite(resolved) ? resolved : 0;
+    };
+    return [
+        normalize(limits?.maxEvents, DEFAULTS.transcripts.maxEvents),
+        normalize(limits?.maxBytes, DEFAULTS.transcripts.maxBytes),
+        normalize(limits?.maxCompressedEventBytes, DEFAULTS.transcripts.maxCompressedEventBytes),
+    ];
+}
 function projectionKey(params) {
     return JSON.stringify([PROJECTOR_VERSION, params.databasePath, params.agentId,
         params.agentName, params.timezone, [...params.chatTypes].sort(), params.syntheticInput ?? null,
-        ...retentionPolicy(params), ...(params.transcriptSource?.kind === "ooda" ? ["ooda"] : [])]);
+        ...retentionPolicy(params), ...transcriptLimitPolicy(params.limits),
+        ...(params.transcriptSource?.kind === "ooda" ? ["ooda"] : [])]);
 }
 function retentionPolicy(params) {
     return [params.includeAutomation ?? DEFAULTS.sessionSync.includeAutomation,
@@ -404,16 +416,29 @@ async function readOodaSnapshot(source, params, consume) {
                 return { state: "needs-read" };
             const diagnostics = emptyDiagnostics();
             let events = 0;
+            let rejected = false;
+            const projector = createSessionProjector({ ...windowMetadata(row), ...options, label: row.label ?? undefined, diagnostics });
             try {
-                const projector = createSessionProjector({ ...windowMetadata(row), ...options, label: row.label ?? undefined, diagnostics });
                 const result = await transcripts.scanVisible(branches.get(row.sessionId), event => {
                     if ((event.kind === "user" || event.kind === "assistant") && event.role === event.kind && visibleOodaEvent(event)) {
                         events++;
-                        projector.addMessageEvent(oodaMessageEvent(event), event.occurredAt);
+                        try {
+                            projector.addMessageEvent(oodaMessageEvent(event), event.occurredAt);
+                        }
+                        catch {
+                            rejected = true;
+                        }
                     }
                 }, { maxEvents: limits?.maxEvents ?? DEFAULTS.transcripts.maxEvents, maxBytes: limits?.maxBytes ?? DEFAULTS.transcripts.maxBytes });
                 if (result !== "ready")
                     return { state: "unavailable", reason: result };
+            }
+            catch {
+                return { state: "unavailable", reason: "error" };
+            }
+            if (rejected)
+                return { state: "ready", events, projection: "error", diagnostics };
+            try {
                 return { state: "ready", events, projection: projector.finish(), diagnostics };
             }
             catch {
@@ -491,7 +516,13 @@ export async function runWorkerSnapshot(request, consume) {
     if (changed || [manifest.sessions, manifest.ignoredSessions, manifest.coldSessions, manifest.quarantinedSessions, manifest.preservedSessionPaths]
         .some(entries => entries && Object.keys(entries).some(id => !ids.has(id))))
         return null;
-    return { scanned: ids.size, lastSuccessfulSyncAt: manifest.lastSuccessfulSyncAt, lastIndexedAt: manifest.lastIndexedAt };
+    const quarantinedSessionIds = Object.keys(manifest.quarantinedSessions ?? {});
+    return {
+        scanned: ids.size,
+        lastSuccessfulSyncAt: manifest.lastSuccessfulSyncAt,
+        lastIndexedAt: manifest.lastIndexedAt,
+        ...(quarantinedSessionIds.length ? { quarantinedSessionIds } : {}),
+    };
 }
 /**
  * Runs one {@link readSnapshot} pass (catalog query, `zstd` decompression, Markdown projection) on a single
@@ -636,8 +667,25 @@ export async function unchangedSessionSync(params, indexPath) {
     if (!result || signatureBefore !== sessionIndexSignature(indexPath) ||
         (revisionBefore !== undefined && params.state.revision?.() !== revisionBefore))
         return;
-    return { ...result, unchanged: result.scanned, updated: 0, removed: 0, skipped: 0, failed: 0, embedded: 0,
-        lastCheckedAt: Date.now(), skipReason: "no_changes" };
+    const { quarantinedSessionIds, ...summary } = result;
+    return {
+        ...summary,
+        unchanged: result.scanned,
+        updated: 0,
+        removed: 0,
+        skipped: 0,
+        failed: 0,
+        embedded: 0,
+        lastCheckedAt: Date.now(),
+        skipReason: "no_changes",
+        ...(quarantinedSessionIds?.length ? {
+            diagnostics: {
+                ...emptyDiagnostics(),
+                quarantined: quarantinedSessionIds.length,
+                quarantinedSessionIds,
+            },
+        } : {}),
+    };
 }
 export function projectionHash(content) {
     return createHash("sha256").update(content).digest("hex");
@@ -669,12 +717,19 @@ function syncWindow(params) {
     const metadata = windowMetadata(window);
     const documentPath = assertDocumentPath(params.window.documentPath);
     const sameProjectionKey = params.previousManifestProjectionKey === params.currentProjectionKey;
-    const alreadyQuarantined = sameProjectionKey && params.quarantinedFingerprint === sourceFingerprint;
-    const fail = () => {
+    const quarantinedSameFingerprint = params.quarantinedFingerprint === sourceFingerprint;
+    const fail = (deterministic) => {
         const retained = retainPreviousSession(previous, params.previousManifestProjectionKey);
-        const priorAttempts = params.previousFailedFingerprint === sourceFingerprint ? (params.previousFailedAttempts ?? 1) : 0;
-        const attempts = alreadyQuarantined && params.maxFailuresBeforeQuarantine > 0
-            ? params.maxFailuresBeforeQuarantine : priorAttempts + 1;
+        const priorAttempts = params.previousFailedFingerprint === sourceFingerprint ? (params.previousFailedAttempts ?? 0) : 0;
+        // Transient errors (stale, unreadable, I/O) stay retriable and never increment or trip quarantine.
+        if (!deterministic)
+            return { kind: "failed", attempts: priorAttempts, session: retained };
+        // Even if `projectionKey` changed (which forced one re-read via `snapshotUnchanged`), a deterministic repeat failure
+        // on the exact same fingerprint returns straight to quarantine so out-of-phase sessions never oscillate forever.
+        if (quarantinedSameFingerprint && params.maxFailuresBeforeQuarantine > 0) {
+            return { kind: "quarantined", session: retained };
+        }
+        const attempts = priorAttempts + 1;
         if (params.maxFailuresBeforeQuarantine > 0 && attempts >= params.maxFailuresBeforeQuarantine) {
             return { kind: "quarantined", session: retained };
         }
@@ -688,10 +743,10 @@ function syncWindow(params) {
     if (transcript.state === "unavailable") {
         const unavailable = params.diagnostics.unavailable ??= {};
         unavailable[transcript.reason] = (unavailable[transcript.reason] ?? 0) + 1;
-        return fail();
+        return fail(transcript.reason === "oversized");
     }
     if (transcript.state !== "ready") {
-        if (alreadyQuarantined) {
+        if (sameProjectionKey && quarantinedSameFingerprint) {
             return { kind: "quarantined", session: retainPreviousSession(previous, params.previousManifestProjectionKey) };
         }
         return previous
@@ -699,11 +754,11 @@ function syncWindow(params) {
             : { kind: "unchanged", ignoredFingerprint: sourceFingerprint };
     }
     if (transcript.events > 0 && (!window.sourceGeneration || window.maxSeq === null)) {
-        return fail();
+        return fail(true);
     }
     const { projection } = transcript;
     if (projection === "error")
-        return fail();
+        return fail(true);
     params.diagnostics.internalMessagesCleaned += transcript.diagnostics.internalMessagesCleaned;
     params.diagnostics.attachmentsCleaned += transcript.diagnostics.attachmentsCleaned;
     params.diagnostics.attachmentBudgetSkipped += transcript.diagnostics.attachmentBudgetSkipped;
@@ -787,7 +842,8 @@ function addWindowOutcome(plan, entry, outcome, previousManifest, reconcile) {
         case "failed":
             plan.counts.failed += 1;
             plan.failedSessions[sessionId] = entry.sourceFingerprint;
-            plan.failedSessionAttempts[sessionId] = outcome.attempts;
+            if (outcome.attempts > 0)
+                plan.failedSessionAttempts[sessionId] = outcome.attempts;
             plan.preservedPaths.add(entry.documentPath);
             if (outcome.session)
                 plan.sessions[sessionId] = outcome.session;
@@ -800,6 +856,7 @@ function addWindowOutcome(plan, entry, outcome, previousManifest, reconcile) {
             plan.quarantinedSessions[sessionId] = entry.sourceFingerprint;
             plan.preservedPaths.add(outcome.session?.documentPath ?? entry.documentPath);
             plan.diagnostics.quarantined = (plan.diagnostics.quarantined ?? 0) + 1;
+            (plan.diagnostics.quarantinedSessionIds ??= []).push(sessionId);
             if (outcome.session) {
                 plan.counts.unchanged += 1;
                 plan.sessions[sessionId] = outcome.session;
@@ -930,7 +987,9 @@ async function commitSyncDocuments(batch) {
         projectionKey: counts.failed === 0 ? currentProjectionKey : previousManifest.projectionKey,
         generation: expectedGeneration,
         ignoredSessions,
-        ...(Object.keys(failedSessions).length ? { failedSessions, failedSessionAttempts } : {}),
+        ...(Object.keys(failedSessions).length
+            ? { failedSessions, ...(Object.keys(failedSessionAttempts).length ? { failedSessionAttempts } : {}) }
+            : {}),
         ...(Object.keys(quarantinedSessions).length ? { quarantinedSessions } : {}),
         ...(Object.keys(coldSessions).length ? { coldSessions } : {}),
         ...(Object.keys(preservedSessionPaths).length ? { preservedSessionPaths } : {}),

@@ -238,6 +238,8 @@ export declare const DEFAULTS: ReadonlyDefaults<{
     manager: {
         watchRetries: number;
         watchRetryMaxDelayMs: number;
+        watchRetryEscalatedMaxDelayMs: number;
+        watchRetryEscalationThreshold: number;
         maxDuplicateGroups: number;
     };
     qmdMaintenance: {
@@ -265,7 +267,9 @@ export declare const DEFAULTS: ReadonlyDefaults<{
     steward: {
         maxActiveBackground: number;
         maxPassMinutes: number;
+        backgroundSlotLeaseMs: number;
         overnightDailyLogMaxSources: number;
+        overnightMaxAttemptedEntries: number;
         outcomeMatchWindowMs: number;
         overnightIncludeResponseExcerpts: boolean;
         overnightMaxExcerptChars: number;
@@ -308,6 +312,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         maxConcurrentWorkers: number;
         maxWakeDeferralMs: number;
         unchangedBatchSize: number;
+        maxFailuresBeforeQuarantine: number;
     };
     startup: {
         jitterMaxMs: number;

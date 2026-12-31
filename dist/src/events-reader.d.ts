@@ -194,6 +194,8 @@ export declare function listOodaEventSessions(input: OodaAccess & Filters & Page
 }>;
 export declare function searchOodaEventTranscripts(input: OodaSearch, options?: {
     diagnostics?: boolean;
+    /** Check `signal` and yield to the event loop every N hydrated rows (`eventsTools.yieldEveryRows`; `0` = never). */
+    yieldEveryRows?: number;
     /** Candidate texts matched per scratch FTS5 query (`eventsTools.matchBatchRows`; `0` = all at the end of each session). */
     matchBatchRows?: number;
 }): Promise<Unavailable | {

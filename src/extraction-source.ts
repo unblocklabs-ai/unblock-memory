@@ -9,7 +9,7 @@ import type { ChatType } from "./session-chat-type.js";
 import type { ExtractionSession } from "./extraction-store.js";
 import type { ExtractionMessage } from "./extraction-model.js";
 import { projectDecodedMessage, projectMessage, type SessionProjectionInput } from "./session-projector.js";
-import { OodaTranscriptSource, oodaMessage } from "./ooda-transcript-reader.js";
+import { OodaTranscriptSource, oodaMessage, visibleOodaEvent } from "./ooda-transcript-reader.js";
 import type { CanonicalEvent } from "@unblocklabs/ooda-sdk";
 
 export function extractionSessions(databasePath: string, agentId: string, chatTypes: ChatType[]): ExtractionSession[] {
@@ -70,6 +70,7 @@ export function readOodaExtractionPage(source: OodaTranscriptSource, agentName: 
     events = [...events, event];
   }
   const messages = events.flatMap(event => {
+    if (!visibleOodaEvent(event)) return [];
     const projected = projectDecodedMessage(oodaMessage(event), { createdAt: event.occurredAt }, { ...session, agentName, syntheticInput });
     return projected?.text ? [{ id: event.eventId, speaker: projected.speaker, role: projected.role, text: projected.text, timestamp: projected.timestamp }] : [];
   });

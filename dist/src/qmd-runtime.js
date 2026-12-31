@@ -49,6 +49,7 @@ export class QmdMemoryRuntime {
     #stateRoot;
     #agentEnv;
     #onError;
+    #onWarning;
     #recallLedgerEnabled;
     #candidatesPerLane;
     #qmdMaintenance;
@@ -222,6 +223,16 @@ export class QmdMemoryRuntime {
         else
             console.warn(`unblock-memory session sync: ${String(error)}`);
     }
+    #warn(message) {
+        if (this.#onWarning)
+            this.#onWarning(message);
+        else if (this.#onError)
+            this.#onError(message);
+        else if (this.#schedule?.onError)
+            this.#schedule.onError(message);
+        else
+            console.warn(message);
+    }
     #legacySessionStateDir(agentId) {
         if (this.#env(agentId)?.host !== "ooda")
             return this.#stateDir(agentId);
@@ -251,6 +262,7 @@ export class QmdMemoryRuntime {
         this.#candidatesPerLane = options.candidatesPerLane;
         this.#qmdMaintenance = options.qmdMaintenance;
         this.#onError = options.onError;
+        this.#onWarning = options.onWarning;
         this.#embeddings = options.embeddings;
         this.#legacyImport = options.legacyImport;
         this.#sessionCurrent = options.sessionCurrent;
@@ -429,7 +441,8 @@ export class QmdMemoryRuntime {
         try {
             const sessions = this.#sessionConfig(params.cfg, params.agentId);
             let result = !force && sessions
-                ? await unchangedSessionSync({ ...sessions, state: { manifestSource: state.manifestSource,
+                ? await unchangedSessionSync({ ...sessions, ...(sessions.transcriptLimits ? { limits: sessions.transcriptLimits } : {}),
+                    state: { manifestSource: state.manifestSource,
                         revision: () => state.revision(), read: () => state.readManifest() }, signal: abort.signal,
                     workers: this.#sessionSyncWorkers }, this.#indexPath(params.agentId))
                 : undefined;
@@ -722,6 +735,7 @@ export class QmdMemoryRuntime {
             trackRecallLocators: this.#recallLedgerEnabled,
             ...(this.#candidatesPerLane !== undefined ? { candidatesPerLane: this.#candidatesPerLane } : {}),
             ...(this.#qmdMaintenance ? { maintenance: this.#qmdMaintenance } : {}),
+            onWarning: message => this.#warn(message),
         });
     }
     async #startManager(agentId, entry) {

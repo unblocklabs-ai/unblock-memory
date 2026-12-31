@@ -224,6 +224,10 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
         watchRetryMs?: number;
         /** Ceiling on exponential retry backoff in ms (`0` = uncapped up to Node's timer ceiling; default 60s). */
         watchRetryMaxDelayMs?: number;
+        /** Widened ceiling after repeated identical degraded failures (`0` = no escalation; default 10m). */
+        watchRetryEscalatedMaxDelayMs?: number;
+        /** Consecutive identical failures before widening backoff (`0` = disabled; default 5). */
+        watchRetryEscalationThreshold?: number;
         /** Exact-duplicate groups turned into review tasks per cluster page (default 10; `0` = unlimited). */
         maxDuplicateGroups?: number;
         /** QMD purge maintenance policy (`qmdMaintenance`); unset fields take {@link DEFAULT_QMD_MAINTENANCE}. */

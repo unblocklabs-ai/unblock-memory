@@ -19,8 +19,8 @@ import { createWorkerTracker, resolveWorkerSpec, spawnQuietWorker, type WorkerTr
 import type { OodaTranscriptSourceDescriptor, TranscriptSourceDescriptor } from "./transcript-source.js";
 import { OodaTranscriptSource, oodaMessageEvent, visibleOodaEvent, type OodaBranch } from "./ooda-transcript-reader.js";
 
-/** v11: Assistant analysis-channel messages and raw pre-override drafts are suppressed, so v10 documents must reproject on upgrade. */
-export const PROJECTOR_VERSION = 11;
+/** v12: OODA internalWake events are excluded from projected sessions, so v11 OODA documents must reproject on upgrade. */
+export const PROJECTOR_VERSION = 12;
 // Source lives in src/, published code in dist/src/. Read our own pinned dependency
 // metadata, not QMD internals (which may also be substituted by runtime inspectors).
 const sourcePackage = new URL("../package.json", import.meta.url);
@@ -62,8 +62,8 @@ export type SessionSyncResult = {
  * Why a window could not be read this run (`error` = the read threw). `cold` counts every host-archived window in the
  * snapshot: archival is normal lifecycle, so those windows keep their documents (or stay skipped) without failing.
  */
-/** Default number of failures on an unchanged source fingerprint before a session is quarantined (`0` = unlimited). */
-const DEFAULT_MAX_FAILURES_BEFORE_QUARANTINE = 3;
+/** Default number of deterministic failures on an unchanged source fingerprint before quarantine (`0` = unlimited). */
+const DEFAULT_MAX_FAILURES_BEFORE_QUARANTINE = DEFAULTS.sessionSync.maxFailuresBeforeQuarantine;
 
 type TranscriptUnavailableReason = "cold" | "oversized" | "unreadable" | "stale" | "error";
 type SessionSyncDiagnostics = NonNullable<SessionProjectionInput["diagnostics"]> & {
@@ -71,6 +71,8 @@ type SessionSyncDiagnostics = NonNullable<SessionProjectionInput["diagnostics"]>
   unavailable?: Partial<Record<TranscriptUnavailableReason, number>>;
   /** Windows currently quarantined on an unchanged failing source fingerprint; omitted when zero. */
   quarantined?: number;
+  /** Session IDs currently quarantined on an unchanged failing source fingerprint; omitted when empty. */
+  quarantinedSessionIds?: string[];
 };
 
 type WindowRow = {
@@ -183,6 +185,8 @@ type ProjectionOptions = {
   includeAutomation?: boolean;
   maxAgeDays?: number;
   syntheticInput?: SessionProjectionInput["syntheticInput"];
+  /** Per-session transcript read limits (`0` = unlimited): folded into `projectionKey` so raising limits releases `oversized` quarantines. */
+  limits?: TranscriptReadLimits;
 };
 
 /** A projected session document: QMD stores it directly; nothing is written to disk. */
@@ -226,10 +230,23 @@ export type SessionManifestStore = {
   write(manifest: SessionManifest): void;
 };
 
+function transcriptLimitPolicy(limits?: TranscriptReadLimits): readonly [number, number, number] {
+  const normalize = (value: number | undefined, fallback: number) => {
+    const resolved = value ?? fallback;
+    return resolved > 0 && Number.isFinite(resolved) ? resolved : 0;
+  };
+  return [
+    normalize(limits?.maxEvents, DEFAULTS.transcripts.maxEvents),
+    normalize(limits?.maxBytes, DEFAULTS.transcripts.maxBytes),
+    normalize(limits?.maxCompressedEventBytes, DEFAULTS.transcripts.maxCompressedEventBytes),
+  ];
+}
+
 function projectionKey(params: ProjectionOptions): string {
   return JSON.stringify([PROJECTOR_VERSION, params.databasePath, params.agentId,
     params.agentName, params.timezone, [...params.chatTypes].sort(), params.syntheticInput ?? null,
-    ...retentionPolicy(params), ...(params.transcriptSource?.kind === "ooda" ? ["ooda"] : [])]);
+    ...retentionPolicy(params), ...transcriptLimitPolicy(params.limits),
+    ...(params.transcriptSource?.kind === "ooda" ? ["ooda"] : [])]);
 }
 
 function retentionPolicy(params: Pick<ProjectionOptions, "includeAutomation" | "maxAgeDays">) {
@@ -315,7 +332,7 @@ type SnapshotOptions = {
 type ResolvedSnapshot = SnapshotOptions & { previousManifest: SnapshotManifest };
 type ManifestInput = { manifestSource: ManifestSource } | { previousManifest: SnapshotManifest };
 export type SnapshotRequest = SnapshotOptions & ManifestInput & ({ mode: "unchanged-check"; indexSignature: string } | { mode?: undefined });
-type UnchangedResult = { scanned: number; lastSuccessfulSyncAt: number; lastIndexedAt?: number };
+type UnchangedResult = { scanned: number; lastSuccessfulSyncAt: number; lastIndexedAt?: number; quarantinedSessionIds?: string[] };
 
 /**
  * Hands every snapshot window to `consume` inside one read-only snapshot transaction. Rows stream one at a time into
@@ -479,15 +496,22 @@ async function readOodaSnapshot(source: OodaTranscriptSourceDescriptor, params: 
     if (!options) return { state: "needs-read" };
     const diagnostics = emptyDiagnostics();
     let events = 0;
+    let rejected = false;
+    const projector = createSessionProjector({ ...windowMetadata(row), ...options, label: row.label ?? undefined, diagnostics });
     try {
-      const projector = createSessionProjector({ ...windowMetadata(row), ...options, label: row.label ?? undefined, diagnostics });
       const result = await transcripts.scanVisible(branches.get(row.sessionId)!, event => {
         if ((event.kind === "user" || event.kind === "assistant") && event.role === event.kind && visibleOodaEvent(event)) {
           events++;
-          projector.addMessageEvent(oodaMessageEvent(event), event.occurredAt);
+          try { projector.addMessageEvent(oodaMessageEvent(event), event.occurredAt); }
+          catch { rejected = true; }
         }
       }, { maxEvents: limits?.maxEvents ?? DEFAULTS.transcripts.maxEvents, maxBytes: limits?.maxBytes ?? DEFAULTS.transcripts.maxBytes });
       if (result !== "ready") return { state: "unavailable", reason: result };
+    } catch {
+      return { state: "unavailable", reason: "error" };
+    }
+    if (rejected) return { state: "ready", events, projection: "error", diagnostics };
+    try {
       return { state: "ready", events, projection: projector.finish(), diagnostics };
     } catch {
       return { state: "ready", events, projection: "error", diagnostics };
@@ -564,7 +588,13 @@ export async function runWorkerSnapshot(request: SnapshotRequest, consume: (wind
   });
   if (changed || [manifest.sessions, manifest.ignoredSessions, manifest.coldSessions, manifest.quarantinedSessions, manifest.preservedSessionPaths]
     .some(entries => entries && Object.keys(entries).some(id => !ids.has(id)))) return null;
-  return { scanned: ids.size, lastSuccessfulSyncAt: manifest.lastSuccessfulSyncAt, lastIndexedAt: manifest.lastIndexedAt };
+  const quarantinedSessionIds = Object.keys(manifest.quarantinedSessions ?? {});
+  return {
+    scanned: ids.size,
+    lastSuccessfulSyncAt: manifest.lastSuccessfulSyncAt,
+    lastIndexedAt: manifest.lastIndexedAt,
+    ...(quarantinedSessionIds.length ? { quarantinedSessionIds } : {}),
+  };
 }
 
 /**
@@ -682,8 +712,25 @@ export async function unchangedSessionSync(
   }, () => { throw new Error("Unexpected window from quiet worker"); }, params.signal, params.workers ?? defaultSessionSyncWorkers);
   if (!result || signatureBefore !== sessionIndexSignature(indexPath) ||
     (revisionBefore !== undefined && params.state.revision?.() !== revisionBefore)) return;
-  return { ...result, unchanged: result.scanned, updated: 0, removed: 0, skipped: 0, failed: 0, embedded: 0,
-    lastCheckedAt: Date.now(), skipReason: "no_changes" };
+  const { quarantinedSessionIds, ...summary } = result;
+  return {
+    ...summary,
+    unchanged: result.scanned,
+    updated: 0,
+    removed: 0,
+    skipped: 0,
+    failed: 0,
+    embedded: 0,
+    lastCheckedAt: Date.now(),
+    skipReason: "no_changes",
+    ...(quarantinedSessionIds?.length ? {
+      diagnostics: {
+        ...emptyDiagnostics(),
+        quarantined: quarantinedSessionIds.length,
+        quarantinedSessionIds,
+      },
+    } : {}),
+  };
 }
 
 export function projectionHash(content: string): string {
@@ -746,12 +793,18 @@ function syncWindow(params: {
   const metadata = windowMetadata(window);
   const documentPath = assertDocumentPath(params.window.documentPath);
   const sameProjectionKey = params.previousManifestProjectionKey === params.currentProjectionKey;
-  const alreadyQuarantined = sameProjectionKey && params.quarantinedFingerprint === sourceFingerprint;
-  const fail = (): WindowSyncOutcome => {
+  const quarantinedSameFingerprint = params.quarantinedFingerprint === sourceFingerprint;
+  const fail = (deterministic: boolean): WindowSyncOutcome => {
     const retained = retainPreviousSession(previous, params.previousManifestProjectionKey);
-    const priorAttempts = params.previousFailedFingerprint === sourceFingerprint ? (params.previousFailedAttempts ?? 1) : 0;
-    const attempts = alreadyQuarantined && params.maxFailuresBeforeQuarantine > 0
-      ? params.maxFailuresBeforeQuarantine : priorAttempts + 1;
+    const priorAttempts = params.previousFailedFingerprint === sourceFingerprint ? (params.previousFailedAttempts ?? 0) : 0;
+    // Transient errors (stale, unreadable, I/O) stay retriable and never increment or trip quarantine.
+    if (!deterministic) return { kind: "failed", attempts: priorAttempts, session: retained };
+    // Even if `projectionKey` changed (which forced one re-read via `snapshotUnchanged`), a deterministic repeat failure
+    // on the exact same fingerprint returns straight to quarantine so out-of-phase sessions never oscillate forever.
+    if (quarantinedSameFingerprint && params.maxFailuresBeforeQuarantine > 0) {
+      return { kind: "quarantined", session: retained };
+    }
+    const attempts = priorAttempts + 1;
     if (params.maxFailuresBeforeQuarantine > 0 && attempts >= params.maxFailuresBeforeQuarantine) {
       return { kind: "quarantined", session: retained };
     }
@@ -766,10 +819,10 @@ function syncWindow(params: {
   if (transcript.state === "unavailable") {
     const unavailable = params.diagnostics.unavailable ??= {};
     unavailable[transcript.reason] = (unavailable[transcript.reason] ?? 0) + 1;
-    return fail();
+    return fail(transcript.reason === "oversized");
   }
   if (transcript.state !== "ready") {
-    if (alreadyQuarantined) {
+    if (sameProjectionKey && quarantinedSameFingerprint) {
       return { kind: "quarantined", session: retainPreviousSession(previous, params.previousManifestProjectionKey) };
     }
     return previous
@@ -777,10 +830,10 @@ function syncWindow(params: {
       : { kind: "unchanged", ignoredFingerprint: sourceFingerprint };
   }
   if (transcript.events > 0 && (!window.sourceGeneration || window.maxSeq === null)) {
-    return fail();
+    return fail(true);
   }
   const { projection } = transcript;
-  if (projection === "error") return fail();
+  if (projection === "error") return fail(true);
   params.diagnostics.internalMessagesCleaned += transcript.diagnostics.internalMessagesCleaned;
   params.diagnostics.attachmentsCleaned += transcript.diagnostics.attachmentsCleaned;
   params.diagnostics.attachmentBudgetSkipped += transcript.diagnostics.attachmentBudgetSkipped;
@@ -921,7 +974,7 @@ function addWindowOutcome(plan: SyncPlan, entry: SnapshotWindow, outcome: Window
     case "failed":
       plan.counts.failed += 1;
       plan.failedSessions[sessionId] = entry.sourceFingerprint;
-      plan.failedSessionAttempts[sessionId] = outcome.attempts;
+      if (outcome.attempts > 0) plan.failedSessionAttempts[sessionId] = outcome.attempts;
       plan.preservedPaths.add(entry.documentPath);
       if (outcome.session) plan.sessions[sessionId] = outcome.session;
       // Even with no manifest entry (a crash between QMD's write and the manifest's), QMD may hold its document:
@@ -932,6 +985,7 @@ function addWindowOutcome(plan: SyncPlan, entry: SnapshotWindow, outcome: Window
       plan.quarantinedSessions[sessionId] = entry.sourceFingerprint;
       plan.preservedPaths.add(outcome.session?.documentPath ?? entry.documentPath);
       plan.diagnostics.quarantined = (plan.diagnostics.quarantined ?? 0) + 1;
+      (plan.diagnostics.quarantinedSessionIds ??= []).push(sessionId);
       if (outcome.session) {
         plan.counts.unchanged += 1;
         plan.sessions[sessionId] = outcome.session;
@@ -1058,7 +1112,9 @@ async function commitSyncDocuments(batch: SyncBatch) {
     projectionKey: counts.failed === 0 ? currentProjectionKey : previousManifest.projectionKey,
     generation: expectedGeneration,
     ignoredSessions,
-    ...(Object.keys(failedSessions).length ? { failedSessions, failedSessionAttempts } : {}),
+    ...(Object.keys(failedSessions).length
+      ? { failedSessions, ...(Object.keys(failedSessionAttempts).length ? { failedSessionAttempts } : {}) }
+      : {}),
     ...(Object.keys(quarantinedSessions).length ? { quarantinedSessions } : {}),
     ...(Object.keys(coldSessions).length ? { coldSessions } : {}),
     ...(Object.keys(preservedSessionPaths).length ? { preservedSessionPaths } : {}),

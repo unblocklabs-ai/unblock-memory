@@ -270,6 +270,8 @@ function instance(host, settings, diagnostics) {
         keepEmbeddingModelWarm: config.keepEmbeddingModelWarm, analysisExecutable: config.analysis.executable,
         extraction: config.extraction, fleetCommons: config.fleetCommons, syntheticInput: config.syntheticInput,
         recallLedgerEnabled: config.recallLedger.enabled, candidatesPerLane: config.retrieval.candidatesPerLane, onError: warn,
+        onWarning: message => { if (!signal.aborted)
+            host.logger.warn(message); },
         qmdMaintenance: config.qmdMaintenance,
         sessionScope,
         legacyRecall: context => !settings.scopeFor(context?.oodaConversationId),
@@ -584,7 +586,7 @@ function instance(host, settings, diagnostics) {
     }
     /** The host dropped the session's persisted wake context (compaction, principal change): emit full blocks again. */
     function onWakeContextReset(sessionId) {
-        for (const whisperer of [whisperers.skill, whisperers.expectations])
+        for (const whisperer of [whisperers.skill, whisperers.people, whisperers.expectations])
             whisperer?.onWakeContextReset(env.agentId, sessionId);
     }
     function execute(name, params, ctx) {

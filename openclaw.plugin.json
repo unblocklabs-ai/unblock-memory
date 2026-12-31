@@ -2047,6 +2047,12 @@
             "default": 0,
             "description": "Cooperative wall-clock budget per background pass in minutes, checked between audience calls. 0 is unlimited."
           },
+          "backgroundSlotLeaseMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647,
+            "description": "Stale-slot lease timeout in milliseconds for the process-wide background Steward slot. Actively running passes continuously renew their lease; orphaned slots expire after this timeout. 0 = unlimited."
+          },
           "shutdownGraceMs": {
             "type": "integer",
             "minimum": 0,
@@ -2714,6 +2720,11 @@
                 "type": "integer",
                 "minimum": 0,
                 "description": "Default 3; 0 = unlimited."
+              },
+              "maxAttemptedEntries": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Maximum persisted attempted-candidate fingerprints for Overnight Thinking. Default 0 = unlimited (stale keys outside the current candidate set are still pruned)."
               },
               "minConfidence": {
                 "type": "string",

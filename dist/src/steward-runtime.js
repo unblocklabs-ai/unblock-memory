@@ -83,7 +83,6 @@ import { autoApplySkillProposals, runStewardSkillsPass, SKILLS_WORK_KIND, } from
 import { afterStartupJitter } from "./startup-jitter.js";
 /* ═════════════════════════ Background semaphore ═════════════════════════ */
 const BACKGROUND_SLOTS = Symbol.for("unblock-memory.steward.backgroundSlots");
-const DEFAULT_BACKGROUND_SLOT_LEASE_MS = 30 * 60_000;
 const MAX_SLOT_TIMER_MS = 2_147_483_647;
 function slots() {
     const global = globalThis;
@@ -143,9 +142,9 @@ function armSlotExpiryTimer(state, holder) {
     }, Math.min(remaining, MAX_SLOT_TIMER_MS));
     holder.releaseTimer.unref?.();
 }
-/** Process-wide (all agents, all plugin instances) background Steward slot; returns a one-shot release or undefined at capacity. */
+/** Process-wide (all agents, all plugin instances) background Steward slot; returns a one-shot release with `.renew()`, or undefined at capacity. */
 export function tryAcquireBackgroundSlot(maxActive, options) {
-    const leaseMs = options?.leaseMs ?? DEFAULT_BACKGROUND_SLOT_LEASE_MS;
+    const leaseMs = options?.leaseMs ?? DEFAULTS.steward.backgroundSlotLeaseMs;
     if (!Number.isSafeInteger(leaseMs) || leaseMs < 0)
         throw new RangeError("leaseMs must be an integer >= 0");
     const now = options?.now ?? Date.now;
@@ -154,19 +153,43 @@ export function tryAcquireBackgroundSlot(maxActive, options) {
     reapExpiredBackgroundSlots(state, nowMs);
     if (maxActive > 0 && state.active >= maxActive)
         return undefined;
+    const useWallClockTimer = options?.now === undefined;
     const holder = {
         acquiredAt: nowMs,
+        leaseMs,
         expiresAt: leaseMs > 0 ? nowMs + leaseMs : Infinity,
+        useWallClockTimer,
         released: false,
     };
     (state.holders ??= new Set()).add(holder);
     state.active += 1;
-    if (leaseMs > 0 && options?.now === undefined)
+    if (leaseMs > 0 && useWallClockTimer)
         armSlotExpiryTimer(state, holder);
-    return () => {
+    const release = (() => {
         if (releaseSlotHolder(state, holder))
             wakeSlotWaiters(state);
+    });
+    release.renew = (renewNowMs = now()) => {
+        if (holder.released)
+            return false;
+        if (holder.expiresAt <= renewNowMs) {
+            if (releaseSlotHolder(state, holder))
+                wakeSlotWaiters(state);
+            return false;
+        }
+        if (holder.leaseMs > 0) {
+            holder.expiresAt = renewNowMs + holder.leaseMs;
+            if (holder.useWallClockTimer) {
+                if (holder.releaseTimer) {
+                    clearTimeout(holder.releaseTimer);
+                    holder.releaseTimer = undefined;
+                }
+                armSlotExpiryTimer(state, holder);
+            }
+        }
+        return true;
     };
+    return release;
 }
 export function activeBackgroundStewards(nowMs = Date.now()) {
     const state = slots();
@@ -454,14 +477,10 @@ function describePassFailure(result) {
 }
 export function createStewardRuntime(api, options) {
     const { dbPathForAgent, transcriptDbForAgent, workspaceDirForAgent, listAgents, openWorkStore } = options;
-    if (options.backgroundSlotLeaseMs !== undefined && (!Number.isSafeInteger(options.backgroundSlotLeaseMs) || options.backgroundSlotLeaseMs < 0)) {
+    const slotLeaseMs = options.backgroundSlotLeaseMs ?? options.config.backgroundSlotLeaseMs ?? DEFAULTS.steward.backgroundSlotLeaseMs;
+    if (!Number.isSafeInteger(slotLeaseMs) || slotLeaseMs < 0) {
         throw new RangeError("backgroundSlotLeaseMs must be an integer >= 0");
     }
-    const slotLeaseMs = options.backgroundSlotLeaseMs !== undefined
-        ? options.backgroundSlotLeaseMs
-        : options.config.maxPassMinutes > 0
-            ? Math.max(DEFAULT_BACKGROUND_SLOT_LEASE_MS, options.config.maxPassMinutes * 60_000 + 5 * 60_000)
-            : DEFAULT_BACKGROUND_SLOT_LEASE_MS;
     const owner = `steward:${process.pid}:${randomUUID()}`;
     const openStores = new Set();
     let lifetime = new AbortController();
@@ -691,16 +710,12 @@ export function createStewardRuntime(api, options) {
     };
     const pump = () => {
         slots().waiters?.delete(pump);
-        const nowMs = Date.now();
         const pending = [...queued.values()].sort((a, b) => {
             const aFailed = Number(recentlyFailedTasks.has(a.key));
             const bFailed = Number(recentlyFailedTasks.has(b.key));
             if (aFailed !== bFailed)
                 return aFailed - bFailed;
-            // Once both tasks are due now, preserve the rotated enqueue order so earlier-started failing tasks cannot defeat rotation.
-            if (a.due <= nowMs && b.due <= nowMs)
-                return a.order - b.order;
-            return (a.order - b.order) || (a.due - b.due);
+            return (a.due - b.due) || (a.order - b.order);
         });
         for (const task of pending) {
             if (lifetime.signal.aborted)
@@ -711,7 +726,29 @@ export function createStewardRuntime(api, options) {
                 break;
             }
             queued.delete(task.key);
+            const wasDemoted = recentlyFailedTasks.delete(task.key);
+            if (!wasDemoted) {
+                // Demoted tasks yield to a healthy peer at most once, preventing indefinite starvation under saturation.
+                for (const waitingKey of queued.keys())
+                    recentlyFailedTasks.delete(waitingKey);
+            }
             active.set(task.key, task);
+            const renewEveryMs = slotLeaseMs > 0 ? Math.min(MAX_SLOT_TIMER_MS, Math.max(1, Math.floor(slotLeaseMs / 3))) : 0;
+            let renewTimer;
+            let settled = false;
+            const scheduleRenew = () => {
+                if (settled || renewEveryMs <= 0 || lifetime.signal.aborted)
+                    return;
+                renewTimer = setTimeout(() => {
+                    renewTimer = undefined;
+                    if (settled || lifetime.signal.aborted)
+                        return;
+                    if (release.renew())
+                        scheduleRenew();
+                }, renewEveryMs);
+                renewTimer.unref?.();
+            };
+            scheduleRenew();
             let runPromise;
             try {
                 runPromise = task.run();
@@ -720,6 +757,11 @@ export function createStewardRuntime(api, options) {
                 runPromise = Promise.reject(error);
             }
             void runPromise.finally(() => {
+                settled = true;
+                if (renewTimer) {
+                    clearTimeout(renewTimer);
+                    renewTimer = undefined;
+                }
                 active.delete(task.key);
                 release();
                 task.done();

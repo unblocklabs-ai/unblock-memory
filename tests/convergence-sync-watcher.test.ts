@@ -9,6 +9,7 @@ import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { CanonicalEvent } from "@unblocklabs/ooda-sdk";
 import { resolveConfig } from "../src/config.js";
 import { DEFAULTS } from "../src/defaults.js";
+import { oodaExtractionSessions, readOodaExtractionPage } from "../src/extraction-source.js";
 import { NativeMarkdownWatcher } from "../src/markdown-watcher.js";
 import { MEMORY_DATABASE } from "../src/memory-database.js";
 import { OodaTranscriptSource, visibleOodaEvent } from "../src/ooda-transcript-reader.js";
@@ -525,4 +526,245 @@ test("Skill Whisperer does not count unrendered overflow entries against the act
   assert.equal(searchCall, 5, "discovery still fires because only 3 rendered skills count against the cap");
   assert.match(fifth?.appendContext ?? "", /name="tiny-fit"/u, "tiny skill renders into the remaining budget");
   assert.equal(store.list("overflow-session").length, 4);
+});
+
+test("OODA People whisperer clears persisted dedupe on onWakeContextReset (direct and via OODA plugin)", async t => {
+  const root = await tempDir(t, "unblock-memory-people-reset-");
+  const stores = new PeopleStores({ stateRoot: root, maxOpenTodos: 10, maxBlurbChars: 1200 });
+  t.after(() => stores.closeAll());
+  const store = stores.get("bill");
+  const { person } = store.upsertIdentity({ provider: "slack", accountScope: "work", externalId: "U_RESET" });
+  store.replaceDossier(person.id, "update", { schemaVersion: 1, blurb: "Likes crisp checklists.", sections: [] });
+  store.recordDossierVerification(person.id, store.getDossierRevision(person.id)!, "test");
+
+  const config = resolveConfig({ people: { enabled: true, whisperer: { enabled: true } } }).people;
+  const triggers = resolveConfig({}).whispererTriggers;
+  const people = createOodaPeopleWhisperer(stores, config);
+  const build = createWhispererPrompt({ warn() {} }, { people }, triggers);
+  const ctx = (runId: string) => ({
+    agentId: "bill",
+    sessionId: "sess-reset-1",
+    sessionKey: "agent:bill:slack:direct:D1",
+    runId,
+    trigger: "user" as const,
+    wakeContextPersisted: true,
+    ooda: {
+      conversationId: "D1",
+      principal: {
+        medium: "slack",
+        accountId: "work",
+        userId: "U_RESET",
+        threadId: "100.0",
+        isBot: false,
+        chatType: "direct" as const,
+      },
+    },
+  });
+
+  // Deliver with wakeContextPersisted: true -> suppressed on repeat turn -> onWakeContextReset -> re-delivered!
+  const first = await build("user", { prompt: "hi", messages: [] }, ctx("r-1"));
+  assert.match(first?.appendContext ?? "", /Likes crisp checklists/u);
+  assert.equal(await build("user", { prompt: "again", messages: [] }, ctx("r-2")), undefined, "suppressed on repeat persisted turn");
+  people.onWakeContextReset("bill", "sess-reset-1");
+  const afterReset = await build("user", { prompt: "post-reset", messages: [] }, ctx("r-3"));
+  assert.match(afterReset?.appendContext ?? "", /Likes crisp checklists/u, "re-delivered after onWakeContextReset");
+  assert.equal(await build("user", { prompt: "deduped-again", messages: [] }, ctx("r-4")), undefined);
+
+  // End-to-end through OODA plugin retrieval contributor's onWakeContextReset hook.
+  const h = await oodaMemory(t, { people: { enabled: true, whisperer: { enabled: true } } });
+  await h.service.start();
+  // Seed Mira's verified dossier in OODA's SQLite DB (`h.state/unblock-memory.sqlite`).
+  const { PeopleStore, peopleStoreOptions } = await import("../src/people-database.js");
+  const oodaStore = new PeopleStore(join(h.state, MEMORY_DATABASE), peopleStoreOptions(config));
+  t.after(() => oodaStore.close());
+  const { person: mira } = oodaStore.upsertIdentity({ provider: "slack", accountScope: "work", externalId: "U_MIRA" });
+  oodaStore.replaceDossier(mira.id, "update", { schemaVersion: 1, blurb: "Mira prefers concise summaries.", sections: [] });
+  oodaStore.recordDossierVerification(mira.id, oodaStore.getDossierRevision(mira.id)!, "test");
+
+  const wake1 = await h.wake("turn one", { runId: "ooda-r1", wakeContextPersisted: true } as Partial<Parameters<typeof h.wake>[1]>);
+  assert.match(wake1?.contextBlocks.join("\n") ?? "", /Mira prefers concise summaries/u);
+  const wake2 = await h.wake("turn two", { runId: "ooda-r2", wakeContextPersisted: true } as Partial<Parameters<typeof h.wake>[1]>);
+  assert.doesNotMatch(wake2?.contextBlocks.join("\n") ?? "", /Mira prefers concise summaries/u, "suppressed on repeat persisted wake");
+
+  const retrieval = h.contributors.find(c => c.id === "unblock-memory-whisperers") as { onWakeContextReset?: (sessionId: string) => void } | undefined;
+  assert.equal(typeof retrieval?.onWakeContextReset, "function");
+  retrieval!.onWakeContextReset!(h.main.context.sessionId);
+
+  const wake3 = await h.wake("turn three", { runId: "ooda-r3", wakeContextPersisted: true } as Partial<Parameters<typeof h.wake>[1]>);
+  assert.match(wake3?.contextBlocks.join("\n") ?? "", /Mira prefers concise summaries/u, "OODA plugin onWakeContextReset re-delivers People block");
+});
+
+test("H7: two out-of-phase failing sessions under changed projectionKey converge in bounded runs with quarantinedSessionIds visibility", async t => {
+  const root = await tempDir(t, "unblock-memory-h7-out-of-phase-");
+  const indexPath = join(root, "index.sqlite");
+  const sqlite = sqliteSessionState(join(root, MEMORY_DATABASE), "main");
+  t.after(sqlite.close);
+  const fake = fakeSessionIndex({ path: indexPath });
+  const databasePath = join(root, "agent.sqlite");
+  const db = createAgentDatabase(databasePath);
+  t.after(() => db.close());
+
+  for (const id of ["bad-a", "bad-b"]) {
+    insertSession(db, {
+      sessionId: id,
+      chatType: "channel",
+      message: { type: "message", message: { role: "user", content: "placeholder" } },
+    });
+    db.prepare("UPDATE transcript_events SET event_json = '{broken' WHERE session_id = ?").run(id);
+  }
+
+  const baseParams = {
+    databasePath,
+    state: sqlite.store,
+    index: fake.index,
+    agentId: "main",
+    agentName: "Bill",
+    timezone: "UTC",
+    chatTypes: ["channel"] as const,
+    maxFailuresBeforeQuarantine: 2,
+  };
+
+  // Seed out-of-phase state: bad-a already quarantined under old key (UTC), bad-b only at attempt 1, then change timezone (projectionKey)!
+  const p1 = await syncSessionProjections(baseParams);
+  const p2 = await syncSessionProjections(baseParams);
+  assert.equal(p2.result.failed, 0);
+  const badAFp = p2.manifest.quarantinedSessions!["bad-a"]!;
+  const badBFp = p2.manifest.quarantinedSessions!["bad-b"]!;
+  // Put bad-b back at attempt 1 while bad-a stays quarantined under old projectionKey (UTC).
+  sqlite.store.write({
+    ...p2.manifest,
+    quarantinedSessions: { "bad-a": badAFp },
+    failedSessions: { "bad-b": badBFp },
+    failedSessionAttempts: { "bad-b": 1 },
+  });
+
+  const changedKeyParams = { ...baseParams, timezone: "America/New_York" };
+  // Run 1 under changed projectionKey: bad-a re-reads once, fails deterministically, stays quarantined; bad-b hits attempt 2 -> quarantined!
+  const converged = await syncSessionProjections(changedKeyParams);
+  assert.equal(converged.result.failed, 0, "out-of-phase failing sessions must converge instead of oscillating");
+  assert.equal(converged.result.diagnostics?.quarantined, 2);
+  assert.deepEqual([...(converged.result.diagnostics?.quarantinedSessionIds ?? [])].sort(), ["bad-a", "bad-b"]);
+  assert.ok(converged.manifest.indexSignature);
+  assert.notEqual(converged.manifest.projectionKey, p1.manifest.projectionKey);
+
+  // Quiet check converges and still surfaces quarantinedSessionIds visibility.
+  const quiet = await unchangedSessionSync(changedKeyParams, indexPath);
+  assert.equal(quiet?.skipReason, "no_changes");
+  assert.equal(quiet?.diagnostics?.quarantined, 2);
+  assert.deepEqual([...(quiet?.diagnostics?.quarantinedSessionIds ?? [])].sort(), ["bad-a", "bad-b"]);
+});
+
+test("H7: transient failures never quarantine; deterministic oversized failure quarantines and releases when limits rise", async t => {
+  const root = await tempDir(t, "unblock-memory-h7-deterministic-and-limits-");
+  const indexPath = join(root, "index.sqlite");
+  const sqlite = sqliteSessionState(join(root, MEMORY_DATABASE), "main");
+  t.after(sqlite.close);
+  const fake = fakeSessionIndex({ path: indexPath });
+  const databasePath = join(root, "agent.sqlite");
+  const db = createAgentDatabase(databasePath);
+  t.after(() => db.close());
+
+  insertSession(db, {
+    sessionId: "big-session",
+    chatType: "channel",
+    message: { type: "message", message: { role: "user", content: "x".repeat(400) } },
+  });
+  insertSession(db, {
+    sessionId: "stale-session",
+    chatType: "channel",
+    message: { type: "message", message: { role: "user", content: "transiently stale host index" } },
+  });
+  // Mark `stale-session` as needing host rebuild (`stale` = transient failure).
+  db.exec(`CREATE TABLE IF NOT EXISTS session_transcript_index_state (
+    session_id TEXT PRIMARY KEY, indexed_seq INTEGER NOT NULL, needs_rebuild INTEGER NOT NULL
+  )`);
+  db.prepare("INSERT INTO session_transcript_index_state VALUES ('big-session', 1, 0)").run();
+  db.prepare("INSERT INTO session_transcript_index_state VALUES ('stale-session', 0, 1)").run();
+
+  const tightParams = {
+    databasePath,
+    state: sqlite.store,
+    index: fake.index,
+    agentId: "main",
+    agentName: "Bill",
+    timezone: "UTC",
+    chatTypes: ["channel"] as const,
+    limits: { maxBytes: 100 },
+    maxFailuresBeforeQuarantine: 2,
+  };
+
+  // Run 4 passes: `big-session` (oversized = deterministic) quarantines at pass 2,
+  // while `stale-session` (stale = transient) NEVER quarantines and stays failed/retriable on every pass!
+  for (let pass = 1; pass <= 4; pass++) {
+    const res = await syncSessionProjections(tightParams);
+    if (pass === 1) {
+      assert.equal(res.result.failed, 2);
+      assert.equal(res.manifest.quarantinedSessions, undefined);
+    } else {
+      assert.equal(res.result.failed, 1, `pass ${pass}: only transient stale-session still fails`);
+      assert.equal(res.result.diagnostics?.quarantined, 1);
+      assert.deepEqual(res.result.diagnostics?.quarantinedSessionIds, ["big-session"]);
+      assert.equal(res.manifest.quarantinedSessions?.["stale-session"], undefined, "transient stale failure must never quarantine");
+      assert.equal(res.manifest.failedSessionAttempts?.["stale-session"], undefined, "transient failure must not accumulate strikes");
+    }
+  }
+
+  // Host index finishes rebuilding -> `stale-session` indexes cleanly, `big-session` remains quarantined -> index certifies.
+  db.prepare("UPDATE session_transcript_index_state SET indexed_seq = 1, needs_rebuild = 0 WHERE session_id = 'stale-session'").run();
+  const afterHostCaughtUp = await syncSessionProjections(tightParams);
+  assert.equal(afterHostCaughtUp.result.failed, 0);
+  assert.equal(afterHostCaughtUp.result.updated, 1);
+  assert.deepEqual(afterHostCaughtUp.result.diagnostics?.quarantinedSessionIds, ["big-session"]);
+  assert.equal((await unchangedSessionSync(tightParams, indexPath))?.skipReason, "no_changes");
+
+  // Raising `limits.maxBytes` changes projectionKey -> invalidates quiet check, releases quarantined `big-session`, and indexes it!
+  const raisedParams = { ...tightParams, limits: { maxBytes: 10_000 } };
+  assert.equal(await unchangedSessionSync(raisedParams, indexPath), undefined, "raising transcript limits must change projectionKey");
+  const released = await syncSessionProjections(raisedParams);
+  assert.equal(released.result.failed, 0);
+  assert.equal(released.result.updated, 1);
+  assert.equal(released.manifest.quarantinedSessions, undefined, "previously oversized session released from quarantine");
+  assert.match(fake.content(released.manifest.sessions["big-session"]!.documentPath) ?? "", /x{100}/u);
+});
+
+test("OODA extraction page excludes internalWake events while preserving normal user and assistant events", async t => {
+  const h = await oodaMemory(t);
+  const { sessionId } = h.main.context;
+  h.writer.appendEvent(sessionId, {
+    kind: "user",
+    role: "user",
+    senderId: "U_MIRA",
+    senderName: "Mira",
+    visibility: { display: "Internal wake cobaltphantom44", isBot: false },
+    payload: { text: "Internal wake cobaltphantom44", internalWake: "child_completion" },
+  });
+  h.writer.appendEvent(sessionId, {
+    kind: "assistant",
+    role: "assistant",
+    visibility: { display: "Assistant reply emeraldharbor88", isBot: true },
+    payload: { text: "Assistant reply emeraldharbor88" },
+  });
+  h.writer.appendEvent(sessionId, {
+    kind: "user",
+    role: "user",
+    senderId: "U_MIRA",
+    senderName: "Mira",
+    visibility: { display: "Human follow-up sapphireport22", isBot: false },
+    payload: { text: "Human follow-up sapphireport22" },
+  });
+
+  using source = await OodaTranscriptSource.open({
+    kind: "ooda",
+    agentId: "bill",
+    dbPath: h.dbPath,
+    moduleUrl: h.host.transcripts.readerModuleUrl,
+  });
+  const [session] = oodaExtractionSessions(source, ["direct"]);
+  assert.ok(session);
+  const page = readOodaExtractionPage(source, "Bill", session, null);
+  assert.equal(page.kind, "page");
+  const texts = page.messages.map(m => m.text);
+  assert.ok(texts.some(text => text.includes("emeraldharbor88")), "assistant message preserved");
+  assert.ok(texts.some(text => text.includes("sapphireport22")), "human message preserved");
+  assert.ok(!texts.some(text => text.includes("cobaltphantom44")), "internalWake event excluded from extraction page");
 });

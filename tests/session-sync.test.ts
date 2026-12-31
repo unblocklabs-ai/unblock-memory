@@ -252,8 +252,8 @@ test("a collection changed behind the manifest reconciles and restores retracted
   assert.equal(repaired.manifest.generation, await h.fake.index.generation());
 });
 
-test("a v10 manifest reprojects on upgrade to v11, replacing stale analysis and raw draft text", async (t) => {
-  assert.equal(PROJECTOR_VERSION, 11, "the analysis/display-override filter ships as projector v11");
+test("a v10 manifest reprojects on upgrade to v11+, replacing stale analysis and raw draft text", async (t) => {
+  assert.ok(PROJECTOR_VERSION >= 11, "the analysis/display-override filter ships in projector v11+");
   const h = await harness(t, "unblock-memory-projector-v10-");
   t.after(h.close);
   const databasePath = join(h.root, "openclaw-agent.sqlite");
@@ -273,10 +273,10 @@ test("a v10 manifest reprojects on upgrade to v11, replacing stale analysis and 
   h.state.writeManifest({ ...first.manifest, generation: await h.fake.index.generation() });
   const upgraded = await syncSessionProjections(params);
   assert.equal(upgraded.result.updated, 1, "an unchanged v10 source is still reprojected");
-  assert.equal(upgraded.manifest.sessions.v10!.projectorVersion, 11);
+  assert.equal(upgraded.manifest.sessions.v10!.projectorVersion, PROJECTOR_VERSION);
   assert.equal(h.fake.content(entry.documentPath), clean);
   const settled = await syncSessionProjections(params);
-  assert.equal(settled.result.updated, 0, "a v11 manifest settles");
+  assert.equal(settled.result.updated, 0, "an upgraded manifest settles");
 });
 
 test("upgrading a v5 projection reindexes cleaned content without editing raw events", async (t) => {

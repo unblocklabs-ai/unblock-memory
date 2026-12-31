@@ -60,6 +60,7 @@ export class NativeMarkdownWatcher extends EventEmitter {
     #maxRetries;
     #watches = new Map();
     #failures = new Map();
+    #wantedPaths = new Set();
     /** Watched Markdown by alias path, with the stat signature last seen. */
     #files = new Map();
     #links = new Map();
@@ -68,6 +69,8 @@ export class NativeMarkdownWatcher extends EventEmitter {
     #draining;
     #settleTimer;
     #ready = false;
+    #hadError = false;
+    #drainHadError = false;
     constructor(roots, workspace, options = {}) {
         super();
         this.#roots = roots;
@@ -80,6 +83,8 @@ export class NativeMarkdownWatcher extends EventEmitter {
     }
     async close() {
         this.closed = true;
+        this.#hadError = false;
+        this.#drainHadError = false;
         clearTimeout(this.#settleTimer);
         for (const path of [...this.#failures.keys()])
             this.#forgive(path);
@@ -103,6 +108,7 @@ export class NativeMarkdownWatcher extends EventEmitter {
         });
     }
     async #drain() {
+        this.#drainHadError = false;
         try {
             // Watch before the baseline scan, so a change made during the scan still has an event.
             if (!this.#ready)
@@ -127,6 +133,11 @@ export class NativeMarkdownWatcher extends EventEmitter {
             this.#report(error);
         }
         this.#markReady();
+        if (!this.closed && this.#hadError && !this.#drainHadError &&
+            [...this.#wantedPaths].every(path => this.#watches.has(path))) {
+            this.#hadError = false;
+            this.emit("recovered");
+        }
     }
     /** Always reached: scan and watch failures are reported, never fatal to readiness. */
     #markReady() {
@@ -136,8 +147,11 @@ export class NativeMarkdownWatcher extends EventEmitter {
         this.emit("ready");
     }
     #report(error) {
-        if (!this.closed)
+        if (!this.closed) {
+            this.#hadError = true;
+            this.#drainHadError = true;
             this.emit("error", error);
+        }
     }
     #scheduleSettle() {
         if (this.#settleTimer)
@@ -225,6 +239,7 @@ export class NativeMarkdownWatcher extends EventEmitter {
         for (const path of [...this.#failures.keys()])
             if (!wanted.has(path))
                 this.#forgive(path);
+        this.#wantedPaths = new Set(wanted.keys());
         for (const [path, deep] of wanted) {
             if (!this.#watches.has(path) && !this.#failures.get(path)?.blocked)
                 this.#open(path, deep);

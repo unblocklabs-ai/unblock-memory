@@ -69,7 +69,7 @@ type Scan = { files: Map<string, string>; links: Map<string, string>; unreadable
  * files' stat signatures, and only real differences are emitted.
  */
 export class NativeMarkdownWatcher extends EventEmitter<{
-  ready: []; error: [unknown]; all: [event: "change" | "unlink", path: string];
+  ready: []; recovered: []; error: [unknown]; all: [event: "change" | "unlink", path: string];
 }> {
   closed = false;
   readonly #roots: readonly string[];
@@ -79,6 +79,7 @@ export class NativeMarkdownWatcher extends EventEmitter<{
   readonly #maxRetries: number;
   readonly #watches = new Map<string, Watch>();
   readonly #failures = new Map<string, Failure>();
+  #wantedPaths: ReadonlySet<string> = new Set();
   /** Watched Markdown by alias path, with the stat signature last seen. */
   readonly #files = new Map<string, string>();
   readonly #links = new Map<string, string>();
@@ -87,6 +88,8 @@ export class NativeMarkdownWatcher extends EventEmitter<{
   #draining?: Promise<void>;
   #settleTimer?: NodeJS.Timeout;
   #ready = false;
+  #hadError = false;
+  #drainHadError = false;
 
   constructor(roots: readonly string[], workspace?: string, options: NativeMarkdownWatcherOptions = {}) {
     super();
@@ -101,6 +104,8 @@ export class NativeMarkdownWatcher extends EventEmitter<{
 
   async close(): Promise<void> {
     this.closed = true;
+    this.#hadError = false;
+    this.#drainHadError = false;
     clearTimeout(this.#settleTimer);
     for (const path of [...this.#failures.keys()]) this.#forgive(path);
     this.#pending.clear();
@@ -121,6 +126,7 @@ export class NativeMarkdownWatcher extends EventEmitter<{
   }
 
   async #drain(): Promise<void> {
+    this.#drainHadError = false;
     try {
       // Watch before the baseline scan, so a change made during the scan still has an event.
       if (!this.#ready) await this.#arm();
@@ -139,6 +145,11 @@ export class NativeMarkdownWatcher extends EventEmitter<{
       this.#report(error);
     }
     this.#markReady();
+    if (!this.closed && this.#hadError && !this.#drainHadError &&
+        [...this.#wantedPaths].every(path => this.#watches.has(path))) {
+      this.#hadError = false;
+      this.emit("recovered");
+    }
   }
 
   /** Always reached: scan and watch failures are reported, never fatal to readiness. */
@@ -149,7 +160,11 @@ export class NativeMarkdownWatcher extends EventEmitter<{
   }
 
   #report(error: unknown): void {
-    if (!this.closed) this.emit("error", error);
+    if (!this.closed) {
+      this.#hadError = true;
+      this.#drainHadError = true;
+      this.emit("error", error);
+    }
   }
 
   #scheduleSettle(): void {
@@ -226,6 +241,7 @@ export class NativeMarkdownWatcher extends EventEmitter<{
     for (const [path] of superseded) this.#watches.delete(path);
     // A directory that went away starts afresh if it returns.
     for (const path of [...this.#failures.keys()]) if (!wanted.has(path)) this.#forgive(path);
+    this.#wantedPaths = new Set(wanted.keys());
     for (const [path, deep] of wanted) {
       if (!this.#watches.has(path) && !this.#failures.get(path)?.blocked) this.#open(path, deep);
     }

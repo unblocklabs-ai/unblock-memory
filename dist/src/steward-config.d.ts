@@ -216,6 +216,8 @@ type StewardOvernightConfig = {
     maxVoltairePerRun: number;
     maxPostmortemsPerRun: number;
     maxPreAnswersPerRun: number;
+    /** Maximum persisted attempted-candidate fingerprints (`0` = unlimited). */
+    maxAttemptedEntries: number;
     /** Lowest diff confidence that records a shift. */
     minConfidence: typeof confidences[number];
     /** `recall_queries.chat_type` values mined for recurring questions. */
@@ -267,6 +269,8 @@ export type StewardConfig = {
     maxActiveBackground: number;
     /** Cooperative wall-clock budget per background pass in minutes (`0` = unlimited). Checked between audience calls. */
     maxPassMinutes: number;
+    /** Stale-slot lease timeout in ms for the process-wide background Steward slot (`0` = unlimited). */
+    backgroundSlotLeaseMs: number;
     shutdownGraceMs: number;
     work: {
         maxStrikes: number;

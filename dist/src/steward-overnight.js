@@ -540,6 +540,8 @@ async function voltaireDriftPhase(ctx, limits) {
             shared: workspaceVisible(latest.audienceKey, latest.corpora), origin: "recurring",
             weight: group.rows.length });
     }
+    for (const key of candidates.keys())
+        ctx.activeCandidateKeys.add(key);
     const ordered = [...candidates.values()].sort((a, b) => b.weight - a.weight || a.key.localeCompare(b.key));
     result.voltaire.candidates = ordered.length;
     let used = 0;
@@ -774,16 +776,23 @@ async function preAnswerPhase(ctx, limits) {
     const candidates = new Map();
     const slots = upcomingSlots(startedAt, lookahead, timezone);
     const rhythms = new Map();
+    const allRecallDays = new Map();
     for (const row of recall) {
         const local = overnightLocalParts(row.at, timezone);
+        const key = candidateKey(row.questionHash, row.audienceKey, row.corpora);
+        allRecallDays.set(key, (allRecallDays.get(key) ?? new Set()).add(local.dateKey));
         const slot = `${local.weekday}:${local.hour}`;
         if (!slots.has(slot))
             continue;
-        const key = candidateKey(row.questionHash, row.audienceKey, row.corpora);
         const entry = rhythms.get(key) ?? { rows: [], days: new Map() };
         entry.rows.push(row);
         entry.days.set(slot, (entry.days.get(slot) ?? new Set()).add(local.dateKey));
         rhythms.set(key, entry);
+    }
+    for (const [key, days] of allRecallDays) {
+        // Preserve non-upcoming rhythm keys while they remain active inside `lookbackDays`.
+        if (days.size >= minRecurrence)
+            ctx.activeCandidateKeys.add(key);
     }
     for (const [key, entry] of rhythms) {
         // A rhythm = asked in the same upcoming weekday/hour slot on >= minRecurrence distinct days.
@@ -805,6 +814,7 @@ async function preAnswerPhase(ctx, limits) {
         catch (error) {
             if (signal.aborted)
                 throw error;
+            ctx.markCandidateDiscoveryIncomplete();
             result.errors.push("upcoming_topics:failed");
         }
         for (const item of Array.isArray(topics) ? topics : []) {
@@ -822,6 +832,8 @@ async function preAnswerPhase(ctx, limits) {
                     origin: "upcoming", weight: Number.MAX_SAFE_INTEGER / 2 });
         }
     }
+    for (const key of candidates.keys())
+        ctx.activeCandidateKeys.add(key);
     const ordered = [...candidates.values()].filter(candidate => !investigated.has(candidate.key))
         .sort((a, b) => b.weight - a.weight || a.key.localeCompare(b.key));
     result.preAnswers.candidates = ordered.length;
@@ -875,7 +887,7 @@ export async function runOvernightThinkingPass(options) {
     const minRecurrence = options.minRecurrence ?? 2, lookahead = options.lookaheadMinutes ?? 720;
     const maxVoltaire = options.maxVoltairePerRun ?? 5, maxPostmortems = options.maxPostmortemsPerRun ?? 5;
     const maxPreAnswers = options.maxPreAnswersPerRun ?? 3, timeoutMs = options.timeoutMs ?? 0;
-    const maxAttemptedEntries = options.maxAttemptedEntries ?? 0;
+    const maxAttemptedEntries = options.maxAttemptedEntries ?? DEFAULTS.steward.overnightMaxAttemptedEntries;
     const dailyLogMaxSources = options.dailyLogMaxSources ?? DEFAULT_DAILY_LOG_MAX_SOURCES;
     const minReinvestigateMinutes = options.minReinvestigateMinutes ?? 0;
     for (const [name, value, min] of [["dailyLogMaxSources", dailyLogMaxSources, 0], ["minReinvestigateMinutes", minReinvestigateMinutes, 0],
@@ -1009,14 +1021,8 @@ export async function runOvernightThinkingPass(options) {
         let modelActions = 0;
         const isModelUnavailable = (ignoreDeadline = false) => modelUnavailable || (!ignoreDeadline && maxPassMs > 0 && modelActions > 0 && now() - startedAt >= maxPassMs);
         const isInvestigatorUnavailable = () => investigatorUnavailable || isModelUnavailable();
-        const latestRecallAtByKey = new Map();
-        for (const row of recall) {
-            const key = candidateKey(row.questionHash, row.audienceKey, row.corpora);
-            const prev = latestRecallAtByKey.get(key);
-            if (prev === undefined || row.at > prev)
-                latestRecallAtByKey.set(key, row.at);
-        }
         const sortedGenerations = (generations) => Object.fromEntries(Object.keys(generations).sort().map(name => [name, generations[name]]));
+        // Exclude `latestRecallAt` so recurring asks of a failing question do not reset retry strikes or defeat convergence.
         const candidateFingerprint = (candidate, conf) => sha([
             candidate.questionHash,
             candidate.audienceKey,
@@ -1028,7 +1034,6 @@ export async function runOvernightThinkingPass(options) {
                 generations: sortedGenerations(candidate.prior.generations),
                 answerHash: sha(candidate.prior.answer),
             } : null,
-            latestRecallAtByKey.get(candidate.key) ?? null,
             conf,
         ]);
         const attemptedMap = new Map();
@@ -1186,9 +1191,12 @@ export async function runOvernightThinkingPass(options) {
             if (index >= 0)
                 pendingSaves.splice(index, 1);
         };
+        const activeCandidateKeys = new Set();
+        let candidateDiscoveryIncomplete = false;
         const phase = { options, db, agentId, startedAt, sinceMs, timezone, signal, now, result, recall,
             recallChatTypes: chatTypes, workspaceVisible, currentGenerations, provenFresh, complete, investigate, discardSave, investigated,
-            isModelUnavailable, isInvestigatorUnavailable, wasAttempted, recordAttempted, recordRetryableAttempt, clearAttempted };
+            isModelUnavailable, isInvestigatorUnavailable, wasAttempted, recordAttempted, recordRetryableAttempt, clearAttempted,
+            activeCandidateKeys, markCandidateDiscoveryIncomplete: () => { candidateDiscoveryIncomplete = true; } };
         const pendingShifts = voltaireOn && options.investigate
             ? await voltaireDriftPhase(phase, { minRecurrence, maxVoltaire, minConfidence, minReinvestigateMinutes }) : [];
         const cohort = options.responseCohort;
@@ -1222,7 +1230,10 @@ export async function runOvernightThinkingPass(options) {
         signal.throwIfAborted();
         const anchor = options.recordCoreMemoryAnchor ?? defaultCoreMemoryAnchor;
         const committedShifts = [];
-        const attemptedEntries = [...attemptedMap.entries()];
+        const pruneStaleAttempted = !options.indexUnavailable && !candidateDiscoveryIncomplete && Boolean(options.investigate) && (voltaireOn || preAnswerOn);
+        const attemptedEntries = pruneStaleAttempted
+            ? [...attemptedMap.entries()].filter(([key]) => activeCandidateKeys.has(key))
+            : [...attemptedMap.entries()];
         const attemptedObj = Object.fromEntries(maxAttemptedEntries > 0 ? attemptedEntries.slice(-maxAttemptedEntries) : attemptedEntries);
         const hasAttempted = Object.keys(attemptedObj).length > 0;
         // Publish completed postmortems without resetting backoff for a still-broken index.

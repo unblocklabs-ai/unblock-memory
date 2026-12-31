@@ -16,9 +16,9 @@ const activeMetadata = `WITH RECURSIVE branch(event_id, parent_event_id, seq, oc
   FROM branch b JOIN events e ON e.event_id=b.parent_event_id
   WHERE e.seq < b.seq AND e.seq > ?
 )`;
-const EVENT_ROW_SQL = `SELECT event_id, session_id, seq, parent_event_id, run_id, kind, role, sender_id,
+export const OODA_EVENT_ROW_SQL = `SELECT event_id, session_id, seq, parent_event_id, run_id, kind, role, sender_id,
   sender_name, trust_tier, visibility_json, payload_json, occurred_at, observed_at, idempotency_key FROM events WHERE event_id=?`;
-function decodeOodaEventRow(row) {
+export function decodeOodaEventRow(row) {
     return {
         eventId: String(row.event_id), sessionId: String(row.session_id), seq: Number(row.seq),
         parentEventId: row.parent_event_id == null ? null : String(row.parent_event_id),
@@ -180,7 +180,7 @@ export class OodaTranscriptSource {
                 if (!live || (!allowArchived && live.status === "archived") || String(live.rewrite_generation) !== branch.rewriteGeneration) {
                     return "stale";
                 }
-                const payload = db.prepare(EVENT_ROW_SQL);
+                const payload = db.prepare(OODA_EVENT_ROW_SQL);
                 const entries = db.prepare(`${activeMetadata}
           SELECT b.event_id, b.seq FROM branch b WHERE b.seq <= ? ORDER BY b.seq`)
                     .iterate(branch.session.sessionId, branch.session.activeLeafEventId, floorSeq, branch.maxSeq);
@@ -256,7 +256,7 @@ export class OodaTranscriptSource {
     /** One active metadata traversal; hydrate one matching event at a time (including an oversized single event). */
     scanWindow(branch, visit, { from, through, maxSeq = branch.maxSeq, keepUserContext = false, maxBytes = 0, maxEvents = 0, signal }) {
         const snap = this.#withPreviewSnapshot(db => {
-            const payload = db.prepare(EVENT_ROW_SQL);
+            const payload = db.prepare(OODA_EVENT_ROW_SQL);
             const entries = db.prepare(`${activeMetadata}
         SELECT b.event_id FROM branch b WHERE b.seq <= ? AND (b.occurred_at BETWEEN ? AND ?
           ${keepUserContext ? "OR EXISTS (SELECT 1 FROM events e WHERE e.event_id=b.event_id AND e.role='user')" : ""}) ORDER BY b.seq`)
@@ -320,7 +320,7 @@ export class OodaTranscriptSource {
                     signal?.throwIfAborted();
                     const slice = idsSnap.value.ids.slice(offset, offset + chunkSize);
                     const chunkSnap = this.#withPreviewSnapshot(db => {
-                        const payload = db.prepare(EVENT_ROW_SQL);
+                        const payload = db.prepare(OODA_EVENT_ROW_SQL);
                         for (const id of slice) {
                             signal?.throwIfAborted();
                             const row = payload.get(id);

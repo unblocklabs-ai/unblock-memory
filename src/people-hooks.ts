@@ -6,7 +6,7 @@ import { DEFAULTS } from "./defaults.js";
 import { nonBlank } from "./guards.js";
 import { HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
 import { PEOPLE_PREFERENCES_HEADER, renderPeopleDossierSnapshot } from "./people-background.js";
-import type { WhispererContribution, WhispererPrompt } from "./whisperer-prompt.js";
+import type { PersistedWakeWhisperer, WhispererContribution, WhispererPrompt } from "./whisperer-prompt.js";
 
 const MAX_CORRELATION_ENTRIES = 1000;
 const MAX_PENDING_PER_IDENTITY = 16;
@@ -227,10 +227,10 @@ export function createOodaPeopleWhisperer(
   stores: PeopleStores,
   config: PeopleConfig,
   options: { maxTrackedSessions?: number } = {},
-): WhispererPrompt {
+): PersistedWakeWhisperer {
   const maxTrackedSessions = (options.maxTrackedSessions ?? DEFAULTS.memoryWhisperer.maxTrackedSessions) || Infinity;
   const persistedBySession = new Map<string, Map<string, { dossierRevision: string | null; contribution: string; runId: string }>>();
-  return (_event, { ooda, agentId, runId, sessionId, sessionKey, wakeContextPersisted }) => {
+  const prompt: WhispererPrompt = (_event, { ooda, agentId, runId, sessionId, sessionKey, wakeContextPersisted }) => {
     const principal = ooda?.principal;
     const accountScope = nonBlank(principal?.accountId), externalId = nonBlank(principal?.userId);
     if (!config.whisperer.enabled || !agentId || !runId || !ooda || !principal ||
@@ -271,6 +271,12 @@ export function createOodaPeopleWhisperer(
     return peopleReceipt(store, find, threadKey, runId,
       config.whisperer.maxChars, HOT_PATH_BUSY_TIMEOUT_MS, persisted);
   };
+  return Object.assign(prompt, {
+    onWakeContextReset(agentId: string, sessionId: string): void {
+      const scope = nonBlank(sessionId);
+      if (scope) persistedBySession.delete(JSON.stringify([agentId, scope]));
+    },
+  });
 }
 
 /** @param options Hot-path lock wait per message/turn and unchanged-sighting coalescing window (0 = always write). */

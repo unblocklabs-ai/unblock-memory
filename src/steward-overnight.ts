@@ -714,6 +714,9 @@ type OvernightPhaseContext = {
   recordAttempted: (candidate: Candidate, minConfidence: OvernightConfidence) => void;
   recordRetryableAttempt: (candidate: Candidate, minConfidence: OvernightConfidence) => void;
   clearAttempted: (key: string) => void;
+  /** Live candidate keys observed during this pass, used to prune retired keys from persisted `attempted`. */
+  activeCandidateKeys: Set<string>;
+  markCandidateDiscoveryIncomplete: () => void;
 };
 
 /** Phase A: re-investigate moved or recurring questions and diff the old conclusion against the new one. */
@@ -776,6 +779,7 @@ async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
       shared: workspaceVisible(latest.audienceKey, latest.corpora), origin: "recurring",
       weight: group.rows.length });
   }
+  for (const key of candidates.keys()) ctx.activeCandidateKeys.add(key);
   const ordered = [...candidates.values()].sort((a, b) => b.weight - a.weight || a.key.localeCompare(b.key));
   result.voltaire.candidates = ordered.length;
   let used = 0;
@@ -991,15 +995,21 @@ async function preAnswerPhase(ctx: OvernightPhaseContext, limits: {
   const candidates = new Map<string, Candidate>();
   const slots = upcomingSlots(startedAt, lookahead, timezone);
   const rhythms = new Map<string, { rows: RecallRow[]; days: Map<string, Set<string>> }>();
+  const allRecallDays = new Map<string, Set<string>>();
   for (const row of recall) {
     const local = overnightLocalParts(row.at, timezone);
+    const key = candidateKey(row.questionHash, row.audienceKey, row.corpora);
+    allRecallDays.set(key, (allRecallDays.get(key) ?? new Set<string>()).add(local.dateKey));
     const slot = `${local.weekday}:${local.hour}`;
     if (!slots.has(slot)) continue;
-    const key = candidateKey(row.questionHash, row.audienceKey, row.corpora);
     const entry = rhythms.get(key) ?? { rows: [] as RecallRow[], days: new Map<string, Set<string>>() };
     entry.rows.push(row);
     entry.days.set(slot, (entry.days.get(slot) ?? new Set<string>()).add(local.dateKey));
     rhythms.set(key, entry);
+  }
+  for (const [key, days] of allRecallDays) {
+    // Preserve non-upcoming rhythm keys while they remain active inside `lookbackDays`.
+    if (days.size >= minRecurrence) ctx.activeCandidateKeys.add(key);
   }
   for (const [key, entry] of rhythms) {
     // A rhythm = asked in the same upcoming weekday/hour slot on >= minRecurrence distinct days.
@@ -1016,7 +1026,7 @@ async function preAnswerPhase(ctx: OvernightPhaseContext, limits: {
     let topics: OvernightUpcomingTopic[] = [];
     try {
       topics = await abortable(options.upcomingTopics({ agentId, nowMs: startedAt, lookaheadMinutes: lookahead, signal }), signal);
-    } catch (error) { if (signal.aborted) throw error; result.errors.push("upcoming_topics:failed"); }
+    } catch (error) { if (signal.aborted) throw error; ctx.markCandidateDiscoveryIncomplete(); result.errors.push("upcoming_topics:failed"); }
     for (const item of Array.isArray(topics) ? topics : []) {
       const topic = nonBlank(item?.topic);
       const question = topic === undefined ? undefined : nonBlank(humanEvidenceText(topic, options.syntheticInput));
@@ -1030,6 +1040,7 @@ async function preAnswerPhase(ctx: OvernightPhaseContext, limits: {
         origin: "upcoming", weight: Number.MAX_SAFE_INTEGER / 2 });
     }
   }
+  for (const key of candidates.keys()) ctx.activeCandidateKeys.add(key);
   const ordered = [...candidates.values()].filter(candidate => !investigated.has(candidate.key))
     .sort((a, b) => b.weight - a.weight || a.key.localeCompare(b.key));
   result.preAnswers.candidates = ordered.length;
@@ -1077,7 +1088,7 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
   const minRecurrence = options.minRecurrence ?? 2, lookahead = options.lookaheadMinutes ?? 720;
   const maxVoltaire = options.maxVoltairePerRun ?? 5, maxPostmortems = options.maxPostmortemsPerRun ?? 5;
   const maxPreAnswers = options.maxPreAnswersPerRun ?? 3, timeoutMs = options.timeoutMs ?? 0;
-  const maxAttemptedEntries = options.maxAttemptedEntries ?? 0;
+  const maxAttemptedEntries = options.maxAttemptedEntries ?? DEFAULTS.steward.overnightMaxAttemptedEntries;
   const dailyLogMaxSources = options.dailyLogMaxSources ?? DEFAULT_DAILY_LOG_MAX_SOURCES;
   const minReinvestigateMinutes = options.minReinvestigateMinutes ?? 0;
   for (const [name, value, min] of [["dailyLogMaxSources", dailyLogMaxSources, 0], ["minReinvestigateMinutes", minReinvestigateMinutes, 0],
@@ -1196,14 +1207,9 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
       modelUnavailable || (!ignoreDeadline && maxPassMs > 0 && modelActions > 0 && now() - startedAt >= maxPassMs);
     const isInvestigatorUnavailable = () => investigatorUnavailable || isModelUnavailable();
     type AttemptedEntry = { fingerprint: string; strikes?: number };
-    const latestRecallAtByKey = new Map<string, number>();
-    for (const row of recall) {
-      const key = candidateKey(row.questionHash, row.audienceKey, row.corpora);
-      const prev = latestRecallAtByKey.get(key);
-      if (prev === undefined || row.at > prev) latestRecallAtByKey.set(key, row.at);
-    }
     const sortedGenerations = (generations: Record<string, number>) =>
       Object.fromEntries(Object.keys(generations).sort().map(name => [name, generations[name]!]));
+    // Exclude `latestRecallAt` so recurring asks of a failing question do not reset retry strikes or defeat convergence.
     const candidateFingerprint = (candidate: Candidate, conf: OvernightConfidence) => sha([
       candidate.questionHash,
       candidate.audienceKey,
@@ -1215,7 +1221,6 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
         generations: sortedGenerations(candidate.prior.generations),
         answerHash: sha(candidate.prior.answer),
       } : null,
-      latestRecallAtByKey.get(candidate.key) ?? null,
       conf,
     ]);
     const attemptedMap = new Map<string, AttemptedEntry>();
@@ -1354,9 +1359,12 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
       const index = pendingSaves.findIndex(save => save.result === fresh);
       if (index >= 0) pendingSaves.splice(index, 1);
     };
+    const activeCandidateKeys = new Set<string>();
+    let candidateDiscoveryIncomplete = false;
     const phase: OvernightPhaseContext = { options, db, agentId, startedAt, sinceMs, timezone, signal, now, result, recall,
       recallChatTypes: chatTypes, workspaceVisible, currentGenerations, provenFresh, complete, investigate, discardSave, investigated,
-      isModelUnavailable, isInvestigatorUnavailable, wasAttempted, recordAttempted, recordRetryableAttempt, clearAttempted };
+      isModelUnavailable, isInvestigatorUnavailable, wasAttempted, recordAttempted, recordRetryableAttempt, clearAttempted,
+      activeCandidateKeys, markCandidateDiscoveryIncomplete: () => { candidateDiscoveryIncomplete = true; } };
     const pendingShifts = voltaireOn && options.investigate
       ? await voltaireDriftPhase(phase, { minRecurrence, maxVoltaire, minConfidence, minReinvestigateMinutes }) : [];
     const cohort = options.responseCohort;
@@ -1391,7 +1399,10 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
     signal.throwIfAborted();
     const anchor = options.recordCoreMemoryAnchor ?? defaultCoreMemoryAnchor;
     const committedShifts: PendingShift[] = [];
-    const attemptedEntries = [...attemptedMap.entries()];
+    const pruneStaleAttempted = !options.indexUnavailable && !candidateDiscoveryIncomplete && Boolean(options.investigate) && (voltaireOn || preAnswerOn);
+    const attemptedEntries = pruneStaleAttempted
+      ? [...attemptedMap.entries()].filter(([key]) => activeCandidateKeys.has(key))
+      : [...attemptedMap.entries()];
     const attemptedObj = Object.fromEntries(maxAttemptedEntries > 0 ? attemptedEntries.slice(-maxAttemptedEntries) : attemptedEntries);
     const hasAttempted = Object.keys(attemptedObj).length > 0;
     // Publish completed postmortems without resetting backoff for a still-broken index.

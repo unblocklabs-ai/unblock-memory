@@ -44,6 +44,10 @@ const WATCH_RETRY_MS = DEFAULTS.sqlite.watchRetryMs;
 const DEFAULT_WATCH_RETRIES = DEFAULTS.manager.watchRetries;
 /** Default backoff cap for failed watch/reconcile syncs (`manager.watchRetryMaxDelayMs`, bundled 60s; `0` = uncapped). */
 const DEFAULT_WATCH_RETRY_MAX_DELAY_MS = DEFAULTS.manager.watchRetryMaxDelayMs;
+/** Widened backoff cap after consecutive identical watch/reconcile failures (`manager.watchRetryEscalatedMaxDelayMs`, bundled 10m; `0` = no escalation). */
+const DEFAULT_WATCH_RETRY_ESCALATED_MAX_DELAY_MS = DEFAULTS.manager.watchRetryEscalatedMaxDelayMs;
+/** Consecutive identical failures before widening backoff (`manager.watchRetryEscalationThreshold`, bundled 5; `0` = disabled). */
+const DEFAULT_WATCH_RETRY_ESCALATION_THRESHOLD = DEFAULTS.manager.watchRetryEscalationThreshold;
 /** Default exact-duplicate review groups per cluster page (`manager.maxDuplicateGroups`, bundled `10`; `0` = unlimited). */
 const DEFAULT_MAX_DUPLICATE_GROUPS = DEFAULTS.manager.maxDuplicateGroups;
 const DEFAULT_QMD_MAINTENANCE = Object.freeze({ ...DEFAULTS.qmdMaintenance });
@@ -52,6 +56,7 @@ const SKILL_EMBED_RETRY_MS = 60_000;
 /** Short, bounded retries for a `#sync` purge whose WAL checkpoint a concurrent reader briefly held. */
 const WAL_BUSY_PURGE_RETRY_MS = [50, 100];
 const walCheckpointBusy = (error) => error instanceof Error && error.message.includes("(wal_checkpoint_busy)");
+const isAbortError = (error) => typeof error === "object" && error !== null && "name" in error && error.name === "AbortError";
 async function embedNative(store, options) {
     const { generateEmbeddings } = await loadQmdEmbedding();
     return generateEmbeddings(store.internal, options);
@@ -154,9 +159,12 @@ function completedEmbeddingCount(result) {
         throw new Error(`QMD failed to embed ${result.errors} chunk${result.errors === 1 ? "" : "s"}`);
     }
     if ("complete" in result && result.complete === false) {
+        if (result.stopReason === "deadline") {
+            return { chunksEmbedded: result.chunksEmbedded, deadlinePartial: { docsRemaining: result.docsRemaining } };
+        }
         throw new Error(`QMD embedding incomplete (${result.stopReason}, ${result.docsRemaining} doc${result.docsRemaining === 1 ? "" : "s"} remaining)`);
     }
-    return result.chunksEmbedded;
+    return { chunksEmbedded: result.chunksEmbedded };
 }
 /**
  * Every QMD connection unblock-memory mutates zeroes the pages it frees, so deleted or superseded plaintext never
@@ -204,12 +212,13 @@ function keepsEveryTerm(prior, next) {
 }
 export { cleanupRemovedDocuments } from "./qmd-purge-worker.js";
 export { purgeWithDebt, readPurgeDebt, recordPurgeDebt, updateOwingPurge } from "./qmd-purge-debt.js";
-async function pruneStaleCollections(store, staleCollections, maintenance) {
+/** Commits stale-collection deletions and durable purge debt atomically; caller runs post-commit purge certification. */
+function commitStaleCollectionPrune(store, staleCollections) {
     const { db } = store.internal;
     const deleteDocuments = db.prepare("DELETE FROM documents WHERE collection = ?");
     const deleteCatalog = db.prepare("DELETE FROM store_collections WHERE name = ?");
     ensureMaintenanceTable(db);
-    const removed = db.transaction(() => {
+    return db.transaction(() => {
         let count = 0;
         for (const collection of staleCollections) {
             count += deleteDocuments.run(collection).changes;
@@ -222,9 +231,6 @@ async function pruneStaleCollections(store, staleCollections, maintenance) {
             recordPurgeDebt(db, owedPurgeMode(db, "removed"));
         return count;
     }).immediate();
-    // Pruning nothing withdraws nothing: leftover residue alone owes only the superseded purge (tombstones escalate it).
-    await purgeWithDebt(store, removed > 0 ? "removed" : "superseded", removed, removed > 0, maintenance);
-    return removed;
 }
 function staleReadCursor(path) {
     return { status: "stale_cursor", text: "", path, error: "Read cursor no longer matches this source or position. Restart without cursor." };
@@ -395,12 +401,19 @@ export class QmdMemoryManager {
     #watchRetries;
     #watchRetryMs;
     #watchRetryMaxDelayMs;
+    #watchRetryEscalatedMaxDelayMs;
+    #watchRetryEscalationThreshold;
     #maxDuplicateGroups;
     #maintenance;
     #warn;
     #unavailableSources = new Map();
     #embedDegradedError;
     #purgeDegradedError;
+    #embedDeadlinePending = false;
+    #embedDeadlineWarned = false;
+    #retrievalDegradedByLane = new Map();
+    #lastWatchFailureMessage;
+    #consecutiveIdenticalWatchFailures = 0;
     #reconcilePending = false;
     #operationChain;
     #queueHolder;
@@ -458,6 +471,61 @@ export class QmdMemoryManager {
             ...(this.#purgeDegradedError ? { purgeError: this.#purgeDegradedError } : {}),
         };
     }
+    #isAbortOrClosed(error) {
+        return this.#closed || this.#lifetime.signal.aborted || isAbortError(error);
+    }
+    #recordWatchFailure(message) {
+        if (this.#lastWatchFailureMessage === message) {
+            this.#consecutiveIdenticalWatchFailures += 1;
+        }
+        else {
+            this.#lastWatchFailureMessage = message;
+            this.#consecutiveIdenticalWatchFailures = 1;
+        }
+    }
+    #clearWatchFailures() {
+        this.#lastWatchFailureMessage = undefined;
+        this.#consecutiveIdenticalWatchFailures = 0;
+    }
+    #recordPurgeDegraded(error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const changed = this.#purgeDegradedError !== message;
+        this.#purgeDegradedError = message;
+        this.#reconcilePending = true;
+        if (changed)
+            this.#warn(`unblock-memory purge degraded (debt retained for retry): ${message}`);
+    }
+    #clearPurgeDegraded() {
+        if (this.#purgeDegradedError !== undefined) {
+            this.#purgeDegradedError = undefined;
+            this.#warn("unblock-memory purge recovered");
+        }
+    }
+    #recordEmbedDegraded(error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const changed = this.#embedDegradedError !== message;
+        this.#embedDegradedError = message;
+        this.#reconcilePending = true;
+        if (changed)
+            this.#warn(`unblock-memory embedding degraded (serving FTS/memory_get; retry scheduled): ${message}`);
+    }
+    #clearEmbedDegraded() {
+        if (this.#embedDegradedError !== undefined) {
+            this.#embedDegradedError = undefined;
+            this.#warn("unblock-memory embedding recovered");
+        }
+    }
+    #recordRetrievalDegraded(lane, error, suffix = "") {
+        if (this.#retrievalDegradedByLane.get(lane) !== error.message) {
+            this.#retrievalDegradedByLane.set(lane, error.message);
+            this.#warn(`unblock-memory ${lane} retrieval degraded${suffix}: ${error.message}`);
+        }
+    }
+    #clearRetrievalDegraded(lane) {
+        if (this.#retrievalDegradedByLane.delete(lane)) {
+            this.#warn(`unblock-memory ${lane} retrieval recovered`);
+        }
+    }
     async diagnostics() {
         return this.#runFenced(async () => {
             await this.#operationChain;
@@ -505,6 +573,11 @@ export class QmdMemoryManager {
         this.#watchRetryMs = Math.max(1, Math.min(MAX_TIMEOUT_MS, Math.floor(params.watchRetryMs ?? WATCH_RETRY_MS)));
         const configuredMaxDelay = params.watchRetryMaxDelayMs ?? DEFAULT_WATCH_RETRY_MAX_DELAY_MS;
         this.#watchRetryMaxDelayMs = configuredMaxDelay > 0 ? Math.min(MAX_TIMEOUT_MS, Math.floor(configuredMaxDelay)) : 0;
+        const configuredEscalatedMaxDelay = params.watchRetryEscalatedMaxDelayMs ?? DEFAULT_WATCH_RETRY_ESCALATED_MAX_DELAY_MS;
+        this.#watchRetryEscalatedMaxDelayMs = configuredEscalatedMaxDelay > 0
+            ? Math.min(MAX_TIMEOUT_MS, Math.floor(configuredEscalatedMaxDelay))
+            : 0;
+        this.#watchRetryEscalationThreshold = Math.max(0, Math.floor(params.watchRetryEscalationThreshold ?? DEFAULT_WATCH_RETRY_ESCALATION_THRESHOLD));
         this.#maxDuplicateGroups = params.maxDuplicateGroups ?? DEFAULT_MAX_DUPLICATE_GROUPS;
         this.#maintenance = { ...DEFAULT_QMD_MAINTENANCE };
         this.#warn = params.onWarning ?? ((message) => console.warn(message));
@@ -602,10 +675,17 @@ export class QmdMemoryManager {
         const ready = new Promise(resolve => { settle = resolve; });
         this.#watcher = { status: "starting", watcher, ready, settle };
         watcher.once("ready", () => {
+            if (!(watcher instanceof NativeMarkdownWatcher))
+                this.#watchError = undefined;
             // A cold catalog read can predate watcher readiness.
             this.#invalidateSkills();
             settle();
         });
+        if (watcher instanceof NativeMarkdownWatcher) {
+            watcher.on("recovered", () => {
+                this.#watchError = undefined;
+            });
+        }
         watcher.on("error", (error) => {
             this.#watchError = error instanceof Error ? error.message : String(error);
             // The native watcher still finishes its baseline and reports ready; Chokidar may never do so after an error.
@@ -615,6 +695,8 @@ export class QmdMemoryManager {
         watcher.on("all", (_event, path) => {
             if (this.#closed)
                 return;
+            if (!(watcher instanceof NativeMarkdownWatcher))
+                this.#watchError = undefined;
             const matchingSources = [...this.#sources.values()].filter((source) => source.kind !== "sessions" && source.kind !== "legacy" && sourceMatchesPath(source, path));
             if (matchingSources.some((source) => source.kind === "skills"))
                 this.#invalidateSkills();
@@ -636,9 +718,14 @@ export class QmdMemoryManager {
     #scheduleWatchSync(attempt = 0) {
         if (this.#watchTimer)
             clearTimeout(this.#watchTimer);
-        const maxDelay = this.#watchRetryMaxDelayMs > 0
-            ? Math.min(MAX_TIMEOUT_MS, this.#watchRetryMaxDelayMs)
-            : MAX_TIMEOUT_MS;
+        const escalated = this.#watchRetryEscalationThreshold > 0 &&
+            this.#watchRetryEscalatedMaxDelayMs > 0 &&
+            this.#consecutiveIdenticalWatchFailures >= this.#watchRetryEscalationThreshold;
+        const baseMaxDelay = this.#watchRetryMaxDelayMs > 0 ? this.#watchRetryMaxDelayMs : MAX_TIMEOUT_MS;
+        const effectiveMaxDelay = escalated && this.#watchRetryMaxDelayMs > 0
+            ? Math.max(baseMaxDelay, this.#watchRetryEscalatedMaxDelayMs)
+            : baseMaxDelay;
+        const maxDelay = Math.min(MAX_TIMEOUT_MS, effectiveMaxDelay);
         const delayMs = attempt > 0
             ? Math.min(maxDelay, this.#watchRetryMs * 2 ** Math.min(attempt - 1, 30))
             : WATCH_DEBOUNCE_MS;
@@ -648,9 +735,13 @@ export class QmdMemoryManager {
                 return;
             const watchOnly = !this.#reconcilePending;
             void this.#sync({ watchOnly }).then(() => {
-                if (!this.#embedDegradedError && !this.#purgeDegradedError)
+                if (!this.#embedDegradedError && !this.#purgeDegradedError && !this.#embedDeadlinePending) {
                     this.#reconcilePending = false;
-            }, () => {
+                    this.#clearWatchFailures();
+                }
+            }, (error) => {
+                if (this.#isAbortOrClosed(error))
+                    return;
                 const canRetry = this.#watchRetries === 0 || attempt < this.#watchRetries;
                 if (canRetry && !this.#closed && !this.#watchTimer)
                     this.#scheduleWatchSync(attempt + 1);
@@ -672,12 +763,12 @@ export class QmdMemoryManager {
         });
         return promise;
     }
-    async #getStore() {
+    async #getStore(tolerateDegraded = false) {
         this.#assertOpen();
         if (this.#store)
             return this.#store;
         if (!this.#storePromise) {
-            const pending = this.#openStore();
+            const pending = this.#openStore(tolerateDegraded);
             this.#storePromise = pending;
             void pending.finally(() => {
                 if (this.#storePromise === pending)
@@ -688,7 +779,7 @@ export class QmdMemoryManager {
         this.#assertOpen();
         return store;
     }
-    async #openStore() {
+    async #openStore(tolerateDegraded = false) {
         this.#assertOpen();
         if (this.#unreleasedStore)
             throw this.#unreleasedStore.error;
@@ -698,7 +789,7 @@ export class QmdMemoryManager {
         await this.#retireSkillStore();
         this.#assertOpen();
         if (this.#storeFactory)
-            return this.#publishStore({ kind: "factory", store: await this.#storeFactory() });
+            return this.#publishStore({ kind: "factory", store: await this.#storeFactory() }, tolerateDegraded);
         const { createStore } = await import("@unblocklabs/qmd");
         this.#assertOpen();
         // QMD may rewrite FTS inside `createStore()` (legacy repair / CJK rebuild), before `secure_delete` can be enabled.
@@ -717,14 +808,14 @@ export class QmdMemoryManager {
                         ...(this.#fleetCommons ? [[FLEET_COMMONS_COLLECTION, { projected: true, includeByDefault: false }]] : [])]),
                 } } : {}),
         });
-        return this.#publishStore({ kind: "native", store, ftsFingerprint });
+        return this.#publishStore({ kind: "native", store, ftsFingerprint }, tolerateDegraded);
     }
     /**
      * Prepares a freshly opened store and publishes it as `#store`, closing it on any failure (including a close that
      * raced the open). Every store with a QMD connection gets `secure_delete`; only native QMD stores also get incremental
      * auto-vacuum (when brand new) and pruning.
      */
-    async #publishStore(opened) {
+    async #publishStore(opened, tolerateDegraded = false) {
         const { store } = opened;
         try {
             this.#assertOpen();
@@ -745,10 +836,10 @@ export class QmdMemoryManager {
                     const projected = [...(this.#publishedExtraction ? [EXTRACTED_COLLECTION] : []),
                         ...(this.#fleetCommons ? [FLEET_COMMONS_COLLECTION] : [])];
                     await prepareOodaCollections(opened.store, this.#dbPath, this.#oodaAgentId, this.#indexSources, projected, this.#legacyImport, this.#lifetime.signal);
-                    await this.#pruneUnconfiguredCollections(opened.store, { ooda: true });
+                    await this.#pruneUnconfiguredCollections(opened.store, { ooda: true, tolerateDegraded });
                 }
                 else {
-                    await this.#pruneUnconfiguredCollections(opened.store);
+                    await this.#pruneUnconfiguredCollections(opened.store, { tolerateDegraded });
                 }
                 this.#assertOpen();
                 const path = opened.store.internal.dbPath;
@@ -780,7 +871,7 @@ export class QmdMemoryManager {
      * On OODA (`ooda: true`), prunes only unconfigured filesystem collections while explicitly preserving `legacy-*`
      * import collections and all projected collections (`sessions`, `unblock-extracted`, `unblock-fleet`, user-owned).
      */
-    async #pruneUnconfiguredCollections(store, { ooda = false } = {}) {
+    async #pruneUnconfiguredCollections(store, { ooda = false, tolerateDegraded = false } = {}) {
         const configuredCollections = new Set(this.#collectionNames());
         let staleCollections;
         if (ooda) {
@@ -813,9 +904,20 @@ export class QmdMemoryManager {
       `);
             prunedAnalysisInput = staleCollections.some((collection) => appearsInAnalysis.get(latestRunId, collection));
         }
-        const prunedDocuments = await pruneStaleCollections(store, staleCollections, this.#maintenance);
+        // Phase 1: commit deletion + durable purge debt atomically. Any error here is a genuine open/pruning error.
+        const prunedDocuments = commitStaleCollectionPrune(store, staleCollections);
         if (prunedDocuments > 0 && prunedAnalysisInput)
             this.#markAnalysisStale(store.internal.db);
+        // Phase 2: post-commit purge certification. Under degraded startup, retain durable debt and let background
+        // reconcile settle it while keeping FTS + memory_get live.
+        try {
+            await purgeWithDebt(store, prunedDocuments > 0 ? "removed" : "superseded", prunedDocuments, prunedDocuments > 0, this.#maintenance);
+        }
+        catch (purgeError) {
+            if (!tolerateDegraded || this.#isAbortOrClosed(purgeError))
+                throw purgeError;
+            this.#recordPurgeDegraded(purgeError);
+        }
     }
     #collectionNames(corpora) {
         const extracted = this.#publishedExtraction ? [EXTRACTED_COLLECTION] : [];
@@ -1140,13 +1242,28 @@ export class QmdMemoryManager {
         const updateStart = performance.now();
         try {
             const update = await updateOwingPurge(this.#cleanupRemovedDocuments ? analysisStore.internal?.db : undefined, () => store.update({ collections: targetCollections }));
-            for (const collection of targetCollections)
+            const previousUnavailable = new Map();
+            for (const collection of targetCollections) {
+                const prior = this.#unavailableSources.get(collection);
+                if (prior)
+                    previousUnavailable.set(collection, `${prior.reason}: ${prior.detail}`);
                 this.#unavailableSources.delete(collection);
+            }
+            const nextUnavailable = new Map();
             if (update.unavailable?.length) {
-                for (const item of update.unavailable)
+                for (const item of update.unavailable) {
                     this.#unavailableSources.set(item.collection, item);
-                const summary = update.unavailable.map(item => `${item.collection} (${item.reason}: ${item.detail})`).join("; ");
-                this.#warn(`unblock-memory skipped unavailable collection root(s) with 0 deletions: ${summary}`);
+                    nextUnavailable.set(item.collection, item);
+                }
+                const newlyChanged = update.unavailable.filter(item => previousUnavailable.get(item.collection) !== `${item.reason}: ${item.detail}`);
+                if (newlyChanged.length) {
+                    const summary = newlyChanged.map(item => `${item.collection} (${item.reason}: ${item.detail})`).join("; ");
+                    this.#warn(`unblock-memory skipped unavailable collection root(s) with 0 deletions: ${summary}`);
+                }
+            }
+            const recovered = [...previousUnavailable.keys()].filter(collection => !nextUnavailable.has(collection));
+            if (recovered.length) {
+                this.#warn(`unblock-memory collection root(s) recovered: ${recovered.join(", ")}`);
             }
             const changedDocuments = update.updated + update.removed;
             if ((update.indexed + changedDocuments > 0 || update.needsEmbedding > 0 || force) && analysisStore.internal) {
@@ -1193,30 +1310,48 @@ export class QmdMemoryManager {
     /** Only background writers migrate the shared index, before their collection-scoped embed. */
     async #ensureSemanticChunking(store, signal) {
         if (!this.#embeddings || this.#storeFactory)
-            return;
+            return false;
         const configured = store.internal.db.prepare("SELECT value FROM store_config WHERE key = 'embedding_chunk_strategy'").get();
-        if (configured?.value !== "semantic")
-            await this.#embed(store, { chunkStrategy: "semantic", signal });
+        if (configured?.value !== "semantic") {
+            const outcome = await this.#embedDetailed(store, { chunkStrategy: "semantic", signal });
+            return Boolean(outcome.deadlinePartial);
+        }
+        return false;
     }
-    async #embed(store, options) {
+    async #embedDetailed(store, options) {
         this.#assertOpen();
         const signal = this.#lifetimeSignal(options.signal);
         signal.throwIfAborted();
         const cancellable = { ...options, signal };
         const result = await (this.#storeFactory ? store.embed(cancellable) : embedNative(store, cancellable));
         this.#recordEmbedding(result);
-        const count = completedEmbeddingCount(result);
+        const outcome = completedEmbeddingCount(result);
         const internal = store.internal;
-        if (count && internal)
+        if (outcome.chunksEmbedded && internal)
             this.#markAnalysisStale(internal.db);
-        return count;
+        if (outcome.deadlinePartial) {
+            this.#embedDeadlinePending = true;
+            this.#dirty = true;
+            this.#reconcilePending = true;
+            if (!this.#embedDeadlineWarned) {
+                this.#embedDeadlineWarned = true;
+                const remaining = outcome.deadlinePartial.docsRemaining;
+                this.#warn(`unblock-memory embedding reached deadline (${remaining} doc${remaining === 1 ? "" : "s"} remaining; continuing on next reconcile)`);
+            }
+            if (this.#watchMemory && !this.#closed && !this.#watchTimer)
+                this.#scheduleWatchSync(1);
+        }
+        return outcome;
+    }
+    async #embed(store, options) {
+        return (await this.#embedDetailed(store, options)).chunksEmbedded;
     }
     async #refreshIndexStatus(store) {
         const status = await store.getStatus();
         const collections = await store.listCollections();
         this.#files = collections.reduce((total, collection) => total + collection.active_count, 0);
-        this.#dirty = (this.#embeddings && status.needsEmbedding > 0) || this.#watchCollections.size > 0 ||
-            Boolean(this.#embedDegradedError || this.#purgeDegradedError);
+        this.#dirty = (this.#embeddings && (status.needsEmbedding > 0 || this.#embedDeadlinePending)) ||
+            this.#watchCollections.size > 0 || Boolean(this.#embedDegradedError || this.#purgeDegradedError);
     }
     sync(params) {
         const tolerateDegraded = this.#tolerateNextSyncDegraded;
@@ -1239,7 +1374,7 @@ export class QmdMemoryManager {
                             return;
                         this.#watchCollections.clear();
                         this.#dirty = true;
-                        const store = await this.#getStore();
+                        const store = await this.#getStore(tolerateDegraded);
                         const selected = watchOnly ? watched : this.#indexSources.filter(source => source.kind !== "sessions").map(source => source.collection);
                         const collections = selected.length || this.#oodaAgentId ? selected : undefined;
                         attempted = true;
@@ -1256,15 +1391,18 @@ export class QmdMemoryManager {
                     if (attempted) {
                         try {
                             await this.#purgeRemoved(removedDocuments, phases);
-                            this.#purgeDegradedError = undefined;
+                            this.#clearPurgeDegraded();
                         }
                         catch (purgeError) {
-                            const message = purgeError instanceof Error ? purgeError.message : String(purgeError);
-                            this.#purgeDegradedError = message;
-                            this.#reconcilePending = true;
-                            this.#warn(`unblock-memory purge degraded (debt retained for retry): ${message}`);
-                            if (!tolerateDegraded && !updateFailed)
-                                throw purgeError;
+                            if (this.#isAbortOrClosed(purgeError)) {
+                                if (!updateFailed)
+                                    throw purgeError;
+                            }
+                            else {
+                                this.#recordPurgeDegraded(purgeError);
+                                if (!tolerateDegraded && !updateFailed)
+                                    throw purgeError;
+                            }
                         }
                     }
                 }
@@ -1273,18 +1411,25 @@ export class QmdMemoryManager {
                 const { store, collections } = updated;
                 if (this.#embeddings) {
                     const start = performance.now();
+                    let hitDeadline = false;
                     try {
-                        await this.#ensureSemanticChunking(store);
+                        if (await this.#ensureSemanticChunking(store))
+                            hitDeadline = true;
                         for (const collection of collections ?? [undefined]) {
-                            await this.#embed(store, { collection, force, chunkStrategy: "semantic" });
+                            const outcome = await this.#embedDetailed(store, { collection, force, chunkStrategy: "semantic" });
+                            if (outcome.deadlinePartial)
+                                hitDeadline = true;
                         }
-                        this.#embedDegradedError = undefined;
+                        this.#clearEmbedDegraded();
+                        if (!hitDeadline) {
+                            this.#embedDeadlinePending = false;
+                            this.#embedDeadlineWarned = false;
+                        }
                     }
                     catch (embedError) {
-                        const message = embedError instanceof Error ? embedError.message : String(embedError);
-                        this.#embedDegradedError = message;
-                        this.#reconcilePending = true;
-                        this.#warn(`unblock-memory embedding degraded (serving FTS/memory_get; retry scheduled): ${message}`);
+                        if (this.#isAbortOrClosed(embedError))
+                            throw embedError;
+                        this.#recordEmbedDegraded(embedError);
                         if (!tolerateDegraded)
                             throw embedError;
                     }
@@ -1296,14 +1441,26 @@ export class QmdMemoryManager {
                     await this.#refreshIndexStatus(store);
                     this.#lastSyncPhases = phases;
                 }, "sync");
-                if (!this.#embedDegradedError && !this.#purgeDegradedError) {
+                if (!this.#embedDegradedError && !this.#purgeDegradedError && !this.#embedDeadlinePending) {
                     this.#reconcilePending = false;
+                    this.#clearWatchFailures();
                 }
-                else if (this.#watchMemory && !this.#closed && !this.#watchTimer) {
-                    this.#scheduleWatchSync(1);
+                else {
+                    if (this.#embedDegradedError || this.#purgeDegradedError) {
+                        this.#recordWatchFailure(`${this.#purgeDegradedError ?? ""}\0${this.#embedDegradedError ?? ""}`);
+                    }
+                    else {
+                        this.#clearWatchFailures();
+                    }
+                    if (this.#watchMemory && !this.#closed && !this.#watchTimer) {
+                        this.#scheduleWatchSync(1);
+                    }
                 }
             }
             catch (error) {
+                if (!this.#isAbortOrClosed(error)) {
+                    this.#recordWatchFailure(error instanceof Error ? error.message : String(error));
+                }
                 if (!this.#closed)
                     for (const collection of watched)
                         this.#watchCollections.add(collection);
@@ -1919,12 +2076,14 @@ export class QmdMemoryManager {
                     ...hit, chunkPos: hit.bestChunkPos, chunkLen: hit.bestChunk.length, displayPath: hit.file, score: hit.bm25?.score ?? 0,
                 })), store, opts, false, undefined, onOmitOversize);
             }
+            let degradedThisQuery = false;
             const onDegraded = ({ lane, error }) => {
+                degradedThisQuery = true;
                 telemetry.vectorDegraded += 1;
                 if (opts?.timings && !opts.signal?.aborted) {
                     opts.timings.vectorDegraded = (opts.timings.vectorDegraded ?? 0) + 1;
                 }
-                this.#warn(`unblock-memory ${lane} retrieval degraded: ${error.message}`);
+                this.#recordRetrievalDegraded(lane, error);
             };
             const limit = opts?.maxResults ?? 5, minScore = opts?.minScore ?? 0.3;
             const hits = this.#vectorDbPath
@@ -1932,6 +2091,8 @@ export class QmdMemoryManager {
                     .map(({ filepath: file, displayPath, body = "", chunkPos = 0, chunkLen = 0, score, ref, modifiedAt }) => ({ file, displayPath, body, bestChunk: body.slice(chunkPos, chunkPos + chunkLen), chunkPos, chunkLen, score, ref,
                     ...(modifiedAt ? { modifiedAt } : {}) }))
                 : await store.vsearch(query, { collection: collections, limit, minScore, allowedPaths, expand: false, onDegraded });
+            if (!degradedThisQuery)
+                this.#clearRetrievalDegraded("vec");
             opts?.signal?.throwIfAborted();
             return this.#renderSearchHits(hits, store, opts, false, undefined, onOmitOversize);
         });
@@ -2020,11 +2181,14 @@ export class QmdMemoryManager {
         const laneOptions = { signal, allowedPaths,
             ...(this.#candidatesPerLane !== undefined ? { candidatesPerLane: this.#candidatesPerLane } : {}) };
         const trace = vectorTrace(timings, signal);
+        let degradedVecLane = false;
         const onDegraded = ({ lane, error }) => {
+            if (lane === "vec")
+                degradedVecLane = true;
             if (timings && !signal?.aborted) {
                 timings.vectorDegraded = (timings.vectorDegraded ?? 0) + 1;
             }
-            this.#warn(`unblock-memory ${lane} retrieval degraded (serving BM25/FTS): ${error.message}`);
+            this.#recordRetrievalDegraded(lane, error, " (serving BM25/FTS)");
         };
         const onOmitOversize = () => {
             if (timings && !signal?.aborted) {
@@ -2060,6 +2224,8 @@ export class QmdMemoryManager {
                 try {
                     candidates = lane === "vec" && endVector ? await discover().finally(endVector)
                         : await timeStage(lane === "lex" ? "bm25Ms" : "vectorMs", timings, signal, discover);
+                    if (lane === "vec" && !degradedVecLane)
+                        this.#clearRetrievalDegraded("vec");
                 }
                 finally {
                     if (timings && !signal?.aborted)

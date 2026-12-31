@@ -99,6 +99,7 @@ export declare class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
         /** `qmdMaintenance`: QMD purge maintenance policy for every agent's index. */
         qmdMaintenance?: QmdMaintenanceConfig;
         onError?: (error: unknown) => void;
+        onWarning?: (message: string) => void;
     });
     memoryDatabasePath(agentId: string): string;
     get fleetCommonsAllowExpired(): boolean;
